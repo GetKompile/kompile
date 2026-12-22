@@ -26,6 +26,8 @@ import ai.kompile.chat.local.android.harness.HarnessModelUi
 import ai.kompile.chat.local.android.harness.HarnessOAuthSessionUi
 import ai.kompile.chat.local.android.harness.HarnessObsidianVaultUi
 import ai.kompile.chat.local.android.harness.HarnessParityJsonParser
+import ai.kompile.chat.local.android.harness.HarnessPeerChatSummaryUi
+import ai.kompile.chat.local.android.harness.HarnessPeerChatTranscriptUi
 import ai.kompile.chat.local.android.harness.HarnessPeerUi
 import ai.kompile.chat.local.android.harness.HarnessPermissionRowUi
 import ai.kompile.chat.local.android.harness.HarnessPluginUi
@@ -106,6 +108,27 @@ class HarnessViewModel @JvmOverloads constructor(
 
     private val _peerOutput = MutableStateFlow("")
     val peerOutput: StateFlow<String> = _peerOutput.asStateFlow()
+
+    private val _peerChats = MutableStateFlow<List<HarnessPeerChatSummaryUi>>(emptyList())
+    val peerChats: StateFlow<List<HarnessPeerChatSummaryUi>> = _peerChats.asStateFlow()
+
+    private val _peerChatsErrors = MutableStateFlow<List<String>>(emptyList())
+    val peerChatsErrors: StateFlow<List<String>> = _peerChatsErrors.asStateFlow()
+
+    private val _peerChatsFilterPeer = MutableStateFlow("all")
+    val peerChatsFilterPeer: StateFlow<String> = _peerChatsFilterPeer.asStateFlow()
+
+    private val _peerChatsLoading = MutableStateFlow(false)
+    val peerChatsLoading: StateFlow<Boolean> = _peerChatsLoading.asStateFlow()
+
+    private val _activePeerChat = MutableStateFlow<HarnessPeerChatTranscriptUi?>(null)
+    val activePeerChat: StateFlow<HarnessPeerChatTranscriptUi?> = _activePeerChat.asStateFlow()
+
+    private val _peerChatLoading = MutableStateFlow(false)
+    val peerChatLoading: StateFlow<Boolean> = _peerChatLoading.asStateFlow()
+
+    private val _peerChatError = MutableStateFlow<String?>(null)
+    val peerChatError: StateFlow<String?> = _peerChatError.asStateFlow()
 
     private val _sources = MutableStateFlow<List<HarnessSourceUi>>(emptyList())
     val sources: StateFlow<List<HarnessSourceUi>> = _sources.asStateFlow()
@@ -711,6 +734,100 @@ class HarnessViewModel @JvmOverloads constructor(
             }.onFailure { _errorBanner.value = it.message }
             _busy.value = false
         }
+    }
+
+    fun loadPeerChats(peerName: String = "all", query: String = "", source: String = "", limit: Int = 50) {
+        val target = peerName.trim().ifBlank { "all" }
+        _peerChatsFilterPeer.value = target
+        viewModelScope.launch {
+            _peerChatsLoading.value = true
+            _errorBanner.value = null
+            runCatching {
+                val payload = json(
+                    "action" to "chats",
+                    "peer" to target,
+                    "query" to query.trim().takeIf(String::isNotBlank),
+                    "source" to source.trim().takeIf(String::isNotBlank),
+                    "includeNative" to true,
+                    "limit" to limit,
+                )
+                val parsed = HarnessJsonParser.parsePeerChats(gateway.callJson("peer.execute", payload))
+                _peerChats.value = parsed.chats
+                _peerChatsErrors.value = parsed.peerErrors
+                val scopeLabel = if (target.equals("all", ignoreCase = true)) "all peers" else target
+                _statusBanner.value = "Loaded ${parsed.chats.size} chat${if (parsed.chats.size == 1) "" else "s"} from $scopeLabel"
+            }.onFailure { err ->
+                _peerChatsErrors.value = listOf(err.message ?: "Failed to load peer chats")
+                _errorBanner.value = err.message
+            }
+            _peerChatsLoading.value = false
+        }
+    }
+
+    fun openPeerChat(peerName: String, sessionId: String, source: String = "kompile", limit: Int = 100) {
+        if (peerName.isBlank() || sessionId.isBlank()) return
+        viewModelScope.launch {
+            _peerChatLoading.value = true
+            _peerChatError.value = null
+            runCatching {
+                val payload = json(
+                    "action" to "chat_read",
+                    "peer" to peerName,
+                    "sessionId" to sessionId,
+                    "source" to source.ifBlank { "kompile" },
+                    "limit" to limit,
+                )
+                val transcript = HarnessJsonParser.parsePeerChatTranscript(gateway.callJson("peer.execute", payload))
+                _activePeerChat.value = transcript
+            }.onFailure { err ->
+                _peerChatError.value = err.message ?: "Failed to read peer chat"
+                _errorBanner.value = _peerChatError.value
+            }
+            _peerChatLoading.value = false
+        }
+    }
+
+    fun refreshActivePeerChat(limit: Int = 100) {
+        val current = _activePeerChat.value ?: return
+        openPeerChat(current.peer, current.sessionId, current.source, limit)
+    }
+
+    fun loadOlderPeerChatTurns(limit: Int = 100) {
+        val current = _activePeerChat.value ?: return
+        val before = current.nextBefore ?: return
+        if (!current.hasMore || _peerChatLoading.value) return
+        viewModelScope.launch {
+            _peerChatLoading.value = true
+            _peerChatError.value = null
+            runCatching {
+                val payload = json(
+                    "action" to "chat_read",
+                    "peer" to current.peer,
+                    "sessionId" to current.sessionId,
+                    "source" to current.source.ifBlank { "kompile" },
+                    "limit" to limit,
+                    "before" to before,
+                )
+                val older = HarnessJsonParser.parsePeerChatTranscript(gateway.callJson("peer.execute", payload))
+                _activePeerChat.value = current.copy(
+                    startIndex = older.startIndex,
+                    totalTurns = older.totalTurns,
+                    hasMore = older.hasMore,
+                    nextBefore = older.nextBefore,
+                    externallyActive = older.externallyActive,
+                    activeReason = older.activeReason,
+                    turns = older.turns + current.turns,
+                )
+            }.onFailure { err ->
+                _peerChatError.value = err.message ?: "Failed to load older turns"
+            }
+            _peerChatLoading.value = false
+        }
+    }
+
+    fun closePeerChat() {
+        _activePeerChat.value = null
+        _peerChatError.value = null
     }
 
     // ── Sources & Blob Stores ─────────────────────────────────────────────────

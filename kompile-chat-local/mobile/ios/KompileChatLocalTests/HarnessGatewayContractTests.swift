@@ -74,6 +74,73 @@ final class HarnessGatewayContractTests: XCTestCase {
         await vm.compactActiveSession()
         XCTAssertEqual(vm.statusBanner, "Compacted 12 messages.")
     }
+
+    @MainActor
+    func testViewModelPeerChatsListingAndPagination() async {
+        let mock = StubHarnessGateway()
+        let vm = HarnessViewModel(gateway: mock)
+
+        await vm.refreshPeerChats(peerName: "all")
+        XCTAssertEqual(vm.peerChats.count, 1)
+        XCTAssertEqual(vm.peerChats[0].peer, "workstation")
+        XCTAssertTrue(vm.peerChats[0].liveActive)
+
+        await vm.openPeerChat(vm.peerChats[0])
+        XCTAssertEqual(vm.activePeerChat?.turns.count, 2)
+        XCTAssertEqual(vm.activePeerChat?.hasMore, true)
+        XCTAssertEqual(vm.activePeerChat?.nextBefore, 2)
+
+        await vm.loadOlderPeerChatTurns()
+        XCTAssertEqual(vm.activePeerChat?.turns.count, 3)
+        XCTAssertEqual(vm.activePeerChat?.hasMore, false)
+        XCTAssertEqual(vm.activePeerChat?.turns.first?.content, "Earlier user turn")
+
+        let parsedList = KompileHarnessGateway.parsePeerChatsResponse([
+            "peersQueried": ["workstation"],
+            "total": 1,
+            "count": 1,
+            "peerErrors": ["laptop: disabled"],
+            "chats": [[
+                "peer": "workstation",
+                "sessionId": "s-1",
+                "source": "claude",
+                "sourceDisplayName": "Claude Code",
+                "title": "Fix build",
+                "messageCount": 6,
+                "liveActive": true
+            ]]
+        ])
+        XCTAssertEqual(parsedList.chats.first?.sourceDisplayName, "Claude Code")
+        XCTAssertEqual(parsedList.peerErrors, ["laptop: disabled"])
+
+        let parsedTranscript = KompileHarnessGateway.parsePeerChatTranscript([
+            "peer": "workstation",
+            "sessionId": "s-1",
+            "source": "kompile",
+            "sourceDisplayName": "Kompile",
+            "title": "Fix build",
+            "totalTurns": 4,
+            "startIndex": 2,
+            "hasMore": true,
+            "nextBefore": 2,
+            "metadata": ["model": "gpt-5", "provider": "openai", "route": "Kompile · openai / gpt-5"],
+            "turns": [[
+                "role": "assistant",
+                "content": "Done",
+                "thinking": "Checked logs",
+                "toolUses": [[
+                    "callId": "c-1",
+                    "toolName": "read",
+                    "status": "completed",
+                    "ok": true,
+                    "detail": ["displayName": "Read log", "preview": "ok"]
+                ]]
+            ]]
+        ])
+        XCTAssertEqual(parsedTranscript.model, "gpt-5")
+        XCTAssertEqual(parsedTranscript.turns.first?.thinking, "Checked logs")
+        XCTAssertEqual(parsedTranscript.turns.first?.toolUses.first?.displayName, "Read log")
+    }
 }
 
 private final class StubHarnessGateway: MobileHarnessGateway {
@@ -178,6 +245,82 @@ private final class StubHarnessGateway: MobileHarnessGateway {
     func fetchPeerLogs(peerName: String, tail: Int) async -> String { "" }
     func fetchPeerAgents(peerName: String) async -> [HarnessPeerAgent] { [] }
     func fetchPeerInbox(peerName: String) async -> [HarnessPeerInboxItem] { [] }
+    func fetchPeerChats(peerName: String, query: String, source: String, limit: Int) async -> Result<HarnessPeerChatsResponse, Error> {
+        .success(HarnessPeerChatsResponse(
+            peersQueried: ["workstation"],
+            total: 1,
+            count: 1,
+            chats: [
+                HarnessPeerChatSummary(
+                    peer: "workstation",
+                    sessionId: "sess-1",
+                    source: "kompile",
+                    sourceDisplayName: "Kompile",
+                    title: "Kernel tuning",
+                    agent: "codex",
+                    messageCount: 3,
+                    lastModifiedMillis: 1_766_399_000_000,
+                    workingDirectory: "/home/user/kompile",
+                    projectName: "kompile",
+                    model: "gpt-5",
+                    provider: "openai",
+                    thinkingLevel: "high",
+                    liveActive: true,
+                    activeReason: "recently_updated"
+                )
+            ],
+            peerErrors: []
+        ))
+    }
+    func readPeerChat(peerName: String, sessionId: String, source: String, limit: Int, before: Int?) async -> Result<HarnessPeerChatTranscript, Error> {
+        if before == 2 {
+            return .success(HarnessPeerChatTranscript(
+                peer: peerName,
+                sessionId: sessionId,
+                source: source,
+                sourceDisplayName: "Kompile",
+                title: "Kernel tuning",
+                workingDirectory: "/home/user/kompile",
+                projectName: "kompile",
+                totalTurns: 3,
+                startIndex: 0,
+                hasMore: false,
+                nextBefore: nil,
+                externallyActive: true,
+                activeReason: "recently_updated",
+                route: "Kompile · openai / gpt-5",
+                model: "gpt-5",
+                provider: "openai",
+                thinkingLevel: "high",
+                turns: [
+                    HarnessPeerChatTurn(id: "t-0", role: "user", content: "Earlier user turn", thinking: "", timestamp: "2026-12-22T09:59:00Z", streaming: false, toolUses: [])
+                ]
+            ))
+        }
+        return .success(HarnessPeerChatTranscript(
+            peer: peerName,
+            sessionId: sessionId,
+            source: source,
+            sourceDisplayName: "Kompile",
+            title: "Kernel tuning",
+            workingDirectory: "/home/user/kompile",
+            projectName: "kompile",
+            totalTurns: 3,
+            startIndex: 2,
+            hasMore: true,
+            nextBefore: 2,
+            externallyActive: true,
+            activeReason: "recently_updated",
+            route: "Kompile · openai / gpt-5",
+            model: "gpt-5",
+            provider: "openai",
+            thinkingLevel: "high",
+            turns: [
+                HarnessPeerChatTurn(id: "t-1", role: "user", content: "Latest question", thinking: "", timestamp: "2026-12-22T10:00:00Z", streaming: false, toolUses: []),
+                HarnessPeerChatTurn(id: "t-2", role: "assistant", content: "Latest answer", thinking: "Reasoning...", timestamp: "2026-12-22T10:00:05Z", streaming: false, toolUses: [])
+            ]
+        ))
+    }
 
     func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error> {
         .failure(HarnessGatewayError.rpcFailed("Host control is disabled on peer \(peerName); restart with --allow-host-control."))

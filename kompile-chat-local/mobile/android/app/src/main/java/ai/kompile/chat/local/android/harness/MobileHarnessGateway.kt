@@ -78,6 +78,74 @@ data class HarnessDiscoveredPeerUi(
     val fingerprint: String = "",
 )
 
+data class HarnessPeerChatSummaryUi(
+    val peer: String,
+    val sessionId: String,
+    val source: String = "kompile",
+    val sourceDisplayName: String = "Kompile",
+    val title: String = "",
+    val agent: String = "",
+    val messageCount: Int = 0,
+    val lastModifiedMillis: Long = 0L,
+    val workingDirectory: String = "",
+    val projectName: String = "",
+    val model: String = "",
+    val provider: String = "",
+    val thinkingLevel: String = "",
+    val liveActive: Boolean = false,
+    val activeReason: String = "",
+)
+
+data class HarnessPeerChatsResultUi(
+    val peersQueried: List<String> = emptyList(),
+    val total: Int = 0,
+    val count: Int = 0,
+    val chats: List<HarnessPeerChatSummaryUi> = emptyList(),
+    val peerErrors: List<String> = emptyList(),
+)
+
+data class HarnessPeerChatToolUseUi(
+    val callId: String = "",
+    val tool: String = "",
+    val toolName: String = "",
+    val displayName: String = "",
+    val input: String = "",
+    val status: String = "",
+    val ok: Boolean? = null,
+    val preview: String = "",
+    val error: String = "",
+)
+
+data class HarnessPeerChatTurnUi(
+    val role: String,
+    val content: String,
+    val thinking: String = "",
+    val timestamp: String = "",
+    val streaming: Boolean = false,
+    val toolUses: List<HarnessPeerChatToolUseUi> = emptyList(),
+)
+
+data class HarnessPeerChatTranscriptUi(
+    val peer: String,
+    val sessionId: String,
+    val source: String = "kompile",
+    val sourceDisplayName: String = "Kompile",
+    val title: String = "",
+    val workingDirectory: String = "",
+    val projectName: String = "",
+    val totalTurns: Int = 0,
+    val startIndex: Int = 0,
+    val hasMore: Boolean = false,
+    val nextBefore: Int? = null,
+    val externallyActive: Boolean = false,
+    val activeReason: String = "",
+    val route: String = "",
+    val model: String = "",
+    val provider: String = "",
+    val thinkingLevel: String = "",
+    val turns: List<HarnessPeerChatTurnUi> = emptyList(),
+)
+
 data class HarnessSourceUi(
     val name: String,
     val type: String,
@@ -291,6 +359,108 @@ object HarnessJsonParser {
                 fingerprint = str(d, "fingerprint"),
             )
         }
+    }
+
+    fun parsePeerChats(rawJson: String): HarnessPeerChatsResultUi {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Peer chats list failed"))
+        }
+        val chats = list(root, "chats").mapNotNull { entry ->
+            val c = entry as? Map<*, *> ?: return@mapNotNull null
+            val sessionId = str(c, "sessionId")
+            if (sessionId.isBlank()) return@mapNotNull null
+            val source = str(c, "source", "kompile").ifBlank { "kompile" }
+            HarnessPeerChatSummaryUi(
+                peer = str(c, "peer", str(root, "peer")),
+                sessionId = sessionId,
+                source = source,
+                sourceDisplayName = str(c, "sourceDisplayName", source),
+                title = str(c, "title", sessionId).ifBlank { sessionId },
+                agent = str(c, "agent"),
+                messageCount = intVal(c, "messageCount", 0),
+                lastModifiedMillis = longVal(c, "lastModifiedMillis", 0L),
+                workingDirectory = str(c, "workingDirectory"),
+                projectName = str(c, "projectName"),
+                model = str(c, "model"),
+                provider = str(c, "provider"),
+                thinkingLevel = str(c, "thinkingLevel"),
+                liveActive = bool(c, "liveActive", false),
+                activeReason = str(c, "activeReason"),
+            )
+        }
+        return HarnessPeerChatsResultUi(
+            peersQueried = stringList(root["peersQueried"]),
+            total = intVal(root, "total", chats.size),
+            count = intVal(root, "count", chats.size),
+            chats = chats,
+            peerErrors = stringList(root["peerErrors"]),
+        )
+    }
+
+    fun parsePeerChatTranscript(rawJson: String): HarnessPeerChatTranscriptUi {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Peer chat read failed"))
+        }
+        val meta = obj(root, "metadata")
+        val sessionId = str(root, "sessionId")
+        val source = str(root, "source", str(meta, "source", "kompile")).ifBlank { "kompile" }
+        val sourceDisplayName = str(root, "sourceDisplayName", str(meta, "sourceDisplayName", source))
+        val hasMore = bool(root, "hasMore", false)
+        val nextBefore = (root["nextBefore"] as? Number)?.toInt()
+        val turns = list(root, "turns").mapNotNull { entry ->
+            val t = entry as? Map<*, *> ?: return@mapNotNull null
+            val tools = list(t, "toolUses").mapNotNull { tcEntry ->
+                val tc = tcEntry as? Map<*, *> ?: return@mapNotNull null
+                val detail = obj(tc, "detail")
+                val okVal = when (val rawOk = tc["ok"]) {
+                    is Boolean -> rawOk
+                    is String -> rawOk.toBooleanStrictOrNull()
+                    else -> null
+                }
+                val toolName = str(tc, "toolName", str(tc, "tool"))
+                HarnessPeerChatToolUseUi(
+                    callId = str(tc, "callId"),
+                    tool = str(tc, "tool"),
+                    toolName = toolName,
+                    displayName = str(detail, "displayName", toolName),
+                    input = str(tc, "input"),
+                    status = str(tc, "status"),
+                    ok = okVal,
+                    preview = str(detail, "preview"),
+                    error = str(detail, "error"),
+                )
+            }
+            HarnessPeerChatTurnUi(
+                role = str(t, "role", "assistant"),
+                content = str(t, "content"),
+                thinking = str(t, "thinking"),
+                timestamp = str(t, "timestamp"),
+                streaming = bool(t, "streaming", false),
+                toolUses = tools,
+            )
+        }
+        return HarnessPeerChatTranscriptUi(
+            peer = str(root, "peer"),
+            sessionId = sessionId,
+            source = source,
+            sourceDisplayName = sourceDisplayName,
+            title = str(root, "title", sessionId).ifBlank { sessionId },
+            workingDirectory = str(root, "workingDirectory"),
+            projectName = str(root, "projectName"),
+            totalTurns = intVal(root, "totalTurns", turns.size),
+            startIndex = intVal(root, "startIndex", 0),
+            hasMore = hasMore,
+            nextBefore = nextBefore,
+            externallyActive = bool(root, "externallyActive", false),
+            activeReason = str(root, "activeReason"),
+            route = str(meta, "route"),
+            model = str(meta, "model"),
+            provider = str(meta, "provider"),
+            thinkingLevel = str(meta, "thinkingLevel"),
+            turns = turns,
+        )
     }
 
     fun parseSources(rawJson: String): List<HarnessSourceUi> {

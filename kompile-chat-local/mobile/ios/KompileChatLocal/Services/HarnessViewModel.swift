@@ -71,6 +71,13 @@ final class HarnessViewModel: ObservableObject {
     @Published var peerLogsText: String = ""
     @Published var peerAgents: [HarnessPeerAgent] = []
     @Published var peerInbox: [HarnessPeerInboxItem] = []
+    @Published var peerChats: [HarnessPeerChatSummary] = []
+    @Published var peerChatsErrors: [String] = []
+    @Published var peerChatsScopeAll: Bool = true
+    @Published var peerChatsLoading: Bool = false
+    @Published var activePeerChat: HarnessPeerChatTranscript? = nil
+    @Published var peerChatLoading: Bool = false
+    @Published var peerChatError: String? = nil
 
     // MARK: - Tasks, Logs, Peer-Delegated Desktop Host Control
     @Published var todos: [HarnessTodoItem] = []
@@ -605,6 +612,93 @@ final class HarnessViewModel: ObservableObject {
         peerLogsText = await logs
         peerAgents = await agents
         peerInbox = await inbox
+    }
+
+    func refreshPeerChats(peerName: String? = nil, query: String = "", source: String = "", limit: Int = 50) async {
+        let target: String
+        if let peerName, !peerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            target = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if peerChatsScopeAll || selectedPeerName.isEmpty {
+            target = "all"
+        } else {
+            target = selectedPeerName
+        }
+        peerChatsLoading = true
+        errorBanner = nil
+        switch await gateway.fetchPeerChats(peerName: target, query: query, source: source, limit: limit) {
+        case .success(let response):
+            peerChats = response.chats
+            peerChatsErrors = response.peerErrors
+            let scopeLabel = target == "all" ? "all peers" : target
+            statusBanner = "Loaded \(response.chats.count) chat(s) from \(scopeLabel)."
+        case .failure(let err):
+            peerChatsErrors = [err.localizedDescription]
+            errorBanner = err.localizedDescription
+        }
+        peerChatsLoading = false
+    }
+
+    func openPeerChat(_ chat: HarnessPeerChatSummary, limit: Int = 100) async {
+        peerChatLoading = true
+        peerChatError = nil
+        switch await gateway.readPeerChat(peerName: chat.peer, sessionId: chat.sessionId, source: chat.source, limit: limit, before: nil) {
+        case .success(let transcript):
+            activePeerChat = transcript
+        case .failure(let err):
+            peerChatError = err.localizedDescription
+            errorBanner = err.localizedDescription
+        }
+        peerChatLoading = false
+    }
+
+    func refreshActivePeerChat(limit: Int = 100) async {
+        guard let current = activePeerChat else { return }
+        peerChatLoading = true
+        peerChatError = nil
+        switch await gateway.readPeerChat(peerName: current.peer, sessionId: current.sessionId, source: current.source, limit: limit, before: nil) {
+        case .success(let transcript):
+            activePeerChat = transcript
+        case .failure(let err):
+            peerChatError = err.localizedDescription
+        }
+        peerChatLoading = false
+    }
+
+    func loadOlderPeerChatTurns(limit: Int = 100) async {
+        guard let current = activePeerChat, current.hasMore, let before = current.nextBefore, !peerChatLoading else { return }
+        peerChatLoading = true
+        peerChatError = nil
+        switch await gateway.readPeerChat(peerName: current.peer, sessionId: current.sessionId, source: current.source, limit: limit, before: before) {
+        case .success(let older):
+            activePeerChat = HarnessPeerChatTranscript(
+                peer: current.peer,
+                sessionId: current.sessionId,
+                source: current.source,
+                sourceDisplayName: current.sourceDisplayName,
+                title: current.title,
+                workingDirectory: current.workingDirectory,
+                projectName: current.projectName,
+                totalTurns: older.totalTurns,
+                startIndex: older.startIndex,
+                hasMore: older.hasMore,
+                nextBefore: older.nextBefore,
+                externallyActive: older.externallyActive,
+                activeReason: older.activeReason,
+                route: current.route,
+                model: current.model,
+                provider: current.provider,
+                thinkingLevel: current.thinkingLevel,
+                turns: older.turns + current.turns
+            )
+        case .failure(let err):
+            peerChatError = err.localizedDescription
+        }
+        peerChatLoading = false
+    }
+
+    func closePeerChat() {
+        activePeerChat = nil
+        peerChatError = nil
     }
 
     func refreshHostProcessesAndEnforcers() async {

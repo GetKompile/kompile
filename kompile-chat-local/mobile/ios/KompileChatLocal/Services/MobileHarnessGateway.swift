@@ -170,6 +170,78 @@ struct HarnessPeerInboxItem: Identifiable, Equatable, Codable {
     let timestamp: String
 }
 
+struct HarnessPeerChatSummary: Identifiable, Equatable, Codable {
+    var id: String { "\(peer)::\(source)::\(sessionId)" }
+    let peer: String
+    let sessionId: String
+    let source: String
+    let sourceDisplayName: String
+    let title: String
+    let agent: String
+    let messageCount: Int
+    let lastModifiedMillis: Int64
+    let workingDirectory: String
+    let projectName: String
+    let model: String
+    let provider: String
+    let thinkingLevel: String
+    let liveActive: Bool
+    let activeReason: String
+}
+
+struct HarnessPeerChatsResponse: Equatable, Codable {
+    let peersQueried: [String]
+    let total: Int
+    let count: Int
+    let chats: [HarnessPeerChatSummary]
+    let peerErrors: [String]
+}
+
+struct HarnessPeerChatToolUse: Identifiable, Equatable, Codable {
+    let id: String
+    let callId: String
+    let tool: String
+    let toolName: String
+    let displayName: String
+    let input: String
+    let status: String
+    let ok: Bool?
+    let preview: String
+    let error: String
+}
+
+struct HarnessPeerChatTurn: Identifiable, Equatable, Codable {
+    let id: String
+    let role: String
+    let content: String
+    let thinking: String
+    let timestamp: String
+    let streaming: Bool
+    let toolUses: [HarnessPeerChatToolUse]
+}
+
+struct HarnessPeerChatTranscript: Identifiable, Equatable, Codable {
+    var id: String { "\(peer)::\(source)::\(sessionId)" }
+    let peer: String
+    let sessionId: String
+    let source: String
+    let sourceDisplayName: String
+    let title: String
+    let workingDirectory: String
+    let projectName: String
+    let totalTurns: Int
+    let startIndex: Int
+    let hasMore: Bool
+    let nextBefore: Int?
+    let externallyActive: Bool
+    let activeReason: String
+    let route: String
+    let model: String
+    let provider: String
+    let thinkingLevel: String
+    let turns: [HarnessPeerChatTurn]
+}
+
 // MARK: - Settings, Safety, Hooks, Enforcers, Automation Models
 
 struct HarnessSubagentSettings: Equatable, Codable {
@@ -496,6 +568,8 @@ protocol MobileHarnessGateway {
     func fetchPeerLogs(peerName: String, tail: Int) async -> String
     func fetchPeerAgents(peerName: String) async -> [HarnessPeerAgent]
     func fetchPeerInbox(peerName: String) async -> [HarnessPeerInboxItem]
+    func fetchPeerChats(peerName: String, query: String, source: String, limit: Int) async -> Result<HarnessPeerChatsResponse, Error>
+    func readPeerChat(peerName: String, sessionId: String, source: String, limit: Int, before: Int?) async -> Result<HarnessPeerChatTranscript, Error>
 
     func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error>
     func controlHostProcess(peerName: String, action: String, processId: String?, command: String?) async -> Result<String, Error>
@@ -1228,6 +1302,36 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         }
     }
 
+    func fetchPeerChats(peerName: String, query: String = "", source: String = "", limit: Int = 50) async -> Result<HarnessPeerChatsResponse, Error> {
+        var params: [String: Any] = [
+            "action": "chats",
+            "peer": peerName.isEmpty ? "all" : peerName,
+            "includeNative": true,
+            "limit": limit
+        ]
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty { params["query"] = trimmedQuery }
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSource.isEmpty { params["source"] = trimmedSource }
+        let res = await callRaw(method: "peer.execute", params: params)
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        return .success(Self.parsePeerChatsResponse(Self.payload(res)))
+    }
+
+    func readPeerChat(peerName: String, sessionId: String, source: String = "kompile", limit: Int = 100, before: Int? = nil) async -> Result<HarnessPeerChatTranscript, Error> {
+        var params: [String: Any] = [
+            "action": "chat_read",
+            "peer": peerName,
+            "sessionId": sessionId,
+            "source": source.isEmpty ? "kompile" : source,
+            "limit": limit
+        ]
+        if let before { params["before"] = before }
+        let res = await callRaw(method: "peer.execute", params: params)
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        return .success(Self.parsePeerChatTranscript(Self.payload(res), fallbackPeer: peerName, fallbackSessionId: sessionId, fallbackSource: source))
+    }
+
     func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error> {
         let res = await callRaw(method: "peer.execute", params: ["action": "host_processes", "peer": peerName, "subAction": "list"])
         if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
@@ -1682,6 +1786,118 @@ final class KompileHarnessGateway: MobileHarnessGateway {
             port: int(item, "port", fallback: 8742),
             status: str(item, "status", fallback: "configured"),
             allowHostControl: (item["allowHostControl"] as? Bool) ?? false
+        )
+    }
+
+    static func parsePeerChatsResponse(_ data: [String: Any]) -> HarnessPeerChatsResponse {
+        let fallbackPeer = str(data, "peer")
+        let items = (data["chats"] as? [[String: Any]]) ?? []
+        let chats: [HarnessPeerChatSummary] = items.compactMap { item in
+            let sessionId = str(item, "sessionId")
+            guard !sessionId.isEmpty else { return nil }
+            let source = str(item, "source", fallback: "kompile")
+            let title = str(item, "title", fallback: sessionId)
+            return HarnessPeerChatSummary(
+                peer: str(item, "peer", fallback: fallbackPeer),
+                sessionId: sessionId,
+                source: source.isEmpty ? "kompile" : source,
+                sourceDisplayName: str(item, "sourceDisplayName", fallback: source.isEmpty ? "Kompile" : source),
+                title: title.isEmpty ? sessionId : title,
+                agent: str(item, "agent"),
+                messageCount: int(item, "messageCount", fallback: 0),
+                lastModifiedMillis: int64(item, "lastModifiedMillis", fallback: 0),
+                workingDirectory: str(item, "workingDirectory"),
+                projectName: str(item, "projectName"),
+                model: str(item, "model"),
+                provider: str(item, "provider"),
+                thinkingLevel: str(item, "thinkingLevel"),
+                liveActive: (item["liveActive"] as? Bool) ?? false,
+                activeReason: str(item, "activeReason")
+            )
+        }
+        let queried = (data["peersQueried"] as? [String]) ?? []
+        let errors = (data["peerErrors"] as? [String]) ?? []
+        return HarnessPeerChatsResponse(
+            peersQueried: queried,
+            total: int(data, "total", fallback: chats.count),
+            count: int(data, "count", fallback: chats.count),
+            chats: chats,
+            peerErrors: errors
+        )
+    }
+
+    static func parsePeerChatTranscript(
+        _ data: [String: Any],
+        fallbackPeer: String = "",
+        fallbackSessionId: String = "",
+        fallbackSource: String = "kompile"
+    ) -> HarnessPeerChatTranscript {
+        let meta = (data["metadata"] as? [String: Any]) ?? [:]
+        let sessionId = str(data, "sessionId", fallback: fallbackSessionId)
+        let source = str(data, "source", fallback: str(meta, "source", fallback: fallbackSource))
+        let effectiveSource = source.isEmpty ? "kompile" : source
+        let sourceDisplayName = str(data, "sourceDisplayName", fallback: str(meta, "sourceDisplayName", fallback: effectiveSource))
+        let startIndex = int(data, "startIndex", fallback: 0)
+        let hasMore = (data["hasMore"] as? Bool) ?? false
+        let nextBefore: Int?
+        if let n = data["nextBefore"] as? Int {
+            nextBefore = n
+        } else if let n = data["nextBefore"] as? NSNumber {
+            nextBefore = n.intValue
+        } else {
+            nextBefore = nil
+        }
+
+        let rawTurns = (data["turns"] as? [[String: Any]]) ?? []
+        let turns: [HarnessPeerChatTurn] = rawTurns.enumerated().map { idx, t in
+            let rawTools = (t["toolUses"] as? [[String: Any]]) ?? []
+            let toolUses: [HarnessPeerChatToolUse] = rawTools.enumerated().map { tIdx, tc in
+                let detail = (tc["detail"] as? [String: Any]) ?? [:]
+                let toolName = str(tc, "toolName", fallback: str(tc, "tool"))
+                let callId = str(tc, "callId")
+                return HarnessPeerChatToolUse(
+                    id: callId.isEmpty ? "turn-\(startIndex + idx)-tool-\(tIdx)" : callId,
+                    callId: callId,
+                    tool: str(tc, "tool"),
+                    toolName: toolName,
+                    displayName: str(detail, "displayName", fallback: toolName),
+                    input: str(tc, "input"),
+                    status: str(tc, "status"),
+                    ok: tc["ok"] as? Bool,
+                    preview: str(detail, "preview"),
+                    error: str(detail, "error")
+                )
+            }
+            return HarnessPeerChatTurn(
+                id: "turn-\(startIndex + idx)-\(str(t, "timestamp"))",
+                role: str(t, "role", fallback: "assistant"),
+                content: str(t, "content"),
+                thinking: str(t, "thinking"),
+                timestamp: str(t, "timestamp"),
+                streaming: (t["streaming"] as? Bool) ?? false,
+                toolUses: toolUses
+            )
+        }
+        let title = str(data, "title", fallback: sessionId)
+        return HarnessPeerChatTranscript(
+            peer: str(data, "peer", fallback: fallbackPeer),
+            sessionId: sessionId,
+            source: effectiveSource,
+            sourceDisplayName: sourceDisplayName,
+            title: title.isEmpty ? sessionId : title,
+            workingDirectory: str(data, "workingDirectory"),
+            projectName: str(data, "projectName"),
+            totalTurns: int(data, "totalTurns", fallback: turns.count),
+            startIndex: startIndex,
+            hasMore: hasMore,
+            nextBefore: nextBefore,
+            externallyActive: (data["externallyActive"] as? Bool) ?? false,
+            activeReason: str(data, "activeReason"),
+            route: str(meta, "route"),
+            model: str(meta, "model"),
+            provider: str(meta, "provider"),
+            thinkingLevel: str(meta, "thinkingLevel"),
+            turns: turns
         )
     }
 }

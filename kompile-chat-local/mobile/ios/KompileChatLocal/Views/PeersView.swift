@@ -4,20 +4,27 @@ struct PeersView: View {
     @EnvironmentObject var harnessVm: HarnessViewModel
     @State private var selectedTab: Int = 0
     @State private var showAddPeer = false
+    @State private var chatSearchQuery = ""
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 Picker("Peers View", selection: $selectedTab) {
                     Text("Peers").tag(0)
-                    Text("Artifacts").tag(1)
-                    Text("Logs").tag(2)
-                    Text("Agents").tag(3)
-                    Text("Inbox").tag(4)
+                    Text("Chats").tag(1)
+                    Text("Artifacts").tag(2)
+                    Text("Logs").tag(3)
+                    Text("Agents").tag(4)
+                    Text("Inbox").tag(5)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                .onChange(of: selectedTab) { tab in
+                    if tab == 1 && harnessVm.peerChats.isEmpty && !harnessVm.peerChatsLoading {
+                        Task { await harnessVm.refreshPeerChats(query: chatSearchQuery) }
+                    }
+                }
 
                 List {
                     if let banner = harnessVm.statusBanner {
@@ -36,7 +43,12 @@ struct PeersView: View {
                             }
                             .onChange(of: harnessVm.selectedPeerName) { name in
                                 if !name.isEmpty {
-                                    Task { await harnessVm.refreshPeerDetails(peerName: name) }
+                                    Task {
+                                        await harnessVm.refreshPeerDetails(peerName: name)
+                                        if selectedTab == 1 && !harnessVm.peerChatsScopeAll {
+                                            await harnessVm.refreshPeerChats(peerName: name, query: chatSearchQuery)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -46,10 +58,12 @@ struct PeersView: View {
                     case 0:
                         peersListSection
                     case 1:
-                        artifactsSection
+                        chatsSection
                     case 2:
-                        logsSection
+                        artifactsSection
                     case 3:
+                        logsSection
+                    case 4:
                         agentsSection
                     default:
                         inboxSection
@@ -78,6 +92,15 @@ struct PeersView: View {
                     Task { await harnessVm.addPeer(name: name, host: host, port: port) }
                 }
             }
+            .sheet(isPresented: Binding(
+                get: { harnessVm.activePeerChat != nil },
+                set: { presented in
+                    if !presented { harnessVm.closePeerChat() }
+                }
+            )) {
+                PeerChatTranscriptSheet()
+                    .environmentObject(harnessVm)
+            }
         }
     }
 
@@ -103,6 +126,12 @@ struct PeersView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     HStack {
+                        Button("Chats") {
+                            harnessVm.selectedPeerName = peer.name
+                            harnessVm.peerChatsScopeAll = false
+                            selectedTab = 1
+                            Task { await harnessVm.refreshPeerChats(peerName: peer.name, query: chatSearchQuery) }
+                        }
                         Button("Test") { Task { await harnessVm.testPeer(name: peer.name) } }
                         Button("Inspect") { Task { await harnessVm.refreshPeerDetails(peerName: peer.name) } }
                         Button("Remove", role: .destructive) { Task { await harnessVm.removePeer(name: peer.name) } }
@@ -113,6 +142,128 @@ struct PeersView: View {
                 .padding(.vertical, 4)
             }
         }
+    }
+
+    @ViewBuilder
+    private var chatsSection: some View {
+        Section("Filter") {
+            Picker("Scope", selection: $harnessVm.peerChatsScopeAll) {
+                Text("All Peers").tag(true)
+                Text(harnessVm.selectedPeerName.isEmpty ? "Selected Peer" : harnessVm.selectedPeerName).tag(false)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: harnessVm.peerChatsScopeAll) { _ in
+                Task { await harnessVm.refreshPeerChats(query: chatSearchQuery) }
+            }
+
+            HStack(spacing: 8) {
+                TextField("Filter peer chats...", text: $chatSearchQuery)
+                    .textInputAutocapitalization(.never)
+                    .disableAutocorrection(true)
+                    .onSubmit {
+                        Task { await harnessVm.refreshPeerChats(query: chatSearchQuery) }
+                    }
+                if harnessVm.peerChatsLoading || harnessVm.peerChatLoading {
+                    ProgressView()
+                } else {
+                    Button {
+                        Task { await harnessVm.refreshPeerChats(query: chatSearchQuery) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+
+        if !harnessVm.peerChatsErrors.isEmpty {
+            Section("Peer Notices") {
+                ForEach(harnessVm.peerChatsErrors, id: \.self) { err in
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+
+        Section("Peer Chats (\(harnessVm.peerChats.count))") {
+            if harnessVm.peerChats.isEmpty && !harnessVm.peerChatsLoading {
+                Text("No peer chats found. Ensure your paired desktop peer exposes transcripts and tap refresh.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(harnessVm.peerChats) { chat in
+                Button {
+                    Task { await harnessVm.openPeerChat(chat) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(chat.title.isEmpty ? chat.sessionId : chat.title)
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Spacer()
+                            if chat.liveActive {
+                                Text("LIVE")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.2))
+                                    .foregroundStyle(.green)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            if !chat.peer.isEmpty {
+                                Text(chat.peer)
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.blue.opacity(0.15))
+                                    .foregroundStyle(.blue)
+                                    .clipShape(Capsule())
+                            }
+                            Text(chat.sourceDisplayName.isEmpty ? chat.source : chat.sourceDisplayName)
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.15))
+                                .foregroundStyle(.secondary)
+                                .clipShape(Capsule())
+                            if !chat.projectName.isEmpty {
+                                Text(chat.projectName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Text(Self.peerChatMetadataLine(chat))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .abbreviated
+        return f
+    }()
+
+    private static func peerChatMetadataLine(_ chat: HarnessPeerChatSummary) -> String {
+        var parts: [String] = []
+        if !chat.model.isEmpty { parts.append(chat.model) }
+        parts.append("\(chat.messageCount) turn\(chat.messageCount == 1 ? "" : "s")")
+        if chat.lastModifiedMillis > 0 {
+            let date = Date(timeIntervalSince1970: TimeInterval(chat.lastModifiedMillis) / 1000.0)
+            parts.append(relativeDateFormatter.localizedString(for: date, relativeTo: Date()))
+        }
+        return parts.joined(separator: " • ")
     }
 
     @ViewBuilder
@@ -170,6 +321,200 @@ struct PeersView: View {
                 }
             }
         }
+    }
+}
+
+private struct PeerChatTranscriptSheet: View {
+    @EnvironmentObject var harnessVm: HarnessViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let transcript = harnessVm.activePeerChat {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            metadataHeader(transcript)
+
+                            if let err = harnessVm.peerChatError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.red.opacity(0.1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+
+                            if transcript.hasMore && transcript.nextBefore != nil {
+                                Button {
+                                    Task { await harnessVm.loadOlderPeerChatTurns() }
+                                } label: {
+                                    HStack {
+                                        Spacer()
+                                        if harnessVm.peerChatLoading {
+                                            ProgressView()
+                                        } else {
+                                            Text("Load older messages (\(transcript.startIndex) earlier)")
+                                                .font(.caption.bold())
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(harnessVm.peerChatLoading)
+                            }
+
+                            if transcript.turns.isEmpty && !harnessVm.peerChatLoading {
+                                Text("No messages recorded in this peer chat yet.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 16)
+                            } else {
+                                ForEach(transcript.turns) { turn in
+                                    PeerChatTurnRow(turn: turn)
+                                }
+                            }
+                        }
+                        .padding(12)
+                    }
+                    .navigationTitle(transcript.title.isEmpty ? transcript.sessionId : transcript.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                } else {
+                    ProgressView("Loading peer chat...")
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") {
+                        harnessVm.closePeerChat()
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if harnessVm.peerChatLoading {
+                        ProgressView()
+                    } else {
+                        Button {
+                            Task { await harnessVm.refreshActivePeerChat() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func metadataHeader(_ transcript: HarnessPeerChatTranscript) -> some View {
+        let subtitleParts: [String] = [
+            transcript.peer,
+            transcript.sourceDisplayName.isEmpty ? transcript.source : transcript.sourceDisplayName,
+            transcript.projectName,
+            transcript.model
+        ].filter { !$0.isEmpty }
+
+        HStack(spacing: 8) {
+            Text(subtitleParts.joined(separator: " • "))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer()
+            if transcript.externallyActive {
+                Text("LIVE")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.2))
+                    .foregroundStyle(.green)
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(.bottom, 4)
+    }
+}
+
+private struct PeerChatTurnRow: View {
+    let turn: HarnessPeerChatTurn
+
+    private var isUser: Bool { turn.role.lowercased() == "user" }
+    private var isSystem: Bool { turn.role.lowercased() == "system" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(turn.role.capitalized + (turn.streaming ? " (streaming)" : ""))
+                    .font(.caption2.bold())
+                    .foregroundStyle(isUser ? .blue : .secondary)
+                Spacer()
+                if !turn.timestamp.isEmpty {
+                    Text(String(turn.timestamp.prefix(19)).replacingOccurrences(of: "T", with: " "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !turn.thinking.isEmpty {
+                DisclosureGroup("Thinking") {
+                    Text(turn.thinking)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(.top, 4)
+                }
+                .font(.caption.bold())
+            }
+
+            if !turn.content.isEmpty {
+                Text(turn.content)
+                    .font(.subheadline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+
+            if !turn.toolUses.isEmpty {
+                DisclosureGroup("\(turn.toolUses.count) tool call\(turn.toolUses.count == 1 ? "" : "s")") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(turn.toolUses) { tc in
+                            let label = tc.displayName.isEmpty ? (tc.toolName.isEmpty ? tc.tool : tc.toolName) : tc.displayName
+                            let badge: String = {
+                                if tc.ok == false { return " [ERR]" }
+                                if tc.ok == true { return " [OK]" }
+                                return tc.status.isEmpty ? "" : " [\(tc.status)]"
+                            }()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("• \(label)\(badge)")
+                                    .font(.system(.caption2, design: .monospaced))
+                                if !tc.error.isEmpty {
+                                    Text(tc.error)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                } else if !tc.preview.isEmpty {
+                                    Text(tc.preview)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(4)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                }
+                .font(.caption.bold())
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isUser
+                ? Color.blue.opacity(0.12)
+                : (isSystem ? Color.orange.opacity(0.10) : Color.secondary.opacity(0.12))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }
 

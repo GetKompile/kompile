@@ -108,4 +108,121 @@ class HarnessJsonParserTest {
         assertEquals(1, sessions.size)
         assertEquals("Audit", sessions[0].title)
     }
+
+    @Test
+    fun parsesPeerChatsAndPeerChatTranscript() {
+        val listRaw = """
+            {
+              "ok": true,
+              "peersQueried": ["workstation", "laptop"],
+              "total": 1,
+              "count": 1,
+              "peerErrors": ["laptop: Remote chat browsing is disabled on this peer"],
+              "chats": [
+                {
+                  "peer": "workstation",
+                  "sessionId": "sess-42",
+                  "source": "kompile",
+                  "sourceDisplayName": "Kompile",
+                  "title": "Optimize G3 NNAPI kernels",
+                  "agent": "codex",
+                  "messageCount": 14,
+                  "lastModifiedMillis": 1766399000000,
+                  "workingDirectory": "/home/user/kompile",
+                  "projectName": "kompile",
+                  "model": "gpt-5",
+                  "provider": "openai",
+                  "thinkingLevel": "high",
+                  "liveActive": true,
+                  "activeReason": "recently_updated"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val listed = HarnessJsonParser.parsePeerChats(listRaw)
+        assertEquals(listOf("workstation", "laptop"), listed.peersQueried)
+        assertEquals(1, listed.total)
+        assertEquals(1, listed.chats.size)
+        assertEquals(1, listed.peerErrors.size)
+        val summary = listed.chats[0]
+        assertEquals("workstation", summary.peer)
+        assertEquals("sess-42", summary.sessionId)
+        assertEquals("Kompile", summary.sourceDisplayName)
+        assertEquals("Optimize G3 NNAPI kernels", summary.title)
+        assertEquals(14, summary.messageCount)
+        assertEquals("kompile", summary.projectName)
+        assertTrue(summary.liveActive)
+
+        val readRaw = """
+            {
+              "ok": true,
+              "peer": "workstation",
+              "sessionId": "sess-42",
+              "source": "kompile",
+              "sourceDisplayName": "Kompile",
+              "title": "Optimize G3 NNAPI kernels",
+              "workingDirectory": "/home/user/kompile",
+              "projectName": "kompile",
+              "totalTurns": 14,
+              "startIndex": 12,
+              "hasMore": true,
+              "nextBefore": 12,
+              "externallyActive": true,
+              "activeReason": "lock_held",
+              "metadata": {
+                "provider": "openai",
+                "model": "gpt-5",
+                "thinkingLevel": "high",
+                "route": "Kompile · openai / gpt-5"
+              },
+              "turns": [
+                {
+                  "role": "user",
+                  "content": "Check execution.log",
+                  "timestamp": "2026-12-22T10:00:00Z",
+                  "streaming": false,
+                  "toolUses": []
+                },
+                {
+                  "role": "assistant",
+                  "content": "Found NNAPI burst bottleneck.",
+                  "thinking": "Inspecting timing breakdown first.",
+                  "timestamp": "2026-12-22T10:00:05Z",
+                  "streaming": false,
+                  "toolUses": [
+                    {
+                      "callId": "call-1",
+                      "tool": "read",
+                      "toolName": "read",
+                      "status": "completed",
+                      "ok": true,
+                      "detail": {
+                        "displayName": "Read execution.log",
+                        "preview": "SDX_LOAD=73s"
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val transcript = HarnessJsonParser.parsePeerChatTranscript(readRaw)
+        assertEquals("workstation", transcript.peer)
+        assertEquals("sess-42", transcript.sessionId)
+        assertEquals(14, transcript.totalTurns)
+        assertEquals(12, transcript.startIndex)
+        assertTrue(transcript.hasMore)
+        assertEquals(12, transcript.nextBefore)
+        assertTrue(transcript.externallyActive)
+        assertEquals("gpt-5", transcript.model)
+        assertEquals("Kompile · openai / gpt-5", transcript.route)
+        assertEquals(2, transcript.turns.size)
+        assertEquals("Inspecting timing breakdown first.", transcript.turns[1].thinking)
+        assertEquals(1, transcript.turns[1].toolUses.size)
+        assertEquals("Read execution.log", transcript.turns[1].toolUses[0].displayName)
+        assertEquals("SDX_LOAD=73s", transcript.turns[1].toolUses[0].preview)
+        assertEquals(true, transcript.turns[1].toolUses[0].ok)
+    }
 }
