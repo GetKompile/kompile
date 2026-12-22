@@ -18,7 +18,6 @@ package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpContent;
-import ai.kompile.cli.common.agent.acp.AcpEvent;
 import ai.kompile.cli.common.agent.acp.AcpSessionUpdate;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
@@ -148,7 +147,6 @@ public class DirectLlmClient implements AutoCloseable {
     // Gemini's OAuth/native route turns run on one-shot agy CLI processes that
     // keep their conversation id across turns in this client.
     private volatile AgyCliClient agyServeClient;
-    private volatile Path agyInjectedMcpConfig;
     private volatile boolean agyNeedsSeed = true;
     private volatile AcpCliClient acpServeClient;
     private volatile boolean acpNeedsSeed = true;
@@ -2533,8 +2531,8 @@ public class DirectLlmClient implements AutoCloseable {
                 // The message leads with what the user typed; their reminders follow it.
                 prompt.append(message == null ? "" : ReminderManager.moveReminderBlockToEnd(message));
             }
-            String text = client.sendAcp(effectiveModel, prompt.toString(), agyAttachments,
-                    agyAcpEvents(result, streamed),
+            String text = client.send(effectiveModel, prompt.toString(), agyAttachments,
+                    agyEvents(result, streamed),
                     usage -> onAgyContextUsage(effectiveModel, result, usage));
             result.text = text;
             if (streamed.length() == 0) {
@@ -2629,89 +2627,6 @@ public class DirectLlmClient implements AutoCloseable {
         }
     }
 
-    /**
-     * Maps one agy ACP turn's events directly to the chat's activity and usage surfaces,
-     * preserving the real ACP {@code toolCallId} for parallel/out-of-order tool calls and
-     * propagating late {@link AcpEvent.ToolUpdated} name/input updates (including unwrapping
-     * {@code call_mcp_tool} envelopes when arguments arrive after start).
-     */
-    Consumer<AcpEvent> agyAcpEvents(StreamResult result, StringBuilder streamed) {
-        int[] toolCounter = {0};
-        Map<String, String> activeToolNames = new HashMap<>();
-        Map<String, String> activeRawNames = new HashMap<>();
-        return event -> {
-            if (event instanceof AcpEvent.Text chunk) {
-                streamed.append(chunk.text());
-                printStreamingChunk(chunk.text());
-                return;
-            }
-            if (event instanceof AcpEvent.Thought thinking) {
-                printThinkingChunk(thinking.text());
-                return;
-            }
-            if (event instanceof AcpEvent.ToolStarted started) {
-                result.providerSideEffectsObserved = true;
-                String rawName = started.name() == null ? "tool" : started.name();
-                String[] call = unwrapAgyMcpBridgeCall(rawName, started.input());
-                String name = call[0];
-                String input = call[1];
-                ProviderActivityListener listener = providerActivityListener;
-                if (listener != null) {
-                    String callId = started.toolCallId() != null && !started.toolCallId().isBlank()
-                            ? started.toolCallId() : "agy-tool-" + ++toolCounter[0];
-                    activeRawNames.put(callId, rawName);
-                    activeToolNames.put(callId, name);
-                    listener.onToolStart(callId, name, input);
-                }
-                return;
-            }
-            if (event instanceof AcpEvent.ToolUpdated updated) {
-                ProviderActivityListener listener = providerActivityListener;
-                if (listener != null && updated.toolCallId() != null && !updated.toolCallId().isBlank()) {
-                    String callId = updated.toolCallId();
-                    String rawName = updated.name();
-                    if (rawName == null || rawName.isBlank() || "tool".equals(rawName)) {
-                        rawName = activeRawNames.getOrDefault(callId, rawName == null ? "tool" : rawName);
-                    } else {
-                        activeRawNames.put(callId, rawName);
-                    }
-                    String[] call = unwrapAgyMcpBridgeCall(rawName, updated.input());
-                    String name = call[0];
-                    String input = call[1];
-                    activeToolNames.put(callId, name);
-                    listener.onToolInput(callId, name, input);
-                }
-                return;
-            }
-            if (event instanceof AcpEvent.ToolFinished finished) {
-                ProviderActivityListener listener = providerActivityListener;
-                if (listener != null) {
-                    String callId = finished.toolCallId() != null && !finished.toolCallId().isBlank()
-                            ? finished.toolCallId() : "agy-tool-" + ++toolCounter[0];
-                    String name = activeToolNames.remove(callId);
-                    activeRawNames.remove(callId);
-                    if (name == null || name.isBlank()) {
-                        name = finished.name() == null || finished.name().isBlank() ? "tool" : finished.name();
-                    }
-                    listener.onToolComplete(callId, name, finished.output(),
-                            finished.failed() ? 1 : 0, finished.failed());
-                }
-                return;
-            }
-            if (event instanceof AcpEvent.TurnUsage turn) {
-                if (turn.inputTokens() > 0) result.inputTokens = turn.inputTokens();
-                if (turn.outputTokens() > 0) result.outputTokens = turn.outputTokens();
-                if (turn.cacheReadTokens() > 0) result.cacheReadTokens = turn.cacheReadTokens();
-                if (turn.cacheWriteTokens() > 0) result.cacheCreationTokens = turn.cacheWriteTokens();
-                ProviderActivityListener listener = providerActivityListener;
-                if (listener != null) {
-                    listener.onTokenUsage(turn.inputTokens(), turn.outputTokens(),
-                            turn.cacheReadTokens(), turn.cacheWriteTokens());
-                }
-            }
-        };
-    }
-
     /** Maps one agy turn's stream events to the chat's activity and usage surfaces. */
     private Consumer<PassthroughStreamParser.PassthroughEvent> agyEvents(
             StreamResult result, StringBuilder streamed) {
@@ -2804,8 +2719,7 @@ public class DirectLlmClient implements AutoCloseable {
             if (args.isMissingNode() || args.isNull()) {
                 args = envelope.path("arguments");
             }
-            String innerInput = args.isMissingNode() || args.isNull()
-                    ? "" : (args.isTextual() ? args.asText() : args.toString());
+            String innerInput = args.isMissingNode() || args.isNull() ? "" : args.toString();
             return new String[]{inner, innerInput};
         } catch (Exception unparsable) {
             return new String[]{name, input};
@@ -2837,9 +2751,7 @@ public class DirectLlmClient implements AutoCloseable {
                             // Antigravity reads the shared user-wide mcp_config.json, a worker's
                             // agy as well: over ACP it loads no workspace config. The entry is the
                             // same for every session; this client's launch carries its identity.
-                            Path injected = McpToolInjection.injectTools(workingDirectory, "agy");
-                            if (injected != null) {
-                                agyInjectedMcpConfig = injected;
+                            if (McpToolInjection.injectTools(workingDirectory, "agy") != null) {
                                 client.setMcpServerEnvironment(McpToolInjection.agyServerEnvironment(null));
                             }
                         } catch (Exception injectionFailure) {
@@ -2857,19 +2769,10 @@ public class DirectLlmClient implements AutoCloseable {
     /** Tear the native agy transport down; the next turn seeds a fresh conversation. */
     private void resetAgyClient() {
         AgyCliClient client = agyServeClient;
-        Path injected = agyInjectedMcpConfig;
         agyServeClient = null;
-        agyInjectedMcpConfig = null;
         agyNeedsSeed = true;
         if (client != null) {
             client.close();
-        }
-        if (injected != null) {
-            try {
-                McpToolInjection.removeTools(injected);
-            } catch (Exception ignored) {
-                // Best-effort release of the shared agy mcp_config.json lease.
-            }
         }
     }
 
