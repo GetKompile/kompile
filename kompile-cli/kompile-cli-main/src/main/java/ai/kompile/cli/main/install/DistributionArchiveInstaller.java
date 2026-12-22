@@ -76,7 +76,6 @@ public final class DistributionArchiveInstaller {
     private static final int DEFAULT_PART_CONCURRENCY = 2;
     private static final int DEFAULT_PARALLEL_CONNECTIONS = 12;
     private static final long DEFAULT_MIN_PARALLEL_BYTES = 8L * 1024L * 1024L;
-    private static final long DEFAULT_PARALLEL_CHUNK_BYTES = 4L * 1024L * 1024L;
     private static final int MAX_EXTRACT_WORKERS = 8;
     private static final long PARALLEL_EXTRACT_MIN_BYTES = 4L * 1024L * 1024L;
     private static final int UNIX_SYMLINK_TYPE = 0120000;
@@ -132,7 +131,6 @@ public final class DistributionArchiveInstaller {
                 .maxRedirects(10)
                 .parallelConnections(DEFAULT_PARALLEL_CONNECTIONS)
                 .minParallelBytes(DEFAULT_MIN_PARALLEL_BYTES)
-                .parallelChunkBytes(DEFAULT_PARALLEL_CHUNK_BYTES)
                 .build();
     }
 
@@ -480,7 +478,8 @@ public final class DistributionArchiveInstaller {
                         .maxBytes(64 * 1024)
                         .header("User-Agent", "kompile-cli")
                         .build();
-                downloader.download(req, policy, event -> { }, new ResumableDownloader.CancellationHandle());
+                downloader.download(req, policy.toBuilder().computeSha256(false).build(),
+                        event -> { }, new ResumableDownloader.CancellationHandle());
                 text = Files.readString(checksumDest, StandardCharsets.UTF_8);
                 Files.deleteIfExists(checksumDest);
             } catch (ResumableDownloader.HttpStatusException status) {
@@ -549,9 +548,12 @@ public final class DistributionArchiveInstaller {
             if (expectedSha256 != null) {
                 reqBuilder.expectedSha256(expectedSha256);
             }
+            ResumableDownloader.DownloadPolicy archivePolicy = expectedSha256 != null
+                    ? policy
+                    : policy.toBuilder().computeSha256(false).build();
             ResumableDownloader.DownloadResult result = downloader.download(
                     reqBuilder.build(),
-                    policy,
+                    archivePolicy,
                     createProgressListener(request.archiveName(), out, request.verbose()),
                     new ResumableDownloader.CancellationHandle());
             out.println("  Verified " + request.archiveName()
@@ -587,7 +589,8 @@ public final class DistributionArchiveInstaller {
                     .maxBytes(1024 * 1024)
                     .header("User-Agent", "kompile-cli")
                     .build();
-            downloader.download(manifestReq, policy, event -> { }, new ResumableDownloader.CancellationHandle());
+            downloader.download(manifestReq, policy.toBuilder().computeSha256(false).build(),
+                    event -> { }, new ResumableDownloader.CancellationHandle());
         }
 
         List<PartSpec> parts = parsePartsManifest(partsManifestPath, request.archiveName(), partsUri);

@@ -67,7 +67,9 @@ public class VlmModelSetDownloader {
 
     private static final String DEFAULT_CACHE_DIR = System.getProperty("user.home") + "/.kompile/models/vlm";
     private static final String CACHE_DIR_PROPERTY = "kompile.vlm.model.cache.dir";
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final int MAX_REDIRECTS = 8;
+    private static final long PROGRESS_THROTTLE_MS = 250L;
     private static final int CONNECT_TIMEOUT = 30000;
     private static final int READ_TIMEOUT = 60000;
 
@@ -217,14 +219,17 @@ public class VlmModelSetDownloader {
             }
         }
 
-        // Download
+        // Download (compute SHA-256 inline when checksum verification is requested so large files aren't re-read)
         log.info("Downloading: {} from {}", component.getFileName(), component.getDownloadUrl());
+        boolean verifyChecksum = component.getChecksum() != null && !component.getChecksum().isEmpty();
+        java.security.MessageDigest inlineDigest = verifyChecksum ? newSha256Digest() : null;
         long downloadedBytes = downloadFile(component.getDownloadUrl(), targetFile,
-            progressCallback != null ? progress -> progressCallback.accept(component, progress) : null);
+            progressCallback != null ? progress -> progressCallback.accept(component, progress) : null,
+            inlineDigest, 0);
 
         // Verify checksum if provided
-        if (component.getChecksum() != null && !component.getChecksum().isEmpty()) {
-            String actualChecksum = computeSha256(targetFile);
+        if (verifyChecksum) {
+            String actualChecksum = java.util.HexFormat.of().formatHex(inlineDigest.digest());
             String expectedChecksum = component.getChecksum().replace("sha256:", "");
             if (!actualChecksum.equalsIgnoreCase(expectedChecksum)) {
                 Files.delete(targetFile);
@@ -318,13 +323,18 @@ public class VlmModelSetDownloader {
     // =====================================================================
 
     private long downloadFile(String urlString, Path outputFile,
-                              java.util.function.DoubleConsumer progressCallback) throws IOException {
-        // Download to temp file first
-        Path tempFile = Files.createTempFile("kompile-download-", ".tmp");
+                              java.util.function.DoubleConsumer progressCallback,
+                              java.security.MessageDigest inlineDigest,
+                              int redirects) throws IOException {
+        if (redirects > MAX_REDIRECTS) {
+            throw new IOException("Too many redirects downloading " + urlString);
+        }
+        Path tempFile = Files.createTempFile(outputFile.getParent(), "kompile-download-", ".tmp");
 
         try {
             URL url = new URL(urlString);
             HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            connection.setInstanceFollowRedirects(false);
             connection.setRequestMethod("GET");
             connection.setConnectTimeout(CONNECT_TIMEOUT);
             connection.setReadTimeout(READ_TIMEOUT);
@@ -339,18 +349,24 @@ public class VlmModelSetDownloader {
                 String newUrl = connection.getHeaderField("Location");
                 log.debug("Redirecting to: {}", newUrl);
                 connection.disconnect();
-                return downloadFile(newUrl, outputFile, progressCallback);
+                if (newUrl == null || newUrl.isBlank()) {
+                    throw new IOException("Redirect without Location from " + urlString);
+                }
+                Files.deleteIfExists(tempFile);
+                String resolved = java.net.URI.create(urlString).resolve(newUrl).toString();
+                return downloadFile(resolved, outputFile, progressCallback, inlineDigest, redirects + 1);
             }
 
             if (responseCode != HttpURLConnection.HTTP_OK) {
+                connection.disconnect();
                 throw new IOException("HTTP " + responseCode + " from " + urlString);
             }
 
             long contentLength = connection.getContentLengthLong();
             long totalRead = 0;
 
-            try (InputStream in = new BufferedInputStream(connection.getInputStream());
-                 OutputStream out = new BufferedOutputStream(Files.newOutputStream(tempFile))) {
+            try (InputStream in = new BufferedInputStream(connection.getInputStream(), BUFFER_SIZE);
+                 OutputStream out = new BufferedOutputStream(Files.newOutputStream(tempFile), BUFFER_SIZE)) {
 
                 byte[] buffer = new byte[BUFFER_SIZE];
                 int bytesRead;
@@ -358,23 +374,30 @@ public class VlmModelSetDownloader {
 
                 while ((bytesRead = in.read(buffer)) != -1) {
                     out.write(buffer, 0, bytesRead);
+                    if (inlineDigest != null) {
+                        inlineDigest.update(buffer, 0, bytesRead);
+                    }
                     totalRead += bytesRead;
 
-                    // Update progress every 100ms
                     long now = System.currentTimeMillis();
-                    if (progressCallback != null && (now - lastProgressUpdate > 100)) {
+                    if (progressCallback != null && (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS)) {
                         double progress = contentLength > 0 ?
                             (double) totalRead / contentLength : 0.5;
                         progressCallback.accept(Math.min(progress, 0.99));
                         lastProgressUpdate = now;
                     }
                 }
+            } finally {
+                connection.disconnect();
             }
 
-            connection.disconnect();
-
             // Move temp file to target
-            Files.move(tempFile, outputFile, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(tempFile, outputFile, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(tempFile, outputFile, StandardCopyOption.REPLACE_EXISTING);
+            }
 
             if (progressCallback != null) {
                 progressCallback.accept(1.0);
@@ -384,6 +407,14 @@ public class VlmModelSetDownloader {
 
         } finally {
             Files.deleteIfExists(tempFile);
+        }
+    }
+
+    private static java.security.MessageDigest newSha256Digest() {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
     }
 

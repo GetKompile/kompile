@@ -1002,4 +1002,157 @@ class KompileModelManagerHuggingFaceDownloadTest {
         assertFalse(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://cdn-lfs.huggingface.co/foo")));
         assertFalse(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://xethub.hf.co/foo")));
     }
+
+    @Test
+    void prefetchedRootTreeSkipsBlindCandidate404ProbesOnGgufRepo(@TempDir Path tempDir) throws Exception {
+        byte[] ggufBytes = "GGUF-weight-payload".getBytes(StandardCharsets.UTF_8);
+        byte[] tokBytes = "{\"version\":\"1.0\"}".getBytes(StandardCharsets.UTF_8);
+        List<String> requestedResolvePaths = new CopyOnWriteArrayList<>();
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/org/tree-skip-gguf/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"tokenizer.json","size":17},
+                          {"type":"file","path":"model-Q4_K_M.gguf","size":19}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.contains("/resolve/main/")) {
+                requestedResolvePaths.add(path);
+            }
+            if (path.endsWith("/tokenizer.json")) {
+                exchange.sendResponseHeaders(200, tokBytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(tokBytes); }
+                return;
+            }
+            if (path.endsWith("/model-Q4_K_M.gguf")) {
+                exchange.sendResponseHeaders(200, ggufBytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(ggufBytes); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            Path dir = manager.downloadPipelineModel("org/tree-skip-gguf", "main", null, null);
+            assertArrayEquals(ggufBytes, Files.readAllBytes(dir.resolve("model-Q4_K_M.gguf")));
+            assertArrayEquals(tokBytes, Files.readAllBytes(dir.resolve("tokenizer.json")));
+            assertEquals(2, requestedResolvePaths.size(),
+                    "Expected only the 2 files listed in tree API (no blind 404 probes), got: " + requestedResolvePaths);
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
+    void hop0XetDownloadsViaCasAndFallsBackToLegacyOnCasOutage(@TempDir Path tempDir) throws Exception {
+        byte[] payload = new byte[32 * 1024];
+        for (int i = 0; i < payload.length; i++) {
+            payload[i] = (byte) ((i * 29 + 7) & 0xFF);
+        }
+        byte[] encoded = ai.kompile.modelmanager.xet.XorbDecoder.encodeChunk(
+                payload, ai.kompile.modelmanager.xet.XorbDecoder.COMPRESSION_BG4_LZ4);
+        String fileId = "0".repeat(63) + "a";
+        String xorbHash = "c".repeat(64);
+        java.util.concurrent.atomic.AtomicBoolean breakCas = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicInteger legacyHits = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = hub.getAddress().getPort();
+        String baseUrl = "http://127.0.0.1:" + port;
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/org/xet-mm/tree/main")) {
+                byte[] body = ("[{\"type\":\"file\",\"path\":\"model.gguf\",\"size\":" + payload.length + "}]")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/org/xet-mm/resolve/main/model.gguf")) {
+                exchange.getResponseHeaders().add("X-Xet-Hash", fileId);
+                exchange.getResponseHeaders().add("X-Linked-Size", Integer.toString(payload.length));
+                exchange.getResponseHeaders().add("Location", baseUrl + "/legacy/model.gguf");
+                exchange.sendResponseHeaders(302, -1);
+                exchange.close();
+                return;
+            }
+            if (path.equals("/legacy/model.gguf")) {
+                legacyHits.incrementAndGet();
+                exchange.sendResponseHeaders(200, payload.length);
+                try (var out = exchange.getResponseBody()) { out.write(payload); }
+                return;
+            }
+            if (path.equals("/api/models/org/xet-mm/xet-read-token/main")) {
+                if (breakCas.get()) {
+                    exchange.sendResponseHeaders(503, -1);
+                    exchange.close();
+                    return;
+                }
+                long exp = System.currentTimeMillis() / 1000L + 3600L;
+                byte[] body = ("{\"accessToken\":\"mm_tok\",\"exp\":" + exp
+                        + ",\"casUrl\":\"" + baseUrl + "/cas\"}").getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/cas/v2/reconstructions/" + fileId)) {
+                if (breakCas.get()) {
+                    exchange.sendResponseHeaders(503, -1);
+                    exchange.close();
+                    return;
+                }
+                String json = """
+                        {
+                          "offset_into_first_range": 0,
+                          "terms": [{"hash": "%s", "unpacked_length": %d, "range": {"start": 0, "end": 1}}],
+                          "xorbs": {"%s": [{"url": "%s/cdn/x0", "ranges": [{"chunks": {"start": 0, "end": 1}, "bytes": {"start": 0, "end": %d}}]}]}
+                        }
+                        """.formatted(xorbHash, payload.length, xorbHash, baseUrl, encoded.length - 1);
+                byte[] body = json.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/cdn/x0")) {
+                exchange.getResponseHeaders().add("Content-Range", "bytes 0-" + (encoded.length - 1) + "/" + encoded.length);
+                exchange.sendResponseHeaders(206, encoded.length);
+                try (var out = exchange.getResponseBody()) { out.write(encoded); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        String prevMin = System.getProperty(ai.kompile.modelmanager.xet.XetCasClient.XET_MIN_BYTES_PROP);
+        System.setProperty(ai.kompile.modelmanager.xet.XetCasClient.XET_MIN_BYTES_PROP, "1024");
+        try {
+            KompileModelManager mm1 = new KompileModelManager(tempDir.resolve("run1"));
+            mm1.setHuggingFaceBaseUrlForTest(baseUrl);
+            Path dir1 = mm1.downloadPipelineModel("org/xet-mm", "main", null, null);
+            assertArrayEquals(payload, Files.readAllBytes(dir1.resolve("model.gguf")));
+            assertEquals(0, legacyHits.get(), "Happy-path Xet must bypass legacy fallback URL");
+
+            breakCas.set(true);
+            KompileModelManager mm2 = new KompileModelManager(tempDir.resolve("run2"));
+            mm2.setHuggingFaceBaseUrlForTest(baseUrl);
+            Path dir2 = mm2.downloadPipelineModel("org/xet-mm", "main", null, null);
+            assertArrayEquals(payload, Files.readAllBytes(dir2.resolve("model.gguf")));
+            assertTrue(legacyHits.get() >= 1, "CAS outage must fall back cleanly to legacy HTTP");
+        } finally {
+            restoreProp(ai.kompile.modelmanager.xet.XetCasClient.XET_MIN_BYTES_PROP, prevMin);
+            hub.stop(0);
+        }
+    }
 }

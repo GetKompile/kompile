@@ -27,7 +27,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.client.RestTemplateBuilder;
-import org.springframework.core.io.Resource;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -37,7 +37,9 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestTemplate;
 
+import java.io.BufferedOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -47,6 +49,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * On-demand LLM load/unload REST endpoints.
@@ -163,6 +169,8 @@ public class LlmModelController {
                 JsonNode filesNode = objectMapper.readTree(filesJson);
                 JsonNode fileList = filesNode.get("files");
                 if (fileList != null && fileList.isArray()) {
+                    record PendingShard(String url, Path localFile) { }
+                    List<PendingShard> pendingDownloads = new ArrayList<>();
                     for (JsonNode fileEntry : fileList) {
                         String fileName = fileEntry.get("name").asText();
                         Path localFile = modelDir.resolve(fileName);
@@ -182,10 +190,42 @@ public class LlmModelController {
                             Files.createFile(localFile);
                         } else {
                             String fileDownloadUrl = baseUrl + "/api/staging/registry/model/" + modelId + "/download/file/" + fileName;
-                            logger.info("LLM load: downloading {} -> {}", fileDownloadUrl, localFile);
-                            downloadTo(fileDownloadUrl, localFile);
+                            pendingDownloads.add(new PendingShard(fileDownloadUrl, localFile));
                         }
                         downloadedFiles.add(fileName);
+                    }
+                    if (pendingDownloads.size() == 1) {
+                        PendingShard single = pendingDownloads.get(0);
+                        logger.info("LLM load: downloading {} -> {}", single.url(), single.localFile());
+                        downloadTo(single.url(), single.localFile());
+                    } else if (pendingDownloads.size() > 1) {
+                        int threads = Math.min(3, pendingDownloads.size());
+                        ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+                            Thread t = new Thread(r, "kompile-llm-staging-fetch");
+                            t.setDaemon(true);
+                            return t;
+                        });
+                        try {
+                            List<Future<?>> futures = new ArrayList<>(pendingDownloads.size());
+                            for (PendingShard shard : pendingDownloads) {
+                                futures.add(pool.submit(() -> {
+                                    logger.info("LLM load: downloading {} -> {}", shard.url(), shard.localFile());
+                                    downloadTo(shard.url(), shard.localFile());
+                                    return null;
+                                }));
+                            }
+                            for (Future<?> f : futures) {
+                                try {
+                                    f.get();
+                                } catch (ExecutionException ee) {
+                                    Throwable cause = ee.getCause();
+                                    if (cause instanceof Exception ex) throw ex;
+                                    throw new RuntimeException(cause);
+                                }
+                            }
+                        } finally {
+                            pool.shutdownNow();
+                        }
                     }
                 }
             }
@@ -405,13 +445,39 @@ public class LlmModelController {
 
     // ==================== helpers ====================
 
+    private static final int STAGING_DOWNLOAD_BUFFER_BYTES = 256 * 1024;
+
     private void downloadTo(String url, Path destination) throws Exception {
-        ResponseEntity<Resource> response = restTemplate.getForEntity(url, Resource.class);
-        if (response.getBody() == null) {
-            throw new IllegalStateException("Empty body from " + url);
+        if (destination.getParent() != null) {
+            Files.createDirectories(destination.getParent());
         }
-        try (InputStream in = response.getBody().getInputStream()) {
-            Files.copy(in, destination, StandardCopyOption.REPLACE_EXISTING);
+        Path part = destination.resolveSibling(destination.getFileName() + ".part");
+        boolean moved = false;
+        try {
+            restTemplate.execute(url, HttpMethod.GET, null, clientResponse -> {
+                if (!clientResponse.getStatusCode().is2xxSuccessful()) {
+                    throw new IllegalStateException("HTTP " + clientResponse.getStatusCode() + " from " + url);
+                }
+                byte[] buffer = new byte[STAGING_DOWNLOAD_BUFFER_BYTES];
+                try (InputStream in = clientResponse.getBody();
+                     OutputStream out = new BufferedOutputStream(Files.newOutputStream(part), STAGING_DOWNLOAD_BUFFER_BYTES)) {
+                    int n;
+                    while ((n = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, n);
+                    }
+                }
+                return null;
+            });
+            try {
+                Files.move(part, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(part, destination, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                Files.deleteIfExists(part);
+            }
         }
     }
 

@@ -16,6 +16,7 @@
 
 package ai.kompile.staging.download;
 
+import ai.kompile.modelmanager.xet.XetCasClient;
 import ai.kompile.staging.config.StagingAssetLimits;
 import ai.kompile.staging.http.SafeHttpTransport;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -79,17 +80,20 @@ public class HuggingFaceDownloader implements DownloadService {
     private static final int WRITE_BATCH_BYTES = 2 * 1024 * 1024;
     private static final long WRITE_BATCH_MAX_AGE_NANOS = 250_000_000L;
     private static final int SHA256_BUFFER_SIZE = 1024 * 1024;
-    private static final int DEFAULT_CONCURRENCY = 16;
-    private static final int HUGE_FILE_CONCURRENCY = 24;
+    private static final int DEFAULT_CONCURRENCY = 12;
+    private static final int HUGE_FILE_CONCURRENCY = 16;
     private static final long HUGE_FILE_THRESHOLD_BYTES = 4L * 1024L * 1024L * 1024L;
     private static final int MAX_CONCURRENCY = 64;
     private static final long DEFAULT_CHUNK_BYTES = 16L * 1024L * 1024L;
-    private static final long MEDIUM_CHUNK_BYTES = 32L * 1024L * 1024L;
-    private static final long LARGE_CHUNK_BYTES = 64L * 1024L * 1024L;
+    private static final long MEDIUM_CHUNK_BYTES = 16L * 1024L * 1024L;
+    private static final long LARGE_CHUNK_BYTES = 32L * 1024L * 1024L;
     private static final long MEDIUM_FILE_THRESHOLD_BYTES = 256L * 1024L * 1024L;
     private static final long LARGE_FILE_THRESHOLD_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long MAX_CHUNK_BYTES = 128L * 1024L * 1024L;
     private static final long DEFAULT_PARALLEL_MIN_BYTES = 16L * 1024L * 1024L;
+    private static final long STALL_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(20);
+    private static final long MIN_THROUGHPUT_GRACE_NANOS = TimeUnit.SECONDS.toNanos(15);
+    private static final long MIN_THROUGHPUT_BYTES_PER_SEC = 64L * 1024L;
     private static final Pattern CONTENT_RANGE_PATTERN =
             Pattern.compile("^[Bb][Yy][Tt][Ee][Ss]\\s+([0-9]+)-([0-9]+)/([0-9]+)$");
     private static final int CONNECTION_TIMEOUT = 30000;
@@ -293,11 +297,16 @@ public class HuggingFaceDownloader implements DownloadService {
             }
             signal.checkpoint();
 
-            // Reuse inline/pipelined checksum of model file (avoids re-reading 30-50GB from disk)
+            // Reuse inline/pipelined checksum of model file (lazily compute only if absent;
+            // never use Map.getOrDefault which eagerly re-reads 30-50GB from disk).
             Path modelPath = downloadedFiles.get("model");
-            String checksum = modelPath != null
-                    ? computedChecksums.getOrDefault("model", calculateSha256(modelPath))
-                    : null;
+            String checksum = null;
+            if (modelPath != null) {
+                checksum = computedChecksums.get("model");
+                if (checksum == null) {
+                    checksum = calculateSha256(modelPath);
+                }
+            }
 
             progressCallback.accept(DownloadProgress.completed(
                     "Downloaded " + downloadedFiles.size() + " files from "
@@ -884,6 +893,49 @@ public class HuggingFaceDownloader implements DownloadService {
         final long explicitChunkBytes = stagingDownloadChunkBytesExplicit();
         final long probeChunkBytes = explicitChunkBytes > 0L ? explicitChunkBytes : DEFAULT_CHUNK_BYTES;
         final long parallelMinBytes = stagingParallelMinBytes();
+
+        // Try native Xet CAS/XORB protocol first for large HuggingFace model assets (bypassing
+        // uncompressed cas-bridge proxy and enabling cross-model chunk deduplication).
+        if (computeChecksum
+                && XetCasClient.isEnabled()
+                && maximumBytes >= XetCasClient.minBytes()
+                && XetCasClient.parseResolveUri(uri) != null) {
+            try {
+                String xetFileName = destination.getFileName().toString();
+                AtomicLong xetLastMs = new AtomicLong(System.currentTimeMillis());
+                AtomicLong xetLastBytes = new AtomicLong(0L);
+                XetCasClient.DownloadOutcome outcome = XetCasClient.shared().tryDownload(
+                        uri, destination, authToken, -1L, maximumBytes,
+                        explicitConcurrency > 0 ? explicitConcurrency : -1,
+                        true,
+                        candidate -> validateRemoteUri(candidate),
+                        (written, total) -> {
+                            cancellation.checkpoint();
+                            long now = System.currentTimeMillis();
+                            long prevMs = xetLastMs.get();
+                            if (now - prevMs >= 500L && xetLastMs.compareAndSet(prevMs, now)) {
+                                long prevBytes = xetLastBytes.getAndSet(written);
+                                long elapsed = now - prevMs;
+                                long bps = elapsed > 0 ? ((written - prevBytes) * 1000L) / elapsed : 0L;
+                                progressCallback.accept(DownloadProgress.downloading(
+                                        xetFileName, written, total, bps));
+                            }
+                        });
+                if (outcome.usedXet()) {
+                    String sha = outcome.sha256Hex() != null ? "sha256:" + outcome.sha256Hex() : null;
+                    return new DownloadedAsset(outcome.bytesWritten(), sha);
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Hugging Face Xet download interrupted", ie);
+            } catch (CancellationException cancelled) {
+                throw cancelled;
+            } catch (IOException xetErr) {
+                log.warn("Xet CAS download failed for {} ({}); falling back to parallel HTTP range",
+                        destination.getFileName(), xetErr.getMessage());
+            }
+        }
+
         boolean allowRangeProbe = probeConcurrency > 1 && maximumBytes >= parallelMinBytes;
         boolean disableRangeForFile = false;
         boolean rangeFallbackUsed = false;
@@ -1104,10 +1156,32 @@ public class HuggingFaceDownloader implements DownloadService {
                 : null;
 
         List<Future<?>> futures = new ArrayList<>(bgWorkers);
+        java.util.Set<StagingStreamTracker> activeStreams = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        java.util.concurrent.ScheduledExecutorService watchdog =
+                Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "kompile-staging-dl-watchdog");
+                    t.setDaemon(true);
+                    return t;
+                });
+        watchdog.scheduleAtFixedRate(() -> {
+            long now = System.nanoTime();
+            for (StagingStreamTracker tracker : activeStreams) {
+                long idleNanos = now - tracker.lastActivityNanos;
+                long ageNanos = now - tracker.startedNanos;
+                boolean stalled = idleNanos >= STALL_TIMEOUT_NANOS;
+                boolean slowDrip = !stalled && ageNanos >= MIN_THROUGHPUT_GRACE_NANOS
+                        && (tracker.bytesReceived * 1_000_000_000L) / Math.max(1L, ageNanos)
+                                < MIN_THROUGHPUT_BYTES_PER_SEC;
+                if (stalled || slowDrip) {
+                    tracker.abort();
+                }
+            }
+        }, 2000L, 2000L, TimeUnit.MILLISECONDS);
         Throwable failure = null;
         try (FileChannel channel = FileChannel.open(pending, StandardOpenOption.WRITE)) {
             Runnable workerTask = () -> {
-                byte[] writeBatch = new byte[WRITE_BATCH_BYTES];
+                byte[] readBuf = new byte[BUFFER_SIZE];
+                ByteBuffer directWriteBuf = ByteBuffer.allocateDirect(WRITE_BATCH_BYTES);
                 try {
                     while (!cancelled.get()) {
                         cancellation.checkpoint();
@@ -1117,7 +1191,7 @@ public class HuggingFaceDownloader implements DownloadService {
                         }
                         downloadStagingRangeChunk(
                                 initialUri, activeUri, uriRefreshLock, authToken,
-                                allChunks.get(idx), channel, writeBatch,
+                                allChunks.get(idx), channel, readBuf, directWriteBuf, activeStreams,
                                 fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
                                 fileName, totalLength, cancellation, progressCallback,
                                 cancelled, rangeUnsupported);
@@ -1143,11 +1217,12 @@ public class HuggingFaceDownloader implements DownloadService {
             }
 
             try {
-                byte[] mainWriteBatch = new byte[WRITE_BATCH_BYTES];
+                byte[] mainReadBuf = new byte[BUFFER_SIZE];
+                ByteBuffer mainDirectWriteBuf = ByteBuffer.allocateDirect(WRITE_BATCH_BYTES);
                 ByteRange chunk0 = allChunks.get(0);
                 try {
                     streamStagingChunkToChannel(
-                            initialResponse.body(), chunk0, channel, mainWriteBatch,
+                            initialResponse.body(), chunk0, channel, mainReadBuf, mainDirectWriteBuf, activeStreams,
                             fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
                             fileName, totalLength, cancellation, progressCallback, cancelled);
                 } catch (IOException chunk0Error) {
@@ -1156,7 +1231,7 @@ public class HuggingFaceDownloader implements DownloadService {
                     }
                     downloadStagingRangeChunk(
                             initialUri, activeUri, uriRefreshLock, authToken,
-                            chunk0, channel, mainWriteBatch,
+                            chunk0, channel, mainReadBuf, mainDirectWriteBuf, activeStreams,
                             fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
                             fileName, totalLength, cancellation, progressCallback,
                             cancelled, rangeUnsupported);
@@ -1171,7 +1246,7 @@ public class HuggingFaceDownloader implements DownloadService {
                     }
                     downloadStagingRangeChunk(
                             initialUri, activeUri, uriRefreshLock, authToken,
-                            allChunks.get(idx), channel, mainWriteBatch,
+                            allChunks.get(idx), channel, mainReadBuf, mainDirectWriteBuf, activeStreams,
                             fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
                             fileName, totalLength, cancellation, progressCallback,
                             cancelled, rangeUnsupported);
@@ -1181,6 +1256,12 @@ public class HuggingFaceDownloader implements DownloadService {
                 cancelled.set(true);
                 failure = t;
             } finally {
+                watchdog.shutdownNow();
+                if (failure != null || cancelled.get()) {
+                    for (StagingStreamTracker tracker : activeStreams) {
+                        tracker.abort();
+                    }
+                }
                 if (pool != null) {
                     if (failure != null || cancelled.get()) {
                         pool.shutdownNow();
@@ -1262,6 +1343,26 @@ public class HuggingFaceDownloader implements DownloadService {
         return new DownloadedAsset(totalWritten, sha256);
     }
 
+    private static final class StagingStreamTracker {
+        final long startedNanos;
+        volatile long lastActivityNanos;
+        volatile long bytesReceived;
+        final InputStream stream;
+
+        StagingStreamTracker(InputStream stream, long nowNanos) {
+            this.stream = stream;
+            this.startedNanos = nowNanos;
+            this.lastActivityNanos = nowNanos;
+        }
+
+        void abort() {
+            try {
+                stream.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
     private void downloadStagingRangeChunk(
             URI initialUri,
             AtomicReference<URI> activeUri,
@@ -1269,7 +1370,9 @@ public class HuggingFaceDownloader implements DownloadService {
             String authToken,
             ByteRange range,
             FileChannel channel,
-            byte[] writeBatch,
+            byte[] readBuf,
+            ByteBuffer directWriteBuf,
+            java.util.Set<StagingStreamTracker> activeStreams,
             AtomicLong fileDownloaded,
             AtomicLong lastProgressUpdate,
             AtomicLong bytesAtLastUpdate,
@@ -1301,7 +1404,7 @@ public class HuggingFaceDownloader implements DownloadService {
                                 if (rStatus == 206 || (rStatus == 200 && range.start() == 0L)) {
                                     activeUri.set(refreshed.uri());
                                     streamStagingChunkToChannel(
-                                            refreshed.body(), range, channel, writeBatch,
+                                            refreshed.body(), range, channel, readBuf, directWriteBuf, activeStreams,
                                             fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
                                             fileName, totalLength, cancellation, progressCallback, cancelled);
                                     return;
@@ -1328,7 +1431,7 @@ public class HuggingFaceDownloader implements DownloadService {
                     throw new IOException("Hugging Face returned HTTP " + status + " for range " + rangeHeader);
                 }
                 streamStagingChunkToChannel(
-                        response.body(), range, channel, writeBatch,
+                        response.body(), range, channel, readBuf, directWriteBuf, activeStreams,
                         fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
                         fileName, totalLength, cancellation, progressCallback, cancelled);
                 return;
@@ -1350,7 +1453,9 @@ public class HuggingFaceDownloader implements DownloadService {
             InputStream body,
             ByteRange range,
             FileChannel channel,
-            byte[] writeBatch,
+            byte[] readBuf,
+            ByteBuffer directWriteBuf,
+            java.util.Set<StagingStreamTracker> activeStreams,
             AtomicLong fileDownloaded,
             AtomicLong lastProgressUpdate,
             AtomicLong bytesAtLastUpdate,
@@ -1362,51 +1467,60 @@ public class HuggingFaceDownloader implements DownloadService {
             AtomicBoolean cancelled) throws IOException {
         long chunkWritten = 0L;
         long expectedLen = range.length();
-        int batchFill = 0;
         long batchStartOffset = range.start();
         long lastFlushNanos = System.nanoTime();
         boolean completed = false;
+        directWriteBuf.clear();
+        StagingStreamTracker tracker = new StagingStreamTracker(body, lastFlushNanos);
+        activeStreams.add(tracker);
         try (InputStream in = body) {
             while (true) {
                 cancellation.checkpoint();
                 if (cancelled.get() || Thread.currentThread().isInterrupted()) {
                     throw new IOException("Download cancelled");
                 }
-                int maxRead = (int) Math.min(writeBatch.length - batchFill,
-                        Math.min(BUFFER_SIZE, expectedLen - (chunkWritten + batchFill) + 1L));
+                int maxRead = (int) Math.min(directWriteBuf.remaining(),
+                        Math.min(readBuf.length, expectedLen - (chunkWritten + directWriteBuf.position()) + 1L));
                 if (maxRead <= 0) {
-                    maxRead = writeBatch.length - batchFill;
+                    maxRead = Math.min(readBuf.length, directWriteBuf.remaining());
                 }
-                int n = in.read(writeBatch, batchFill, maxRead);
+                int n = in.read(readBuf, 0, maxRead);
                 if (n == -1) {
                     break;
                 }
                 if (n == 0) {
                     continue;
                 }
-                batchFill += n;
+                long nowNanos = System.nanoTime();
+                tracker.lastActivityNanos = nowNanos;
+                tracker.bytesReceived += n;
+                directWriteBuf.put(readBuf, 0, n);
+                int batchFill = directWriteBuf.position();
                 if (chunkWritten + batchFill > expectedLen) {
                     throw new IOException("Chunk overflow for " + fileName);
                 }
-                long nowNanos = System.nanoTime();
-                if (batchFill >= writeBatch.length
+                if (!directWriteBuf.hasRemaining()
                         || chunkWritten + batchFill == expectedLen
                         || (nowNanos - lastFlushNanos) >= WRITE_BATCH_MAX_AGE_NANOS) {
-                    writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
+                    directWriteBuf.flip();
+                    writeFullyDirectAt(channel, directWriteBuf, batchStartOffset);
+                    directWriteBuf.clear();
                     chunkWritten += batchFill;
                     batchStartOffset += batchFill;
                     long totalNow = fileDownloaded.addAndGet(batchFill);
-                    batchFill = 0;
                     lastFlushNanos = nowNanos;
                     maybeEmitStagingProgress(
                             totalNow, totalLength, fileName,
                             lastProgressUpdate, bytesAtLastUpdate, progressLock, progressCallback);
                 }
             }
-            if (batchFill > 0) {
-                writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
-                chunkWritten += batchFill;
-                long totalNow = fileDownloaded.addAndGet(batchFill);
+            int remainingFill = directWriteBuf.position();
+            if (remainingFill > 0) {
+                directWriteBuf.flip();
+                writeFullyDirectAt(channel, directWriteBuf, batchStartOffset);
+                directWriteBuf.clear();
+                chunkWritten += remainingFill;
+                long totalNow = fileDownloaded.addAndGet(remainingFill);
                 maybeEmitStagingProgress(
                         totalNow, totalLength, fileName,
                         lastProgressUpdate, bytesAtLastUpdate, progressLock, progressCallback);
@@ -1417,14 +1531,14 @@ public class HuggingFaceDownloader implements DownloadService {
             }
             completed = true;
         } finally {
+            activeStreams.remove(tracker);
             if (!completed && chunkWritten > 0L) {
                 fileDownloaded.addAndGet(-chunkWritten);
             }
         }
     }
 
-    private static void writeFullyAt(FileChannel channel, byte[] data, int length, long position) throws IOException {
-        ByteBuffer bb = ByteBuffer.wrap(data, 0, length);
+    private static void writeFullyDirectAt(FileChannel channel, ByteBuffer bb, long position) throws IOException {
         long pos = position;
         while (bb.hasRemaining()) {
             pos += channel.write(bb, pos);

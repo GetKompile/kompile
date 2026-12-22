@@ -79,7 +79,10 @@ public class InstallMain implements Callable<Integer> {
             if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
                 Path destPath = destFile.toPath().toAbsolutePath().normalize();
                 Files.deleteIfExists(destPath);
-                ResumableDownloader.DownloadPolicy policy = DistributionArchiveInstaller.defaultPolicy();
+                ResumableDownloader.DownloadPolicy policy = DistributionArchiveInstaller.defaultPolicy()
+                        .toBuilder()
+                        .computeSha256(false)
+                        .build();
                 ResumableDownloader.DownloadRequest request = ResumableDownloader.DownloadRequest
                         .builder(uri, destPath)
                         .header("User-Agent", "kompile-cli")

@@ -499,6 +499,66 @@ class ResumableDownloaderOptimizationTest {
         }
     }
 
+    @Test
+    void computeSha256FalseSkipsHashingUnlessExpectedShaProvided(@TempDir Path tempDir) throws Exception {
+        byte[] payload = deterministicPayload(512 * 1024);
+        String expectedSha = sha256(payload);
+        String etag = "\"nosha-v1\"";
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newFixedThreadPool(4));
+        server.createContext("/model.bin", exchange -> {
+            String rangeHeader = exchange.getRequestHeaders().getFirst("Range");
+            serveByteRange(exchange, payload, etag, true, rangeHeader, new AtomicInteger());
+        });
+        server.start();
+
+        try {
+            int port = server.getAddress().getPort();
+            URI uri = URI.create("http://127.0.0.1:" + port + "/model.bin");
+            ResumableDownloader downloader = new ResumableDownloader();
+            ResumableDownloader.DownloadPolicy noShaPolicy = ResumableDownloader.DownloadPolicy.builder()
+                    .parallelConnections(4)
+                    .minParallelBytes(128 * 1024)
+                    .parallelChunkBytes(128 * 1024)
+                    .computeSha256(false)
+                    .build();
+
+            Path destNoSha = tempDir.resolve("nosha.bin");
+            AtomicBoolean sawShaVerifyWhenDisabled = new AtomicBoolean(false);
+            ResumableDownloader.DownloadResult noShaResult = downloader.download(
+                    ResumableDownloader.DownloadRequest.builder(uri, destNoSha).build(),
+                    noShaPolicy,
+                    event -> {
+                        if (event.getType() == ResumableDownloader.EventType.VERIFY
+                                && event.getMessage() != null
+                                && event.getMessage().contains("SHA-256")) {
+                            sawShaVerifyWhenDisabled.set(true);
+                        }
+                    },
+                    new ResumableDownloader.CancellationHandle());
+
+            assertEquals(null, noShaResult.getSha256(), "computeSha256(false) without expectedSha256 must skip SHA-256");
+            assertTrue(!sawShaVerifyWhenDisabled.get(), "SHA-256 VERIFY event must not fire when SHA-256 is skipped");
+            assertArrayEquals(payload, Files.readAllBytes(destNoSha));
+
+            // When expectedSha256 is explicitly set, SHA-256 verification must still run even if policy says false.
+            Path destWithSha = tempDir.resolve("withsha.bin");
+            ResumableDownloader.DownloadResult verifiedResult = downloader.download(
+                    ResumableDownloader.DownloadRequest.builder(uri, destWithSha)
+                            .expectedSha256(expectedSha)
+                            .build(),
+                    noShaPolicy,
+                    event -> { },
+                    new ResumableDownloader.CancellationHandle());
+
+            assertEquals(expectedSha, verifiedResult.getSha256());
+            assertArrayEquals(payload, Files.readAllBytes(destWithSha));
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static void serveByteRange(HttpExchange exchange, byte[] payload, String etag,
                                        boolean advertiseRanges, String rangeHeader,
                                        AtomicInteger rangeCounter) throws IOException {

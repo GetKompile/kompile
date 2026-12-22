@@ -47,7 +47,8 @@ import java.util.function.Consumer;
 public class ArchiveDownloader {
 
     private static final Logger log = LoggerFactory.getLogger(ArchiveDownloader.class);
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final long STATE_SAVE_INTERVAL_MS = 2_000L;
     private static final int CONNECTION_TIMEOUT = 30000;
     private static final int READ_TIMEOUT = 300000; // 5 minutes for large archives
 
@@ -262,17 +263,19 @@ public class ArchiveDownloader {
 
             String fileName = destPath.getFileName().toString();
             boolean append = isResume && initialBytes > 0;
-            try (InputStream in = new BufferedInputStream(response.body());
+            try (InputStream in = new BufferedInputStream(response.body(), BUFFER_SIZE);
                  OutputStream out = new BufferedOutputStream(
                          append
                                  ? Files.newOutputStream(
                                          destPath,
                                          java.nio.file.StandardOpenOption.APPEND)
-                                 : Files.newOutputStream(destPath))) {
+                                 : Files.newOutputStream(destPath),
+                         BUFFER_SIZE)) {
                 byte[] buffer = new byte[BUFFER_SIZE];
                 long bytesDownloaded = initialBytes;
                 int bytesRead;
                 long lastProgressUpdate = System.currentTimeMillis();
+                long lastStateSave = lastProgressUpdate;
                 long bytesAtLastUpdate = bytesDownloaded;
 
                 while ((bytesRead = in.read(buffer)) != -1) {
@@ -294,7 +297,10 @@ public class ArchiveDownloader {
                                 fileName, bytesDownloaded, totalSize, bytesPerSecond));
 
                         state.updateProgress(bytesDownloaded);
-                        state.save();
+                        if (now - lastStateSave >= STATE_SAVE_INTERVAL_MS) {
+                            state.save();
+                            lastStateSave = now;
+                        }
 
                         lastProgressUpdate = now;
                         bytesAtLastUpdate = bytesDownloaded;

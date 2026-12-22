@@ -16,6 +16,7 @@ import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.core5.http.Header;
 import org.apache.hc.core5.http.HttpEntity;
+import org.apache.hc.core5.http.io.SocketConfig;
 import org.apache.hc.core5.util.Timeout;
 import org.springframework.stereotype.Component;
 
@@ -50,6 +51,11 @@ public final class SafeHttpTransport implements AutoCloseable {
         PoolingHttpClientConnectionManager connectionManager =
                 PoolingHttpClientConnectionManagerBuilder.create()
                         .setDnsResolver(Objects.requireNonNull(resolver, "resolver"))
+                        .setDefaultSocketConfig(SocketConfig.custom()
+                                .setRcvBufSize(256 * 1024)
+                                .setTcpNoDelay(true)
+                                .setSoKeepAlive(true)
+                                .build())
                         .setMaxConnTotal(128)
                         .setMaxConnPerRoute(64)
                         .build();

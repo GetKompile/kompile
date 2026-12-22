@@ -17,6 +17,7 @@
 package ai.kompile.modelmanager;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.modelmanager.xet.XetCasClient;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -111,13 +112,13 @@ public class KompileModelManager {
                 return t;
             }))
             .build();
-    private static final int DEFAULT_HF_DOWNLOAD_CONCURRENCY = 16;
-    private static final int HUGE_FILE_HF_DOWNLOAD_CONCURRENCY = 24;
+    private static final int DEFAULT_HF_DOWNLOAD_CONCURRENCY = 12;
+    private static final int HUGE_FILE_HF_DOWNLOAD_CONCURRENCY = 16;
     private static final long HUGE_FILE_CONCURRENCY_THRESHOLD_BYTES = 4L * 1024L * 1024L * 1024L;
     private static final int MAX_HF_DOWNLOAD_CONCURRENCY = 64;
     private static final long DEFAULT_HF_DOWNLOAD_CHUNK_BYTES = 16L * 1024L * 1024L;
-    private static final long MEDIUM_HF_DOWNLOAD_CHUNK_BYTES = 32L * 1024L * 1024L;
-    private static final long LARGE_HF_DOWNLOAD_CHUNK_BYTES = 64L * 1024L * 1024L;
+    private static final long MEDIUM_HF_DOWNLOAD_CHUNK_BYTES = 16L * 1024L * 1024L;
+    private static final long LARGE_HF_DOWNLOAD_CHUNK_BYTES = 32L * 1024L * 1024L;
     private static final long MEDIUM_FILE_CHUNK_THRESHOLD_BYTES = 256L * 1024L * 1024L;
     private static final long LARGE_FILE_CHUNK_THRESHOLD_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long MAX_HF_DOWNLOAD_CHUNK_BYTES = 128L * 1024L * 1024L;
@@ -126,9 +127,14 @@ public class KompileModelManager {
     private static final int HF_WRITE_BATCH_BYTES = 2 * 1024 * 1024;
     private static final long HF_WRITE_BATCH_MAX_AGE_NANOS = 250_000_000L;
     private static final long DEFAULT_HF_STALL_TIMEOUT_MS = 20_000L;
+    private static final long HF_MIN_THROUGHPUT_GRACE_NANOS = TimeUnit.SECONDS.toNanos(15);
+    private static final long HF_MIN_THROUGHPUT_BYTES_PER_SEC = 64L * 1024L;
     private static final long DEFAULT_HF_HEDGE_MIN_AGE_MS = 3_000L;
+    private static final long HF_HEDGE_MIN_REMAINING_BYTES = 2L * 1024L * 1024L;
+    private static final int DEFAULT_CONCURRENT_SHARDS = 2;
+    private static final int CONCURRENT_SHARD_CONNECTIONS = 8;
     private static final long HF_META_FLUSH_INTERVAL_NANOS = 2_000_000_000L;
-    private static final int HF_META_FLUSH_CHUNK_STRIDE = 4;
+    private static final int HF_META_FLUSH_CHUNK_STRIDE = 8;
     private static final long HF_PROGRESS_EMIT_INTERVAL_MS = 200L;
     private static final Pattern CONTENT_RANGE_PATTERN =
             Pattern.compile("^[Bb][Yy][Tt][Ee][Ss]\\s+([0-9]+)-([0-9]+)/([0-9]+)$");
@@ -634,11 +640,17 @@ public class KompileModelManager {
 
             Path tempDownloadPath = Files.createTempFile(baseCachePath, descriptor.getModelId() + "_download", ".tmp");
             try {
-                URL url = new URL(descriptor.getDownloadUrl());
-                try (InputStream in = url.openStream();
-                     ReadableByteChannel rbc = Channels.newChannel(in);
-                     FileOutputStream fos = new FileOutputStream(tempDownloadPath.toFile())) {
-                    fos.getChannel().transferFrom(rbc, 0, Long.MAX_VALUE);
+                String dlUrl = descriptor.getDownloadUrl();
+                if (dlUrl != null && (dlUrl.startsWith("http://") || dlUrl.startsWith("https://"))) {
+                    downloadSingleFile(dlUrl, tempDownloadPath, HF_DOWNLOAD_HTTP_CLIENT, null, null,
+                            -1L, 0L, -1L, 1, 1, null, true);
+                } else {
+                    URL url = new URL(dlUrl);
+                    try (InputStream in = url.openStream();
+                         ReadableByteChannel rbc = Channels.newChannel(in);
+                         FileOutputStream fos = new FileOutputStream(tempDownloadPath.toFile())) {
+                        fos.getChannel().transferFrom(rbc, 0, Long.MAX_VALUE);
+                    }
                 }
 
                 LOGGER.info("Successfully downloaded {} to temporary location: {}", descriptor.getModelId(), tempDownloadPath);
@@ -1573,7 +1585,31 @@ public class KompileModelManager {
         long cumulativeBytes = 0L;
         HttpClient httpClient = HF_DOWNLOAD_HTTP_CLIENT;
 
+        // Fetch the root tree once upfront so we skip 8-12 blind sequential 404 probes on
+        // GGUF/sharded/ONNX repos and reuse exact file sizes across candidate & shard downloads.
+        List<HfTreeEntry> prefetchedRootTree = listHuggingFaceTree(
+                origin, huggingFaceRepoId, effectiveRevision, "", httpClient, hfToken);
+        Map<String, Long> rootFileSizes = null;
+        boolean treeHasSafetensors = false;
+        if (!prefetchedRootTree.isEmpty()) {
+            rootFileSizes = new HashMap<>();
+            for (HfTreeEntry entry : prefetchedRootTree) {
+                if ("file".equalsIgnoreCase(entry.type())) {
+                    rootFileSizes.put(entry.path(), entry.size());
+                    if (entry.path().endsWith(".safetensors")) {
+                        treeHasSafetensors = true;
+                    }
+                }
+            }
+        }
+
         for (String fileName : candidateFiles) {
+            if (rootFileSizes != null
+                    && !rootFileSizes.containsKey(fileName)
+                    && !(treeHasSafetensors && "model.safetensors.index.json".equals(fileName))
+                    && prefetchedRootTree.size() < 1000) {
+                continue;
+            }
             String fileUrl = baseUrl + "/" + fileName;
             Path destPath = modelDir.resolve(fileName);
             boolean singleWeightCandidate = isSingleFileWeightCandidate(fileName);
@@ -1592,9 +1628,10 @@ public class KompileModelManager {
                 anyDownloaded = true;
                 continue;
             }
+            long knownSize = rootFileSizes != null ? rootFileSizes.getOrDefault(fileName, -1L) : -1L;
             long written = downloadSingleFile(
                     fileUrl, destPath, httpClient, hfToken, progressConsumer,
-                    -1L, cumulativeBytes, -1L, candidateIdx, candidateTotal, structuredProgress);
+                    knownSize, cumulativeBytes, -1L, candidateIdx, candidateTotal, structuredProgress);
             if (written >= 0L) {
                 cumulativeBytes += written;
                 anyDownloaded = true;
@@ -1609,7 +1646,7 @@ public class KompileModelManager {
                 origin, huggingFaceRepoId, effectiveRevision,
                 modelDir.resolve("model.safetensors.index.json"),
                 baseUrl, modelDir, httpClient, hfToken, progressConsumer,
-                cumulativeBytes, structuredProgress);
+                cumulativeBytes, structuredProgress, prefetchedRootTree);
         if (shardBytes >= 0L) {
             cumulativeBytes += shardBytes;
             anyDownloaded = true;
@@ -1622,7 +1659,8 @@ public class KompileModelManager {
         if (requestedQuant != null || !hasCachedWeightFile(modelDir)) {
             long discoveredBytes = downloadDiscoveredHuggingFaceWeights(
                     origin, huggingFaceRepoId, effectiveRevision, baseUrl, modelDir,
-                    httpClient, hfToken, progressConsumer, cumulativeBytes, structuredProgress, requestedQuant);
+                    httpClient, hfToken, progressConsumer, cumulativeBytes, structuredProgress,
+                    requestedQuant, prefetchedRootTree);
             if (discoveredBytes >= 0L) {
                 cumulativeBytes += discoveredBytes;
                 anyDownloaded = true;
@@ -1718,11 +1756,14 @@ public class KompileModelManager {
             Consumer<String> progressConsumer,
             long priorBytes,
             Consumer<DownloadProgress> structuredProgress,
-            String requestedQuant) throws IOException {
+            String requestedQuant,
+            List<HfTreeEntry> prefetchedRootTree) throws IOException {
         emitProgress(structuredProgress, new DownloadProgress(
                 "resolving", null, 0L, -1L, priorBytes, -1L, 0, 0,
                 "Inspecting repository tree for " + huggingFaceRepoId + "…"));
-        List<HfTreeEntry> rootEntries = listHuggingFaceTree(origin, huggingFaceRepoId, revision, "", httpClient, hfToken);
+        List<HfTreeEntry> rootEntries = (prefetchedRootTree != null && !prefetchedRootTree.isEmpty())
+                ? prefetchedRootTree
+                : listHuggingFaceTree(origin, huggingFaceRepoId, revision, "", httpClient, hfToken);
         if (rootEntries.isEmpty()) {
             return -1L;
         }
@@ -1922,6 +1963,8 @@ public class KompileModelManager {
         boolean downloadedAny = false;
         long batchBytesWritten = 0L;
         int totalFiles = safePaths.size();
+        record PendingDiscoveredFile(int index, String repoPath, String localRel, Path destPath, long knownSize, boolean required) { }
+        List<PendingDiscoveredFile> toFetch = new ArrayList<>();
         int fileIndex = 0;
         for (String repoPath : safePaths) {
             fileIndex++;
@@ -1944,16 +1987,64 @@ public class KompileModelManager {
                 downloadedAny = true;
                 continue;
             }
-            String encodedPath = encodeRepoPath(repoPath);
             boolean required = !isAuxiliaryModelFile(localRel.toLowerCase(java.util.Locale.ROOT));
-            long written = downloadSingleFile(
-                    resolveBaseUrl + "/" + encodedPath, destPath, httpClient, hfToken, progressConsumer,
-                    knownFileSize, priorBytes + batchBytesWritten, batchTotalBytes,
-                    fileIndex, totalFiles, structuredProgress, required);
-            if (written >= 0L) {
-                batchBytesWritten += written;
-                downloadedAny = true;
+            toFetch.add(new PendingDiscoveredFile(fileIndex, repoPath, localRel, destPath, knownFileSize, required));
+        }
+
+        if (toFetch.size() <= 1) {
+            for (PendingDiscoveredFile item : toFetch) {
+                String encodedPath = encodeRepoPath(item.repoPath());
+                long written = downloadSingleFile(
+                        resolveBaseUrl + "/" + encodedPath, item.destPath(), httpClient, hfToken, progressConsumer,
+                        item.knownSize(), priorBytes + batchBytesWritten, batchTotalBytes,
+                        item.index(), totalFiles, structuredProgress, item.required(), -1);
+                if (written >= 0L) {
+                    batchBytesWritten += written;
+                    downloadedAny = true;
+                }
             }
+        } else {
+            int fileWorkers = Math.min(DEFAULT_CONCURRENT_SHARDS, toFetch.size());
+            AtomicLong sharedBatchWritten = new AtomicLong(batchBytesWritten);
+            AtomicBoolean anyOk = new AtomicBoolean(downloadedAny);
+            ExecutorService shardPool = Executors.newFixedThreadPool(fileWorkers, r -> {
+                Thread t = new Thread(r, "kompile-hf-file-dl");
+                t.setDaemon(true);
+                return t;
+            });
+            try {
+                List<Future<?>> futures = new ArrayList<>(toFetch.size());
+                for (PendingDiscoveredFile item : toFetch) {
+                    futures.add(shardPool.submit(() -> {
+                        String encodedPath = encodeRepoPath(item.repoPath());
+                        long written = downloadSingleFile(
+                                resolveBaseUrl + "/" + encodedPath, item.destPath(), httpClient, hfToken, progressConsumer,
+                                item.knownSize(), priorBytes + sharedBatchWritten.get(), batchTotalBytes,
+                                item.index(), totalFiles, structuredProgress, item.required(), CONCURRENT_SHARD_CONNECTIONS);
+                        if (written >= 0L) {
+                            sharedBatchWritten.addAndGet(written);
+                            anyOk.set(true);
+                        }
+                        return null;
+                    }));
+                }
+                for (Future<?> f : futures) {
+                    try {
+                        f.get();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Download interrupted", ie);
+                    } catch (ExecutionException ee) {
+                        Throwable cause = ee.getCause();
+                        if (cause instanceof IOException io) throw io;
+                        throw new IOException("Failed downloading repository file: " + cause.getMessage(), cause);
+                    }
+                }
+            } finally {
+                shardPool.shutdownNow();
+            }
+            batchBytesWritten = sharedBatchWritten.get();
+            downloadedAny = anyOk.get();
         }
         return downloadedAny ? batchBytesWritten : -1L;
     }
@@ -2356,7 +2447,8 @@ public class KompileModelManager {
             String hfToken,
             Consumer<String> progressConsumer,
             long priorBytes,
-            Consumer<DownloadProgress> structuredProgress) throws IOException {
+            Consumer<DownloadProgress> structuredProgress,
+            List<HfTreeEntry> prefetchedRootTree) throws IOException {
         if (!Files.isRegularFile(indexPath)) {
             return -1L;
         }
@@ -2391,7 +2483,10 @@ public class KompileModelManager {
         // report real totalBytes across ALL shards before shard 1 starts downloading.
         java.util.Map<String, Long> shardSizeByName = new java.util.HashMap<>();
         try {
-            for (HfTreeEntry entry : listHuggingFaceTree(origin, huggingFaceRepoId, revision, "", httpClient, hfToken)) {
+            List<HfTreeEntry> treeEntries = (prefetchedRootTree != null && !prefetchedRootTree.isEmpty())
+                    ? prefetchedRootTree
+                    : listHuggingFaceTree(origin, huggingFaceRepoId, revision, "", httpClient, hfToken);
+            for (HfTreeEntry entry : treeEntries) {
                 if ("file".equalsIgnoreCase(entry.type()) && entry.size() > 0L) {
                     shardSizeByName.put(entry.path(), entry.size());
                 }
@@ -2427,6 +2522,8 @@ public class KompileModelManager {
         }
         long shardBytes = 0L;
         int totalShards = orderedShards.size();
+        record PendingShard(int index, String name, Path destination, long knownSize) { }
+        List<PendingShard> toFetch = new ArrayList<>();
         int shardIdx = 0;
         for (String shard : orderedShards) {
             shardIdx++;
@@ -2446,15 +2543,61 @@ public class KompileModelManager {
                         priorBytes + shardBytes, batchTotalBytes, shardIdx, totalShards, "Cached: " + shard));
                 continue;
             }
-            long written = downloadSingleFile(
-                    baseUrl + "/" + shard, destination, httpClient, hfToken, progressConsumer,
-                    knownFileSize, priorBytes + shardBytes, batchTotalBytes, shardIdx, totalShards,
-                    structuredProgress, true);
-            if (written < 0L || !Files.isRegularFile(destination)) {
-                throw new IOException("Failed to download SafeTensors shard " + shardIdx
-                        + " of " + totalShards + ": " + shard);
+            toFetch.add(new PendingShard(shardIdx, shard, destination, knownFileSize));
+        }
+
+        if (toFetch.size() <= 1) {
+            for (PendingShard item : toFetch) {
+                long written = downloadSingleFile(
+                        baseUrl + "/" + item.name(), item.destination(), httpClient, hfToken, progressConsumer,
+                        item.knownSize(), priorBytes + shardBytes, batchTotalBytes, item.index(), totalShards,
+                        structuredProgress, true, -1);
+                if (written < 0L || !Files.isRegularFile(item.destination())) {
+                    throw new IOException("Failed to download SafeTensors shard " + item.index()
+                            + " of " + totalShards + ": " + item.name());
+                }
+                shardBytes += written;
             }
-            shardBytes += written;
+        } else {
+            int fileWorkers = Math.min(DEFAULT_CONCURRENT_SHARDS, toFetch.size());
+            AtomicLong sharedShardBytes = new AtomicLong(shardBytes);
+            ExecutorService shardPool = Executors.newFixedThreadPool(fileWorkers, r -> {
+                Thread t = new Thread(r, "kompile-hf-shard-dl");
+                t.setDaemon(true);
+                return t;
+            });
+            try {
+                List<Future<?>> futures = new ArrayList<>(toFetch.size());
+                for (PendingShard item : toFetch) {
+                    futures.add(shardPool.submit(() -> {
+                        long written = downloadSingleFile(
+                                baseUrl + "/" + item.name(), item.destination(), httpClient, hfToken, progressConsumer,
+                                item.knownSize(), priorBytes + sharedShardBytes.get(), batchTotalBytes,
+                                item.index(), totalShards, structuredProgress, true, CONCURRENT_SHARD_CONNECTIONS);
+                        if (written < 0L || !Files.isRegularFile(item.destination())) {
+                            throw new IOException("Failed to download SafeTensors shard " + item.index()
+                                    + " of " + totalShards + ": " + item.name());
+                        }
+                        sharedShardBytes.addAndGet(written);
+                        return null;
+                    }));
+                }
+                for (Future<?> f : futures) {
+                    try {
+                        f.get();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Download interrupted", ie);
+                    } catch (ExecutionException ee) {
+                        Throwable cause = ee.getCause();
+                        if (cause instanceof IOException io) throw io;
+                        throw new IOException("Failed to download SafeTensors shard: " + cause.getMessage(), cause);
+                    }
+                }
+            } finally {
+                shardPool.shutdownNow();
+            }
+            shardBytes = sharedShardBytes.get();
         }
         List<String> missing = new ArrayList<>();
         for (String shard : orderedShards) {
@@ -2504,10 +2647,31 @@ public class KompileModelManager {
             int totalFiles,
             Consumer<DownloadProgress> structuredProgress,
             boolean required) throws IOException {
+        return downloadSingleFile(fileUrl, destPath, httpClient, hfToken, progressConsumer,
+                knownFileSize, priorBytes, batchTotalBytes, fileIndex, totalFiles,
+                structuredProgress, required, -1);
+    }
+
+    private long downloadSingleFile(
+            String fileUrl,
+            Path destPath,
+            HttpClient httpClient,
+            String hfToken,
+            Consumer<String> progressConsumer,
+            long knownFileSize,
+            long priorBytes,
+            long batchTotalBytes,
+            int fileIndex,
+            int totalFiles,
+            Consumer<DownloadProgress> structuredProgress,
+            boolean required,
+            int maxConcurrencyCap) throws IOException {
         String fileName = destPath.getFileName().toString();
         final int maxAttempts = 3;
         final int configuredConcurrency = hfDownloadConcurrencyExplicit();
-        final int probeConcurrency = configuredConcurrency > 0 ? configuredConcurrency : DEFAULT_HF_DOWNLOAD_CONCURRENCY;
+        final int probeConcurrency = configuredConcurrency > 0
+                ? configuredConcurrency
+                : (maxConcurrencyCap > 0 ? Math.min(maxConcurrencyCap, DEFAULT_HF_DOWNLOAD_CONCURRENCY) : DEFAULT_HF_DOWNLOAD_CONCURRENCY);
         final long configuredChunkBytes = hfDownloadChunkBytesExplicit();
         final long probeChunkBytes = configuredChunkBytes > 0L ? configuredChunkBytes : DEFAULT_HF_DOWNLOAD_CHUNK_BYTES;
         final long parallelMinBytes = hfParallelMinBytes();
@@ -2515,6 +2679,7 @@ public class KompileModelManager {
                 && (knownFileSize <= 0L || knownFileSize >= parallelMinBytes);
         boolean disableRangeForFile = false;
         boolean rangeFallbackUsed = false;
+        boolean disableXetForFile = false;
         int lastStatus = -1;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
@@ -2522,8 +2687,48 @@ public class KompileModelManager {
                 String initialRange = (allowRangeProbe && !disableRangeForFile)
                         ? ("bytes=0-" + (probeChunkBytes - 1L))
                         : null;
+                boolean allowXetHop0 = !disableXetForFile
+                        && XetCasClient.isEnabled()
+                        && (knownFileSize <= 0L || knownFileSize >= XetCasClient.minBytes())
+                        && XetCasClient.parseResolveUri(initialUri) != null;
                 ResolvedHttpResponse resolved = sendFollowingRedirects(
-                        httpClient, initialUri, hfToken, initialRange);
+                        httpClient, initialUri, hfToken, initialRange, allowXetHop0);
+                if (resolved.xetProbe() != null) {
+                    XetCasClient.HeaderProbe xetProbe = resolved.xetProbe();
+                    long xetTotal = xetProbe.totalSize() > 0L ? xetProbe.totalSize() : knownFileSize;
+                    long effectiveXetTotal = batchTotalBytes > 0L
+                            ? Math.max(batchTotalBytes, xetTotal > 0L ? priorBytes + xetTotal : batchTotalBytes)
+                            : (totalFiles == 1 && xetTotal > 0L ? priorBytes + xetTotal : -1L);
+                    if (progressConsumer != null) progressConsumer.accept("Downloading (Xet): " + fileName);
+                    emitProgress(structuredProgress, new DownloadProgress(
+                            "downloading", fileName, 0L, xetTotal, priorBytes, effectiveXetTotal,
+                            fileIndex, totalFiles, "Downloading: " + fileName));
+                    try {
+                        XetCasClient.DownloadOutcome outcome = XetCasClient.shared().downloadFromHeaderProbe(
+                                initialUri, xetProbe, destPath, hfToken, knownFileSize, -1L,
+                                configuredConcurrency > 0 ? configuredConcurrency : maxConcurrencyCap,
+                                false, null,
+                                (written, total) -> emitProgress(structuredProgress, new DownloadProgress(
+                                        "downloading", fileName, written, total > 0L ? total : xetTotal,
+                                        priorBytes + written, effectiveXetTotal,
+                                        fileIndex, totalFiles, "Downloading: " + fileName)));
+                        if (outcome.usedXet()) {
+                            if (progressConsumer != null) progressConsumer.accept("Downloaded: " + fileName);
+                            emitProgress(structuredProgress, new DownloadProgress(
+                                    "downloading", fileName, outcome.bytesWritten(),
+                                    xetTotal > 0L ? xetTotal : outcome.bytesWritten(),
+                                    priorBytes + outcome.bytesWritten(), effectiveXetTotal,
+                                    fileIndex, totalFiles, "Downloaded: " + fileName));
+                            return outcome.bytesWritten();
+                        }
+                    } catch (IOException xetErr) {
+                        LOGGER.warn("Xet CAS download failed for {} ({}); falling back to parallel HTTP range",
+                                fileName, xetErr.getMessage());
+                    }
+                    disableXetForFile = true;
+                    attempt--;
+                    continue;
+                }
                 if (resolved.missingRedirectLocation()) {
                     if (required) {
                         throw new IOException("Redirect without Location header downloading "
@@ -2609,6 +2814,9 @@ public class KompileModelManager {
                         int effectiveConcurrency = configuredConcurrency > 0
                                 ? configuredConcurrency
                                 : adaptiveHfConcurrency(cr.totalLength());
+                        if (configuredConcurrency <= 0 && maxConcurrencyCap > 0) {
+                            effectiveConcurrency = Math.min(effectiveConcurrency, maxConcurrencyCap);
+                        }
                         long effectiveChunkBytes = configuredChunkBytes > 0L
                                 ? configuredChunkBytes
                                 : adaptiveHfChunkBytes(cr.totalLength());
@@ -2687,7 +2895,15 @@ public class KompileModelManager {
         return -1L;
     }
 
-    private record ResolvedHttpResponse(URI finalUri, HttpResponse<InputStream> response, boolean missingRedirectLocation) { }
+    private record ResolvedHttpResponse(
+            URI finalUri,
+            HttpResponse<InputStream> response,
+            boolean missingRedirectLocation,
+            XetCasClient.HeaderProbe xetProbe) {
+        ResolvedHttpResponse(URI finalUri, HttpResponse<InputStream> response, boolean missingRedirectLocation) {
+            this(finalUri, response, missingRedirectLocation, null);
+        }
+    }
     private record ParsedContentRange(long start, long end, long totalLength) { }
     private record ByteRange(long start, long end) {
         long length() { return end - start + 1L; }
@@ -2699,6 +2915,7 @@ public class KompileModelManager {
     private static final class AttemptHandle {
         final long startedNanos;
         volatile long lastActivityNanos;
+        volatile long bytesReceived;
         final AtomicReference<InputStream> streamRef = new AtomicReference<>();
         final AtomicBoolean stalled = new AtomicBoolean(false);
 
@@ -2709,6 +2926,11 @@ public class KompileModelManager {
 
         void touch(long nowNanos) {
             this.lastActivityNanos = nowNanos;
+        }
+
+        void recordBytes(long nowNanos, int count) {
+            this.lastActivityNanos = nowNanos;
+            this.bytesReceived += count;
         }
 
         void abortStalled() {
@@ -2723,6 +2945,7 @@ public class KompileModelManager {
         final ByteRange range;
         final long startedNanos;
         final AtomicLong maxBytesReported = new AtomicLong(0L);
+        final AtomicLong committedBytes = new AtomicLong(0L);
         final AtomicBoolean completed = new AtomicBoolean(false);
         final AtomicBoolean hedged = new AtomicBoolean(false);
         final ConcurrentLinkedQueue<AttemptHandle> activeAttempts = new ConcurrentLinkedQueue<>();
@@ -2745,6 +2968,15 @@ public class KompileModelManager {
             URI initialUri,
             String hfToken,
             String rangeHeader) throws IOException, InterruptedException {
+        return sendFollowingRedirects(httpClient, initialUri, hfToken, rangeHeader, false);
+    }
+
+    private ResolvedHttpResponse sendFollowingRedirects(
+            HttpClient httpClient,
+            URI initialUri,
+            String hfToken,
+            String rangeHeader,
+            boolean interceptXetOnHop0) throws IOException, InterruptedException {
         URI currentUri = initialUri;
         HttpResponse<InputStream> response = null;
         for (int redirect = 0; redirect <= 8; redirect++) {
@@ -2763,6 +2995,13 @@ public class KompileModelManager {
             response = httpClient.send(requestBuilder.build(),
                     HttpResponse.BodyHandlers.ofInputStream());
             int status = response.statusCode();
+            if (redirect == 0 && interceptXetOnHop0) {
+                XetCasClient.HeaderProbe xetProbe = XetCasClient.inspectResponseHeaders(response);
+                if (xetProbe != null && (xetProbe.totalSize() <= 0L || xetProbe.totalSize() >= XetCasClient.minBytes())) {
+                    closeQuietly(response.body());
+                    return new ResolvedHttpResponse(currentUri, null, false, xetProbe);
+                }
+            }
             if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                 closeQuietly(response.body());
                 String location = response.headers().firstValue("Location").orElse(null);
@@ -2933,10 +3172,18 @@ public class KompileModelManager {
                         continue;
                     }
                     for (AttemptHandle attempt : state.activeAttempts) {
-                        if (now - attempt.lastActivityNanos >= stallTimeoutNanos) {
-                            LOGGER.warn("Aborting stalled chunk {}-{} of {} after {}ms without data",
+                        long idleNanos = now - attempt.lastActivityNanos;
+                        long ageNanos = now - attempt.startedNanos;
+                        boolean idleStalled = idleNanos >= stallTimeoutNanos;
+                        boolean slowDrip = !idleStalled && ageNanos >= HF_MIN_THROUGHPUT_GRACE_NANOS
+                                && (attempt.bytesReceived * 1_000_000_000L) / Math.max(1L, ageNanos)
+                                        < HF_MIN_THROUGHPUT_BYTES_PER_SEC;
+                        if (idleStalled || slowDrip) {
+                            LOGGER.warn("Aborting {} chunk {}-{} of {} (idle={}ms, avg={} KiB/s)",
+                                    idleStalled ? "stalled" : "slow-drip",
                                     state.range.start(), state.range.end(), fileName,
-                                    TimeUnit.NANOSECONDS.toMillis(now - attempt.lastActivityNanos));
+                                    TimeUnit.NANOSECONDS.toMillis(idleNanos),
+                                    (attempt.bytesReceived * 1_000_000_000L) / Math.max(1L, ageNanos) / 1024L);
                             attempt.abortStalled();
                         }
                     }
@@ -2948,14 +3195,15 @@ public class KompileModelManager {
         Throwable failure = null;
         try (FileChannel channel = FileChannel.open(partPath, StandardOpenOption.WRITE)) {
             Runnable workerLoop = () -> {
-                byte[] writeBatch = new byte[HF_WRITE_BATCH_BYTES];
+                byte[] readBuf = new byte[HF_DOWNLOAD_BUFFER_BYTES];
+                ByteBuffer directWriteBuf = ByteBuffer.allocateDirect(HF_WRITE_BATCH_BYTES);
                 try {
                     while (!cancelled.get()) {
                         Integer idx = pendingQueue.poll();
                         if (idx == null) {
                             if (hedgeMinAgeNanos > 0L && tryHedgeStraggler(
                                     httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
-                                    inFlightChunks, channel, writeBatch,
+                                    inFlightChunks, channel, readBuf, directWriteBuf,
                                     fileDownloaded, lastEmitMs, progressLock,
                                     fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                     fileIndex, totalFiles, structuredProgress,
@@ -2973,7 +3221,7 @@ public class KompileModelManager {
                         try {
                             downloadRangeChunk(
                                     httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
-                                    state, channel, writeBatch,
+                                    state, channel, readBuf, directWriteBuf,
                                     fileDownloaded, lastEmitMs, progressLock,
                                     fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                     fileIndex, totalFiles, structuredProgress,
@@ -3008,7 +3256,8 @@ public class KompileModelManager {
             }
 
             try {
-                byte[] mainWriteBatch = new byte[HF_WRITE_BATCH_BYTES];
+                byte[] mainReadBuf = new byte[HF_DOWNLOAD_BUFFER_BYTES];
+                ByteBuffer mainDirectWriteBuf = ByteBuffer.allocateDirect(HF_WRITE_BATCH_BYTES);
                 if (!chunk0AlreadyDone) {
                     ByteRange chunk0 = allChunks.get(0);
                     ChunkState state0 = new ChunkState(0, chunk0, System.nanoTime());
@@ -3019,7 +3268,8 @@ public class KompileModelManager {
                         state0.activeAttempts.add(handle0);
                         try {
                             streamChunkToChannel(
-                                    initialResponse.body(), state0, handle0, channel, mainWriteBatch,
+                                    initialResponse.body(), state0, chunk0, 0L, handle0, channel,
+                                    mainReadBuf, mainDirectWriteBuf,
                                     fileDownloaded, lastEmitMs, progressLock,
                                     fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                     fileIndex, totalFiles, structuredProgress, cancelled);
@@ -3035,7 +3285,7 @@ public class KompileModelManager {
                                         firstEnd, fileName, chunk0Error.getMessage());
                                 downloadRangeChunk(
                                         httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
-                                        state0, channel, mainWriteBatch,
+                                        state0, channel, mainReadBuf, mainDirectWriteBuf,
                                         fileDownloaded, lastEmitMs, progressLock,
                                         fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                         fileIndex, totalFiles, structuredProgress,
@@ -3060,7 +3310,7 @@ public class KompileModelManager {
                     if (idx == null) {
                         if (hedgeMinAgeNanos > 0L && tryHedgeStraggler(
                                 httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
-                                inFlightChunks, channel, mainWriteBatch,
+                                inFlightChunks, channel, mainReadBuf, mainDirectWriteBuf,
                                 fileDownloaded, lastEmitMs, progressLock,
                                 fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                 fileIndex, totalFiles, structuredProgress,
@@ -3078,7 +3328,7 @@ public class KompileModelManager {
                     try {
                         downloadRangeChunk(
                                 httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
-                                state, channel, mainWriteBatch,
+                                state, channel, mainReadBuf, mainDirectWriteBuf,
                                 fileDownloaded, lastEmitMs, progressLock,
                                 fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                 fileIndex, totalFiles, structuredProgress,
@@ -3172,7 +3422,8 @@ public class KompileModelManager {
             String hfToken,
             ConcurrentHashMap<Integer, ChunkState> inFlightChunks,
             FileChannel channel,
-            byte[] writeBatch,
+            byte[] readBuf,
+            ByteBuffer directWriteBuf,
             AtomicLong fileDownloaded,
             AtomicLong lastEmitMs,
             Object progressLock,
@@ -3205,7 +3456,8 @@ public class KompileModelManager {
                     continue;
                 }
                 long remainingBytes = state.range.length() - state.maxBytesReported.get();
-                if (remainingBytes * 4L < state.range.length()) {
+                if (remainingBytes < HF_HEDGE_MIN_REMAINING_BYTES
+                        && remainingBytes * 4L < state.range.length()) {
                     continue;
                 }
                 long ageNanos = now - state.startedNanos;
@@ -3227,7 +3479,7 @@ public class KompileModelManager {
                     try {
                         downloadRangeChunk(
                                 httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
-                                oldestCandidate, channel, writeBatch,
+                                oldestCandidate, channel, readBuf, directWriteBuf,
                                 fileDownloaded, lastEmitMs, progressLock,
                                 fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                 fileIndex, totalFiles, structuredProgress,
@@ -3267,7 +3519,8 @@ public class KompileModelManager {
             String hfToken,
             ChunkState chunkState,
             FileChannel channel,
-            byte[] writeBatch,
+            byte[] readBuf,
+            ByteBuffer directWriteBuf,
             AtomicLong fileDownloaded,
             AtomicLong lastEmitMs,
             Object progressLock,
@@ -3281,7 +3534,14 @@ public class KompileModelManager {
             AtomicBoolean cancelled,
             AtomicBoolean rangeUnsupported,
             boolean isHedge) throws IOException, InterruptedException {
-        ByteRange range = chunkState.range;
+        ByteRange fullRange = chunkState.range;
+        long prefixCommitted = isHedge
+                ? Math.max(0L, Math.min(chunkState.committedBytes.get(), fullRange.length()))
+                : 0L;
+        ByteRange range = (prefixCommitted > 0L && prefixCommitted < fullRange.length())
+                ? new ByteRange(fullRange.start() + prefixCommitted, fullRange.end())
+                : fullRange;
+        long baseOffsetInChunk = range.start() - fullRange.start();
         final int maxChunkAttempts = isHedge ? 2 : 5;
         final String rangeHeader = "bytes=" + range.start() + "-" + range.end();
         IOException lastError = null;
@@ -3370,7 +3630,8 @@ public class KompileModelManager {
                     return;
                 }
                 streamChunkToChannel(
-                        body, chunkState, attemptHandle, channel, writeBatch,
+                        body, chunkState, range, baseOffsetInChunk, attemptHandle, channel,
+                        readBuf, directWriteBuf,
                         fileDownloaded, lastEmitMs, progressLock,
                         fileName, fileTotal, priorBytes, effectiveTotalBytes,
                         fileIndex, totalFiles, structuredProgress, cancelled);
@@ -3408,9 +3669,12 @@ public class KompileModelManager {
     private void streamChunkToChannel(
             InputStream body,
             ChunkState chunkState,
+            ByteRange range,
+            long baseOffsetInChunk,
             AttemptHandle attemptHandle,
             FileChannel channel,
-            byte[] writeBatch,
+            byte[] readBuf,
+            ByteBuffer directWriteBuf,
             AtomicLong fileDownloaded,
             AtomicLong lastEmitMs,
             Object progressLock,
@@ -3422,12 +3686,11 @@ public class KompileModelManager {
             int totalFiles,
             Consumer<DownloadProgress> structuredProgress,
             AtomicBoolean cancelled) throws IOException {
-        ByteRange range = chunkState.range;
         long chunkWritten = 0L;
         long expectedLen = range.length();
-        int batchFill = 0;
         long batchStartOffset = range.start();
         long lastFlushNanos = System.nanoTime();
+        directWriteBuf.clear();
         try (InputStream in = body) {
             while (true) {
                 if (chunkState.completed.get()) {
@@ -3436,12 +3699,12 @@ public class KompileModelManager {
                 if (cancelled.get() || Thread.currentThread().isInterrupted()) {
                     throw new IOException("Download cancelled");
                 }
-                int maxRead = (int) Math.min(writeBatch.length - batchFill,
-                        Math.min(HF_DOWNLOAD_BUFFER_BYTES, expectedLen - (chunkWritten + batchFill) + 1L));
+                int maxRead = (int) Math.min(directWriteBuf.remaining(),
+                        Math.min(readBuf.length, expectedLen - (chunkWritten + directWriteBuf.position()) + 1L));
                 if (maxRead <= 0) {
-                    maxRead = writeBatch.length - batchFill;
+                    maxRead = Math.min(readBuf.length, directWriteBuf.remaining());
                 }
-                int n = in.read(writeBatch, batchFill, maxRead);
+                int n = in.read(readBuf, 0, maxRead);
                 if (n == -1) {
                     break;
                 }
@@ -3449,27 +3712,32 @@ public class KompileModelManager {
                     continue;
                 }
                 long nowNanos = System.nanoTime();
-                attemptHandle.touch(nowNanos);
-                batchFill += n;
+                attemptHandle.recordBytes(nowNanos, n);
+                directWriteBuf.put(readBuf, 0, n);
+                int batchFill = directWriteBuf.position();
                 long attemptTotal = chunkWritten + batchFill;
                 if (attemptTotal > expectedLen) {
                     throw new IOException("Chunk overflow for " + fileName
                             + " range " + range.start() + "-" + range.end());
                 }
-                boolean shouldFlush = batchFill >= writeBatch.length
+                boolean shouldFlush = !directWriteBuf.hasRemaining()
                         || attemptTotal == expectedLen
                         || (nowNanos - lastFlushNanos) >= HF_WRITE_BATCH_MAX_AGE_NANOS;
                 if (shouldFlush) {
                     if (chunkState.completed.get()) {
                         return;
                     }
-                    writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
+                    directWriteBuf.flip();
+                    writeFullyDirectAt(channel, directWriteBuf, batchStartOffset);
+                    directWriteBuf.clear();
                     chunkWritten += batchFill;
                     batchStartOffset += batchFill;
-                    batchFill = 0;
                     lastFlushNanos = nowNanos;
+                    if (baseOffsetInChunk == 0L) {
+                        chunkState.committedBytes.accumulateAndGet(chunkWritten, Math::max);
+                    }
                     advanceChunkProgress(
-                            chunkState, chunkWritten, fileDownloaded, lastEmitMs, progressLock,
+                            chunkState, baseOffsetInChunk + chunkWritten, fileDownloaded, lastEmitMs, progressLock,
                             fileName, fileTotal, priorBytes, effectiveTotalBytes,
                             fileIndex, totalFiles, structuredProgress);
                 }
@@ -3477,11 +3745,17 @@ public class KompileModelManager {
             if (chunkState.completed.get()) {
                 return;
             }
-            if (batchFill > 0) {
-                writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
-                chunkWritten += batchFill;
+            int remainingFill = directWriteBuf.position();
+            if (remainingFill > 0) {
+                directWriteBuf.flip();
+                writeFullyDirectAt(channel, directWriteBuf, batchStartOffset);
+                directWriteBuf.clear();
+                chunkWritten += remainingFill;
+                if (baseOffsetInChunk == 0L) {
+                    chunkState.committedBytes.accumulateAndGet(chunkWritten, Math::max);
+                }
                 advanceChunkProgress(
-                        chunkState, chunkWritten, fileDownloaded, lastEmitMs, progressLock,
+                        chunkState, baseOffsetInChunk + chunkWritten, fileDownloaded, lastEmitMs, progressLock,
                         fileName, fileTotal, priorBytes, effectiveTotalBytes,
                         fileIndex, totalFiles, structuredProgress);
             }
@@ -3492,8 +3766,7 @@ public class KompileModelManager {
         }
     }
 
-    private static void writeFullyAt(FileChannel channel, byte[] data, int length, long position) throws IOException {
-        ByteBuffer bb = ByteBuffer.wrap(data, 0, length);
+    private static void writeFullyDirectAt(FileChannel channel, ByteBuffer bb, long position) throws IOException {
         long pos = position;
         while (bb.hasRemaining()) {
             pos += channel.write(bb, pos);
@@ -4094,11 +4367,17 @@ public class KompileModelManager {
 
         Path tempPath = Files.createTempFile(sdkDir, "sdk-download-", ".tmp");
         try {
-            URL url = new URL(artifact.getDownloadUrl());
-            try (InputStream in = url.openStream();
-                 ReadableByteChannel rbc = Channels.newChannel(in);
-                 FileOutputStream fos = new FileOutputStream(tempPath.toFile())) {
-                fos.getChannel().transferFrom(rbc, 0, Long.MAX_VALUE);
+            String sdkUrl = artifact.getDownloadUrl();
+            if (sdkUrl != null && (sdkUrl.startsWith("http://") || sdkUrl.startsWith("https://"))) {
+                downloadSingleFile(sdkUrl, tempPath, HF_DOWNLOAD_HTTP_CLIENT, null, null,
+                        -1L, 0L, -1L, 1, 1, null, true);
+            } else {
+                URL url = new URL(sdkUrl);
+                try (InputStream in = url.openStream();
+                     ReadableByteChannel rbc = Channels.newChannel(in);
+                     FileOutputStream fos = new FileOutputStream(tempPath.toFile())) {
+                    fos.getChannel().transferFrom(rbc, 0, Long.MAX_VALUE);
+                }
             }
 
             if (artifact.getChecksum() != null && !artifact.getChecksum().isEmpty()) {
@@ -4358,8 +4637,9 @@ public class KompileModelManager {
     }
 
     private static void copyBounded(InputStream input, Path destination, long maxBytes) throws IOException {
-        try (OutputStream output = Files.newOutputStream(destination)) {
-            byte[] buffer = new byte[8192];
+        try (OutputStream output = new java.io.BufferedOutputStream(
+                Files.newOutputStream(destination), HF_DOWNLOAD_BUFFER_BYTES)) {
+            byte[] buffer = new byte[HF_DOWNLOAD_BUFFER_BYTES];
             long total = 0;
             int read;
             while ((read = input.read(buffer)) != -1) {

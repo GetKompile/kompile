@@ -39,7 +39,8 @@ public class LlmModelSetDownloader {
 
     private static final Logger log = LoggerFactory.getLogger(LlmModelSetDownloader.class);
     private static final LlmModelSetDownloader INSTANCE = new LlmModelSetDownloader();
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final long PROGRESS_THROTTLE_MS = 250L;
     private static final int CONNECT_TIMEOUT = 30_000;
     private static final int READ_TIMEOUT = 120_000;
 
@@ -224,15 +225,20 @@ public class LlmModelSetDownloader {
                 long totalSize = conn.getContentLengthLong();
                 long downloaded = 0;
 
-                try (InputStream in = conn.getInputStream();
-                     OutputStream out = new BufferedOutputStream(Files.newOutputStream(tempPath))) {
+                try (InputStream in = new BufferedInputStream(conn.getInputStream(), BUFFER_SIZE);
+                     OutputStream out = new BufferedOutputStream(Files.newOutputStream(tempPath), BUFFER_SIZE)) {
                     byte[] buffer = new byte[BUFFER_SIZE];
                     int bytesRead;
+                    long lastProgressMs = 0L;
                     while ((bytesRead = in.read(buffer)) != -1) {
                         out.write(buffer, 0, bytesRead);
                         downloaded += bytesRead;
                         if (progressCallback != null && totalSize > 0) {
-                            progressCallback.accept(component, (double) downloaded / totalSize);
+                            long now = System.currentTimeMillis();
+                            if (now - lastProgressMs >= PROGRESS_THROTTLE_MS || downloaded >= totalSize) {
+                                lastProgressMs = now;
+                                progressCallback.accept(component, Math.min(1.0, (double) downloaded / totalSize));
+                            }
                         }
                     }
                 }
