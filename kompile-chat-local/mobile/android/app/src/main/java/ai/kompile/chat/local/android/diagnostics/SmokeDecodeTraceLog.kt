@@ -37,6 +37,26 @@ internal class SmokeDecodeTraceLog(
         fields: Map<String, Any?> = emptyMap()
     ) {
         if (!enabled) return
+        writeRecord(event, attemptId, fields)
+    }
+
+    /**
+     * Records a lightweight, non-sensitive operational summary line (e.g. token counts and
+     * prefill/decode timings) even when verbose per-chunk smoke tracing is disabled.
+     */
+    fun recordSummary(
+        event: String,
+        attemptId: String? = null,
+        fields: Map<String, Any?> = emptyMap()
+    ) {
+        writeRecord(event, attemptId, fields)
+    }
+
+    private fun writeRecord(
+        event: String,
+        attemptId: String? = null,
+        fields: Map<String, Any?> = emptyMap()
+    ) {
         runCatching {
             val line = formatLine(event, attemptId, fields)
             directory.mkdirs()

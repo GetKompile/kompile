@@ -524,14 +524,33 @@ internal object SdxPlatformRuntimeOwner {
                     )
                 )
                 generationReport = report
+                val prefillNs = report.optLong("prefillTimeNanos", -1L)
+                val decodeNs = report.optLong("decodeTimeNanos", -1L)
+                trace.recordSummary(
+                    "native_generation_metrics",
+                    attemptId,
+                    mapOf(
+                        "route" to routeName,
+                        "prompt_tokens" to report.optInt("promptTokens", -1),
+                        "generated_tokens" to report.optInt("generatedTokens", -1),
+                        "prefill_ms" to (if (prefillNs >= 0L) prefillNs / 1_000_000L else -1L),
+                        "decode_ms" to (if (decodeNs >= 0L) decodeNs / 1_000_000L else -1L),
+                        "decode_tokens_per_second" to
+                            report.optDouble("decodeTokensPerSecond", -1.0),
+                        "plan_phase" to report.optInt("planPhase", -1),
+                        "execution_count" to report.optInt("executionCount", -1),
+                        "used_fallback" to report.optInt("usedFallback", -1),
+                        "finish_reason" to report.optString("finishReason", "")
+                    )
+                )
                 trace.record(
                     "native_generation_report",
                     attemptId,
                     mapOf(
                         "prompt_tokens" to report.optInt("promptTokens", -1),
                         "generated_tokens" to report.optInt("generatedTokens", -1),
-                        "prefill_ns" to report.optLong("prefillTimeNanos", -1L),
-                        "decode_ns" to report.optLong("decodeTimeNanos", -1L),
+                        "prefill_ns" to prefillNs,
+                        "decode_ns" to decodeNs,
                         "decode_tokens_per_second" to
                             report.optDouble("decodeTokensPerSecond", -1.0),
                         "plan_phase" to report.optInt("planPhase", -1),

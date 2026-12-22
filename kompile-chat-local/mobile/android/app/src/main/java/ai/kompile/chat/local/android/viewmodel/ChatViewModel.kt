@@ -2644,6 +2644,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         blocked = { reason -> Result.failure(IllegalStateException(reason)) },
     ) {
         withContext(Dispatchers.IO) {
+            val foregroundLeaseId = ChatGenerationForegroundService.start(context) {
+                localModel?.cancel()
+            }
+            ChatGenerationForegroundService.publish(
+                foregroundLeaseId,
+                phase = "Loading cached model"
+            )
             try {
                 val storage = optimizedModelCacheRepository.snapshot(
                     BuildConfig.SDX_TARGET_PROFILE,
@@ -2658,6 +2665,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         "The selected optimized model is no longer present in the SDX cache."
                     )
                 check(!cached.active) { "The selected optimized model is already active." }
+                ChatGenerationForegroundService.publish(
+                    foregroundLeaseId,
+                    phase = "Activating ${cached.displayName}"
+                )
                 val previousSelection = prefs.snapshotActiveSelection()
                 val activation = engineMutex.withLock {
                     activateStandaloneModelLocked(
@@ -2698,6 +2709,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     failure = failure,
                 )
                 Result.failure(failure)
+            } finally {
+                ChatGenerationForegroundService.stop(context, foregroundLeaseId)
             }
         }
     }
