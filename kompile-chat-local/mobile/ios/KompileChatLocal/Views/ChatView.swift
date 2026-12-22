@@ -26,6 +26,7 @@ struct ChatView: View {
     @State private var showSessionsSheet = false
     @State private var showSessionInsights = false
     @State private var showAttachmentImporter = false
+    @FocusState private var isInputFocused: Bool
 
     private var useHarnessRoute: Bool {
         !harnessVm.activeConfig.isLocalRoute || inputText.trimmingCharacters(in: .whitespaces).hasPrefix("/")
@@ -49,19 +50,11 @@ struct ChatView: View {
                 }
 
                 messageListView
-
-                if !harnessVm.pendingAttachments.isEmpty {
-                    attachmentsBar
-                }
-
-                if !slashSuggestions.isEmpty {
-                    slashAutocompleteBar
-                }
-
-                Divider()
-
-                inputRowView
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                composerBarView
+            }
+            .toolbar(isInputFocused ? .hidden : .visible, for: .tabBar)
             .navigationTitle("Kompile Chat")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -75,6 +68,12 @@ struct ChatView: View {
                         Image(systemName: "trash")
                     }
                     .disabled((messages.isEmpty && harnessVm.harnessMessages.isEmpty) || isGenerating || harnessVm.isStreamingTurn)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isInputFocused = false
+                    }
                 }
             }
         }
@@ -179,12 +178,18 @@ struct ChatView: View {
                 }
                 .padding(.vertical, 12)
             }
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: totalMessageCount) { _ in
                 withAnimation { scrollToLast(proxy: proxy) }
             }
             .onChange(of: isAnyTurnActive) { generating in
                 if generating {
                     withAnimation { proxy.scrollTo("typing", anchor: .bottom) }
+                }
+            }
+            .onChange(of: isInputFocused) { focused in
+                if focused {
+                    withAnimation { scrollToLast(proxy: proxy) }
                 }
             }
         }
@@ -419,10 +424,31 @@ struct ChatView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private var composerBarView: some View {
+        VStack(spacing: 0) {
+            if !harnessVm.pendingAttachments.isEmpty {
+                attachmentsBar
+            }
+
+            if !slashSuggestions.isEmpty {
+                slashAutocompleteBar
+            }
+
+            Divider()
+
+            inputRowView
+        }
+        .background(Color(.systemBackground))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var inputRowView: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .bottom, spacing: 10) {
             TextField("Message or /command…", text: $inputText, axis: .vertical)
-                .lineLimit(1...6)
+                .focused($isInputFocused)
+                .lineLimit(1...5)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color(.secondarySystemBackground))

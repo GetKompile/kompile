@@ -1,5 +1,8 @@
 package ai.kompile.chat.local.android.ui.navigation
 
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
@@ -17,6 +20,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -108,10 +112,12 @@ fun AppNavigation(
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: ROUTE_CHAT
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            if (harnessVm != null) {
+            if (harnessVm != null && !isImeVisible) {
                 NavigationBar {
                     TOP_DESTINATIONS.forEach { dest ->
                         val selected = if (dest.route == ROUTE_MORE) {
@@ -133,7 +139,9 @@ fun AppNavigation(
         NavHost(
             navController = navController,
             startDestination = ROUTE_CHAT,
-            modifier = Modifier.padding(innerPadding),
+            modifier = Modifier
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding),
         ) {
             composable(ROUTE_CHAT) {
                 ChatScreen(

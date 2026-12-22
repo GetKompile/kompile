@@ -16,14 +16,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -74,6 +79,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.core.content.FileProvider
 import androidx.compose.ui.res.painterResource
@@ -472,14 +478,63 @@ fun ChatScreen(
     }
 
     val engineReady = modelState is ModelUiState.Ready && graphState is GraphUiState.Ready
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    // Auto-scroll to newest message.
-    LaunchedEffect(messages.size, thinking, streaming?.content?.length, streaming?.reasoning?.length) {
+    // Auto-scroll to newest message (including when the soft keyboard opens).
+    LaunchedEffect(
+        messages.size,
+        thinking,
+        streaming?.content?.length,
+        streaming?.reasoning?.length,
+        isImeVisible,
+    ) {
         val target = messages.size + (if (streaming != null || thinking) 1 else 0)
         if (target > 0) listState.animateScrollToItem(target - 1)
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        bottomBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+            ) {
+                // With history on screen the startup panel is gone, so a disabled input must
+                // still explain itself: surface the exact model/graph state above the bar.
+                if (!useHarnessRoute && messages.isNotEmpty() && !thinking) {
+                    engineNotice(modelState, graphState)?.let { notice ->
+                        EngineStatusBanner(notice = notice, onOpenSettings = onOpenSettings)
+                    }
+                }
+
+                // Input bar lives in Scaffold.bottomBar so Material 3 always reserves its full
+                // intrinsic height above the IME before sizing the message viewport — preventing
+                // headers or keyboard resize from collapsing the text field.
+                ChatInputBar(
+                    enabled = if (useHarnessRoute) !thinking else (!thinking && engineReady && !importing),
+                    generating = thinking,
+                    canCancelGeneration = if (useHarnessRoute) true else routeCanCancelGeneration(route),
+                    slashCommands = if (useHarnessRoute) harnessSlashCommands else emptyList(),
+                    onSend = { text ->
+                        if (useHarnessRoute) {
+                            harnessVm?.sendHarnessMessage(
+                                userText = text,
+                                hostGraphToolCatalogJson = vm.localGraphToolCatalogJson(),
+                                executeHostGraphTool = { toolName, argsJson ->
+                                    vm.executeLocalGraphTool(toolName, argsJson)
+                                },
+                            )
+                        } else {
+                            vm.sendMessage(text)
+                        }
+                    },
+                    onCancel = {
+                        if (useHarnessRoute) harnessVm?.cancelGeneration() else vm.cancelGeneration()
+                    }
+                )
+            }
+        },
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
@@ -553,7 +608,6 @@ fun ChatScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .imePadding()
         ) {
             if (harnessVm != null) {
                 val attachmentPicker = rememberLauncherForActivityResult(
@@ -671,21 +725,25 @@ fun ChatScreen(
                     }
                 }
             }
-            if (!useHarnessRoute) ModelStatusHeader(
-                modelState = modelState,
-                importOperation = importOperation,
-                loadProgress = modelLoadProgress,
-                onStopAndUnload = if (showStopAndUnload) stopAndUnload else null,
-                stopAndUnloadEnabled = showStopAndUnload && !importing && !stopUnloadInProgress,
-                stopAndUnloadInProgress = stopUnloadInProgress,
-                stopAndUnloadLabel = stopAndUnloadLabel,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-            )
-            ToolUsageIndicator(
-                graphState = graphState,
-                streaming = streaming,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-            )
+            if (!useHarnessRoute && (!isImeVisible || modelState !is ModelUiState.Ready || importing)) {
+                ModelStatusHeader(
+                    modelState = modelState,
+                    importOperation = importOperation,
+                    loadProgress = modelLoadProgress,
+                    onStopAndUnload = if (showStopAndUnload) stopAndUnload else null,
+                    stopAndUnloadEnabled = showStopAndUnload && !importing && !stopUnloadInProgress,
+                    stopAndUnloadInProgress = stopUnloadInProgress,
+                    stopAndUnloadLabel = stopAndUnloadLabel,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+            if (!isImeVisible) {
+                ToolUsageIndicator(
+                    graphState = graphState,
+                    streaming = streaming,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
 
             // Thinking indicator.
             if (thinking) {
@@ -809,39 +867,6 @@ fun ChatScreen(
                     }
                 }
             }
-
-            // With history on screen the startup panel is gone, so a disabled input must
-            // still explain itself: surface the exact model/graph state above the bar.
-            if (!useHarnessRoute && messages.isNotEmpty() && !thinking) {
-                engineNotice(modelState, graphState)?.let { notice ->
-                    EngineStatusBanner(notice = notice, onOpenSettings = onOpenSettings)
-                }
-            }
-
-            // Input bar. Imports swap the engine and reset the conversation mid-flight,
-            // so sending stays disabled until the activation transaction settles.
-            ChatInputBar(
-                enabled = if (useHarnessRoute) !thinking else (!thinking && engineReady && !importing),
-                generating = thinking,
-                canCancelGeneration = if (useHarnessRoute) true else routeCanCancelGeneration(route),
-                slashCommands = if (useHarnessRoute) harnessSlashCommands else emptyList(),
-                onSend = { text ->
-                    if (useHarnessRoute) {
-                        harnessVm?.sendHarnessMessage(
-                            userText = text,
-                            hostGraphToolCatalogJson = vm.localGraphToolCatalogJson(),
-                            executeHostGraphTool = { toolName, argsJson ->
-                                vm.executeLocalGraphTool(toolName, argsJson)
-                            },
-                        )
-                    } else {
-                        vm.sendMessage(text)
-                    }
-                },
-                onCancel = {
-                    if (useHarnessRoute) harnessVm?.cancelGeneration() else vm.cancelGeneration()
-                }
-            )
         }
     }
 
@@ -1843,9 +1868,12 @@ private fun ChatInputBar(
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 52.dp),
                 placeholder = { Text("Message") },
-                maxLines = 5,
+                minLines = 1,
+                maxLines = 4,
                 shape = RoundedCornerShape(24.dp),
                 keyboardOptions = KeyboardOptions(
                     capitalization = KeyboardCapitalization.Sentences,
