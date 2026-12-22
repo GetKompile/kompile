@@ -262,10 +262,15 @@ public final class LocalServingRuntimePool {
                 != ProviderPromptCacheCapabilities.Retention.NONE;
         Map<String, Object> cacheOptions = new LinkedHashMap<>();
         cacheOptions.put("prefixCacheEnabled", prefixCacheEnabled);
-        if (prefixCacheEnabled) {
+        applyStandardFixedBufferOptions(cacheOptions, requestedModel, KompileHome.homeDirectory().toPath());
+        // When autoSizeRuntimeEnvelope is active, leave prefixCacheMaxBytes unset so
+        // GenerationPipeline scales the prefix block pool from real device headroom and model KV
+        // geometry (up to 4 GiB) instead of starving full-attention models at a flat 128 MiB cap.
+        if (prefixCacheEnabled
+                && !Boolean.TRUE.equals(cacheOptions.get("autoSizeRuntimeEnvelope"))
+                && !cacheOptions.containsKey("prefixCacheMaxBytes")) {
             cacheOptions.put("prefixCacheMaxBytes", STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
         }
-        applyStandardFixedBufferOptions(cacheOptions, requestedModel, KompileHome.homeDirectory().toPath());
         if (progress != null) {
             cacheOptions.put(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION, progress);
         }

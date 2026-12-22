@@ -656,7 +656,6 @@ public final class LocalModelManagerService {
             opts.put("host", effectiveHost);
             opts.put("detached", Boolean.TRUE);
             opts.put("prefixCacheEnabled", Boolean.TRUE);
-            opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
             if (maxPrefillLength != null) {
                 opts.put("maxPrefillLength", maxPrefillLength);
             }
@@ -667,6 +666,10 @@ public final class LocalModelManagerService {
                 opts.put("prefillChunkSize", prefillChunkSize);
             }
             LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, cleanModel, normHome);
+            if (!Boolean.TRUE.equals(opts.get("autoSizeRuntimeEnvelope"))
+                    && !opts.containsKey("prefixCacheMaxBytes")) {
+                opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
+            }
             long manualIdleMs = configuredManualIdleMs(normHome, cleanModel);
             if (manualIdleMs > 0) {
                 opts.put("idleShutdownMs", manualIdleMs);
@@ -787,10 +790,12 @@ public final class LocalModelManagerService {
                 opts.put("host", "127.0.0.1");
                 opts.put("detached", Boolean.TRUE);
                 opts.put("prefixCacheEnabled", prefixCacheEnabled);
-                if (prefixCacheEnabled) {
+                LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, requestedModel, normHome);
+                if (prefixCacheEnabled
+                        && !Boolean.TRUE.equals(opts.get("autoSizeRuntimeEnvelope"))
+                        && !opts.containsKey("prefixCacheMaxBytes")) {
                     opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
                 }
-                LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, requestedModel, normHome);
                 String runtimeSig = desiredSignature;
                 long idleMs = configuredAutoIdleMs(normHome, requestedModel);
                 if (idleMs > 0) {

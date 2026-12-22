@@ -231,8 +231,12 @@ public final class StagedConvertMain {
      *  safetensors shard fingerprints (e.g. model_mtp.safetensors) in stage.json.
      *  v6: LLaMAArchitecture emits fused rms_norm / skip_rms_norm / swish_mul
      *  directly so runtime-quantized packed graphs (which bypass GraphOptimizer)
-     *  avoid 8-op decomposed RMSNorm and 2-op SwiGLU chains (~44% fewer ops). */
-    static final String STAGE_FORMAT_VERSION = "6";
+     *  avoid 8-op decomposed RMSNorm and 2-op SwiGLU chains (~44% fewer ops).
+     *  v7: dense HALF/BFLOAT16 linear projections default to LEGACY Tensor-Core
+     *  matmul (CUBLAS_COMPUTE_32F) instead of scalar SERIAL_FMA unless bundled MTP
+     *  weights are present, so previously staged dense BF16/FP16 .sdz caches
+     *  automatically restage onto Tensor Cores. */
+    static final String STAGE_FORMAT_VERSION = "7";
 
     private static void writeStageReport(
             Path input, Path output, String format, String weightDtype, long startMs,

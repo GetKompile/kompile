@@ -104,8 +104,8 @@ class LocalModelManagerServiceTest {
         assertEquals(1, launches.get());
         assertEquals(Boolean.TRUE, launchOptions.get(0).get("detached"));
         assertEquals(Boolean.TRUE, launchOptions.get(0).get("prefixCacheEnabled"));
-        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES,
-                launchOptions.get(0).get("prefixCacheMaxBytes"));
+        assertFalse(launchOptions.get(0).containsKey("prefixCacheMaxBytes"),
+                "auto-sized serving must let GenerationPipeline size prefixCacheMaxBytes from real device headroom");
         assertEquals(Boolean.TRUE, launchOptions.get(0).get("autoSizeRuntimeEnvelope"));
         assertFalse(launchOptions.get(0).containsKey("maxPrefillLength"));
         assertTrue(((Number) launchOptions.get(0).get("idleShutdownMs")).longValue() > 0L);
@@ -1101,7 +1101,7 @@ class LocalModelManagerServiceTest {
         Path validSdz = validDir.resolve("model-auto-123.sdz");
         Files.writeString(validSdz, "sdz-archive-bytes");
         Files.writeString(validDir.resolve("model-auto-123.sdz.stage.json"),
-                "{\"stageFormatVersion\": \"6\", \"stagedFile\": \"model-auto-123.sdz\"}");
+                "{\"stageFormatVersion\": \"7\", \"stagedFile\": \"model-auto-123.sdz\"}");
 
         Path staleDir = home.resolve("models/pipelines/org_Old-Model");
         Files.createDirectories(staleDir);

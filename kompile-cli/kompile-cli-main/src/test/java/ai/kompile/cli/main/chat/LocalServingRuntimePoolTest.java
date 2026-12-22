@@ -129,8 +129,6 @@ class LocalServingRuntimePoolTest {
 
         assertEquals(List.of(
                 Map.of("prefixCacheEnabled", true,
-                        "prefixCacheMaxBytes",
-                        LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES,
                         "autoSizeRuntimeEnvelope", true),
                 Map.of("prefixCacheEnabled", false,
                         "autoSizeRuntimeEnvelope", true)), observedOptions);
