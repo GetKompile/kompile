@@ -21,7 +21,9 @@ import ai.kompile.chat.local.android.ChatGenerationForegroundService
 import ai.kompile.chat.local.android.HuggingFaceImportForegroundService
 import ai.kompile.chat.local.android.KompileChatApplication
 import ai.kompile.chat.local.android.acquisition.HuggingFaceGgmlAcquisition
+import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsExportPolicy
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
+import ai.kompile.chat.local.android.diagnostics.DspLiveActivityReader
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnostic
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticPolicy
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticSeverity
@@ -62,6 +64,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -702,7 +706,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (!sendGate.tryAcquire()) return
         viewModelScope.launch {
             var foregroundGenerationId: Long? = null
+            var activityWatcher: Job? = null
             try {
+                val turnStartedAtMs = System.currentTimeMillis()
                 withContext(Dispatchers.IO) {
                     DspDiagnosticsTraceLog(context).resetForChat()
                 }
@@ -712,9 +718,43 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 foregroundGenerationId = generationId
                 appendUiMessage(UiMessage(role = "user", content = userText))
                 _thinking.value = true
-                _streaming.value = StreamingUiState()
+                _streaming.value = StreamingUiState(startedAtMs = turnStartedAtMs)
                 _error.value = null
                 _errorStackTrace.value = null
+                val diagnosticsFile = File(
+                    File(context.applicationContext.filesDir, DspDiagnosticsExportPolicy.DIRECTORY),
+                    DspDiagnosticsExportPolicy.ACTIVE_FILE
+                )
+                val dspCacheRoot = SdxStorageLayout.dspCacheRoot(context)
+                activityWatcher = launch(Dispatchers.IO) {
+                    while (isActive) {
+                        val activity = DspLiveActivityReader.inspect(
+                            diagnosticsFile = diagnosticsFile,
+                            dspCacheRoot = dspCacheRoot,
+                            turnStartedAtMs = turnStartedAtMs,
+                        )
+                        val current = _streaming.value
+                        if (current != null && current.content.isBlank()) {
+                            if (current.nativeActivity != activity?.title ||
+                                current.nativeActivityDetail != activity?.detail
+                            ) {
+                                mutateStreaming {
+                                    it.copy(
+                                        nativeActivity = activity?.title,
+                                        nativeActivityDetail = activity?.detail,
+                                    )
+                                }
+                                if (activity != null) {
+                                    ChatGenerationForegroundService.publish(
+                                        generationId,
+                                        phase = activity.title,
+                                    )
+                                }
+                            }
+                        }
+                        delay(750L)
+                    }
+                }
                 val streamParser = StreamingTextParser()
                 val generatedCharacters = AtomicInteger(0)
                 val listener = object : ChatStreamListener {
@@ -724,13 +764,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     override fun onText(text: String) {
+                        val now = System.currentTimeMillis()
                         ChatGenerationForegroundService.publish(
                             generationId,
                             generatedCharacters = generatedCharacters.addAndGet(text.length)
                         )
                         streamParser.append(text) { reasoning, content ->
                             mutateStreaming {
-                                it.copy(reasoning = reasoning, content = content)
+                                it.copy(
+                                    reasoning = reasoning,
+                                    content = content,
+                                    firstTokenAtMs = it.firstTokenAtMs ?: now,
+                                    generatedChunks = it.generatedChunks + 1,
+                                    nativeActivity = if (content.isNotBlank()) null else it.nativeActivity,
+                                    nativeActivityDetail = if (content.isNotBlank()) null else it.nativeActivityDetail,
+                                )
                             }
                         }
                     }
@@ -812,6 +860,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         try {
                             val eng = engine ?: run {
                                 // Engine not ready yet -- attempt a serialized lazy rebuild.
+                                mutateStreaming { it.copy(phase = "loading_model") }
                                 rebuildEngineLocked(resetConversation = false)
                                 engine
                             }
@@ -904,6 +953,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _error.value = summary
                 _errorStackTrace.value = failure.stackTraceToString()
             } finally {
+                activityWatcher?.cancel()
                 foregroundGenerationId?.let { generationId ->
                     ChatGenerationForegroundService.stop(context, generationId)
                 }

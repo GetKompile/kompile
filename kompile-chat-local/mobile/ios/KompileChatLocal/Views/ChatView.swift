@@ -18,6 +18,7 @@ struct ChatView: View {
     @State private var toolRoundsByTurn: [UUID: [ToolRound]] = [:]
     @State private var inputText: String = ""
     @State private var isGenerating: Bool = false
+    @State private var localGenerationStartedAt: Date? = nil
     @State private var errorMessage: String? = nil
     @State private var chatEngine: ChatEngine? = nil
 
@@ -385,22 +386,60 @@ struct ChatView: View {
     }
 
     private var typingIndicatorView: some View {
-        HStack {
-            HStack(spacing: 4) {
-                ForEach(0..<3, id: \.self) { _ in
-                    Circle()
-                        .fill(Color.secondary)
-                        .frame(width: 7, height: 7)
-                        .opacity(0.5)
+        let startedAt = harnessVm.isStreamingTurn
+            ? (harnessVm.turnStartedAt ?? Date())
+            : (localGenerationStartedAt ?? Date())
+        let isLocalTurn = isGenerating && !harnessVm.isStreamingTurn
+
+        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let elapsedSeconds = max(0, Int(context.date.timeIntervalSince(startedAt)))
+            let elapsedText = Self.formatElapsed(seconds: elapsedSeconds)
+            let title: String = {
+                if !isLocalTurn {
+                    return "\(harnessVm.activeTurnPhase) · \(elapsedText)"
                 }
+                if elapsedSeconds < 3 {
+                    return "Processing prompt… · \(elapsedText)"
+                }
+                return "Processing prompt & warming accelerator… · \(elapsedText)"
+            }()
+            let detail: String? = {
+                if isLocalTurn && elapsedSeconds >= 8 {
+                    return "Compiling or warming Metal/SDX segments — first turn takes longer than later turns"
+                }
+                return nil
+            }()
+
+            HStack {
+                HStack(alignment: .center, spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                        if let detail {
+                            Text(detail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                Spacer(minLength: 40)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            Spacer(minLength: 60)
+            .padding(.horizontal, 16)
         }
-        .padding(.horizontal, 16)
+    }
+
+    private static func formatElapsed(seconds: Int) -> String {
+        if seconds < 60 {
+            return "\(seconds)s"
+        }
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 
     private var emptyStateView: some View {
@@ -560,6 +599,7 @@ struct ChatView: View {
         inputText = ""
         errorMessage = nil
         isGenerating = true
+        localGenerationStartedAt = Date()
 
         let historySnapshot = messages.dropLast().map { $0 }
         let options = GenOptions.from(appSettings)
@@ -578,11 +618,13 @@ struct ChatView: View {
                         toolRoundsByTurn[assistantMsg.id] = result.rounds
                     }
                     isGenerating = false
+                    localGenerationStartedAt = nil
                 }
             } catch {
                 await MainActor.run {
                     errorMessage = error.localizedDescription
                     isGenerating = false
+                    localGenerationStartedAt = nil
                 }
             }
         }

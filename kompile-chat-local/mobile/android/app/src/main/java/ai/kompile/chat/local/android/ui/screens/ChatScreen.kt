@@ -116,6 +116,7 @@ import ai.kompile.chat.local.android.viewmodel.engineNotice
 import ai.kompile.chat.local.android.viewmodel.modelStatusUi
 import ai.kompile.chat.local.android.viewmodel.routeBadgeUi
 import ai.kompile.chat.local.android.viewmodel.routeCanCancelGeneration
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal fun shouldShowHuggingFaceImportOnChat(
@@ -1490,6 +1491,21 @@ private fun EngineStatusBanner(
 
 @Composable
 private fun StreamingAssistantRow(live: StreamingUiState) {
+    var nowMs by remember(live.startedAtMs) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(live.startedAtMs, live.phase) {
+        if (live.phase == "complete" || live.phase == "failed") return@LaunchedEffect
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val elapsedSec = ((nowMs - live.startedAtMs).coerceAtLeast(0L) / 1_000L).toInt()
+    val elapsedText = formatElapsedDuration(elapsedSec)
+    val runningTool = live.toolActivities.lastOrNull { it.status == "running" }
+    val statusTitle = liveStreamTitle(live, runningTool, elapsedSec, elapsedText)
+    val statusDetail = liveStreamDetail(live, runningTool, elapsedSec)
+    val isActive = live.phase != "complete" && live.phase != "failed"
+
     Column(modifier = Modifier.fillMaxWidth()) {
         if (live.reasoning.isNotBlank()) {
             Card(
@@ -1535,22 +1551,59 @@ private fun StreamingAssistantRow(live: StreamingUiState) {
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                 )
             }
+            if (isActive) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.75.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = statusTitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         } else {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(vertical = 4.dp)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier
+                    .align(Alignment.Start)
+                    .padding(end = 32.dp, top = 2.dp, bottom = 2.dp)
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = streamPhaseLabel(live.phase),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = statusTitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (!statusDetail.isNullOrBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = statusDetail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -1561,10 +1614,61 @@ private fun StreamingAssistantRow(live: StreamingUiState) {
     }
 }
 
+private fun liveStreamTitle(
+    live: StreamingUiState,
+    runningTool: ToolActivityUi?,
+    elapsedSec: Int,
+    elapsedText: String,
+): String {
+    if (runningTool != null) {
+        return "Running tool: ${runningTool.tool} · $elapsedText"
+    }
+    if (live.content.isNotBlank()) {
+        val chars = live.content.length
+        return "Decoding response · $chars chars · $elapsedText"
+    }
+    if (!live.nativeActivity.isNullOrBlank()) {
+        return "${live.nativeActivity} · $elapsedText"
+    }
+    if (live.reasoning.isNotBlank()) {
+        return "Thinking… · ${live.reasoning.length} chars · $elapsedText"
+    }
+    val base = when (live.phase) {
+        "loading_model" -> "Loading & compiling model…"
+        "starting", "tools_disabled" ->
+            if (elapsedSec < 3) "Processing prompt…" else "Processing prompt & warming accelerator…"
+        else -> streamPhaseLabel(live.phase)
+    }
+    return "$base · $elapsedText"
+}
+
+private fun liveStreamDetail(
+    live: StreamingUiState,
+    runningTool: ToolActivityUi?,
+    elapsedSec: Int,
+): String? {
+    if (runningTool != null || live.content.isNotBlank()) return null
+    if (!live.nativeActivityDetail.isNullOrBlank()) return live.nativeActivityDetail
+    if (live.reasoning.isNotBlank()) return "Model is reasoning before writing the final answer"
+    if (live.phase == "loading_model") {
+        return "Initializing native runtime and accelerator plan"
+    }
+    if (elapsedSec >= 8 && (live.phase == "starting" || live.phase == "tools_disabled")) {
+        return "Compiling or warming accelerator segments — first turn takes longer than later turns"
+    }
+    return null
+}
+
+private fun formatElapsedDuration(totalSeconds: Int): String {
+    val safe = totalSeconds.coerceAtLeast(0)
+    return if (safe < 60) "${safe}s" else "${safe / 60}:${(safe % 60).toString().padStart(2, '0')}"
+}
+
 private fun streamPhaseLabel(phase: String): String = when (phase) {
-    "starting" -> "Starting the local model…"
-    "tools_disabled" -> "Generating response…"
-    "tools_available" -> "Tools available for this request"
+    "loading_model" -> "Loading & compiling model…"
+    "starting" -> "Processing prompt…"
+    "tools_disabled" -> "Processing prompt…"
+    "tools_available" -> "Preparing graph tools…"
     "planning_tool_use" -> "Planning tool use…"
     "running_tool" -> "Running graph tool…"
     "synthesizing" -> "Writing the final response…"

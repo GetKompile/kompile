@@ -49,7 +49,12 @@ data class StreamingUiState(
     val toolActivities: List<ToolActivityUi> = emptyList(),
     val protocolExchangeCount: Int = 0,
     /** Raw request/response pairs observed before a turn is committed to history. */
-    val protocolExchanges: List<ProtocolExchangeUi> = emptyList()
+    val protocolExchanges: List<ProtocolExchangeUi> = emptyList(),
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val firstTokenAtMs: Long? = null,
+    val generatedChunks: Int = 0,
+    val nativeActivity: String? = null,
+    val nativeActivityDetail: String? = null,
 )
 
 /** Explicit local-model lifecycle state; expected first-run setup is not an error. */

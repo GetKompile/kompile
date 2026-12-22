@@ -34,6 +34,8 @@ final class HarnessViewModel: ObservableObject {
     @Published var harnessMessages: [HarnessChatTurnMessage] = []
     @Published var pendingAttachments: [HarnessChatAttachment] = []
     @Published var isStreamingTurn: Bool = false
+    @Published var turnStartedAt: Date? = nil
+    @Published var activeTurnPhase: String = "Connecting…"
     @Published var contextBudget: HarnessContextBudget = HarnessContextBudget(
         sessionId: "default",
         usedTokens: 0,
@@ -263,6 +265,8 @@ final class HarnessViewModel: ObservableObject {
         let attachmentsSnapshot = pendingAttachments
         pendingAttachments = []
         isStreamingTurn = true
+        turnStartedAt = Date()
+        activeTurnPhase = "Sending request…"
 
         let startResult = await gateway.startChatTurn(
             sessionId: activeSessionId,
@@ -277,10 +281,12 @@ final class HarnessViewModel: ObservableObject {
                 errorBanner = err.localizedDescription
             }
             isStreamingTurn = false
+            turnStartedAt = nil
             return
         }
 
         activeTurnId = turnId
+        activeTurnPhase = "Waiting for model response…"
         activeTurnTask = Task { [weak self] in
             guard let self else { return }
             var done = false
@@ -289,12 +295,15 @@ final class HarnessViewModel: ObservableObject {
                 for ev in events {
                     switch ev.type {
                     case "delta", "text":
+                        self.activeTurnPhase = "Streaming response…"
                         self.appendToAssistant(id: assistantId, text: ev.text)
                     case "thinking":
+                        self.activeTurnPhase = "Thinking…"
                         self.appendThinkingToAssistant(id: assistantId, text: ev.text)
                     case "usage":
                         self.updateAssistantUsage(id: assistantId, input: ev.inputTokens, output: ev.outputTokens)
                     case "tool_call":
+                        self.activeTurnPhase = ev.toolName.isEmpty ? "Running tool…" : "Running tool: \(ev.toolName)…"
                         if let dispatcher = graphToolDispatcher {
                             let resultJson = await dispatcher(ev.toolName, ev.argsJson)
                             await self.gateway.submitChatToolResult(
@@ -303,6 +312,7 @@ final class HarnessViewModel: ObservableObject {
                                 resultJson: resultJson,
                                 isError: false
                             )
+                            self.activeTurnPhase = "Continuing after \(ev.toolName)…"
                         }
                     case "error":
                         self.errorBanner = ev.error.isEmpty ? "Turn error" : ev.error
@@ -318,6 +328,7 @@ final class HarnessViewModel: ObservableObject {
                 }
             }
             self.isStreamingTurn = false
+            self.turnStartedAt = nil
             self.activeTurnId = nil
             self.contextBudget = await self.gateway.fetchContextBudget(sessionId: self.activeSessionId)
         }
@@ -330,6 +341,7 @@ final class HarnessViewModel: ObservableObject {
         }
         activeTurnId = nil
         isStreamingTurn = false
+        turnStartedAt = nil
     }
 
     func createSession(title: String) async {

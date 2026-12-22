@@ -303,3 +303,151 @@ internal object DspDiagnosticsExportPolicy {
         output.write(value.toByteArray(StandardCharsets.UTF_8))
     }
 }
+
+internal data class DspLiveActivity(
+    val title: String,
+    val detail: String? = null,
+)
+
+/**
+ * Lightweight, bounded-read inspector that translates native DSP/NNAPI/SDX trace milestones
+ * (and DSP compilation cache writes when diagnostics are off) into user-readable live phases.
+ */
+internal object DspLiveActivityReader {
+    private const val TAIL_BYTES = 12 * 1024L
+    private val SEGMENT_REGEX = Regex("""seg\[(\d+-\d+)\]""")
+    private val CONVERGENCE_REGEX = Regex("""pass=(\d+/\d+)""")
+    private val PREFILL_TOKENS_REGEX = Regex("""prompt_tokens=(\d+)""")
+
+    fun inspect(
+        diagnosticsFile: File,
+        dspCacheRoot: File?,
+        turnStartedAtMs: Long,
+    ): DspLiveActivity? {
+        parseDiagnosticsTail(diagnosticsFile, turnStartedAtMs)?.let { return it }
+        if (dspCacheRoot != null && hasRecentCacheWrite(dspCacheRoot, turnStartedAtMs)) {
+            return DspLiveActivity(
+                title = "Compiling accelerator plan…",
+                detail = "Writing device compilation cache (reused on future turns)",
+            )
+        }
+        return null
+    }
+
+    internal fun parseDiagnosticsTail(
+        diagnosticsFile: File,
+        turnStartedAtMs: Long,
+    ): DspLiveActivity? {
+        if (!diagnosticsFile.isFile || diagnosticsFile.length() <= 0L) return null
+        if (diagnosticsFile.lastModified() < turnStartedAtMs - 1_500L) return null
+        val tail = runCatching { readTailUtf8(diagnosticsFile, TAIL_BYTES) }.getOrNull()
+            ?.takeIf(String::isNotBlank)
+            ?: return null
+        return parseActivityFromText(tail)
+    }
+
+    internal fun parseActivityFromText(tail: String): DspLiveActivity? {
+        val lines = tail.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+        if (lines.isEmpty()) return null
+        val compiledCount = lines.count {
+            it.contains("NNAPI_DEVICE_COMPILATION_COMMITTED") ||
+                it.contains("NNAPI_PHASE compilation_finish_done") ||
+                it.contains("platformPrecompileSegments: seg[") && it.contains("compiled by")
+        }
+        for (index in lines.lastIndex downTo 0) {
+            val line = lines[index]
+            when {
+                line.contains("SDX_PHASE_BEGIN phase=native_decode") ->
+                    return DspLiveActivity(
+                        title = "Decoding response…",
+                        detail = "Running on-device accelerator plan",
+                    )
+
+                line.contains("SDX_PHASE_BEGIN phase=prefill") -> {
+                    val tokens = PREFILL_TOKENS_REGEX.find(line)?.groupValues?.get(1)
+                    val tokenText = if (tokens != null) " ($tokens tokens)" else ""
+                    return DspLiveActivity(
+                        title = "Processing prompt$tokenText…",
+                        detail = "Running prefill pass before first token",
+                    )
+                }
+
+                line.contains("NNAPI_PHASE compilation_finish_begin") ||
+                    line.contains("NNAPI_PHASE compilation_create_begin") ||
+                    line.contains("NNAPI_PHASE model_build_begin") ||
+                    line.contains("NNAPI_PHASE compile_admission_begin") -> {
+                    val seg = SEGMENT_REGEX.find(line)?.groupValues?.get(1)
+                    val segText = if (seg != null) " [$seg]" else ""
+                    val progress = if (compiledCount > 0) " ($compiledCount compiled)" else ""
+                    return DspLiveActivity(
+                        title = "Compiling Edge TPU segment$segText…",
+                        detail = "Building native NNAPI accelerator artifact$progress",
+                    )
+                }
+
+                line.contains("NNAPI_PHASE compile_segment_hit") -> {
+                    val seg = SEGMENT_REGEX.find(line)?.groupValues?.get(1)
+                    val segText = if (seg != null) " [$seg]" else ""
+                    return DspLiveActivity(
+                        title = "Restoring cached Edge TPU segment$segText…",
+                        detail = "Reusing compiled accelerator artifact",
+                    )
+                }
+
+                line.contains("SDX_FIXED_PLAN_CONVERGENCE") -> {
+                    val pass = CONVERGENCE_REGEX.find(line)?.groupValues?.get(1)
+                    val passText = if (pass != null) " (pass $pass)" else ""
+                    return DspLiveActivity(
+                        title = "Warming up decode plan$passText…",
+                        detail = "Stabilizing shapes and accelerator buffers",
+                    )
+                }
+
+                line.contains("platformPrecompileSegments") ||
+                    line.contains("VULKAN_SHADER") ||
+                    line.contains("SPIR-V") ->
+                    return DspLiveActivity(
+                        title = "Compiling accelerator kernels…",
+                        detail = "Building device shaders and graph segments",
+                    )
+
+                line.contains("NNAPI_PHASE start_compute_begin") ||
+                    line.contains("NNAPI_PHASE event_wait_begin") ->
+                    return DspLiveActivity(
+                        title = "Running Edge TPU execution…",
+                        detail = "Computing neural layers on accelerator",
+                    )
+            }
+        }
+        return null
+    }
+
+    private fun hasRecentCacheWrite(root: File, sinceMs: Long, depth: Int = 0): Boolean {
+        if (depth > 4 || !root.exists()) return false
+        if (root.isFile) return root.lastModified() >= sinceMs
+        val children = root.listFiles() ?: return false
+        for (child in children) {
+            if (child.lastModified() >= sinceMs) return true
+            if (child.isDirectory && hasRecentCacheWrite(child, sinceMs, depth + 1)) return true
+        }
+        return false
+    }
+
+    private fun readTailUtf8(file: File, maxBytes: Long): String {
+        FileInputStream(file).use { input ->
+            val channel = input.channel
+            val size = channel.size()
+            val start = (size - maxBytes).coerceAtLeast(0L)
+            channel.position(start)
+            val remaining = (size - start).toInt().coerceAtLeast(0)
+            val buffer = ByteArray(remaining)
+            var offset = 0
+            while (offset < remaining) {
+                val read = input.read(buffer, offset, remaining - offset)
+                if (read <= 0) break
+                offset += read
+            }
+            return String(buffer, 0, offset, StandardCharsets.UTF_8)
+        }
+    }
+}
