@@ -71,6 +71,7 @@ internal class OptimizedModelCacheRepository(context: Context) {
     private val legacyDspCacheDirectory = SdxStorageLayout.legacyDspCacheRoot(applicationContext)
 
     fun snapshot(targetProfile: String, activeModelPath: String): OptimizedModelStorageSnapshot {
+        purgeLegacyJavaCppTempDirs()
         val target = SdxTargetProfile.fromId(targetProfile)
         val inventory = cache.inventory(target)
         val activePath = activeModelPath.takeIf(String::isNotBlank)
@@ -133,6 +134,7 @@ internal class OptimizedModelCacheRepository(context: Context) {
     }
 
     fun clearStoredModelsAndDspCache(): ClearedModelStorage {
+        purgeLegacyJavaCppTempDirs()
         val modelBytes = addExact(
             cache.inventory().totalPhysicalBytes(),
             regularFileBytes(retainedModelsDirectory),
@@ -280,6 +282,39 @@ internal class OptimizedModelCacheRepository(context: Context) {
             }
         }
         return total
+    }
+
+    /**
+     * Defense-in-depth cleanup for legacy `.javacpp-*` extraction caches written inside
+     * `sdx-model-cache/v1/tmp` by earlier importer builds (JavaCPP creates symlinks such as
+     * `libopenblas.so -> libopenblas.so.0` which violate `SdxModelCache`'s no-symlink invariant).
+     * Never follows symlinks and strictly removes only direct `.javacpp-*` subdirectories of `v1/tmp`.
+     */
+    private fun purgeLegacyJavaCppTempDirs() {
+        val tmpDir = File(File(cacheDirectory, "v1"), "tmp").toPath().toAbsolutePath().normalize()
+        if (!Files.exists(tmpDir, LinkOption.NOFOLLOW_LINKS) ||
+            Files.isSymbolicLink(tmpDir) ||
+            !Files.isDirectory(tmpDir, LinkOption.NOFOLLOW_LINKS)
+        ) {
+            return
+        }
+        Files.list(tmpDir).use { children ->
+            children.forEach { child ->
+                val name = child.fileName?.toString() ?: return@forEach
+                if (!name.startsWith(".javacpp-")) return@forEach
+                if (Files.isSymbolicLink(child)) {
+                    Files.deleteIfExists(child)
+                    return@forEach
+                }
+                if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
+                    Files.walk(child).use { paths ->
+                        paths.sorted(Comparator.reverseOrder()).forEach { entry ->
+                            Files.deleteIfExists(entry)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun deleteOwnedTree(root: File) {

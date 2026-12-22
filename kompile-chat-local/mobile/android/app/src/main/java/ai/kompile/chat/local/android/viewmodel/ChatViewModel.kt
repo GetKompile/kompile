@@ -2864,11 +2864,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 },
             )
+            val activeStorageFile = File(activeStorage)
+            val activeModelBytes = when {
+                activeStorageFile.isFile -> activeStorageFile.length()
+                File(activeStorageFile, "graph/model.sdz").isFile ->
+                    File(activeStorageFile, "graph/model.sdz").length()
+                prepared != null && prepared.canonicalSdzBytes > 0L ->
+                    prepared.canonicalSdzBytes
+                else -> 0L
+            }
             trace.record(
                 "local_optimization_completed",
                 fields = fields + mapOf(
                     "route" to activation.route,
-                    "active_model_bytes" to (File(activeStorage).takeIf(File::isFile)?.length() ?: 0L),
+                    "active_model_bytes" to activeModelBytes,
                 ),
             )
             refreshLocalModelSources()
