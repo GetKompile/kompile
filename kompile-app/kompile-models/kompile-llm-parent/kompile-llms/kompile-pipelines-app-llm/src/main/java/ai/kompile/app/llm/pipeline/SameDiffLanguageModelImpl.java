@@ -1325,6 +1325,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
      */
     public String inferLiveDspPhase() {
         try {
+            LoadedModel current = this.loaded;
+            if (current != null && current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+                String livePhase = pipelineBackend.dspPlanPhase();
+                if (livePhase != null && !livePhase.isBlank()) {
+                    return livePhase;
+                }
+            }
             String report = org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics.getPlanReport();
             if (report == null || report.isBlank()) return null;
             if (report.contains("REPLAYING")) return "REPLAYING";
@@ -1448,24 +1455,40 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
 
     private void pollDspPhase() {
         try {
+            LoadedModel current = this.loaded;
+            String livePhase = null;
+            int liveFrozenCount = -1;
+            if (current != null && current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+                livePhase = pipelineBackend.dspPlanPhase();
+                liveFrozenCount = pipelineBackend.dspFrozenExecutionCount();
+            }
+            if (livePhase != null && !livePhase.isBlank()) {
+                this.dspPlanPhase = livePhase;
+            }
+            if (liveFrozenCount >= 0) {
+                this.dspFrozenCount = liveFrozenCount;
+            }
+
             String report = org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics.getPlanReport();
             if (report != null && !report.isBlank()) {
                 this.dspPlanReport = report.length() > 4096
                         ? report.substring(0, 4096) + "..." : report;
 
-                if (report.contains("REPLAYING") || report.contains("replay")) {
-                    this.dspPlanPhase = "REPLAYING";
-                } else if (report.contains("SHAPES_FROZEN") || report.contains("frozen")) {
-                    this.dspPlanPhase = "SHAPES_FROZEN";
-                } else if (report.contains("SLOT_BY_SLOT") || report.contains("slot-by-slot")) {
-                    this.dspPlanPhase = "SLOT_BY_SLOT";
+                if (livePhase == null) {
+                    if (report.contains("REPLAYING") || report.contains("replay")) {
+                        this.dspPlanPhase = "REPLAYING";
+                    } else if (report.contains("SHAPES_FROZEN") || report.contains("frozen")) {
+                        this.dspPlanPhase = "SHAPES_FROZEN";
+                    } else if (report.contains("SLOT_BY_SLOT") || report.contains("slot-by-slot")) {
+                        this.dspPlanPhase = "SLOT_BY_SLOT";
+                    }
                 }
             }
             // Warmup is lazy: Triton JIT + CUDA-graph capture happen on the FIRST
             // generation, after the load-time poller shut down. A live in-flight
             // generation therefore runs an untimed status poll so /api/llm/status
             // reports the current phase/compile stats instead of stale load-time data.
-            if (this.inflightGenerationCount.get() > 0) {
+            if (this.inflightGenerationCount.get() > 0 && livePhase == null) {
                 this.dspPlanPhase = inferLiveDspPhase();
             }
 
@@ -1473,7 +1496,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             if (json != null && !json.isBlank()) {
                 try {
                     JsonNode node = MAPPER.readTree(json);
-                    if (node.has("frozenExecutionCount")) {
+                    if (liveFrozenCount < 0 && node.has("frozenExecutionCount")) {
                         this.dspFrozenCount = node.get("frozenExecutionCount").asInt(-1);
                     }
 
@@ -2786,6 +2809,14 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         Map<String, Object> prefixCacheStats() {
             var pool = pipeline != null ? pipeline.getPrefixBlockPool() : null;
             return pool != null ? pool.toStatsMap() : Map.of("enabled", false);
+        }
+
+        String dspPlanPhase() {
+            return pipeline != null ? pipeline.getDecoderPlanPhase() : null;
+        }
+
+        int dspFrozenExecutionCount() {
+            return pipeline != null ? pipeline.getDecoderFrozenExecutionCount() : -1;
         }
 
         @Override
