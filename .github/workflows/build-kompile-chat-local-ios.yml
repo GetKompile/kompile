@@ -85,6 +85,11 @@ on:
         required: false
         default: ""
         type: string
+      reusePublishedIosAot:
+        description: "Reuse published v<version> iOS harness & reasoning XCFrameworks (cuts macOS runner jobs from 3 to 1)"
+        required: false
+        default: false
+        type: boolean
       uploadTestReports:
         description: "Upload non-release XCTest .xcresult artifacts on success (disable when called from release.yml)"
         required: false
@@ -163,6 +168,11 @@ on:
         required: false
         default: ""
         type: string
+      reusePublishedIosAot:
+        description: "Reuse published v<version> iOS harness & reasoning XCFrameworks (cuts macOS runner jobs from 3 to 1)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -180,6 +190,10 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       embed_harness_aot: ${{ steps.plan.outputs.embed_harness_aot }}
       embed_graph_aot: ${{ steps.plan.outputs.embed_graph_aot }}
+      harness_xcframework_url: ${{ steps.plan.outputs.harness_xcframework_url }}
+      harness_xcframework_sha256: ${{ steps.plan.outputs.harness_xcframework_sha256 }}
+      reasoning_xcframework_url: ${{ steps.plan.outputs.reasoning_xcframework_url }}
+      reasoning_xcframework_sha256: ${{ steps.plan.outputs.reasoning_xcframework_sha256 }}
     steps:
       - name: Require a GitHub-hosted runner
         if: runner.environment != 'github-hosted'
@@ -194,14 +208,17 @@ jobs:
           INPUT_VERSION: ${{ inputs.version || '0.1.0-dev' }}
           INPUT_EMBED_HARNESS: ${{ inputs.embedMobileHarnessAot }}
           INPUT_EMBED_GRAPH: ${{ inputs.embedGraphReasoningAot }}
-          HAS_HARNESS_URL: ${{ inputs.harnessXcframeworkUrl != '' }}
-          HAS_GRAPH_URL: ${{ inputs.reasoningXcframeworkUrl != '' }}
+          INPUT_REUSE_PUBLISHED_IOS_AOT: ${{ inputs.reusePublishedIosAot }}
+          INPUT_HARNESS_URL: ${{ inputs.harnessXcframeworkUrl || '' }}
+          INPUT_HARNESS_SHA: ${{ inputs.harnessXcframeworkSha256 || '' }}
+          INPUT_REASONING_URL: ${{ inputs.reasoningXcframeworkUrl || '' }}
+          INPUT_REASONING_SHA: ${{ inputs.reasoningXcframeworkSha256 || '' }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, re, sys
+          import os, re, sys, urllib.request
 
           version = os.environ["INPUT_VERSION"].strip() or "0.1.0-dev"
           if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
@@ -209,8 +226,40 @@ jobs:
 
           event_name = os.environ["EVENT_NAME"]
           ref_name = os.environ["REF_NAME"]
-          has_harness_url = os.environ["HAS_HARNESS_URL"].strip().lower() == "true"
-          has_graph_url = os.environ["HAS_GRAPH_URL"].strip().lower() == "true"
+          harness_url = os.environ["INPUT_HARNESS_URL"].strip()
+          harness_sha = os.environ["INPUT_HARNESS_SHA"].strip().lower()
+          reasoning_url = os.environ["INPUT_REASONING_URL"].strip()
+          reasoning_sha = os.environ["INPUT_REASONING_SHA"].strip().lower()
+          reuse_published = os.environ["INPUT_REUSE_PUBLISHED_IOS_AOT"].strip().lower() == "true"
+
+          if reuse_published:
+              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              if not repo:
+                  sys.exit("GITHUB_REPOSITORY is required when reusePublishedIosAot=true")
+              tag = f"v{version}"
+
+              def resolve_published(asset_name):
+                  url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+                  with urllib.request.urlopen(f"{url}.sha256", timeout=30) as resp:
+                      sha = resp.read().decode("ascii").strip().split()[0].lower()
+                  if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                      sys.exit(f"Invalid SHA-256 in {url}.sha256: {sha}")
+                  return url, sha
+
+              if not harness_url:
+                  harness_url, harness_sha = resolve_published(
+                      f"kompile-cli-mobile-aot-{version}-ios-arm64.xcframework.zip"
+                  )
+              if not reasoning_url:
+                  reasoning_url, reasoning_sha = resolve_published(
+                      f"kompile-graph-reasoning-local-{version}-ios-arm64.xcframework.zip"
+                  )
+              print(f"Reusing published {tag} iOS AOT XCFrameworks (cuts macOS runner jobs from 3 to 1):")
+              print(f"  harness:   {harness_url} ({harness_sha})")
+              print(f"  reasoning: {reasoning_url} ({reasoning_sha})")
+
+          has_harness_url = bool(harness_url)
+          has_graph_url = bool(reasoning_url)
 
           raw_embed_harness = os.environ["INPUT_EMBED_HARNESS"].strip().lower()
           raw_embed_graph = os.environ["INPUT_EMBED_GRAPH"].strip().lower()
@@ -222,6 +271,10 @@ jobs:
               fh.write(f"version={version}\n")
               fh.write(f"embed_harness_aot={'true' if embed_harness else 'false'}\n")
               fh.write(f"embed_graph_aot={'true' if embed_graph else 'false'}\n")
+              fh.write(f"harness_xcframework_url={harness_url}\n")
+              fh.write(f"harness_xcframework_sha256={harness_sha}\n")
+              fh.write(f"reasoning_xcframework_url={reasoning_url}\n")
+              fh.write(f"reasoning_xcframework_sha256={reasoning_sha}\n")
           PY
 
   ios-contract-checks:
@@ -285,7 +338,7 @@ jobs:
       needs.ios-contract-checks.result == 'success' &&
       (needs.mobile-harness-ios-aot.result == 'success' || needs.mobile-harness-ios-aot.result == 'skipped') &&
       (needs.graph-reasoning-ios-aot.result == 'success' || needs.graph-reasoning-ios-aot.result == 'skipped')
-    runs-on: macos-15
+    runs-on: ${{ vars.KOMPILE_IOS_RUNNER || vars.KOMPILE_AOT_MACOS_ARM64_RUNNER || vars.KOMPILE_MACOS_ARM64_RUNNER || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - name: Require a GitHub-hosted runner
@@ -329,10 +382,10 @@ jobs:
         env:
           SDX_URL: ${{ inputs.sdxXcframeworkUrl || '' }}
           SDX_SHA: ${{ inputs.sdxXcframeworkSha256 || '' }}
-          KGR_URL: ${{ inputs.reasoningXcframeworkUrl || '' }}
-          KGR_SHA: ${{ inputs.reasoningXcframeworkSha256 || '' }}
-          KMH_URL: ${{ inputs.harnessXcframeworkUrl || '' }}
-          KMH_SHA: ${{ inputs.harnessXcframeworkSha256 || '' }}
+          KGR_URL: ${{ needs.plan.outputs.reasoning_xcframework_url || '' }}
+          KGR_SHA: ${{ needs.plan.outputs.reasoning_xcframework_sha256 || '' }}
+          KMH_URL: ${{ needs.plan.outputs.harness_xcframework_url || '' }}
+          KMH_SHA: ${{ needs.plan.outputs.harness_xcframework_sha256 || '' }}
           HAS_HARNESS_AOT: ${{ needs.mobile-harness-ios-aot.result == 'success' }}
           HAS_GRAPH_AOT: ${{ needs.graph-reasoning-ios-aot.result == 'success' }}
           VERSION: ${{ needs.plan.outputs.version }}

@@ -97,6 +97,7 @@ on:
           - cli-harness
           - mobile-harness-android
           - mobile-apps
+          - mobile-ios-app
           - local-runtime
           - contextual-intelligence
           - coding-tools
@@ -129,6 +130,11 @@ on:
       allow_constrained_aot:
         description: 'Allow a manual AOT trial below the platform memory floor'
         required: true
+        type: boolean
+        default: false
+      reuse_published_ios_aot:
+        description: 'Reuse published v<version> iOS harness & reasoning XCFrameworks (cuts macOS runner jobs from 3 to 1)'
+        required: false
         type: boolean
         default: false
 
@@ -215,6 +221,8 @@ jobs:
               BUILD_MOBILE_ANDROID="true"
             elif [ "${INPUT_DISTRIBUTION}" = "mobile-apps" ]; then
               BUILD_MOBILE_ANDROID_APP="true"
+              BUILD_MOBILE_IOS_APP="true"
+            elif [ "${INPUT_DISTRIBUTION}" = "mobile-ios-app" ]; then
               BUILD_MOBILE_IOS_APP="true"
             else
               if [ "${INPUT_EXECUTION}" = "native" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
@@ -365,6 +373,7 @@ jobs:
       buildDeviceArchive: true
       embedMobileHarnessAot: true
       embedGraphReasoningAot: true
+      reusePublishedIosAot: ${{ inputs.reuse_published_ios_aot }}
       uploadTestReports: false
     secrets: inherit
 

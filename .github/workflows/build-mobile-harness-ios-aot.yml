@@ -34,7 +34,7 @@ env:
 jobs:
   build-ios-arm64:
     name: build mobile-harness-aot (ios-arm64 + sim)
-    runs-on: macos-15
+    runs-on: ${{ vars.KOMPILE_IOS_RUNNER || vars.KOMPILE_AOT_MACOS_ARM64_RUNNER || vars.KOMPILE_MACOS_ARM64_RUNNER || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - name: Require a GitHub-hosted runner
