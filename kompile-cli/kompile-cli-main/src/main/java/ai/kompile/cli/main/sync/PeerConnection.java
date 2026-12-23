@@ -68,6 +68,39 @@ public final class PeerConnection implements SyncTransport {
         ensure(); if (reader == null) reader = SyncProtocol.reader(input);
         return SyncProtocol.exchange(reader, line -> { output.write((line + "\n").getBytes(StandardCharsets.UTF_8)); output.flush(); }, request);
     }
+
+    /**
+     * Sends one JSON-lines request and delivers any intermediate {@code {"stream": true}} frames
+     * with matching {@code id} to {@code onStreamFrame} until the final response frame arrives.
+     */
+    public synchronized JsonNode requestStreaming(
+            ObjectNode request, java.util.function.Consumer<JsonNode> onStreamFrame) throws IOException {
+        ensure();
+        if (reader == null) reader = SyncProtocol.reader(input);
+        int id = request.path("id").asInt();
+        output.write((SyncProtocol.toLine(request) + "\n").getBytes(StandardCharsets.UTF_8));
+        output.flush();
+        while (true) {
+            String line = reader.readLine();
+            if (line == null) {
+                throw new IOException("Peer closed connection while streaming response.");
+            }
+            JsonNode frame = SyncProtocol.mapper().readTree(line);
+            if (frame == null || !frame.isObject()) {
+                throw new IOException("Invalid JSON frame from peer.");
+            }
+            if (frame.path("id").asInt(-1) != id) {
+                throw new IOException("Mismatched peer response id: expected " + id + " got " + frame.path("id").asText());
+            }
+            if (frame.path("stream").asBoolean(false)) {
+                if (onStreamFrame != null) {
+                    onStreamFrame.accept(frame);
+                }
+                continue;
+            }
+            return frame;
+        }
+    }
     /**
      * Connects to a peer listener over TLS on a trusted network, reads its X.509 SHA-256
      * fingerprint directly from the TLS handshake, and requests {@code op=discover} to

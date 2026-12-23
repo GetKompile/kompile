@@ -47,7 +47,12 @@ public final class PeerModelClient {
         }
     }
 
-    public record ChatProxyResponse(int statusCode, String body, String peerName, String modelId, String via) { }
+    public record ChatProxyResponse(
+            int statusCode, String body, String peerName, String modelId, String via, boolean streamedLive) {
+        public ChatProxyResponse(int statusCode, String body, String peerName, String modelId, String via) {
+            this(statusCode, body, peerName, modelId, via, false);
+        }
+    }
 
     public record AudioProxyResponse(
             int statusCode,
@@ -215,6 +220,21 @@ public final class PeerModelClient {
                                          String modelId,
                                          ObjectNode requestPayload,
                                          Duration timeout) throws IOException {
+        return chatStreaming(home, peerName, modelId, requestPayload, timeout, null);
+    }
+
+    /**
+     * Executes one Kompile chat turn over the pinned mTLS peer connection, streaming live token
+     * deltas via {@code model_chat_stream} when {@code deltaConsumer} is non-null. Automatically
+     * falls back to {@code model_chat} if the remote peer is an older listener that does not
+     * recognize {@code model_chat_stream}.
+     */
+    public static ChatProxyResponse chatStreaming(Path home,
+                                                  String peerName,
+                                                  String modelId,
+                                                  ObjectNode requestPayload,
+                                                  Duration timeout,
+                                                  java.util.function.Consumer<String> deltaConsumer) throws IOException {
         SyncPeerStore store = new SyncPeerStore(home);
         ObjectNode peer = store.loadPeer(peerName)
                 .orElseThrow(() -> new IOException("Unknown peer: " + peerName));
@@ -227,6 +247,51 @@ public final class PeerModelClient {
         int readMs = (int) Math.max(30_000L, Math.min(timeout != null ? timeout.toMillis() : 290_000L, 300_000L));
         try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
                 .withTimeouts(CHAT_CONNECT_TIMEOUT_MS, readMs)) {
+            if (deltaConsumer != null) {
+                ObjectNode streamReq = SyncProtocol.request(1, PeerModelHandler.OP_MODEL_CHAT_STREAM)
+                        .put("model", modelId);
+                streamReq.set("request", requestPayload);
+                java.util.concurrent.atomic.AtomicBoolean sawDelta = new java.util.concurrent.atomic.AtomicBoolean(false);
+                JsonNode resp = conn.requestStreaming(streamReq, frame -> {
+                    if ("delta".equals(frame.path("event").asText(""))) {
+                        String text = frame.path("text").asText("");
+                        if (!text.isEmpty()) {
+                            sawDelta.set(true);
+                            deltaConsumer.accept(text);
+                        }
+                    }
+                });
+                if (resp.path("ok").asBoolean(false)) {
+                    boolean streamedLive = resp.path("streamedLive").asBoolean(sawDelta.get());
+                    return new ChatProxyResponse(
+                            resp.path("statusCode").asInt(200),
+                            resp.path("body").asText(""),
+                            peerName,
+                            resp.path("model").asText(modelId),
+                            resp.path("via").asText("peer"),
+                            streamedLive);
+                }
+                String errMsg = resp.path("error").asText("unknown error");
+                if (!errMsg.toLowerCase(java.util.Locale.ROOT).contains("unsupported")) {
+                    throw new IOException("Peer '" + peerName + "' model chat failed: " + errMsg);
+                }
+                // Older peer listener without model_chat_stream — fall back cleanly to model_chat.
+                ObjectNode fallbackReq = SyncProtocol.request(2, PeerModelHandler.OP_MODEL_CHAT)
+                        .put("model", modelId);
+                fallbackReq.set("request", requestPayload);
+                JsonNode fallbackResp = conn.request(fallbackReq);
+                if (!fallbackResp.path("ok").asBoolean(false)) {
+                    throw new IOException("Peer '" + peerName + "' model chat failed: "
+                            + fallbackResp.path("error").asText("unknown error"));
+                }
+                return new ChatProxyResponse(
+                        fallbackResp.path("statusCode").asInt(200),
+                        fallbackResp.path("body").asText(""),
+                        peerName,
+                        fallbackResp.path("model").asText(modelId),
+                        fallbackResp.path("via").asText("peer"),
+                        false);
+            }
             ObjectNode req = SyncProtocol.request(1, PeerModelHandler.OP_MODEL_CHAT)
                     .put("model", modelId);
             req.set("request", requestPayload);
@@ -240,7 +305,8 @@ public final class PeerModelClient {
                     resp.path("body").asText(""),
                     peerName,
                     resp.path("model").asText(modelId),
-                    resp.path("via").asText("peer"));
+                    resp.path("via").asText("peer"),
+                    false);
         }
     }
 

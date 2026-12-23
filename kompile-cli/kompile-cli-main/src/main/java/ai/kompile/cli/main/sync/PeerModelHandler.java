@@ -18,14 +18,20 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Locale;
+import java.util.function.Consumer;
 
 /**
  * Server-side mTLS peer handler exposing opt-in local model discovery, chat inference, and
@@ -43,6 +49,7 @@ public final class PeerModelHandler {
     public static final String OP_MODEL_STATUS = "model_status";
     public static final String OP_MODEL_LIST = "model_list";
     public static final String OP_MODEL_CHAT = "model_chat";
+    public static final String OP_MODEL_CHAT_STREAM = "model_chat_stream";
     public static final String OP_MODEL_AUDIO = "model_audio";
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
@@ -53,6 +60,16 @@ public final class PeerModelHandler {
     @FunctionalInterface
     public interface ChatExecutor {
         ChatResult execute(String modelId, ObjectNode requestPayload) throws Exception;
+
+        /**
+         * Streaming execution hook invoked for {@link #OP_MODEL_CHAT_STREAM}. Implementations that
+         * support token streaming emit deltas via {@code deltaConsumer} and return a {@link ChatResult}
+         * with {@code streamedLive = true}. Defaults to non-streaming {@link #execute}.
+         */
+        default ChatResult executeStreaming(
+                String modelId, ObjectNode requestPayload, Consumer<String> deltaConsumer) throws Exception {
+            return execute(modelId, requestPayload);
+        }
     }
 
     @FunctionalInterface
@@ -60,7 +77,11 @@ public final class PeerModelHandler {
         AudioResult execute(String modelId, ObjectNode requestPayload) throws Exception;
     }
 
-    public record ChatResult(int statusCode, String body, String via) { }
+    public record ChatResult(int statusCode, String body, String via, boolean streamedLive) {
+        public ChatResult(int statusCode, String body, String via) {
+            this(statusCode, body, via, false);
+        }
+    }
 
     public record AudioResult(
             int statusCode,
@@ -92,7 +113,18 @@ public final class PeerModelHandler {
         this.kompileHome = kompileHome;
         this.installRoot = installRoot;
         this.allowModels = allowModels;
-        this.chatExecutor = chatExecutor != null ? chatExecutor : this::defaultExecuteChat;
+        this.chatExecutor = chatExecutor != null ? chatExecutor : new ChatExecutor() {
+            @Override
+            public ChatResult execute(String modelId, ObjectNode requestPayload) throws Exception {
+                return defaultExecuteChat(modelId, requestPayload);
+            }
+
+            @Override
+            public ChatResult executeStreaming(
+                    String modelId, ObjectNode requestPayload, Consumer<String> deltaConsumer) throws Exception {
+                return defaultExecuteChatStreaming(modelId, requestPayload, deltaConsumer);
+            }
+        };
         this.audioExecutor = audioExecutor != null ? audioExecutor : this::defaultExecuteAudio;
     }
 
@@ -100,6 +132,7 @@ public final class PeerModelHandler {
         return OP_MODEL_STATUS.equals(op)
                 || OP_MODEL_LIST.equals(op)
                 || OP_MODEL_CHAT.equals(op)
+                || OP_MODEL_CHAT_STREAM.equals(op)
                 || OP_MODEL_AUDIO.equals(op);
     }
 
@@ -113,7 +146,8 @@ public final class PeerModelHandler {
         return switch (op) {
             case OP_MODEL_STATUS -> handleStatus(id);
             case OP_MODEL_LIST -> handleList(id);
-            case OP_MODEL_CHAT -> handleChat(id, request);
+            case OP_MODEL_CHAT -> handleChat(id, request, false);
+            case OP_MODEL_CHAT_STREAM -> handleChat(id, request, true);
             case OP_MODEL_AUDIO -> handleAudio(id, request);
             default -> SyncProtocol.error(id, "Unsupported model peer op: " + op);
         };
@@ -139,7 +173,7 @@ public final class PeerModelHandler {
         return out;
     }
 
-    private ObjectNode handleChat(int id, JsonNode request) throws Exception {
+    private ObjectNode handleChat(int id, JsonNode request, boolean streaming) throws Exception {
         String modelId = request.path("model").asText("").trim();
         if (modelId.isEmpty()) {
             throw new IllegalArgumentException("model is required for model_chat.");
@@ -163,11 +197,37 @@ public final class PeerModelHandler {
                 }
             }
         }
-        ChatResult result = chatExecutor.execute(modelId, payload);
+        ChatResult result;
+        if (streaming) {
+            Consumer<String> deltaEmitter = delta -> {
+                if (delta == null || delta.isEmpty()) {
+                    return;
+                }
+                ObjectNode frame = SyncProtocol.ok(id);
+                frame.put("stream", true);
+                frame.put("event", "delta");
+                frame.put("text", delta);
+                try {
+                    PeerServer.emitIntermediateFrame(frame);
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            };
+            try {
+                result = chatExecutor.executeStreaming(modelId, payload, deltaEmitter);
+            } catch (java.io.UncheckedIOException uio) {
+                throw uio.getCause();
+            }
+        } else {
+            result = chatExecutor.execute(modelId, payload);
+        }
         ObjectNode out = SyncProtocol.ok(id);
         out.put("model", modelId);
         out.put("statusCode", result.statusCode());
         out.put("body", result.body() == null ? "" : result.body());
+        if (result.streamedLive()) {
+            out.put("streamedLive", true);
+        }
         if (result.via() != null && !result.via().isBlank()) {
             out.put("via", result.via());
         }
@@ -188,6 +248,85 @@ public final class PeerModelHandler {
                 return postLlmChat(lease.baseUrl().toString(), requestPayload, "local-serving-pool");
             }
         }
+    }
+
+    private ChatResult defaultExecuteChatStreaming(
+            String modelId, ObjectNode requestPayload, Consumer<String> deltaConsumer) throws Exception {
+        // 1. Prefer an already-running persistent local model server for this model.
+        URI running = LocalModelManagerService.resolveRunningEndpoint(kompileHome, modelId);
+        if (running != null) {
+            return postLlmChatStream(running.toString(), requestPayload, "persistent-local-serving", deltaConsumer);
+        }
+
+        // 2. Otherwise acquire an on-demand lease from the shared LocalServingRuntimePool.
+        ChatConfig cfg = new ChatConfig("kompile-local", null, modelId, null);
+        try (LocalServingRuntimePool.Lease lease = LocalServingRuntimePool.acquire(cfg, 180)) {
+            synchronized (lease.coordinationLock()) {
+                return postLlmChatStream(lease.baseUrl().toString(), requestPayload, "local-serving-pool", deltaConsumer);
+            }
+        }
+    }
+
+    private static ChatResult postLlmChatStream(
+            String baseUrl, ObjectNode requestPayload, String via, Consumer<String> deltaConsumer)
+            throws IOException, InterruptedException {
+        String clean = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        String payloadJson = MAPPER.writeValueAsString(requestPayload);
+        HttpRequest req = HttpRequest.newBuilder(URI.create(clean + "/api/llm/chat/stream"))
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .timeout(Duration.ofSeconds(290))
+                .POST(HttpRequest.BodyPublishers.ofString(payloadJson))
+                .build();
+        HttpResponse<InputStream> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        int status = resp.statusCode();
+        if (status == 404 || status == 405) {
+            try (InputStream ignored = resp.body()) {
+                // Older local serving process without /api/llm/chat/stream — fall back cleanly.
+            }
+            return postLlmChat(baseUrl, requestPayload, via);
+        }
+        String contentType = resp.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
+        if (status != 200 || !contentType.startsWith("text/event-stream")) {
+            try (InputStream bodyStream = resp.body()) {
+                String body = bodyStream == null
+                        ? "" : new String(bodyStream.readAllBytes(), StandardCharsets.UTF_8);
+                return new ChatResult(status, body, via, false);
+            }
+        }
+        String donePayload = "";
+        boolean receivedDelta = false;
+        try (InputStream in = resp.body();
+             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String eventType = "";
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isEmpty()) {
+                    eventType = "";
+                    continue;
+                }
+                if (line.startsWith("event:")) {
+                    eventType = line.substring("event:".length()).trim();
+                } else if (line.startsWith("data:")) {
+                    String data = line.substring("data:".length()).trim();
+                    if ("delta".equals(eventType)) {
+                        JsonNode node = MAPPER.readTree(data);
+                        String delta = node.path("text").asText("");
+                        if (!delta.isEmpty()) {
+                            receivedDelta = true;
+                            if (deltaConsumer != null) {
+                                deltaConsumer.accept(delta);
+                            }
+                        }
+                    } else if ("done".equals(eventType)) {
+                        donePayload = data;
+                    } else if ("error".equals(eventType)) {
+                        donePayload = data;
+                    }
+                }
+            }
+        }
+        return new ChatResult(200, donePayload, via, receivedDelta);
     }
 
     private static ChatResult postLlmChat(String baseUrl, ObjectNode requestPayload, String via)

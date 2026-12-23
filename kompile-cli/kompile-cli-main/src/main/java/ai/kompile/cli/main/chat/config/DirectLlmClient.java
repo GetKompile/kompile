@@ -5547,14 +5547,16 @@ public class DirectLlmClient implements AutoCloseable {
                     throw new IllegalStateException(
                             "Kompile peer route requires model '<peer>/<model>' or baseUrl 'peer://<peer>' with model set.");
                 }
-                PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chat(
+                PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chatStreaming(
                         KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
                         spec.peerName(),
                         spec.modelId(),
                         request,
-                        connectivityPolicy().requestTimeout());
+                        connectivityPolicy().requestTimeout(),
+                        streamSink::accept);
                 statusCode = peerResponse.statusCode();
                 responseBody = peerResponse.body();
+                streamedLive = peerResponse.streamedLive();
             } else {
                 KompileServingExchange exchange = sendKompileServing(request, streamSink::accept);
                 statusCode = exchange.statusCode();
@@ -5932,7 +5934,9 @@ public class DirectLlmClient implements AutoCloseable {
         private static final List<String> MUSE_BODY_BOUNDARIES = List.of(
                 MUSE_EOM, MUSE_EOT, MUSE_START);
         private static final Pattern MUSE_HEADER = Pattern.compile(
-                "^(?:<\\|start\\|>\\s*assistant\\s+)?to=([^\\s<]+)\\s*<\\|message\\|>");
+                "^(?:(?:<\\|start\\|>\\s*)?assistant\\s+)?to=([^\\s<]+)\\s*<\\|message\\|>");
+        private static final Pattern MUSE_LEADING_BARE_EQUALS_HEADER = Pattern.compile(
+                "^=([^\\s<]+)\\s*<\\|message\\|>");
         private static final int MAX_HEADER_LOOKAHEAD = 160;
 
         private enum MuseState {
@@ -6075,7 +6079,14 @@ public class DirectLlmClient implements AutoCloseable {
                 enterMuseRecipient(recipient);
                 return 1;
             }
-            if (!flushAll && couldBeMuseHeaderPrefix(trimmed)) {
+            Matcher bareEq = MUSE_LEADING_BARE_EQUALS_HEADER.matcher(trimmed);
+            if (bareEq.lookingAt()) {
+                String recipient = bareEq.group(1).trim();
+                pending.delete(0, ws + bareEq.end());
+                enterMuseRecipient(recipient);
+                return 1;
+            }
+            if (!flushAll && couldBeMuseHeaderPrefix(trimmed, true)) {
                 return -1;
             }
             return 0;
@@ -6205,21 +6216,29 @@ public class DirectLlmClient implements AutoCloseable {
         }
 
         private static boolean couldBeMuseHeaderPrefix(String s) {
+            return couldBeMuseHeaderPrefix(s, false);
+        }
+
+        private static boolean couldBeMuseHeaderPrefix(String s, boolean allowBareEquals) {
             if (s.isEmpty() || s.length() > MAX_HEADER_LOOKAHEAD || s.indexOf('\n') >= 0) {
                 return false;
             }
-            if ("to=".startsWith(s) || MUSE_START.startsWith(s)
+            if ("to=".startsWith(s) || "assistant".startsWith(s) || MUSE_START.startsWith(s)
                     || MUSE_EOM.startsWith(s) || MUSE_EOT.startsWith(s)) {
                 return true;
             }
-            if (s.startsWith("to=")) {
-                int msgStart = s.indexOf('<');
-                if (msgStart < 0) {
-                    // Only valid if recipient has no spaces (e.g. "to=self" or "to=commentary").
-                    return s.indexOf(' ') < 0 && s.indexOf('\t') < 0;
-                }
-                String tail = s.substring(msgStart);
-                return MUSE_MESSAGE.startsWith(tail);
+            if (s.startsWith("assistant") && s.length() > "assistant".length()
+                    && Character.isWhitespace(s.charAt("assistant".length()))) {
+                String afterAssistant = s.substring("assistant".length()).stripLeading();
+                return afterAssistant.isEmpty()
+                        || "to=".startsWith(afterAssistant)
+                        || couldBeToRecipientPrefix(afterAssistant);
+            }
+            if (couldBeToRecipientPrefix(s)) {
+                return true;
+            }
+            if (allowBareEquals && s.startsWith("=")) {
+                return couldBeRecipientTailPrefix(s.substring(1));
             }
             if (s.startsWith(MUSE_START)) {
                 String afterStart = s.substring(MUSE_START.length()).stripLeading();
@@ -6227,13 +6246,40 @@ public class DirectLlmClient implements AutoCloseable {
                     return true;
                 }
                 if (afterStart.startsWith("assistant")) {
-                    String afterAssistant = afterStart.substring("assistant".length()).stripLeading();
-                    return afterAssistant.isEmpty()
-                            || "to=".startsWith(afterAssistant)
-                            || couldBeMuseHeaderPrefix(afterAssistant);
+                    String afterAssistant = afterStart.substring("assistant".length());
+                    if (afterAssistant.isEmpty()) {
+                        return true;
+                    }
+                    if (!Character.isWhitespace(afterAssistant.charAt(0))) {
+                        return false;
+                    }
+                    String rest = afterAssistant.stripLeading();
+                    return rest.isEmpty()
+                            || "to=".startsWith(rest)
+                            || couldBeToRecipientPrefix(rest);
                 }
             }
             return false;
+        }
+
+        private static boolean couldBeToRecipientPrefix(String s) {
+            if (!s.startsWith("to=")) {
+                return false;
+            }
+            return couldBeRecipientTailPrefix(s.substring("to=".length()));
+        }
+
+        private static boolean couldBeRecipientTailPrefix(String rest) {
+            int msgStart = rest.indexOf('<');
+            if (msgStart < 0) {
+                return rest.indexOf(' ') < 0 && rest.indexOf('\t') < 0;
+            }
+            String recipient = rest.substring(0, msgStart).stripTrailing();
+            if (recipient.isEmpty() || recipient.indexOf(' ') >= 0 || recipient.indexOf('\t') >= 0) {
+                return false;
+            }
+            String tail = rest.substring(msgStart);
+            return MUSE_MESSAGE.startsWith(tail);
         }
 
         private void emitThinking(String chunk) {

@@ -15,7 +15,13 @@ import java.util.function.Supplier;
 
 /** Bounded, serialized authenticated sessions prevent overlapping sync writes within one listener. */
 public final class PeerServer implements AutoCloseable {
+    @FunctionalInterface
+    interface FrameEmitter {
+        void emit(ObjectNode frame) throws IOException;
+    }
+
     private static final ThreadLocal<InetAddress> CURRENT_REMOTE_ADDRESS = new ThreadLocal<>();
+    private static final ThreadLocal<FrameEmitter> CURRENT_FRAME_EMITTER = new ThreadLocal<>();
     private final SSLServerSocket server;
     private final Thread acceptor;
     private final ThreadPoolExecutor worker;
@@ -53,6 +59,12 @@ public final class PeerServer implements AutoCloseable {
     }
     public int port() { return server.getLocalPort(); }
     static InetAddress currentRemoteAddress() { return CURRENT_REMOTE_ADDRESS.get(); }
+    static boolean emitIntermediateFrame(ObjectNode frame) throws IOException {
+        FrameEmitter emitter = CURRENT_FRAME_EMITTER.get();
+        if (emitter == null) return false;
+        emitter.emit(frame);
+        return true;
+    }
     private void serve(SSLSocket socket, byte[] secret, Supplier<Function<JsonNode, ObjectNode>> handlers) {
         try (socket) {
             socket.startHandshake();
@@ -80,6 +92,7 @@ public final class PeerServer implements AutoCloseable {
             socket.setSoTimeout(300_000);
             // No inventory scans/handler construction until authentication has succeeded.
             CURRENT_REMOTE_ADDRESS.set(socket.getInetAddress());
+            CURRENT_FRAME_EMITTER.set(frame -> send(output, frame));
             Function<JsonNode, ObjectNode> handler = handlers.get();
             try {
                 for (int count = 0; count < 10_000; count++) {
@@ -89,6 +102,7 @@ public final class PeerServer implements AutoCloseable {
                     send(output, handler.apply(request));
                 }
             } finally {
+                CURRENT_FRAME_EMITTER.remove();
                 CURRENT_REMOTE_ADDRESS.remove();
                 if (handler instanceof AutoCloseable closeable) {
                     try { closeable.close(); } catch (Exception ignored) { }

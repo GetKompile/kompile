@@ -328,6 +328,78 @@ class PeerModelServingTest {
         }
     }
 
+    @Test
+    void streamsMuseGlimmerThinkingAndAnswerDeltasLiveOverMtlsPeer() throws Exception {
+        Path serverHome = Files.createDirectories(temp.resolve("srv-stream"));
+        Path clientUser = Files.createDirectories(temp.resolve("cli-stream-user"));
+        Path clientHome = Files.createDirectories(clientUser.resolve(".kompile"));
+        Path project = Files.createDirectories(temp.resolve("proj-stream"));
+
+        Path idDir = serverHome.resolve("peer/identity");
+        PeerTls.init(idDir);
+        String token = PeerTls.readSecret(idDir.resolve("token"));
+        String fingerprint = PeerTls.fingerprint(idDir.resolve("identity.p12"), idDir.resolve("password"));
+        SyncPaths mounts = SyncPaths.configured(serverHome, SyncScope.GLOBAL, temp);
+        CoordinationStateManager coord = new CoordinationStateManager(project, "spark", SyncProtocol.mapper());
+
+        PeerModelHandler.ChatExecutor streamingExecutor = new PeerModelHandler.ChatExecutor() {
+            @Override
+            public PeerModelHandler.ChatResult execute(String modelId, ObjectNode requestPayload) {
+                throw new AssertionError("Expected streaming execution, not blocking execute()");
+            }
+
+            @Override
+            public PeerModelHandler.ChatResult executeStreaming(
+                    String modelId, ObjectNode requestPayload, java.util.function.Consumer<String> deltaConsumer) {
+                deltaConsumer.accept("assistant to=self<|message|>");
+                deltaConsumer.accept("Live peer thought.");
+                deltaConsumer.accept("<|eom|>assistant to=user<|message|>");
+                deltaConsumer.accept("Live peer answer.");
+                deltaConsumer.accept("<|eot|>");
+                String doneJson = """
+                        {
+                          "rawText": "assistant to=self<|message|>Live peer thought.<|eom|>assistant to=user<|message|>Live peer answer.<|eot|>",
+                          "content": "Live peer answer.",
+                          "reasoningContent": "Live peer thought.",
+                          "toolCalls": [],
+                          "parseErrors": [],
+                          "finishReason": "completed",
+                          "promptTokens": 120,
+                          "completionTokens": 14
+                        }
+                        """;
+                return new PeerModelHandler.ChatResult(200, doneJson, "stub-stream", true);
+            }
+        };
+
+        String prevUserHome = System.getProperty("user.home");
+        System.setProperty("user.home", clientUser.toString());
+        try (PeerServer server = new PeerServer("127.0.0.1", 0,
+                PeerTls.serverContext(idDir.resolve("identity.p12"), idDir.resolve("password")),
+                token,
+                () -> PeerService.handler(mounts, List.of("skills"), coord, false, false, false,
+                        true, true, List.of("skills"), new ReentrantLock(), null, streamingExecutor))) {
+
+            registerPeer(clientHome, "spark", "127.0.0.1", server.port(), fingerprint, token);
+
+            List<String> thinkingChunks = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<String> contentChunks = new java.util.concurrent.CopyOnWriteArrayList<>();
+            ChatConfig cfg = new ChatConfig("kompile-peer", null, "spark/meta-models/Muse-Glimmer-1.5-30B", "peer://spark");
+            DirectLlmClient client = new DirectLlmClient(cfg, SyncProtocol.mapper());
+            client.setThinkingConsumer(thinkingChunks::add);
+            client.setOutputConsumer(contentChunks::add);
+
+            DirectLlmClient.StreamResult turn = client.streamChat(
+                    "Hi", "You are helpful.", null, List.of());
+            assertFalse(turn.failed, "Unexpected failure: " + turn.failureMessage + " / " + turn.text);
+            assertEquals("Live peer answer.", turn.text);
+            assertEquals("Live peer thought.", String.join("", thinkingChunks));
+            assertEquals("Live peer answer.", String.join("", contentChunks));
+        } finally {
+            restoreProp("user.home", prevUserHome);
+        }
+    }
+
     private static void registerPeer(Path clientHome, String name, String host, int port,
                                      String fingerprint, String token) throws IOException {
         Path tok = clientHome.resolve("peer/tokens/" + name + ".token");

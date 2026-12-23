@@ -438,6 +438,48 @@ class DirectLlmClientKompileServingTest {
     }
 
     @Test
+    void streamsMuseGlimmerAssistantLeadingHeaderAndBareEqualsLeadingHeaderIntoThinking() {
+        String rawAssistant = "assistant to=self<|message|>Thinking live without start token.<|eom|>"
+                + "assistant to=user<|message|>Visible answer.<|eot|>";
+        StringBuilder thinking1 = new StringBuilder();
+        StringBuilder content1 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink1 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking1::append, content1::append, () -> false);
+        for (int i = 0; i < rawAssistant.length(); i++) {
+            sink1.accept(rawAssistant.substring(i, i + 1));
+        }
+        sink1.flushTail();
+        assertEquals("Thinking live without start token.", thinking1.toString());
+        assertEquals("Visible answer.", content1.toString());
+
+        String rawBareEq = "=self<|message|>Prompt ended after assistant to.<|eom|>"
+                + "<|start|>assistant to=user<|message|>Done.<|eot|>";
+        StringBuilder thinking2 = new StringBuilder();
+        StringBuilder content2 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink2 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking2::append, content2::append, () -> false);
+        for (int i = 0; i < rawBareEq.length(); i++) {
+            sink2.accept(rawBareEq.substring(i, i + 1));
+        }
+        sink2.flushTail();
+        assertEquals("Prompt ended after assistant to.", thinking2.toString());
+        assertEquals("Done.", content2.toString());
+
+        // Plain English starting with "assistant " must not be swallowed.
+        String plainAssistant = "assistant tools are ready to help.";
+        StringBuilder thinking3 = new StringBuilder();
+        StringBuilder content3 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink3 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking3::append, content3::append, () -> false);
+        for (int i = 0; i < plainAssistant.length(); i++) {
+            sink3.accept(plainAssistant.substring(i, i + 1));
+        }
+        sink3.flushTail();
+        assertEquals("", thinking3.toString());
+        assertEquals(plainAssistant, content3.toString());
+    }
+
+    @Test
     void replaysMuseAssistantHistoryCleanlyAndIncludesToolNameAndCallId() throws Exception {
         List<JsonNode> requests = new ArrayList<>();
         HttpServer server = HttpServer.create(
