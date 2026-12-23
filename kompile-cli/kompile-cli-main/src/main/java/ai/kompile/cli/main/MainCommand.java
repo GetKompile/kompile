@@ -55,6 +55,7 @@ import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.kclaw.KclawCommand;
 import ai.kompile.cli.main.knowledge.KnowledgeCommand;
 import ai.kompile.cli.main.manage.ManageComponents;
+import ai.kompile.cli.main.models.AudioCommand;
 import ai.kompile.cli.main.models.LocalModelsCommand;
 import ai.kompile.cli.main.onboarding.ExplainCommand;
 import ai.kompile.cli.main.onboarding.OnboardCommand;
@@ -109,6 +110,7 @@ import java.util.concurrent.Callable;
                 ListComponentsCommand.class,
                 ManageComponents.class,
                 LocalModelsCommand.class,
+                AudioCommand.class,
                 SdkMain.class,
                 PipelineMain.class,
                 // Chat and agent commands
