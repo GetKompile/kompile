@@ -104,6 +104,16 @@ public abstract class BasePipelineExecutor implements PipelineExecutor {
         for (StepConfig stepConfig : pipeline.getSteps()) {
             String runnerClassName = stepConfig.runnerClassName();
             PipelineStepRunnerFactory factory = runnerFactories.get(runnerClassName);
+            if (factory == null && runnerClassName != null && !runnerClassName.isBlank()) {
+                String expectedFactoryClass = runnerClassName + "Factory";
+                for (PipelineStepRunnerFactory candidate : runnerFactories.values()) {
+                    if (expectedFactoryClass.equals(candidate.getClass().getName())
+                            || runnerClassName.equals(candidate.stepTypeName())) {
+                        factory = candidate;
+                        break;
+                    }
+                }
+            }
             if (factory == null) {
                 throw new IllegalStateException(String.format(
                         "No PipelineStepRunnerFactory found for runner class '%s' specified in StepConfig. " +

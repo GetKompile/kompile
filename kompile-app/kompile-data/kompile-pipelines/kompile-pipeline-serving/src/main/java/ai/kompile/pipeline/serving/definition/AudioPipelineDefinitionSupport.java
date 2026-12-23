@@ -127,7 +127,7 @@ public final class AudioPipelineDefinitionSupport {
 
         Map<String, Object> pronStep = new LinkedHashMap<>();
         pronStep.put("@class", "ai.kompile.pipelines.framework.core.config.GenericStepConfig");
-        pronStep.put("runnerClassName", PRONUNCIATION_RUNNER_CLASS);
+        pronStep.put("runnerClassName", PRONUNCIATION_STEP_TYPE);
         pronStep.put("parameters", pronParams);
 
         Map<String, Object> audioParams = new LinkedHashMap<>();
@@ -145,7 +145,7 @@ public final class AudioPipelineDefinitionSupport {
 
         Map<String, Object> audioStep = new LinkedHashMap<>();
         audioStep.put("@class", "ai.kompile.pipelines.framework.core.config.GenericStepConfig");
-        audioStep.put("runnerClassName", AUDIO_RUNNER_CLASS);
+        audioStep.put("runnerClassName", AUDIO_STEP_TYPE);
         audioStep.put("parameters", audioParams);
 
         Map<String, Object> spec = new LinkedHashMap<>();
@@ -207,7 +207,7 @@ public final class AudioPipelineDefinitionSupport {
                                                                   Map<String, Object> params) {
         Map<String, Object> step = new LinkedHashMap<>();
         step.put("@class", "ai.kompile.pipelines.framework.core.config.GenericStepConfig");
-        step.put("runnerClassName", AUDIO_RUNNER_CLASS);
+        step.put("runnerClassName", AUDIO_STEP_TYPE);
         step.put("parameters", new LinkedHashMap<>(params));
 
         Map<String, Object> spec = new LinkedHashMap<>();
