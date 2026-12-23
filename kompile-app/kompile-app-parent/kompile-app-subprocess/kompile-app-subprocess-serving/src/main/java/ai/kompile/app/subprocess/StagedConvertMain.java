@@ -235,8 +235,12 @@ public final class StagedConvertMain {
      *  v7: dense HALF/BFLOAT16 linear projections default to LEGACY Tensor-Core
      *  matmul (CUBLAS_COMPUTE_32F) instead of scalar SERIAL_FMA unless bundled MTP
      *  weights are present, so previously staged dense BF16/FP16 .sdz caches
-     *  automatically restage onto Tensor Cores. */
-    static final String STAGE_FORMAT_VERSION = "7";
+     *  automatically restage onto Tensor Cores.
+     *  v8: HorizontalFusionOptimizations resolves reshape rank so ALL transformer
+     *  layers horizontally fuse Q+K+V+gate and ffn_gate+ffn_up as K-contiguous
+     *  transposeB=true matmuls, and MuseGlimmer eliminates outer BF16<->FP32 norm,
+     *  SwiGLU, and attn_gate casts to unlock SkipRmsNorm and SwishMul fusion. */
+    static final String STAGE_FORMAT_VERSION = "8";
 
     private static void writeStageReport(
             Path input, Path output, String format, String weightDtype, long startMs,

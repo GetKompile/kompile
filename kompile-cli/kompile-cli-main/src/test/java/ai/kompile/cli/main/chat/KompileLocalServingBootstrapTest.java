@@ -329,11 +329,11 @@ class KompileLocalServingBootstrapTest {
         Path staged = Files.writeString(tempDir.resolve("model.sdz"), "staged");
         Path report = staged.resolveSibling(staged.getFileName() + ".stage.json");
 
-        Files.writeString(report, "{\"stageFormatVersion\": \"6\"}");
-        assertFalse(KompileLocalServingBootstrap.isStagedArtifactValid(staged),
-                "a converter-v6 artifact must be restaged by the v7 runtime");
-
         Files.writeString(report, "{\"stageFormatVersion\": \"7\"}");
+        assertFalse(KompileLocalServingBootstrap.isStagedArtifactValid(staged),
+                "a converter-v7 artifact must be restaged by the v8 runtime");
+
+        Files.writeString(report, "{\"stageFormatVersion\": \"8\"}");
         assertTrue(KompileLocalServingBootstrap.isStagedArtifactValid(staged));
 
         Path primary = Files.writeString(tempDir.resolve("model.safetensors"), "trunk");
@@ -341,7 +341,7 @@ class KompileLocalServingBootstrapTest {
         assertFalse(KompileLocalServingBootstrap.isStagedArtifactValid(staged, primary),
                 "presence of an untracked model_mtp.safetensors sidecar must invalidate stale cache");
         String fp = KompileLocalServingBootstrap.computeSidecarFingerprint(primary);
-        Files.writeString(report, "{\"stageFormatVersion\": \"7\", \"sidecarFingerprint\": \"" + fp + "\"}");
+        Files.writeString(report, "{\"stageFormatVersion\": \"8\", \"sidecarFingerprint\": \"" + fp + "\"}");
         assertTrue(KompileLocalServingBootstrap.isStagedArtifactValid(staged, primary));
 
         Files.writeString(mtp, "mtp-v2-longer");

@@ -951,7 +951,7 @@ public final class KompileLocalServingBootstrap {
     }
 
     /** Must match StagedConvertMain.STAGE_FORMAT_VERSION. */
-    private static final String STAGE_FORMAT_VERSION = "7";
+    private static final String STAGE_FORMAT_VERSION = "8";
 
     private static Path javaExecutable(Properties properties) {
         String configured = property(properties, JAVA_EXECUTABLE_PROPERTY);
