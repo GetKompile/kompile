@@ -153,4 +153,38 @@ class LocalAudioSynthesisServiceTest {
             stubStaging.stop(0);
         }
     }
+
+    @Test
+    void discoversZonos3AndPiperFromAudioSynthesisSubdir(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("home");
+        Path install = tempDir.resolve("install");
+        Path synthRoot = home.resolve("models").resolve("audio-synthesis");
+
+        Path zonosDir = synthRoot.resolve("Zyphra_ZONOS3-Small").resolve("zonos3");
+        Files.createDirectories(zonosDir);
+        Files.write(zonosDir.resolve("lm_dense.safetensors"), new byte[]{1, 2});
+        Files.write(zonosDir.resolve("codec_decoder.safetensors"), new byte[]{3, 4});
+
+        Path piperDir = synthRoot.resolve("piper-en-us-lessac-medium");
+        Files.createDirectories(piperDir);
+        Files.write(piperDir.resolve("en_US-lessac-medium.onnx"), new byte[]{5, 6});
+        Files.writeString(piperDir.resolve("en_US-lessac-medium.onnx.json"), "{}");
+
+        List<LocalAudioSynthesisService.ResolvedLocalAudioModel> list =
+                LocalAudioSynthesisService.listLocalAudioModels(home, install);
+        assertEquals(2, list.size());
+
+        Optional<LocalAudioSynthesisService.ResolvedLocalAudioModel> zonos =
+                LocalAudioSynthesisService.resolveLocalAudioModel(home, install, "Zyphra/ZONOS3-Small");
+        assertTrue(zonos.isPresent());
+        assertEquals("zonos3_tts", zonos.get().backend());
+        assertEquals(44_100, zonos.get().sampleRateHz());
+        assertEquals(zonosDir.toAbsolutePath().normalize(), zonos.get().modelPath());
+
+        Optional<LocalAudioSynthesisService.ResolvedLocalAudioModel> piper =
+                LocalAudioSynthesisService.resolveLocalAudioModel(home, install, "piper-en-us-lessac-medium");
+        assertTrue(piper.isPresent());
+        assertEquals("piper_tts", piper.get().backend());
+        assertEquals(22_050, piper.get().sampleRateHz());
+    }
 }

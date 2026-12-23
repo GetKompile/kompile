@@ -22,11 +22,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -93,7 +96,9 @@ public class HarnessAudioController {
             new AudioModelOption("piper-en-us-amy-low", "Piper en-US Amy (Low, fast)",
                     "piper", "", 16_000, false, true),
             new AudioModelOption("piper-en-us-libritts-r-medium", "Piper en-US LibriTTS-R (Multi-speaker)",
-                    "piper", "", 22_050, false, true)
+                    "piper", "", 22_050, false, true),
+            new AudioModelOption("Zyphra_ZONOS3-Small", "Zyphra ZONOS3-Small (44.1 kHz TTS + ASR)",
+                    "zonos3", "", 44_100, false, true)
     );
 
     @FunctionalInterface
@@ -150,7 +155,8 @@ public class HarnessAudioController {
     public Map<String, Object> status() {
         boolean localRuntimeInstalled = localRuntimeDetector.getAsBoolean();
         StagingProbeResult probe = probeStaging();
-        List<AudioModelOption> models = mergeModelOptions(probe.models(), readLocalRegistryAudioModels());
+        List<AudioModelOption> models = mergeModelOptions(probe.models(), readLocalAudioModels());
+        List<TranscriptionModelOption> transcriptionModels = readLocalTranscriptionModels();
         List<AudioPeerOption> peers = readConfiguredPeers();
         boolean peerAvailable = !peers.isEmpty();
         boolean ready = probe.reachable() || localRuntimeInstalled || peerAvailable;
@@ -159,6 +165,7 @@ public class HarnessAudioController {
         out.put("configured", !stagingBaseUrl.isBlank() || localRuntimeInstalled || peerAvailable);
         out.put("stagingUrl", stagingBaseUrl);
         out.put("streamPath", "/api/agents/chat/audio/stream");
+        out.put("transcriptionPath", "/api/agents/chat/audio/transcribe");
         out.put("formats", List.of("pcm", "sse"));
         out.put("executionModes", List.of("auto", "local", "peer", "staging"));
         out.put("requiresLocalRuntime", true);
@@ -170,10 +177,220 @@ public class HarnessAudioController {
         out.put("installCommand", INSTALL_LOCAL_RUNTIME_COMMAND);
         out.put("sourcesRoute", SOURCES_LOCAL_RUNTIME_ROUTE);
         out.put("setupMessage", buildSetupMessage(localRuntimeInstalled, probe.reachable(), peerAvailable));
-        out.put("engines", List.of("kokoro", "piper"));
+        out.put("engines", List.of("kokoro", "piper", "zonos3"));
+        out.put("sttEngines", List.of("whisper", "parakeet", "conformer", "moonshine", "zonos3"));
         out.put("kokoroVoices", KOKORO_VOICES);
         out.put("models", models);
+        out.put("transcriptionModels", transcriptionModels);
         return out;
+    }
+
+    /**
+     * Transcribe uploaded audio (WAV/PCM/etc.) via local {@code samediff-audio} ({@code kompile audio transcribe})
+     * or Model Staging ({@code /api/audio/transcribe}). Supports Whisper ONNX, NVIDIA Parakeet TDT,
+     * Conformer/Wav2Vec2/HuBERT/SenseVoice CTC, Moonshine, and Zyphra ZONOS3-Small.
+     */
+    @PostMapping(value = "/transcribe", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<Map<String, Object>> transcribeMultipart(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "model", required = false) String model,
+            @RequestParam(value = "executionMode", required = false) String executionMode,
+            @RequestParam(value = "stagingUrl", required = false) String stagingUrl) throws IOException {
+        if (file == null || file.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "file must not be empty"));
+        }
+        return handleTranscribe(file.getBytes(), file.getOriginalFilename(), model, executionMode, stagingUrl);
+    }
+
+    @PostMapping(value = "/transcribe", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<Map<String, Object>> transcribeJson(@RequestBody AudioTranscribeRequest request) {
+        if (request == null || request.audioBase64() == null || request.audioBase64().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "audioBase64 must not be blank"));
+        }
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(request.audioBase64().trim());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "Invalid base64 audio payload"));
+        }
+        if (bytes.length == 0) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "Decoded audio payload is empty"));
+        }
+        return handleTranscribe(bytes, request.filename(), request.model(), request.executionMode(), request.stagingUrl());
+    }
+
+    private ResponseEntity<Map<String, Object>> handleTranscribe(
+            byte[] audioBytes,
+            String filename,
+            String model,
+            String rawExecutionMode,
+            String stagingUrlOverride) {
+        String executionMode = normalizeExecutionMode(rawExecutionMode);
+        if (executionMode == null || "peer".equals(executionMode)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "ok", false,
+                    "error", "executionMode for transcription must be 'auto', 'local', or 'staging'"));
+        }
+        boolean localRuntimeInstalled = localRuntimeDetector.getAsBoolean();
+        boolean hasExplicitStaging = stagingUrlOverride != null && !stagingUrlOverride.isBlank()
+                && !stagingUrlOverride.trim().startsWith("peer://");
+
+        boolean useStaging = "staging".equals(executionMode)
+                || ("auto".equals(executionMode) && (hasExplicitStaging || (!localRuntimeInstalled && isStagingReachableQuick())));
+        if (useStaging) {
+            return transcribeViaStaging(audioBytes, filename, model, stagingUrlOverride);
+        }
+        if (!localRuntimeInstalled) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
+                    "ok", false,
+                    "error", "Local speech transcription requires Kompile local-runtime "
+                            + "(run '" + INSTALL_LOCAL_RUNTIME_COMMAND + "')."));
+        }
+        return transcribeViaCli(audioBytes, filename, model);
+    }
+
+    private ResponseEntity<Map<String, Object>> transcribeViaCli(
+            byte[] audioBytes,
+            String filename,
+            String model) {
+        String ext = ".wav";
+        if (filename != null) {
+            int dot = filename.lastIndexOf('.');
+            if (dot >= 0 && dot < filename.length() - 1) {
+                String candidate = filename.substring(dot).replaceAll("[^A-Za-z0-9.]", "");
+                if (candidate.length() >= 2 && candidate.length() <= 8) {
+                    ext = candidate;
+                }
+            }
+        }
+        Path tmpFile = null;
+        try {
+            tmpFile = Files.createTempFile("kompile-harness-stt-", ext);
+            Files.write(tmpFile, audioBytes);
+
+            List<String> args = new ArrayList<>();
+            args.add("audio");
+            args.add("transcribe");
+            args.add(tmpFile.toString());
+            args.add("--json");
+            if (model != null && !model.isBlank()) {
+                args.add("--model");
+                args.add(model.trim());
+            }
+
+            List<String> outLines = new ArrayList<>();
+            cliAudioRunner.run(args, "", outLines::add);
+
+            JsonNode parsed = extractJsonObject(outLines);
+            if (parsed == null || !parsed.isObject()) {
+                return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
+                        "ok", false,
+                        "error", "Transcription CLI produced no valid JSON response"));
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = JSON.convertValue(parsed, LinkedHashMap.class);
+            boolean ok = parsed.path("ok").asBoolean(false);
+            return ok
+                    ? ResponseEntity.ok(body)
+                    : ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(body);
+        } catch (IOException e) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
+                    "ok", false,
+                    "error", e.getMessage() != null ? e.getMessage() : "Local transcription failed"));
+        } finally {
+            if (tmpFile != null) {
+                try {
+                    Files.deleteIfExists(tmpFile);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    private ResponseEntity<Map<String, Object>> transcribeViaStaging(
+            byte[] audioBytes,
+            String filename,
+            String model,
+            String stagingUrlOverride) {
+        String effectiveBase = (stagingUrlOverride != null && !stagingUrlOverride.isBlank())
+                ? normalizeBaseUrl(stagingUrlOverride)
+                : stagingBaseUrl;
+        if (effectiveBase.isBlank()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
+                    "ok", false,
+                    "error", "No Kompile Model Staging URL configured for audio transcription"));
+        }
+        String safeName = (filename != null && !filename.isBlank())
+                ? filename.replaceAll("[^A-Za-z0-9._-]", "_")
+                : "audio.wav";
+        String boundary = "----KompileAudioBoundary" + System.nanoTime();
+        try {
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+            if (model != null && !model.isBlank()) {
+                baos.write(("--" + boundary + "\r\n"
+                        + "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
+                        + model.trim() + "\r\n").getBytes(StandardCharsets.UTF_8));
+            }
+            baos.write(("--" + boundary + "\r\n"
+                    + "Content-Disposition: form-data; name=\"file\"; filename=\"" + safeName + "\"\r\n"
+                    + "Content-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            baos.write(audioBytes);
+            baos.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+            HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(effectiveBase + "/api/audio/transcribe"))
+                    .timeout(Duration.ofSeconds(180))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(baos.toByteArray()));
+            if (!bearerToken.isBlank()) {
+                req.header("Authorization", "Bearer " + bearerToken);
+            }
+            HttpResponse<String> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            JsonNode node = JSON.readTree(resp.body());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = node.isObject()
+                    ? JSON.convertValue(node, LinkedHashMap.class)
+                    : Map.of("ok", resp.statusCode() >= 200 && resp.statusCode() < 300, "raw", resp.body());
+            return ResponseEntity.status(resp.statusCode()).body(body);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
+                    "ok", false, "error", "Staging transcription interrupted"));
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
+                    "ok", false,
+                    "error", "Could not reach Model Staging transcription endpoint at " + effectiveBase
+                            + ": " + (e.getMessage() != null ? e.getMessage() : e.toString())));
+        }
+    }
+
+    private static JsonNode extractJsonObject(List<String> lines) {
+        if (lines == null || lines.isEmpty()) {
+            return null;
+        }
+        String joined = String.join("\n", lines).trim();
+        // Fast path: whole stdout is a single JSON object
+        if (joined.startsWith("{")) {
+            try {
+                return JSON.readTree(joined);
+            } catch (Exception ignored) {
+            }
+        }
+        // Tolerate leading/trailing ND4J/SLF4J startup or shutdown log lines around the JSON block
+        for (int i = 0; i < lines.size(); i++) {
+            String trimmed = lines.get(i).trim();
+            if (trimmed.startsWith("{")) {
+                String tail = String.join("\n", lines.subList(i, lines.size())).trim();
+                int lastClose = tail.lastIndexOf('}');
+                if (lastClose > 0) {
+                    try {
+                        return JSON.readTree(tail.substring(0, lastClose + 1));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -619,8 +836,10 @@ public class HarnessAudioController {
         command.addAll(cliArgs);
         Process process = new ProcessBuilder(command).start();
         try (OutputStream stdin = process.getOutputStream()) {
-            stdin.write(stdinText.getBytes(StandardCharsets.UTF_8));
-            stdin.flush();
+            if (stdinText != null && !stdinText.isEmpty()) {
+                stdin.write(stdinText.getBytes(StandardCharsets.UTF_8));
+                stdin.flush();
+            }
         }
         StringBuilder stderrBuf = new StringBuilder();
         Thread errThread = new Thread(() -> {
@@ -697,16 +916,166 @@ public class HarnessAudioController {
         }
     }
 
-    private List<AudioModelOption> readLocalRegistryAudioModels() {
-        if (modelsRegistryFile == null || !Files.isRegularFile(modelsRegistryFile)) {
-            return List.of();
+    private List<AudioModelOption> readLocalAudioModels() {
+        List<AudioModelOption> out = new ArrayList<>();
+        Set<String> seenLower = new LinkedHashSet<>();
+        if (modelsRegistryFile != null && Files.isRegularFile(modelsRegistryFile)) {
+            try {
+                String raw = Files.readString(modelsRegistryFile, StandardCharsets.UTF_8);
+                for (AudioModelOption opt : parseAudioModelsFromJson(raw)) {
+                    if (seenLower.add(opt.id().toLowerCase(Locale.ROOT))) {
+                        out.add(opt);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
         }
-        try {
-            String raw = Files.readString(modelsRegistryFile, StandardCharsets.UTF_8);
-            return parseAudioModelsFromJson(raw);
-        } catch (Exception ignored) {
-            return List.of();
+        Path modelsRoot = modelsRegistryFile != null ? modelsRegistryFile.getParent() : null;
+        if (modelsRoot != null) {
+            Path synthDir = modelsRoot.resolve("audio-synthesis");
+            if (Files.isDirectory(synthDir)) {
+                try (Stream<Path> children = Files.list(synthDir)) {
+                    children.sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                            .forEach(child -> {
+                                String id = child.getFileName().toString();
+                                if (seenLower.contains(id.toLowerCase(Locale.ROOT))) {
+                                    return;
+                                }
+                                AudioModelOption detected = detectLocalSynthesisDir(id, child);
+                                if (detected != null && seenLower.add(id.toLowerCase(Locale.ROOT))) {
+                                    out.add(detected);
+                                }
+                            });
+                } catch (Exception ignored) {
+                }
+            }
         }
+        return out;
+    }
+
+    private List<TranscriptionModelOption> readLocalTranscriptionModels() {
+        Map<String, TranscriptionModelOption> byId = new LinkedHashMap<>();
+        Path modelsRoot = modelsRegistryFile != null ? modelsRegistryFile.getParent() : null;
+        if (modelsRegistryFile != null && Files.isRegularFile(modelsRegistryFile)) {
+            try {
+                JsonNode root = JSON.readTree(Files.readString(modelsRegistryFile, StandardCharsets.UTF_8));
+                JsonNode modelsNode = root.get("models");
+                if (modelsNode != null && modelsNode.isObject()) {
+                    var fields = modelsNode.fields();
+                    while (fields.hasNext()) {
+                        var entry = fields.next();
+                        JsonNode node = entry.getValue();
+                        if (node == null || !node.isObject()) continue;
+                        String type = textOf(node, "type").toLowerCase(Locale.ROOT);
+                        if ("audio_transcription".equals(type) || "audio-transcription".equals(type)
+                                || "stt".equals(type) || "asr".equals(type)) {
+                            String id = entry.getKey();
+                            byId.putIfAbsent(id.toLowerCase(Locale.ROOT),
+                                    new TranscriptionModelOption(id, id, inferSttEngine(id, null), true));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (modelsRoot != null) {
+            Path sttDir = modelsRoot.resolve("audio-transcription");
+            if (Files.isDirectory(sttDir)) {
+                try (Stream<Path> children = Files.list(sttDir)) {
+                    children.sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                            .forEach(child -> {
+                                if (hasModelFiles(child)) {
+                                    String id = child.getFileName().toString();
+                                    byId.putIfAbsent(id.toLowerCase(Locale.ROOT),
+                                            new TranscriptionModelOption(id, id, inferSttEngine(id, child), true));
+                                }
+                            });
+                } catch (Exception ignored) {
+                }
+            }
+            Path synthDir = modelsRoot.resolve("audio-synthesis");
+            if (Files.isDirectory(synthDir)) {
+                try (Stream<Path> children = Files.list(synthDir)) {
+                    children.sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                            .forEach(child -> {
+                                if (isZonos3Dir(child)) {
+                                    String id = child.getFileName().toString();
+                                    byId.putIfAbsent(id.toLowerCase(Locale.ROOT),
+                                            new TranscriptionModelOption(id, id + " (TTS + ASR)", "zonos3", true));
+                                }
+                            });
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return List.copyOf(byId.values());
+    }
+
+    private static AudioModelOption detectLocalSynthesisDir(String id, Path dir) {
+        if (dir == null || !Files.exists(dir)) {
+            return null;
+        }
+        if (isZonos3Dir(dir)) {
+            return new AudioModelOption(id, id, "zonos3", "", 44_100, true, false);
+        }
+        if (!hasModelFiles(dir)) {
+            return null;
+        }
+        String lower = id.toLowerCase(Locale.ROOT);
+        if (lower.contains("piper") || lower.contains("vits")) {
+            return new AudioModelOption(id, id, "piper", "", 22_050, true, false);
+        }
+        if (lower.contains("kokoro")) {
+            return new AudioModelOption(id, id, "kokoro", "af_heart", 24_000, true, false);
+        }
+        return new AudioModelOption(id, id, "custom", "", 24_000, true, false);
+    }
+
+    private static boolean isZonos3Dir(Path dir) {
+        if (dir == null || !Files.isDirectory(dir)) {
+            return false;
+        }
+        if (Files.isRegularFile(dir.resolve("lm_dense.safetensors"))
+                || Files.isRegularFile(dir.resolve("lm_nvfp4.safetensors"))
+                || Files.isRegularFile(dir.resolve("codec_decoder.safetensors"))) {
+            return true;
+        }
+        Path nested = dir.resolve("zonos3");
+        return Files.isDirectory(nested)
+                && (Files.isRegularFile(nested.resolve("lm_dense.safetensors"))
+                || Files.isRegularFile(nested.resolve("lm_nvfp4.safetensors"))
+                || Files.isRegularFile(nested.resolve("codec_decoder.safetensors")));
+    }
+
+    private static boolean hasModelFiles(Path path) {
+        if (path == null || !Files.exists(path)) {
+            return false;
+        }
+        if (Files.isRegularFile(path)) {
+            String n = path.getFileName().toString().toLowerCase(Locale.ROOT);
+            return n.endsWith(".onnx") || n.endsWith(".safetensors") || n.endsWith(".bin")
+                    || n.endsWith(".sd") || n.endsWith(".sdz");
+        }
+        try (Stream<Path> walk = Files.walk(path, 2)) {
+            return walk.filter(Files::isRegularFile).anyMatch(p -> {
+                String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                return n.endsWith(".onnx") || n.endsWith(".safetensors") || n.endsWith(".sd") || n.endsWith(".sdz");
+            });
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static String inferSttEngine(String id, Path path) {
+        if (isZonos3Dir(path)) return "zonos3";
+        String lower = id == null ? "" : id.toLowerCase(Locale.ROOT);
+        if (lower.contains("zonos")) return "zonos3";
+        if (lower.contains("parakeet") || lower.contains("tdt")) return "parakeet";
+        if (lower.contains("moonshine")) return "moonshine";
+        if (lower.contains("conformer") || lower.contains("wav2vec") || lower.contains("hubert")
+                || lower.contains("sensevoice")) return "ctc";
+        if (lower.contains("whisper")) return "whisper";
+        return "samediff-audio";
     }
 
     private static List<AudioModelOption> parseAudioModelsFromJson(String body) {
@@ -765,12 +1134,16 @@ public class HarnessAudioController {
                 || (audioCfg != null && audioCfg.isObject())
                 || backend.contains("kokoro")
                 || backend.contains("piper")
+                || backend.contains("zonos")
                 || lowerId.contains("kokoro")
-                || lowerId.contains("piper");
+                || lowerId.contains("piper")
+                || lowerId.contains("zonos");
         if (!isAudio) {
             return;
         }
-        String engine = (backend.contains("piper") || lowerId.contains("piper"))
+        String engine = (backend.contains("zonos") || lowerId.contains("zonos"))
+                ? "zonos3"
+                : (backend.contains("piper") || lowerId.contains("piper"))
                 ? "piper"
                 : (backend.contains("kokoro") || lowerId.contains("kokoro"))
                 ? "kokoro"
@@ -779,9 +1152,10 @@ public class HarnessAudioController {
         if (defaultVoice.isEmpty() && "kokoro".equals(engine)) {
             defaultVoice = "af_heart";
         }
+        int defaultSr = "zonos3".equals(engine) ? 44_100 : ("piper".equals(engine) ? 22_050 : 24_000);
         int sampleRate = audioCfg != null && audioCfg.isObject() && audioCfg.has("sample_rate_hz")
-                ? audioCfg.path("sample_rate_hz").asInt("piper".equals(engine) ? 22_050 : 24_000)
-                : ("piper".equals(engine) ? 22_050 : 24_000);
+                ? audioCfg.path("sample_rate_hz").asInt(defaultSr)
+                : defaultSr;
         target.add(new AudioModelOption(id, id, engine, defaultVoice, sampleRate, true, false));
     }
 
@@ -904,6 +1278,21 @@ public class HarnessAudioController {
             int sampleRateHz,
             boolean installed,
             boolean preset
+    ) { }
+
+    public record TranscriptionModelOption(
+            String id,
+            String label,
+            String engine,
+            boolean installed
+    ) { }
+
+    public record AudioTranscribeRequest(
+            String audioBase64,
+            String filename,
+            String model,
+            String executionMode,
+            String stagingUrl
     ) { }
 
     private static String normalizeBaseUrl(String raw) {

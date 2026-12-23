@@ -368,7 +368,7 @@ public final class LocalAudioSynthesisService {
             }
         }
 
-        // 2. Direct directory scan under ~/.kompile/models/<id> or explicit local file/dir path
+        // 2. Direct directory scan under ~/.kompile/models/<id>, audio-synthesis/<id>, or explicit local file/dir path
         if (!cleanId.isEmpty()) {
             Path direct = Path.of(cleanId);
             if (direct.isAbsolute() && Files.exists(direct)) {
@@ -377,10 +377,19 @@ public final class LocalAudioSynthesisService {
                     return fromPath;
                 }
             }
+            String sanitizedId = cleanId.replace('/', '_');
             for (Path modelsRoot : modelRoots) {
-                for (Path candidateDir : List.of(
-                        modelsRoot.resolve(cleanId),
-                        modelsRoot.resolve("pipelines").resolve(cleanId))) {
+                List<Path> candidates = new ArrayList<>();
+                candidates.add(modelsRoot.resolve("audio-synthesis").resolve(cleanId));
+                if (!sanitizedId.equals(cleanId)) {
+                    candidates.add(modelsRoot.resolve("audio-synthesis").resolve(sanitizedId));
+                }
+                candidates.add(modelsRoot.resolve(cleanId));
+                if (!sanitizedId.equals(cleanId)) {
+                    candidates.add(modelsRoot.resolve(sanitizedId));
+                }
+                candidates.add(modelsRoot.resolve("pipelines").resolve(cleanId));
+                for (Path candidateDir : candidates) {
                     if (Files.exists(candidateDir)) {
                         Optional<ResolvedLocalAudioModel> fromDir = resolveFromDirectoryOrFile(cleanId, candidateDir);
                         if (fromDir.isPresent()) {
@@ -389,16 +398,27 @@ public final class LocalAudioSynthesisService {
                     }
                 }
             }
+            // Case-insensitive match against discovered local audio-synthesis directory models
+            for (ResolvedLocalAudioModel candidate : listLocalAudioModels(kompileHome, installRoot)) {
+                if (candidate.modelId().equalsIgnoreCase(cleanId)
+                        || candidate.modelId().equalsIgnoreCase(sanitizedId)) {
+                    return Optional.of(candidate);
+                }
+            }
             return Optional.empty();
         }
 
         if (activeFallback != null) {
             return Optional.of(activeFallback);
         }
-        return Optional.ofNullable(firstFallback);
+        if (firstFallback != null) {
+            return Optional.of(firstFallback);
+        }
+        List<ResolvedLocalAudioModel> scanned = listLocalAudioModels(kompileHome, installRoot);
+        return scanned.isEmpty() ? Optional.empty() : Optional.of(scanned.get(0));
     }
 
-    /** Discover all locally registered audio_synthesis models from registry.json (pure JSON, zero ML deps). */
+    /** Discover all locally registered or downloaded audio_synthesis models (pure JSON + directory scan, zero ML deps). */
     public static List<ResolvedLocalAudioModel> listLocalAudioModels(Path kompileHome, Path installRoot) {
         Map<String, ResolvedLocalAudioModel> byId = new LinkedHashMap<>();
         List<Path> modelRoots = new ArrayList<>();
@@ -413,25 +433,37 @@ public final class LocalAudioSynthesisService {
         }
         for (Path modelsRoot : modelRoots) {
             Path registryFile = modelsRoot.resolve("registry.json");
-            if (!Files.isRegularFile(registryFile)) {
-                continue;
-            }
-            try {
-                JsonNode root = MAPPER.readTree(Files.readString(registryFile, StandardCharsets.UTF_8));
-                JsonNode modelsNode = root.path("models");
-                if (!modelsNode.isObject()) {
-                    continue;
-                }
-                var fields = modelsNode.fields();
-                while (fields.hasNext()) {
-                    var entry = fields.next();
-                    ResolvedLocalAudioModel candidate = parseRegistryEntry(modelsRoot, entry.getKey(), entry.getValue());
-                    if (candidate != null) {
-                        byId.putIfAbsent(candidate.modelId().toLowerCase(Locale.ROOT), candidate);
+            if (Files.isRegularFile(registryFile)) {
+                try {
+                    JsonNode root = MAPPER.readTree(Files.readString(registryFile, StandardCharsets.UTF_8));
+                    JsonNode modelsNode = root.path("models");
+                    if (modelsNode.isObject()) {
+                        var fields = modelsNode.fields();
+                        while (fields.hasNext()) {
+                            var entry = fields.next();
+                            ResolvedLocalAudioModel candidate = parseRegistryEntry(modelsRoot, entry.getKey(), entry.getValue());
+                            if (candidate != null) {
+                                byId.putIfAbsent(candidate.modelId().toLowerCase(Locale.ROOT), candidate);
+                            }
+                        }
                     }
+                } catch (Exception ignored) {
+                    // Keep listing resilient
                 }
-            } catch (Exception ignored) {
-                // Keep listing resilient
+            }
+            // Also scan ~/.kompile/models/audio-synthesis/* (Piper, Kokoro, ZONOS3-Small)
+            Path synthDir = modelsRoot.resolve("audio-synthesis");
+            if (Files.isDirectory(synthDir)) {
+                try (Stream<Path> children = Files.list(synthDir)) {
+                    children.sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                            .forEach(child -> {
+                                String id = child.getFileName().toString();
+                                resolveFromDirectoryOrFile(id, child).ifPresent(resolved ->
+                                        byId.putIfAbsent(resolved.modelId().toLowerCase(Locale.ROOT), resolved));
+                            });
+                } catch (IOException ignored) {
+                    // Keep listing resilient
+                }
             }
         }
         return List.copyOf(byId.values());
@@ -514,8 +546,10 @@ public final class LocalAudioSynthesisService {
                 || (audioCfg != null && audioCfg.isObject())
                 || backend.contains("kokoro")
                 || backend.contains("piper")
+                || backend.contains("zonos")
                 || lowerId.contains("kokoro")
-                || lowerId.contains("piper");
+                || lowerId.contains("piper")
+                || lowerId.contains("zonos");
         if (!isAudio) {
             return null;
         }
@@ -524,6 +558,19 @@ public final class LocalAudioSynthesisService {
         Path modelDir = relPath.isEmpty()
                 ? modelsRoot.resolve(modelId).normalize()
                 : (Path.of(relPath).isAbsolute() ? Path.of(relPath).normalize() : modelsRoot.resolve(relPath).normalize());
+        Path zonosDir = resolveZonos3Dir(modelDir);
+        if (zonosDir != null || backend.contains("zonos") || lowerId.contains("zonos")) {
+            Path effectiveZonosDir = zonosDir != null ? zonosDir : modelDir;
+            if (!Files.isDirectory(effectiveZonosDir)) {
+                return null;
+            }
+            int sampleRate = audioCfg != null && audioCfg.has("sample_rate_hz")
+                    ? audioCfg.path("sample_rate_hz").asInt(44_100)
+                    : 44_100;
+            String defaultVoice = audioCfg != null ? audioCfg.path("voice").asText("").trim() : "";
+            return new ResolvedLocalAudioModel(
+                    modelId, "zonos3_tts", effectiveZonosDir, null, null, sampleRate, defaultVoice, "registry");
+        }
         String modelFileName = node.path("modelFile").asText("").trim();
         Path modelFile = modelFileName.isEmpty()
                 ? findPrimaryOnnxFile(modelDir).orElse(null)
@@ -552,6 +599,13 @@ public final class LocalAudioSynthesisService {
     }
 
     private static Optional<ResolvedLocalAudioModel> resolveFromDirectoryOrFile(String modelId, Path path) {
+        if (Files.isDirectory(path)) {
+            Path zonosDir = resolveZonos3Dir(path.toAbsolutePath().normalize());
+            if (zonosDir != null) {
+                return Optional.of(new ResolvedLocalAudioModel(
+                        modelId, "zonos3_tts", zonosDir, null, null, 44_100, "", "local-dir"));
+            }
+        }
         Path modelFile;
         Path dir;
         if (Files.isRegularFile(path)) {
@@ -574,6 +628,26 @@ public final class LocalAudioSynthesisService {
         String defaultVoice = "kokoro_tts".equals(backend) ? "af_heart" : "";
         return Optional.of(new ResolvedLocalAudioModel(
                 modelId, backend, modelFile, voicesPath, configPath, sr, defaultVoice, "local-dir"));
+    }
+
+    static Path resolveZonos3Dir(Path dir) {
+        if (dir == null || !Files.isDirectory(dir)) {
+            return null;
+        }
+        if (hasZonos3Files(dir)) {
+            return dir;
+        }
+        Path nested = dir.resolve("zonos3");
+        if (Files.isDirectory(nested) && hasZonos3Files(nested)) {
+            return nested;
+        }
+        return null;
+    }
+
+    private static boolean hasZonos3Files(Path dir) {
+        return Files.isRegularFile(dir.resolve("lm_dense.safetensors"))
+                || Files.isRegularFile(dir.resolve("lm_nvfp4.safetensors"))
+                || Files.isRegularFile(dir.resolve("codec_decoder.safetensors"));
     }
 
     private static Optional<Path> findPrimaryOnnxFile(Path dir) {
@@ -723,17 +797,25 @@ public final class LocalAudioSynthesisService {
             }
 
             String pipelineId = "local-audio-" + model.modelId().replaceAll("[^A-Za-z0-9._-]", "_");
-            UnifiedPipelineDefinition definition = "piper_tts".equals(model.backend())
-                    ? AudioPipelineDefinitionSupport.piperStreaming(
-                            pipelineId,
-                            model.modelPath().toString(),
-                            model.configPath() != null ? model.configPath().toString() : null,
-                            extraParams)
-                    : AudioPipelineDefinitionSupport.kokoroStreaming(
-                            pipelineId,
-                            model.modelPath().toString(),
-                            model.voicesPath() != null ? model.voicesPath().toString() : null,
-                            extraParams);
+            UnifiedPipelineDefinition definition;
+            if ("zonos3_tts".equals(model.backend())) {
+                definition = AudioPipelineDefinitionSupport.zonos3Streaming(
+                        pipelineId,
+                        model.modelPath().toString(),
+                        extraParams);
+            } else if ("piper_tts".equals(model.backend())) {
+                definition = AudioPipelineDefinitionSupport.piperStreaming(
+                        pipelineId,
+                        model.modelPath().toString(),
+                        model.configPath() != null ? model.configPath().toString() : null,
+                        extraParams);
+            } else {
+                definition = AudioPipelineDefinitionSupport.kokoroStreaming(
+                        pipelineId,
+                        model.modelPath().toString(),
+                        model.voicesPath() != null ? model.voicesPath().toString() : null,
+                        extraParams);
+            }
 
             Map<String, Object> input = new LinkedHashMap<>();
             input.put("text", request.text());

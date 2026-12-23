@@ -13,6 +13,7 @@ package ai.kompile.app.web.controllers;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -32,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -214,5 +216,66 @@ class HarnessAudioControllerTest {
                 .andExpect(header().string("X-Audio-Via", "peer:gpu-box"))
                 .andReturn();
         assertArrayEquals(peerPcm, qualifiedPeerRes.getResponse().getContentAsByteArray());
+    }
+
+    @Test
+    void statusDiscoversZonos3AndSttModelsAndTranscribeDelegatesToCli(@TempDir Path tempDir) throws Exception {
+        Path modelsRoot = tempDir.resolve("models");
+        Path zonosDir = modelsRoot.resolve("audio-synthesis").resolve("Zyphra_ZONOS3-Small").resolve("zonos3");
+        Files.createDirectories(zonosDir);
+        Files.write(zonosDir.resolve("lm_dense.safetensors"), new byte[]{1, 2});
+
+        Path whisperDir = modelsRoot.resolve("audio-transcription").resolve("whisper-tiny-en");
+        Files.createDirectories(whisperDir);
+        Files.write(whisperDir.resolve("encoder_model.onnx"), new byte[]{3, 4});
+
+        Path parakeetDir = modelsRoot.resolve("audio-transcription").resolve("parakeet-tdt-0.6b-v2");
+        Files.createDirectories(parakeetDir);
+        Files.write(parakeetDir.resolve("encoder-model.int8.onnx"), new byte[]{5, 6});
+
+        AtomicReference<List<String>> capturedArgs = new AtomicReference<>();
+        HarnessAudioController.CliAudioRunner stubRunner = (args, stdinText, lineConsumer) -> {
+            capturedArgs.set(List.copyOf(args));
+            lineConsumer.accept("[INFO] ND4J backend init");
+            lineConsumer.accept("{\"ok\":true,\"text\":\"Hello from Kompile web\",\"model\":\"parakeet-tdt-0.6b-v2\",\"backend\":\"samediff-audio\",\"segments\":[]}");
+        };
+
+        HarnessAudioController controller = new HarnessAudioController(
+                "http://127.0.0.1:1", "", () -> true, modelsRoot.resolve("registry.json"), null, stubRunner);
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        mvc.perform(get("/api/agents/chat/audio/status"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.transcriptionPath").value("/api/agents/chat/audio/transcribe"))
+                .andExpect(jsonPath("$.engines", hasItem("zonos3")))
+                .andExpect(jsonPath("$.sttEngines", hasItem("parakeet")))
+                .andExpect(jsonPath("$.models[?(@.id=='Zyphra_ZONOS3-Small')].installed", hasItem(true)))
+                .andExpect(jsonPath("$.transcriptionModels[?(@.id=='whisper-tiny-en')].engine", hasItem("whisper")))
+                .andExpect(jsonPath("$.transcriptionModels[?(@.id=='parakeet-tdt-0.6b-v2')].engine", hasItem("parakeet")))
+                .andExpect(jsonPath("$.transcriptionModels[?(@.id=='Zyphra_ZONOS3-Small')].engine", hasItem("zonos3")));
+
+        MockMultipartFile wavFile = new MockMultipartFile(
+                "file", "sample.wav", "audio/wav", "RIFF0000WAVE".getBytes(StandardCharsets.UTF_8));
+        mvc.perform(multipart("/api/agents/chat/audio/transcribe")
+                        .file(wavFile)
+                        .param("model", "parakeet-tdt-0.6b-v2")
+                        .param("executionMode", "local"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true))
+                .andExpect(jsonPath("$.text").value("Hello from Kompile web"))
+                .andExpect(jsonPath("$.model").value("parakeet-tdt-0.6b-v2"));
+        assertTrue(capturedArgs.get().contains("audio"));
+        assertTrue(capturedArgs.get().contains("transcribe"));
+        assertTrue(capturedArgs.get().contains("--json"));
+        assertTrue(capturedArgs.get().contains("parakeet-tdt-0.6b-v2"));
+
+        String b64 = Base64.getEncoder().encodeToString("RIFF0000WAVE".getBytes(StandardCharsets.UTF_8));
+        mvc.perform(post("/api/agents/chat/audio/transcribe")
+                        .contentType("application/json")
+                        .content("{\"audioBase64\":\"" + b64 + "\",\"filename\":\"test.wav\",\"model\":\"Zyphra_ZONOS3-Small\",\"executionMode\":\"local\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ok").value(true))
+                .andExpect(jsonPath("$.text").value("Hello from Kompile web"));
+        assertTrue(capturedArgs.get().contains("Zyphra_ZONOS3-Small"));
     }
 }

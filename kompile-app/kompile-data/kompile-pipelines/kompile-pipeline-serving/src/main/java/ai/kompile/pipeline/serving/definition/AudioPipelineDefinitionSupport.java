@@ -28,9 +28,10 @@ public final class AudioPipelineDefinitionSupport {
     public static final double KOKORO_MAX_SPEED = 2.0d;
     public static final int KOKORO_MAX_PHONEMES_PER_CHUNK = 510;
     public static final int KOKORO_DEFAULT_SAMPLE_RATE_HZ = 24_000;
+    public static final int ZONOS3_DEFAULT_SAMPLE_RATE_HZ = 44_100;
 
     private static final Set<String> SUPPORTED_BACKENDS = Set.of(
-            "auto", "piper_tts", "piper", "kokoro_tts", "kokoro", "samediff_waveform");
+            "auto", "piper_tts", "piper", "kokoro_tts", "kokoro", "zonos3_tts", "zonos3", "samediff_waveform");
     private static final Set<String> SUPPORTED_PHONEMIZERS = Set.of(
             "passthrough", "espeak_ng", "espeak_ng_ipa", "espeak_ng+ipa");
     private static final Set<String> SUPPORTED_OUTPUT_MODES = Set.of(
@@ -82,6 +83,30 @@ public final class AudioPipelineDefinitionSupport {
             params.putAll(extraParams);
         }
         return buildAudioDefinition(pipelineId, "Piper Real-Time Audio Pipeline", params);
+    }
+
+    /**
+     * Build a canonical real-time streaming ZONOS3-Small TTS pipeline definition (44.1 kHz).
+     */
+    public static UnifiedPipelineDefinition zonos3Streaming(String pipelineId,
+                                                            String modelDir,
+                                                            Map<String, Object> extraParams) {
+        Map<String, Object> params = new LinkedHashMap<>();
+        params.put("backend", "zonos3_tts");
+        params.put("modelPath", modelDir);
+        params.put("outputMode", "stream_pcm");
+        params.put("sampleRateHz", ZONOS3_DEFAULT_SAMPLE_RATE_HZ);
+        params.put("interChunkPauseSeconds", 0.0d);
+        if (extraParams != null) {
+            params.putAll(extraParams);
+        }
+        UnifiedPipelineDefinition def = buildAudioDefinition(
+                pipelineId, "ZONOS3-Small Real-Time Audio Pipeline", params);
+        def.setServing(UnifiedPipelineDefinition.ServingConfig.builder()
+                .heapSize("6g")
+                .idleUnloadSeconds(300L)
+                .build());
+        return def;
     }
 
     /**

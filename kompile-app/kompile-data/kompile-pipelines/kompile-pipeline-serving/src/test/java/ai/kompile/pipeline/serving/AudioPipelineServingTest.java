@@ -57,6 +57,18 @@ class AudioPipelineServingTest {
     }
 
     @Test
+    void zonos3StreamingDefinitionPassesValidation() {
+        UnifiedPipelineDefinition def = AudioPipelineDefinitionSupport.zonos3Streaming(
+                "zonos3-rt",
+                "/models/audio-synthesis/Zyphra_ZONOS3-Small/zonos3",
+                Map.of());
+
+        PipelineDefinitionValidator.Validation result = PipelineDefinitionValidator.validate(def);
+        assertTrue(result.valid(), "Expected valid ZONOS3 definition, errors=" + result.errors());
+        assertTrue(result.warnings().isEmpty(), "Unexpected warnings: " + result.warnings());
+    }
+
+    @Test
     void kokoroRejectsOutOfRangeSpeedAndOver510PhonemeChunkLimit() {
         UnifiedPipelineDefinition def = AudioPipelineDefinitionSupport.kokoroStreaming(
                 "kokoro-invalid",

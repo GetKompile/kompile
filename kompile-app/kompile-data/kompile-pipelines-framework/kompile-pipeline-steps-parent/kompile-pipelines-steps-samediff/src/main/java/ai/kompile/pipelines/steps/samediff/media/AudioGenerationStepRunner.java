@@ -32,6 +32,7 @@ import org.eclipse.deeplearning4j.audio.synthesis.Phonemizer;
 import org.eclipse.deeplearning4j.audio.synthesis.PronunciationReplacer;
 import org.eclipse.deeplearning4j.audio.synthesis.SameDiffWaveformGenerator;
 import org.eclipse.deeplearning4j.audio.synthesis.StreamingAudioGenerator;
+import org.eclipse.deeplearning4j.audio.zonos3.Zonos3SmallModel;
 import org.eclipse.deeplearning4j.pipeline.media.GeneratedMediaArtifact;
 import org.eclipse.deeplearning4j.pipeline.media.MediaGenerationRequest;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -82,6 +83,7 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
     private String resolvedBackend;
     private boolean kokoroBackend;
     private boolean piperBackend;
+    private boolean zonos3Backend;
     private int configuredMaxPhonemesPerChunk;
     private Float configuredInterChunkPauseSeconds;
     private PronunciationReplacer stepPronunciationReplacer = PronunciationReplacer.empty();
@@ -117,12 +119,19 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
         }
         Path rawPath = Path.of(modelPathStr).toAbsolutePath().normalize();
         Path baseDir = Files.isDirectory(rawPath) ? rawPath : rawPath.getParent();
-        Path modelFile = Files.isRegularFile(rawPath) ? rawPath : discoverModelFile(baseDir);
-        if (modelFile == null || !Files.isRegularFile(modelFile)) {
+        Path zonos3Dir = resolveZonos3Directory(rawPath);
+        boolean wantsZonos3 = "zonos3_tts".equals(backend) || "zonos3".equals(backend)
+                || ("auto".equals(backend) && zonos3Dir != null);
+        if (wantsZonos3) {
+            backend = "zonos3_tts";
+        }
+
+        Path modelFile = wantsZonos3 ? null : (Files.isRegularFile(rawPath) ? rawPath : discoverModelFile(baseDir));
+        if (!wantsZonos3 && (modelFile == null || !Files.isRegularFile(modelFile))) {
             throw new IOException("Audio generation model file not found at: " + rawPath);
         }
 
-        Path piperConfigCandidate = resolvePiperConfigCandidate(modelFile, baseDir);
+        Path piperConfigCandidate = modelFile != null ? resolvePiperConfigCandidate(modelFile, baseDir) : null;
         if ("auto".equals(backend)) {
             Path voicesCandidate = resolveKokoroVoicesPath(baseDir, MediaStepSupport.stringParam(params, "voicesPath", null));
             boolean hasVoices = voicesCandidate != null && Files.exists(voicesCandidate);
@@ -150,6 +159,7 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
         AudioFileGenerator audioGenerator;
         this.kokoroBackend = "kokoro_tts".equals(backend) || "kokoro".equals(backend);
         this.piperBackend = "piper_tts".equals(backend) || "piper".equals(backend);
+        this.zonos3Backend = "zonos3_tts".equals(backend) || "zonos3".equals(backend);
         if (this.kokoroBackend) {
             this.resolvedBackend = "kokoro_tts";
             Path voicesPath = resolveKokoroVoicesPath(baseDir, MediaStepSupport.stringParam(params, "voicesPath", null));
@@ -278,6 +288,13 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
                 builder.outputName(outputName);
             }
             audioGenerator = builder.build();
+        } else if (this.zonos3Backend) {
+            this.resolvedBackend = "zonos3_tts";
+            Path effectiveZonosDir = zonos3Dir != null ? zonos3Dir : baseDir;
+            if (effectiveZonosDir == null || !Files.isDirectory(effectiveZonosDir)) {
+                throw new IOException("zonos3_tts backend requires a ZONOS3 model directory at: " + rawPath);
+            }
+            audioGenerator = Zonos3SmallModel.fromDirectory(effectiveZonosDir);
         } else {
             this.resolvedBackend = "samediff_waveform";
             String tokenizerTypeStr = MediaStepSupport.stringParam(params, "tokenizerType", "utf8_bytes");
@@ -996,6 +1013,30 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
             default -> throw new IllegalArgumentException(
                     "Unsupported phonemizer '" + mode + "'; expected passthrough, espeak_ng, or espeak_ng_ipa");
         };
+    }
+
+    private static Path resolveZonos3Directory(Path candidate) {
+        if (candidate == null || !Files.exists(candidate)) {
+            return null;
+        }
+        Path dir = Files.isDirectory(candidate) ? candidate : candidate.getParent();
+        if (dir == null || !Files.isDirectory(dir)) {
+            return null;
+        }
+        if (hasZonos3Weights(dir)) {
+            return dir;
+        }
+        Path nested = dir.resolve("zonos3");
+        if (Files.isDirectory(nested) && hasZonos3Weights(nested)) {
+            return nested;
+        }
+        return null;
+    }
+
+    private static boolean hasZonos3Weights(Path dir) {
+        return Files.isRegularFile(dir.resolve("lm_dense.safetensors"))
+                || Files.isRegularFile(dir.resolve("lm_nvfp4.safetensors"))
+                || Files.isRegularFile(dir.resolve("codec_decoder.safetensors"));
     }
 
     @Override

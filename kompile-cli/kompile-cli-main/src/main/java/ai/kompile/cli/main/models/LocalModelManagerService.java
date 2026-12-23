@@ -287,14 +287,15 @@ public final class LocalModelManagerService {
             }
         }
 
-        // 2b. Registered local audio_synthesis (Piper/Kokoro) models from registry.json so both
-        //     local inventory and peer model discovery expose them with audio metadata.
+        // 2b. Local audio_synthesis (Piper/Kokoro/ZONOS3) models from registry.json and models/audio-synthesis/*
         for (LocalAudioSynthesisService.ResolvedLocalAudioModel audioModel :
                 LocalAudioSynthesisService.listLocalAudioModels(normHome, normInstall)) {
             String key = audioModel.modelId().toLowerCase(Locale.ROOT);
             ObjectNode node = byIdLower.computeIfAbsent(key, k -> {
-                ObjectNode n = createModelNode(audioModel.modelId(), "local-registry", audioModel.modelPath());
-                n.put("sizeBytes", safeFileSize(audioModel.modelPath()));
+                ObjectNode n = createModelNode(audioModel.modelId(), audioModel.source(), audioModel.modelPath());
+                n.put("sizeBytes", Files.isDirectory(audioModel.modelPath())
+                        ? computeDirectorySizeBounded(audioModel.modelPath())
+                        : safeFileSize(audioModel.modelPath()));
                 n.put("removable", false);
                 return n;
             });
@@ -304,6 +305,26 @@ public final class LocalModelManagerService {
             if (audioModel.defaultVoice() != null && !audioModel.defaultVoice().isBlank()) {
                 node.put("defaultVoice", audioModel.defaultVoice());
             }
+        }
+
+        // 2c. Local audio_transcription (Whisper, Parakeet TDT, Conformer/CTC, Moonshine, ZONOS3-Small) models
+        for (AudioCommand.ResolvedLocalTranscriptionModel sttModel :
+                AudioCommand.listLocalTranscriptionModels(normHome, normInstall)) {
+            String key = sttModel.modelId().toLowerCase(Locale.ROOT);
+            ObjectNode node = byIdLower.computeIfAbsent(key, k -> {
+                ObjectNode n = createModelNode(sttModel.modelId(), sttModel.source(), sttModel.modelPath());
+                n.put("sizeBytes", Files.isDirectory(sttModel.modelPath())
+                        ? computeDirectorySizeBounded(sttModel.modelPath())
+                        : safeFileSize(sttModel.modelPath()));
+                n.put("removable", false);
+                n.put("type", "audio_transcription");
+                return n;
+            });
+            if (!node.has("type") || node.path("type").asText("").isBlank()) {
+                node.put("type", "audio_transcription");
+            }
+            node.put("supportsTranscription", true);
+            node.put("transcriptionEngine", sttModel.engine());
         }
 
         // 3. KompileLocalModels.discover() when local runtime is loaded on classpath
