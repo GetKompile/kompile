@@ -1157,10 +1157,31 @@ public class HarnessSourcesWebService {
         pruneExpiredStartJobs();
 
         for (LocalModelStartJob existing : startJobs.values()) {
-            if (existing.isActive() && existing.modelId.equalsIgnoreCase(effectiveId)) {
+            if (existing.isActive() && localModelIdsMatch(existing.modelId, effectiveId)) {
                 ObjectNode snap = existing.toSnapshot();
                 snap.put("alreadyRunning", true);
                 return snap;
+            }
+        }
+
+        if (!restart && !cleanModel.isEmpty()) {
+            // Check shared on-disk in-flight starts (e.g. inline ad-hoc chat or CLI start) so
+            // clicking Start under Models joins the exact same load instead of duplicating it.
+            for (ObjectNode sharedStart : readSharedActiveStarts()) {
+                if (localModelIdsMatch(sharedStart.path("modelId").asText(""), cleanModel)) {
+                    sharedStart.put("alreadyRunning", true);
+                    return sharedStart;
+                }
+            }
+            // When no explicit port/staging/sizing override was requested, immediately acknowledge
+            // any live server already serving this model (whether started by chat or Models tab).
+            boolean noCustomOverrides = port == null && !viaStaging
+                    && maxPrefillLength == null && maxKvCacheLength == null && prefillChunkSize == null;
+            if (noCustomOverrides) {
+                ObjectNode existingServer = findLiveRunningServer(cleanModel);
+                if (existingServer != null) {
+                    return alreadyServingSnapshot(existingServer);
+                }
             }
         }
 
@@ -1220,10 +1241,27 @@ public class HarnessSourcesWebService {
         ordered.sort(Comparator
                 .comparing((LocalModelStartJob j) -> !j.isActive())
                 .thenComparing(Comparator.comparingLong((LocalModelStartJob j) -> j.startedAtMs).reversed()));
-        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("count", ordered.size());
-        ArrayNode arr = out.putArray("starts");
+        List<ObjectNode> snapshots = new ArrayList<>();
         for (LocalModelStartJob job : ordered) {
-            arr.add(job.toSnapshot());
+            snapshots.add(job.toSnapshot());
+        }
+        // Merge shared in-flight starts written by LocalModelManagerService (e.g. ad-hoc chat inline
+        // loading or CLI `kompile local-models start`) so every UI surface shares one source of truth.
+        List<ObjectNode> liveServers = readLiveRunningServers();
+        for (ObjectNode shared : readSharedActiveStarts()) {
+            String sharedModel = shared.path("modelId").asText("");
+            boolean coveredByInMemory = ordered.stream()
+                    .anyMatch(j -> j.isActive() && localModelIdsMatch(j.modelId, sharedModel));
+            boolean alreadyServing = liveServers.stream()
+                    .anyMatch(s -> localModelIdsMatch(s.path("modelId").asText(""), sharedModel));
+            if (!coveredByInMemory && !alreadyServing) {
+                snapshots.add(0, shared);
+            }
+        }
+        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("count", snapshots.size());
+        ArrayNode arr = out.putArray("starts");
+        for (ObjectNode snap : snapshots) {
+            arr.add(snap);
         }
         return out;
     }
@@ -1232,7 +1270,17 @@ public class HarnessSourcesWebService {
     public ObjectNode getLocalModelStart(String jobId) {
         String cleanId = cleanValue(jobId, "jobId");
         LocalModelStartJob job = startJobs.get(cleanId);
-        return job == null ? null : job.toSnapshot();
+        if (job != null) {
+            return job.toSnapshot();
+        }
+        if (cleanId.startsWith("shared-")) {
+            for (ObjectNode shared : readSharedActiveStarts()) {
+                if (cleanId.equals(shared.path("jobId").asText(""))) {
+                    return shared;
+                }
+            }
+        }
+        return null;
     }
 
     /** Attaches an SSE stream to a local model start job, emitting current and subsequent phase updates. */
@@ -1240,6 +1288,10 @@ public class HarnessSourcesWebService {
         String cleanId = cleanValue(jobId, "jobId");
         LocalModelStartJob job = startJobs.get(cleanId);
         if (job == null) {
+            if (cleanId.startsWith("shared-")) {
+                streamSharedLocalModelStart(cleanId, emitter);
+                return;
+            }
             try {
                 ObjectNode err = MAPPER.createObjectNode()
                         .put("ok", false)
@@ -1279,6 +1331,10 @@ public class HarnessSourcesWebService {
         String cleanId = cleanValue(jobId, "jobId");
         LocalModelStartJob job = startJobs.get(cleanId);
         if (job == null) {
+            if (cleanId.startsWith("shared-")) {
+                throw new IllegalArgumentException(
+                        "This model load was initiated inline by another tab/chat turn; stop that turn to cancel it.");
+            }
             throw new IllegalArgumentException("Model start job not found: " + cleanId);
         }
         if (job.isActive()) {
@@ -1387,6 +1443,272 @@ public class HarnessSourcesWebService {
         });
     }
 
+    private static final long SHARED_START_STALE_MS = 20 * 60_000L;
+
+    private List<ObjectNode> readSharedActiveStarts() {
+        Path file = effectiveHome().toAbsolutePath().normalize().resolve("local-models").resolve("starts.json");
+        if (!Files.isRegularFile(file)) {
+            return List.of();
+        }
+        try {
+            JsonNode root = MAPPER.readTree(file.toFile());
+            JsonNode arr = root.path("starts");
+            if (!arr.isArray()) {
+                return List.of();
+            }
+            long now = System.currentTimeMillis();
+            List<ObjectNode> out = new ArrayList<>();
+            for (JsonNode n : arr) {
+                String startId = n.path("startId").asText("");
+                String modelId = n.path("modelId").asText("");
+                if (startId.isBlank() || modelId.isBlank()) {
+                    continue;
+                }
+                long ownerPid = n.path("ownerPid").asLong(-1L);
+                long startedAtMs = n.path("startedAtMs").asLong(now);
+                long updatedAtMs = n.path("updatedAtMs").asLong(startedAtMs);
+                boolean ownerAlive = ownerPid > 0
+                        ? ProcessHandle.of(ownerPid).map(ProcessHandle::isAlive).orElse(false)
+                        : (now - updatedAtMs) < SHARED_START_STALE_MS;
+                if (!ownerAlive || (now - updatedAtMs) >= SHARED_START_STALE_MS) {
+                    continue;
+                }
+                String phase = n.path("phase").asText("starting_server");
+                String source = n.path("source").asText("chat");
+                String message = n.path("message").asText("Starting " + modelId + "...");
+                String detail = n.path("detail").asText("");
+                ObjectNode snap = MAPPER.createObjectNode();
+                snap.put("ok", true);
+                snap.put("jobId", "shared-" + startId);
+                snap.put("modelId", modelId);
+                snap.put("action", "start");
+                snap.put("source", source);
+                snap.put("viaStaging", false);
+                snap.put("status", phase);
+                snap.put("phase", phase);
+                snap.put("active", true);
+                snap.put("message", message);
+                if (!detail.isBlank()) {
+                    snap.put("detail", detail);
+                }
+                snap.put("elapsedMs", Math.max(0L, now - startedAtMs));
+                long phaseElapsed = n.path("elapsedMs").asLong(0L);
+                if (phaseElapsed > 0L) {
+                    snap.put("phaseElapsedMs", phaseElapsed);
+                }
+                long bytesProcessed = n.path("bytesProcessed").asLong(-1L);
+                long totalBytes = n.path("totalBytes").asLong(-1L);
+                if (bytesProcessed >= 0L) {
+                    snap.put("bytesProcessed", bytesProcessed);
+                }
+                if (totalBytes > 0L) {
+                    snap.put("totalBytes", totalBytes);
+                    if (bytesProcessed >= 0L && bytesProcessed <= totalBytes) {
+                        snap.put("percent", Math.round(((bytesProcessed * 100.0) / totalBytes) * 10.0) / 10.0);
+                    }
+                }
+                int fileIndex = n.path("fileIndex").asInt(0);
+                int totalFiles = n.path("totalFiles").asInt(0);
+                if (fileIndex > 0) snap.put("fileIndex", fileIndex);
+                if (totalFiles > 0) snap.put("totalFiles", totalFiles);
+                ArrayNode stepsArr = snap.putArray("steps");
+                ObjectNode stepNode = stepsArr.addObject();
+                stepNode.put("phase", phase);
+                stepNode.put("message", message);
+                if (!detail.isBlank()) stepNode.put("detail", detail);
+                stepNode.put("completed", false);
+                stepNode.put("startedAtMs", startedAtMs);
+                snap.put("startedAt", Instant.ofEpochMilli(startedAtMs).toString());
+                snap.put("updatedAt", Instant.ofEpochMilli(updatedAtMs).toString());
+                out.add(snap);
+            }
+            return out;
+        } catch (IOException ignored) {
+            return List.of();
+        }
+    }
+
+    private List<ObjectNode> readLiveRunningServers() {
+        Path file = effectiveHome().toAbsolutePath().normalize().resolve("local-models").resolve("servers.json");
+        if (!Files.isRegularFile(file)) {
+            return List.of();
+        }
+        try {
+            JsonNode root = MAPPER.readTree(file.toFile());
+            JsonNode arr = root.path("servers");
+            if (!arr.isArray()) {
+                return List.of();
+            }
+            List<ObjectNode> out = new ArrayList<>();
+            for (JsonNode n : arr) {
+                if (!(n instanceof ObjectNode obj)) {
+                    continue;
+                }
+                String modelId = obj.path("modelId").asText("");
+                String baseUrl = obj.path("baseUrl").asText("");
+                if (modelId.isBlank() || baseUrl.isBlank()) {
+                    continue;
+                }
+                long pid = obj.path("pid").asLong(-1L);
+                boolean alive = pid > 0
+                        ? ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)
+                        : true;
+                if (alive) {
+                    out.add(obj.deepCopy());
+                }
+            }
+            return out;
+        } catch (IOException ignored) {
+            return List.of();
+        }
+    }
+
+    private ObjectNode findLiveRunningServer(String requestedModel) {
+        if (requestedModel == null || requestedModel.isBlank()) {
+            return null;
+        }
+        for (ObjectNode srv : readLiveRunningServers()) {
+            if (localModelIdsMatch(srv.path("modelId").asText(""), requestedModel)) {
+                return srv;
+            }
+        }
+        return null;
+    }
+
+    private ObjectNode alreadyServingSnapshot(ObjectNode server) {
+        String modelId = server.path("modelId").asText("");
+        String baseUrl = server.path("baseUrl").asText("");
+        String mode = server.path("mode").asText("local-serving");
+        boolean fromChat = "local-serving-auto".equals(mode);
+        String msg = "Model '" + modelId + "' is already serving at " + baseUrl
+                + (fromChat ? " (loaded by chat)" : "");
+        long now = System.currentTimeMillis();
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("jobId", "existing-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        out.put("modelId", modelId);
+        out.put("action", "start");
+        out.put("source", fromChat ? "chat" : "manual");
+        out.put("viaStaging", "staging".equals(mode));
+        out.put("status", "completed");
+        out.put("phase", "ready");
+        out.put("active", false);
+        out.put("alreadyRunning", true);
+        out.put("percent", 100.0);
+        out.put("elapsedMs", 0L);
+        out.put("message", msg);
+        ArrayNode stepsArr = out.putArray("steps");
+        ObjectNode step = stepsArr.addObject();
+        step.put("phase", "ready");
+        step.put("message", msg);
+        step.put("completed", true);
+        step.put("startedAtMs", now);
+        out.set("server", server.deepCopy());
+        String nowIso = Instant.ofEpochMilli(now).toString();
+        out.put("startedAt", server.path("startedAt").asText(nowIso));
+        out.put("updatedAt", nowIso);
+        out.put("completedAt", nowIso);
+        return out;
+    }
+
+    private void streamSharedLocalModelStart(String sharedJobId, SseEmitter emitter) {
+        ObjectNode initial = getLocalModelStart(sharedJobId);
+        if (initial == null) {
+            try {
+                ObjectNode err = MAPPER.createObjectNode()
+                        .put("ok", false)
+                        .put("jobId", sharedJobId)
+                        .put("status", "not_found")
+                        .put("error", "Model start job not found: " + sharedJobId);
+                emitter.send(SseEmitter.event().name("error").data(err));
+            } catch (IOException ignored) {
+                // Client disconnected.
+            } finally {
+                emitter.complete();
+            }
+            return;
+        }
+        String modelId = initial.path("modelId").asText("");
+        String source = initial.path("source").asText("chat");
+        java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        emitter.onCompletion(() -> closed.set(true));
+        emitter.onTimeout(() -> {
+            closed.set(true);
+            emitter.complete();
+        });
+        emitter.onError(ex -> closed.set(true));
+
+        Thread watcher = new Thread(() -> {
+            try {
+                emitter.send(SseEmitter.event().name("progress").data(initial));
+                String lastJson = initial.toString();
+                while (!closed.get()) {
+                    Thread.sleep(400L);
+                    if (closed.get()) break;
+                    ObjectNode current = getLocalModelStart(sharedJobId);
+                    if (current != null) {
+                        String nextJson = current.toString();
+                        if (!nextJson.equals(lastJson)) {
+                            lastJson = nextJson;
+                            emitter.send(SseEmitter.event().name("progress").data(current));
+                        }
+                        continue;
+                    }
+                    // Start finished — check whether the model is now live in servers.json.
+                    ObjectNode live = findLiveRunningServer(modelId);
+                    if (live != null) {
+                        ObjectNode done = alreadyServingSnapshot(live);
+                        done.put("jobId", sharedJobId);
+                        done.put("source", source);
+                        done.remove("alreadyRunning");
+                        emitter.send(SseEmitter.event().name("complete").data(done));
+                    } else {
+                        ObjectNode failed = MAPPER.createObjectNode();
+                        failed.put("ok", false);
+                        failed.put("jobId", sharedJobId);
+                        failed.put("modelId", modelId);
+                        failed.put("source", source);
+                        failed.put("status", "failed");
+                        failed.put("phase", "failed");
+                        failed.put("active", false);
+                        failed.put("error", "Model load for '" + modelId + "' ended before the server became ready.");
+                        failed.put("message", "Model load for '" + modelId + "' ended before the server became ready.");
+                        emitter.send(SseEmitter.event().name("error").data(failed));
+                    }
+                    emitter.complete();
+                    return;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (IOException | IllegalStateException ignored) {
+                // Client disconnected.
+            } finally {
+                try {
+                    emitter.complete();
+                } catch (RuntimeException ignored) {
+                    // Already completed.
+                }
+            }
+        }, "kompile-web-shared-start-" + sharedJobId);
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
+    private static boolean localModelIdsMatch(String a, String b) {
+        if (a == null || b == null) return false;
+        String ca = a.trim();
+        String cb = b.trim();
+        if (ca.isEmpty() || cb.isEmpty()) return false;
+        if (ca.equalsIgnoreCase(cb)) return true;
+        String na = normalizeModelKey(ca);
+        String nb = normalizeModelKey(cb);
+        return !na.isEmpty() && na.equals(nb);
+    }
+
+    private static String normalizeModelKey(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+    }
+
     private static final class LocalModelStartStep {
         final String phase;
         volatile String message;
@@ -1408,6 +1730,8 @@ public class HarnessSourcesWebService {
         final String action;
         final boolean viaStaging;
         final long startedAtMs;
+        volatile String source = "manual";
+        volatile boolean alreadyRunning = false;
         volatile long updatedAtMs;
         volatile long completedAtMs = 0L;
         volatile String status = "queued";
@@ -1524,6 +1848,9 @@ public class HarnessSourcesWebService {
             if (obj.has("server") && obj.get("server").isObject()) {
                 this.server = (ObjectNode) obj.get("server").deepCopy();
             }
+            if (obj.path("alreadyRunning").asBoolean(false)) {
+                this.alreadyRunning = true;
+            }
             String msg = obj.path("message").asText("");
             if (!msg.isBlank()) {
                 this.message = msg;
@@ -1568,10 +1895,14 @@ public class HarnessSourcesWebService {
             out.put("jobId", jobId);
             out.put("modelId", modelId);
             out.put("action", action);
+            out.put("source", source);
             out.put("viaStaging", viaStaging);
             out.put("status", status);
             out.put("phase", phase);
             out.put("active", isActive());
+            if (alreadyRunning) {
+                out.put("alreadyRunning", true);
+            }
             out.put("message", message != null ? message : "");
             if (detail != null && !detail.isBlank()) {
                 out.put("detail", detail);

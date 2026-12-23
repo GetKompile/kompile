@@ -33,6 +33,7 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSelectModule } from '@angular/material/select';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
+import { Subscription } from 'rxjs';
 import { finalize } from 'rxjs/operators';
 import {
   HarnessSourcesService,
@@ -158,6 +159,16 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   private downloadPollHandle: ReturnType<typeof setInterval> | null = null;
   private startPollHandle: ReturnType<typeof setInterval> | null = null;
   private startElapsedTickHandle: ReturnType<typeof setInterval> | null = null;
+  private liveSyncHandle: ReturnType<typeof setInterval> | null = null;
+  private localModelsChangedSub: Subscription | null = null;
+  private readonly localModelsEventOrigin = `local-models-panel-${Math.random().toString(36).slice(2, 8)}`;
+  private lastLiveStateSignature = '';
+  private readonly onWindowFocus = () => this.runInZone(() => this.refreshLocalModels(true));
+  private readonly onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && !document.hidden) {
+      this.runInZone(() => this.refreshLocalModels(true));
+    }
+  };
   private startElapsedNowMs = Date.now();
 
   constructor(
@@ -171,6 +182,22 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       this.localDiagDetailsOpen = true;
     }
     this.refreshLocalModels(false);
+    if (this.api.localModelsChanged$) {
+      this.localModelsChangedSub = this.api.localModelsChanged$.subscribe((origin: string) => {
+        if (origin === this.localModelsEventOrigin) return;
+        this.runInZone(() => this.refreshLocalModels(true));
+      });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', this.onWindowFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    this.liveSyncHandle = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      this.runInZone(() => this.refreshLiveLocalModelState());
+    }, 5000);
   }
 
   ngOnChanges(changes: SimpleChanges): void {
@@ -191,10 +218,26 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   ngOnDestroy(): void {
     this.closeAllDownloadStreams();
     this.closeAllStartStreams();
+    this.localModelsChangedSub?.unsubscribe();
+    this.localModelsChangedSub = null;
+    if (this.liveSyncHandle !== null) {
+      clearInterval(this.liveSyncHandle);
+      this.liveSyncHandle = null;
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', this.onWindowFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
   }
 
   get runningServers(): LocalModelServerInfo[] {
     return this.localModelsStatus?.runningServers || [];
+  }
+
+  get activeLocalModelStarts(): LocalModelStartJob[] {
+    return this.localModelStarts.filter(j => j.active && !this.dismissedStartIds.has(j.jobId));
   }
 
   get staleLoggingServers(): Array<{ modelId: string; activeDiagnosticsSignature?: string }> {
@@ -221,6 +264,8 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       next: res => {
         this.localModelsStatus = res;
         this.syncLocalRuntimeInputs();
+        this.syncStartsFromStatus(res);
+        this.lastLiveStateSignature = this.computeLiveStateSignature(res?.runningServers, this.activeLocalModelStarts);
       },
       error: err => {
         if (!silent) this.error = this.errMsg(err, 'Could not load local model runtime status.');
@@ -340,6 +385,13 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           if (job.active) {
             this.attachStartStream(job.jobId);
             this.ensureStartElapsedTicker();
+            if (job.alreadyRunning) {
+              this.notify(
+                job.source === 'chat'
+                  ? `Model ${job.modelId || clean} is already loading in chat — following live progress.`
+                  : `Model ${job.modelId || clean} is already starting — following live progress.`
+              );
+            }
           }
         },
         error: err => {
@@ -363,6 +415,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           this.notify(res.message || `Unloaded local model ${modelId}`);
           this.refreshLocalModels(true);
           this.modelsChanged.emit();
+          this.api.notifyLocalModelsChanged?.(this.localModelsEventOrigin);
         },
         error: err => { this.error = this.errMsg(err, `Could not unload model '${modelId}'.`); }
       });
@@ -382,6 +435,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           this.notify(res.message || 'Unloaded all running local models');
           this.refreshLocalModels(true);
           this.modelsChanged.emit();
+          this.api.notifyLocalModelsChanged?.(this.localModelsEventOrigin);
         },
         error: err => { this.error = this.errMsg(err, 'Could not unload running local models.'); }
       });
@@ -430,6 +484,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           this.notify(res.message || `Removed cached model ${modelId}`);
           this.refreshLocalModels(true);
           this.modelsChanged.emit();
+          this.api.notifyLocalModelsChanged?.(this.localModelsEventOrigin);
         },
         error: err => { this.error = this.errMsg(err, `Could not remove model '${modelId}'.`); }
       });
@@ -454,19 +509,19 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   startJobForModel(modelId: string): LocalModelStartJob | undefined {
-    const clean = (modelId || '').trim().toLowerCase();
+    const clean = this.normalizeModelKey(modelId);
     if (!clean) return undefined;
     return this.localModelStarts.find(
       j => !this.dismissedStartIds.has(j.jobId)
-        && (j.modelId || '').trim().toLowerCase() === clean
+        && this.normalizeModelKey(j.modelId) === clean
         && (j.active || j.status === 'failed' || j.status === 'cancelled')
     );
   }
 
   activeStartForModel(modelId: string): LocalModelStartJob | undefined {
-    const clean = (modelId || '').trim().toLowerCase();
+    const clean = this.normalizeModelKey(modelId);
     if (!clean) return undefined;
-    return this.localModelStarts.find(j => j.active && (j.modelId || '').trim().toLowerCase() === clean);
+    return this.localModelStarts.find(j => j.active && this.normalizeModelKey(j.modelId) === clean);
   }
 
   isModelStarting(modelId: string): boolean {
@@ -474,11 +529,11 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   get orphanLocalModelStarts(): LocalModelStartJob[] {
-    const known = new Set((this.localModels || []).map(m => (m.id || '').trim().toLowerCase()));
+    const known = new Set((this.localModels || []).map(m => this.normalizeModelKey(m.id)));
     return this.localModelStarts.filter(j => {
       if (this.dismissedStartIds.has(j.jobId)) return false;
       if (!j.active && j.status !== 'failed' && j.status !== 'cancelled') return false;
-      const key = (j.modelId || '').trim().toLowerCase();
+      const key = this.normalizeModelKey(j.modelId);
       return !key || !known.has(key);
     });
   }
@@ -990,9 +1045,24 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     this.api.listLocalModelStarts(silent).subscribe({
       next: res => {
         const incoming = Array.isArray(res?.starts) ? res.starts : [];
+        const incomingIds = new Set(incoming.map(j => j.jobId));
         for (const job of incoming) {
           this.applyStartEvent(job, true);
           if (job.active) this.attachStartStream(job.jobId);
+        }
+        // Drop shared starts that finished on the backend since the last poll and refresh serving list.
+        let sharedEnded = false;
+        this.localModelStarts = this.localModelStarts.filter(existing => {
+          if (existing.active && existing.jobId.startsWith('shared-') && !incomingIds.has(existing.jobId)) {
+            this.closeStartStream(existing.jobId);
+            this.startJobAnchorMs.delete(existing.jobId);
+            sharedEnded = true;
+            return false;
+          }
+          return true;
+        });
+        if (sharedEnded) {
+          this.refreshLocalModels(true);
         }
         if (!this.localModelStarts.some(j => j.active)) {
           this.stopStartFallbackPolling();
@@ -1001,6 +1071,46 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       },
       error: () => { /* optional */ }
     });
+  }
+
+  private refreshLiveLocalModelState(): void {
+    this.api.getLocalModelsStatus(true).subscribe({
+      next: res => {
+        this.localModelsStatus = res;
+        this.syncStartsFromStatus(res);
+        const nextSig = this.computeLiveStateSignature(res?.runningServers, this.activeLocalModelStarts);
+        if (nextSig !== this.lastLiveStateSignature) {
+          this.lastLiveStateSignature = nextSig;
+          this.api.getLocalModelsList(true).subscribe({
+            next: listRes => { this.localModels = listRes.models || []; },
+            error: () => { /* best effort */ }
+          });
+        }
+      },
+      error: () => { /* best effort */ }
+    });
+    this.refreshLocalModelStarts(true);
+  }
+
+  private syncStartsFromStatus(res: LocalModelsStatusResponse | null | undefined): void {
+    const statusStarts = Array.isArray(res?.activeStarts) ? res.activeStarts : [];
+    for (const job of statusStarts) {
+      this.applyStartEvent(job, true);
+      if (job.active) this.attachStartStream(job.jobId);
+    }
+  }
+
+  private computeLiveStateSignature(
+    servers: LocalModelServerInfo[] | undefined,
+    starts: LocalModelStartJob[] | undefined
+  ): string {
+    const sPart = (servers || []).map(s => `${s.modelId}@${s.pid}:${s.port}:${s.mode}`).sort().join('|');
+    const aPart = (starts || []).map(j => `${j.jobId}:${j.modelId}:${j.phase}:${j.active}`).sort().join('|');
+    return `${sPart}##${aPart}`;
+  }
+
+  private normalizeModelKey(value?: string | null): string {
+    return (value || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
   }
 
   private refreshLocalModelDownloads(silent = true): void {
@@ -1070,6 +1180,18 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       : [job, ...this.localModelStarts];
     if (!job.active) {
       this.closeStartStream(job.jobId);
+      const completedModelKey = this.normalizeModelKey(job.modelId);
+      if (completedModelKey && job.status === 'completed') {
+        this.localModelStarts = this.localModelStarts.filter(existing => {
+          if (existing.jobId !== job.jobId && existing.active && existing.jobId.startsWith('shared-')
+              && this.normalizeModelKey(existing.modelId) === completedModelKey) {
+            this.closeStartStream(existing.jobId);
+            this.startJobAnchorMs.delete(existing.jobId);
+            return false;
+          }
+          return true;
+        });
+      }
       if (!this.localModelStarts.some(j => j.active)) {
         this.stopStartFallbackPolling();
         this.stopStartElapsedTicker();
@@ -1080,6 +1202,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           this.notify(job.message || `Started ${job.modelId}`);
           this.refreshLocalModels(true);
           this.modelsChanged.emit();
+          this.api.notifyLocalModelsChanged?.(this.localModelsEventOrigin);
         }
       } else if (job.status === 'failed' && !this.notifiedStartIds.has(job.jobId)) {
         this.notifiedStartIds.add(job.jobId);

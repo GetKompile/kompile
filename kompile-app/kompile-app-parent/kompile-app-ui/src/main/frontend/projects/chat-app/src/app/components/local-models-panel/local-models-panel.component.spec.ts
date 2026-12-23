@@ -33,6 +33,7 @@ describe('LocalModelsPanelComponent', () => {
     models?: any[];
     runtimeConfig?: any;
     diagnostics?: any;
+    starts?: any[];
   }): void {
     fixture.detectChanges();
     http.expectOne('/api/agents/chat/sources/local-models/status').flush({
@@ -72,7 +73,8 @@ describe('LocalModelsPanelComponent', () => {
       recentLogs: []
     });
     http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
-    http.expectOne('/api/agents/chat/sources/local-models/starts').flush({ ok: true, count: 0, starts: [] });
+    const initialStarts = overrides?.starts ?? [];
+    http.expectOne('/api/agents/chat/sources/local-models/starts').flush({ ok: true, count: initialStarts.length, starts: initialStarts });
     fixture.detectChanges();
   }
 
@@ -542,5 +544,70 @@ describe('LocalModelsPanelComponent', () => {
     expect(staleBadge?.textContent).toContain('SDZ stale');
     const stepsForCached = component.startPipelineSteps({ ok: true, jobId: 'j1', modelId: 'unsloth/Qwen3.8-27B-NVFP4', status: 'loading_model', phase: 'loading_model', active: true }, true);
     expect(stepsForCached.some(s => s.key === 'converting')).toBeFalse();
+  });
+
+  it('surfaces inline chat model loads in Currently Serving and acknowledges already-serving models on Start', () => {
+    const fakeEs = {
+      addEventListener: jasmine.createSpy('addEventListener'),
+      close: jasmine.createSpy('close')
+    };
+    spyOn<any>(component, 'createEventSource').and.returnValue(fakeEs);
+
+    flushInitial({
+      models: [{
+        id: 'ego-ai/Gemma-4-31B-Persona-Voice-GGUF',
+        source: 'huggingface-cache',
+        sizeBytes: 24 * 1024 * 1024 * 1024,
+        serving: false,
+        removable: true
+      }],
+      starts: [{
+        ok: true,
+        jobId: 'shared-chatload1234',
+        modelId: 'ego-ai/Gemma-4-31B-Persona-Voice-GGUF',
+        action: 'start',
+        source: 'chat',
+        status: 'loading_model',
+        phase: 'loading_model',
+        active: true,
+        message: 'Loading Gemma-4 weights...',
+        elapsedMs: 4000
+      }]
+    });
+
+    const chatSourceBadge = fixture.nativeElement.querySelector('[data-testid="currently-starting-source-chat"]');
+    expect(chatSourceBadge?.textContent).toContain('loading via chat');
+    expect(fixture.nativeElement.querySelector('[data-testid="no-serving-models-msg"]')).toBeNull();
+    expect(component.isModelStarting('ego-ai/Gemma-4-31B-Persona-Voice-GGUF')).toBeTrue();
+
+    // Clicking Start when the model is already serving in another tab acknowledges it immediately.
+    component.startLocalModel('ego-ai/Gemma-4-31B-Persona-Voice-GGUF', false);
+    const startReq = http.expectOne('/api/agents/chat/sources/local-models/starts');
+    startReq.flush({
+      ok: true,
+      jobId: 'existing-123456',
+      modelId: 'ego-ai/Gemma-4-31B-Persona-Voice-GGUF',
+      action: 'start',
+      source: 'chat',
+      status: 'completed',
+      phase: 'ready',
+      active: false,
+      alreadyRunning: true,
+      message: "Model 'ego-ai/Gemma-4-31B-Persona-Voice-GGUF' is already serving at http://127.0.0.1:41009 (loaded by chat)",
+      server: { modelId: 'ego-ai/Gemma-4-31B-Persona-Voice-GGUF', pid: 42, host: '127.0.0.1', port: 41009, baseUrl: 'http://127.0.0.1:41009', mode: 'local-serving-auto' }
+    });
+    // applyStartEvent triggers refreshLocalModels(true) when completed
+    flushInitial({
+      runningServers: [{
+        modelId: 'ego-ai/Gemma-4-31B-Persona-Voice-GGUF',
+        pid: 42,
+        host: '127.0.0.1',
+        port: 41009,
+        baseUrl: 'http://127.0.0.1:41009',
+        mode: 'local-serving-auto'
+      }]
+    });
+    const viaChatBadge = fixture.nativeElement.querySelector('[data-testid="serving-loaded-by-chat-badge"]');
+    expect(viaChatBadge?.textContent).toContain('via chat');
   });
 });

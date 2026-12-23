@@ -925,4 +925,84 @@ class HarnessSourcesControllerTest {
         assertEquals("cancelled", cancelled.path("status").asText());
         assertFalse(cancelled.path("active").asBoolean());
     }
+
+    @Test
+    void localModelStartsSharesInFlightChatLoadsAndAcknowledgesAlreadyServingModels(@TempDir Path tempDir) throws Exception {
+        List<List<String>> launchedArgs = new ArrayList<>();
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true}", ""),
+                tempDir);
+        service.setStreamingLauncher(args -> {
+            launchedArgs.add(args);
+            throw new AssertionError("Should not spawn duplicate CLI start when shared start or running server exists");
+        });
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+
+        Path localModelsDir = tempDir.resolve("local-models");
+        Files.createDirectories(localModelsDir);
+        long now = System.currentTimeMillis();
+        long myPid = ProcessHandle.current().pid();
+        String startsJson = """
+                {
+                  "schemaVersion": 1,
+                  "starts": [{
+                    "startId": "chatload1234",
+                    "modelId": "ego-ai/Gemma-4-31B-Persona-Voice-GGUF",
+                    "source": "chat",
+                    "ownerPid": %d,
+                    "phase": "loading_model",
+                    "message": "Loading Gemma-4 weights...",
+                    "detail": "Requested inline by chat",
+                    "startedAtMs": %d,
+                    "updatedAtMs": %d,
+                    "elapsedMs": 3200
+                  }]
+                }
+                """.formatted(myPid, now - 3200, now);
+        Files.writeString(localModelsDir.resolve("starts.json"), startsJson);
+
+        // 1. Models tab listLocalModelStarts() immediately surfaces the in-flight chat load.
+        ObjectNode startsList = controller.listLocalModelStarts();
+        assertEquals(1, startsList.path("count").asInt());
+        assertEquals("shared-chatload1234", startsList.path("starts").get(0).path("jobId").asText());
+        assertEquals("chat", startsList.path("starts").get(0).path("source").asText());
+        assertTrue(startsList.path("starts").get(0).path("active").asBoolean());
+
+        // 2. Clicking Start under Models joins that shared in-flight load instead of spawning a second CLI.
+        ObjectNode joined = controller.startLocalModelAsync(
+                new HarnessSourcesController.LocalModelStartRequest("ego-ai/Gemma-4-31B-Persona-Voice-GGUF", null, false));
+        assertEquals("shared-chatload1234", joined.path("jobId").asText());
+        assertTrue(joined.path("alreadyRunning").asBoolean());
+        assertTrue(joined.path("active").asBoolean());
+        assertEquals("chat", joined.path("source").asText());
+        assertTrue(launchedArgs.isEmpty());
+
+        // 3. Once chat finished loading into servers.json, clicking Start immediately acknowledges it.
+        Files.deleteIfExists(localModelsDir.resolve("starts.json"));
+        String serversJson = """
+                {
+                  "schemaVersion": 1,
+                  "servers": [{
+                    "modelId": "ego-ai/Gemma-4-31B-Persona-Voice-GGUF",
+                    "pid": %d,
+                    "host": "127.0.0.1",
+                    "port": 41009,
+                    "baseUrl": "http://127.0.0.1:41009",
+                    "mode": "local-serving-auto",
+                    "startedAt": "2026-12-24T08:00:00Z"
+                  }]
+                }
+                """.formatted(myPid);
+        Files.writeString(localModelsDir.resolve("servers.json"), serversJson);
+
+        ObjectNode ack = controller.startLocalModelAsync(
+                new HarnessSourcesController.LocalModelStartRequest("ego-ai/Gemma-4-31B-Persona-Voice-GGUF", null, false));
+        assertTrue(ack.path("ok").asBoolean());
+        assertTrue(ack.path("alreadyRunning").asBoolean());
+        assertFalse(ack.path("active").asBoolean());
+        assertEquals("completed", ack.path("status").asText());
+        assertEquals("http://127.0.0.1:41009", ack.path("server").path("baseUrl").asText());
+        assertTrue(ack.path("message").asText().contains("loaded by chat"));
+        assertTrue(launchedArgs.isEmpty());
+    }
 }

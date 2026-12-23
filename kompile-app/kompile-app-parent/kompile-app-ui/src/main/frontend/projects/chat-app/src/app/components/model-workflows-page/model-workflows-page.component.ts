@@ -423,6 +423,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
         next: () => {
           this.notify(`Started local server for ${modelId}.`);
           this.loadCatalog();
+          this.sourcesApi.notifyLocalModelsChanged?.();
         },
         error: err => this.notify(err?.error?.message || err?.message || `Failed to start ${modelId}.`)
       });
@@ -436,6 +437,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
         next: () => {
           this.notify(`Stopped local server for ${modelId}.`);
           this.loadCatalog();
+          this.sourcesApi.notifyLocalModelsChanged?.();
         },
         error: err => this.notify(err?.error?.message || err?.message || `Failed to stop ${modelId}.`)
       });
@@ -449,6 +451,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
         next: () => {
           this.notify(`Removed ${modelId} from local model catalog.`);
           this.loadCatalog();
+          this.sourcesApi.notifyLocalModelsChanged?.();
         },
         error: err => this.notify(err?.error?.message || err?.message || `Failed to remove ${modelId}.`)
       });

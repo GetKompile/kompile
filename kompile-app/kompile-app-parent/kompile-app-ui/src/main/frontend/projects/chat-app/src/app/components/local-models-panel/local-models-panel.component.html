@@ -53,10 +53,38 @@
       </button>
     </div>
 
-    <p *ngIf="runningServers.length === 0" class="muted small" data-testid="no-serving-models-msg">
+    <p *ngIf="runningServers.length === 0 && activeLocalModelStarts.length === 0" class="muted small" data-testid="no-serving-models-msg">
       No local models are currently loaded in memory. Click <strong>Start</strong> on any installed model below,
       or select one under <code>kompile-local</code> in Chat.
     </p>
+
+    <div class="item-list" *ngIf="activeLocalModelStarts.length > 0" data-testid="currently-starting-list">
+      <div class="row-item serving-row" *ngFor="let sj of activeLocalModelStarts"
+           [attr.data-testid]="'starting-server-' + sj.modelId">
+        <div class="row-main">
+          <div class="row-title">
+            <strong>{{ sj.modelId === '__all__' ? 'Local model servers' : sj.modelId }}</strong>
+            <span class="badge backend-badge" data-testid="currently-starting-phase">
+              {{ startPhaseLabel(sj.phase, sj.status) }}
+            </span>
+            <span class="badge" *ngIf="sj.source === 'chat'" data-testid="currently-starting-source-chat">
+              loading via chat
+            </span>
+            <span class="muted small" *ngIf="formatStartElapsed(sj) as elapsed">{{ elapsed }}</span>
+          </div>
+          <div class="muted small">
+            <span *ngIf="sj.message">{{ sj.message }}</span>
+            <span *ngIf="sj.detail"> · {{ sj.detail }}</span>
+          </div>
+        </div>
+        <div class="row-actions" *ngIf="sj.source !== 'chat'">
+          <button mat-stroked-button color="warn" type="button" class="compact-btn"
+                  (click)="cancelLocalModelStart(sj.jobId)">
+            <mat-icon>cancel</mat-icon> Cancel
+          </button>
+        </div>
+      </div>
+    </div>
 
     <div class="item-list" *ngIf="runningServers.length > 0" data-testid="currently-serving-list">
       <div class="row-item serving-row" *ngFor="let srv of runningServers"
@@ -65,6 +93,9 @@
           <div class="row-title">
             <strong>{{ srv.modelId }}</strong>
             <span class="badge ok-badge">loaded</span>
+            <span class="badge" *ngIf="srv.mode === 'local-serving-auto'" data-testid="serving-loaded-by-chat-badge">
+              via chat
+            </span>
             <span class="badge ok-badge" *ngIf="srv.sdzCached"
                   data-testid="serving-sdz-cached-badge"
                   [title]="'Loaded from cached SameDiff archive: ' + (srv.sdzFile || '.sdz') + (srv.sdzBytes ? ' (' + formatBytes(srv.sdzBytes) + ')' : '')">
@@ -148,7 +179,7 @@
             </span>
           </div>
           <div class="model-start-actions">
-            <button *ngIf="sj.active" mat-stroked-button color="warn" type="button"
+            <button *ngIf="sj.active && sj.source !== 'chat'" mat-stroked-button color="warn" type="button"
                     class="compact-btn"
                     (click)="cancelLocalModelStart(sj.jobId)"
                     data-testid="local-model-start-cancel-btn">
@@ -260,7 +291,7 @@
                 </span>
               </div>
               <div class="model-start-actions">
-                <button *ngIf="sj.active" mat-stroked-button color="warn" type="button"
+                <button *ngIf="sj.active && sj.source !== 'chat'" mat-stroked-button color="warn" type="button"
                         class="compact-btn"
                         (click)="cancelLocalModelStart(sj.jobId)"
                         data-testid="local-model-start-cancel-btn">

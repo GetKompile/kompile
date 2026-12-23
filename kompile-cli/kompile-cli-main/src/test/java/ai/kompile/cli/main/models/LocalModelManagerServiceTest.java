@@ -179,6 +179,129 @@ class LocalModelManagerServiceTest {
     }
 
     @Test
+    void adHocChatStartIsVisibleInStatusAndListAndAcknowledgedByStartServer(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("kompile-home");
+        java.util.concurrent.CountDownLatch insideStarter = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowFinish = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger launches = new AtomicInteger();
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            launches.incrementAndGet();
+            @SuppressWarnings("unchecked")
+            var progress = (java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress>)
+                    opts.get(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION);
+            if (progress != null) {
+                progress.accept(new KompileLocalServingBootstrap.StartupProgress(
+                        "loading_model",
+                        "Loading " + config.getModel() + " weights...",
+                        config.getModel(),
+                        "Reading cached .sdz",
+                        1500L));
+            }
+            insideStarter.countDown();
+            try {
+                assertTrue(allowFinish.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            HttpServer server;
+            try {
+                server = startFakeServingServer(config.getModel(), new AtomicBoolean(true), false);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve("gemma.sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        ChatConfig chatCfg = new ChatConfig("kompile-local", null, "ego-ai/Gemma-4-31B-Persona-Voice-GGUF", null);
+        java.util.concurrent.atomic.AtomicReference<URI> chatUri = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> chatErr = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread chatThread = new Thread(() -> {
+            try {
+                chatUri.set(LocalModelManagerService.ensureWarmServer(home, chatCfg, 60));
+            } catch (Throwable t) {
+                chatErr.set(t);
+            }
+        });
+        chatThread.start();
+        assertTrue(insideStarter.await(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        // While ad-hoc chat is mid-load, status() and list() must immediately surface it!
+        ObjectNode statusDuringLoad = LocalModelManagerService.status(home, tempDir);
+        JsonNode activeStarts = statusDuringLoad.path("activeStarts");
+        assertEquals(1, activeStarts.size(), "status() must expose in-flight chat start");
+        assertEquals("ego-ai/Gemma-4-31B-Persona-Voice-GGUF", activeStarts.get(0).path("modelId").asText());
+        assertEquals("chat", activeStarts.get(0).path("source").asText());
+        assertEquals("loading_model", activeStarts.get(0).path("phase").asText());
+        assertTrue(activeStarts.get(0).path("jobId").asText().startsWith("shared-"));
+
+        ObjectNode listDuringLoad = LocalModelManagerService.list(home, tempDir);
+        boolean foundStarting = false;
+        for (JsonNode m : listDuringLoad.path("models")) {
+            if ("ego-ai/Gemma-4-31B-Persona-Voice-GGUF".equals(m.path("id").asText())) {
+                foundStarting = m.path("starting").asBoolean(false)
+                        && "chat".equals(m.path("startingSource").asText());
+            }
+        }
+        assertTrue(foundStarting, "list() must mark ad-hoc chat in-flight model as starting");
+
+        // Let ad-hoc chat finish loading; starts.json clears and Models tab startServer acknowledges it!
+        allowFinish.countDown();
+        chatThread.join(10_000);
+        assertNull(chatErr.get());
+        assertNotNull(chatUri.get());
+
+        assertTrue(LocalModelManagerService.activeStarts(home).isEmpty());
+        ObjectNode manualStart = LocalModelManagerService.startServer(
+                home, tempDir, "ego-ai/Gemma-4-31B-Persona-Voice-GGUF", "127.0.0.1", null, false, 60);
+        assertTrue(manualStart.path("ok").asBoolean());
+        assertTrue(manualStart.path("alreadyRunning").asBoolean(),
+                "Models tab startServer must acknowledge model already loaded by ad-hoc chat");
+        assertEquals(chatUri.get().toString(), manualStart.path("server").path("baseUrl").asText());
+        assertTrue(manualStart.path("message").asText().contains("loaded by chat"));
+        assertEquals(1, launches.get(), "must reuse the exact same server without spawning a second one");
+    }
+
+    @Test
+    void ensureWarmServerReusesManuallyStartedServerWithCustomSizingOverrides(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("kompile-home");
+        AtomicInteger launches = new AtomicInteger();
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            launches.incrementAndGet();
+            HttpServer server;
+            try {
+                server = startFakeServingServer(config.getModel(), new AtomicBoolean(true), false);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve("m.sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        // Start from Models tab with explicit sizing overrides.
+        ObjectNode started = LocalModelManagerService.startServer(
+                home, tempDir, "ego-ai/Gemma-4-31B-Persona-Voice-GGUF", "127.0.0.1", null, false, 60,
+                14336, 16384, 512);
+        assertTrue(started.path("ok").asBoolean());
+        String expectedUrl = started.path("server").path("baseUrl").asText();
+        assertEquals(1, launches.get());
+
+        // Ad-hoc chat turn for the same model must reuse that server instead of killing it.
+        ChatConfig chatCfg = new ChatConfig("kompile-local", null, "ego-ai/Gemma-4-31B-Persona-Voice-GGUF", null);
+        URI reused = LocalModelManagerService.ensureWarmServer(home, chatCfg, 60);
+        assertEquals(expectedUrl, reused.toString());
+        assertEquals(1, launches.get(), "ad-hoc chat must reuse Models-tab server with custom sizing overrides");
+    }
+
+    @Test
     void headlessWebChatReusesWarmServerAcrossMultipleTurnsAndHandlesModelSwitch(@TempDir Path workDir)
             throws Exception {
         AtomicInteger launches = new AtomicInteger();

@@ -9,7 +9,7 @@
  */
 import { HttpClient, HttpContext, HttpParams } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { Observable } from 'rxjs';
+import { Observable, Subject } from 'rxjs';
 import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 
 export interface HarnessSourceEntry {
@@ -447,6 +447,7 @@ export interface LocalModelsStatusResponse {
   configuredDiagnosticsSignature?: string;
   hasDiagnosticsDrift?: boolean;
   runningServers: LocalModelServerInfo[];
+  activeStarts?: LocalModelStartJob[];
 }
 
 export interface LocalModelEntry {
@@ -465,6 +466,11 @@ export interface LocalModelEntry {
   servingUrl?: string;
   servingPid?: number;
   servingMode?: string;
+  starting?: boolean;
+  startingPhase?: string;
+  startingMessage?: string;
+  startingSource?: string;
+  startingJobId?: string;
   logFile?: string;
   logId?: string;
   contextWindow?: number;
@@ -607,6 +613,7 @@ export interface LocalModelStartJob {
   jobId: string;
   modelId: string;
   action?: 'start' | 'restart' | string;
+  source?: 'chat' | 'manual' | string;
   viaStaging?: boolean;
   status: 'queued' | 'resolving' | 'downloading' | 'converting' | 'evicting'
     | 'starting_server' | 'loading_model' | 'compiling' | 'completed' | 'failed' | 'cancelled' | string;
@@ -707,13 +714,49 @@ export interface LocalModelDiagnosticsResponse {
 export class HarnessSourcesService {
   private readonly base = '/api/agents/chat/sources';
   private static readonly PROJECT_KEY = 'kompile.sources.projectDirectory';
+  private static readonly LOCAL_MODELS_CHANNEL = 'kompile-local-models';
+  private static readonly LOCAL_MODELS_STORAGE_KEY = 'kompile.localModels.updatedAt';
   private project = '';
+  private readonly localModelsChangedSubject = new Subject<string>();
+  readonly localModelsChanged$: Observable<string> = this.localModelsChangedSubject.asObservable();
+  private localModelsBroadcastChannel: BroadcastChannel | null = null;
 
   constructor(private readonly http: HttpClient) {
     try {
       this.project = localStorage.getItem(HarnessSourcesService.PROJECT_KEY) ?? '';
     } catch {
       this.project = '';
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          this.localModelsBroadcastChannel = new BroadcastChannel(HarnessSourcesService.LOCAL_MODELS_CHANNEL);
+          this.localModelsBroadcastChannel.onmessage = () => this.localModelsChangedSubject.next('broadcast');
+        }
+      } catch {
+        this.localModelsBroadcastChannel = null;
+      }
+      window.addEventListener('storage', (evt: StorageEvent) => {
+        if (evt.key === HarnessSourcesService.LOCAL_MODELS_STORAGE_KEY) {
+          this.localModelsChangedSubject.next('storage');
+        }
+      });
+    }
+  }
+
+  /** Broadcasts a local-model lifecycle change to all open views and browser tabs. */
+  notifyLocalModelsChanged(origin = 'external'): void {
+    this.localModelsChangedSubject.next(origin);
+    if (typeof window === 'undefined') return;
+    try {
+      this.localModelsBroadcastChannel?.postMessage({ at: Date.now() });
+    } catch {
+      // BroadcastChannel unavailable or closed.
+    }
+    try {
+      localStorage.setItem(HarnessSourcesService.LOCAL_MODELS_STORAGE_KEY, String(Date.now()));
+    } catch {
+      // Storage unavailable (private window).
     }
   }
 
