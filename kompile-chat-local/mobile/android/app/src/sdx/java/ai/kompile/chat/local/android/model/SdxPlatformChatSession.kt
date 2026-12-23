@@ -133,6 +133,10 @@ internal object SdxPlatformRuntimeOwner {
             require(deviceCache.isDirectory || deviceCache.mkdirs()) {
                 "Unable to create the DSP disk cache: ${deviceCache.absolutePath}"
             }
+            val kvPrefixCache = SdxStorageLayout.kvPrefixCacheRoot(applicationContext)
+            require(kvPrefixCache.isDirectory || kvPrefixCache.mkdirs()) {
+                "Unable to create the KV prefix disk cache: ${kvPrefixCache.absolutePath}"
+            }
 
             val library = SdxAndroidLlmLibrary.configure(applicationContext, effectiveDiagnosticMode)
             checkpointLoad(trace, loadTransaction, NativeOperationCheckpoint.LOAD_NATIVE_TRANSPORT)
@@ -208,6 +212,9 @@ internal object SdxPlatformRuntimeOwner {
                 "sdxLlmLoadCompiledModel"
             )
             val modelHandle = try {
+                val compileKey = resolved.optString("compileKey", "")
+                val modelFingerprint =
+                    "target=${BuildConfig.SDX_TARGET_PROFILE}|compileKey=$compileKey|bundle=${bundle.absolutePath}"
                 abi.sdxLlmLoadCompiledModel(
                     runtimeHandle,
                     bundle.absolutePath,
@@ -215,6 +222,11 @@ internal object SdxPlatformRuntimeOwner {
                     BuildConfig.SDX_TARGET_PROFILE,
                     JSONObject()
                         .put("deviceCompilationCacheDirectory", deviceCache.absolutePath)
+                        .put("prefixCacheDiskEnabled", true)
+                        .put("prefixCacheDiskDir", kvPrefixCache.absolutePath)
+                        .put("prefixCacheDiskMaxBytes", 512L * 1024L * 1024L)
+                        .put("prefixCacheDiskMinTokens", 64)
+                        .put("prefixCacheModelFingerprint", modelFingerprint)
                         .toString()
                 )
             } finally {
@@ -526,6 +538,7 @@ internal object SdxPlatformRuntimeOwner {
                 generationReport = report
                 val prefillNs = report.optLong("prefillTimeNanos", -1L)
                 val decodeNs = report.optLong("decodeTimeNanos", -1L)
+                val prefixCacheLoadNs = report.optLong("prefixCacheLoadTimeNanos", 0L)
                 trace.recordSummary(
                     "native_generation_metrics",
                     attemptId,
@@ -533,6 +546,9 @@ internal object SdxPlatformRuntimeOwner {
                         "route" to routeName,
                         "prompt_tokens" to report.optInt("promptTokens", -1),
                         "generated_tokens" to report.optInt("generatedTokens", -1),
+                        "prefix_cache_hit_tokens" to report.optInt("prefixCacheHitTokens", 0),
+                        "prefix_cache_hit_tier" to report.optInt("prefixCacheHitTier", 0),
+                        "prefix_cache_load_ms" to (if (prefixCacheLoadNs > 0L) prefixCacheLoadNs / 1_000_000L else 0L),
                         "prefill_ms" to (if (prefillNs >= 0L) prefillNs / 1_000_000L else -1L),
                         "decode_ms" to (if (decodeNs >= 0L) decodeNs / 1_000_000L else -1L),
                         "decode_tokens_per_second" to

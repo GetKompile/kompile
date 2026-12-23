@@ -150,6 +150,8 @@ _ios_assert_contains("${_sdx_service}" "handle = sdxLlmLoadModel("
   "advanced loose-model runtime load")
 _ios_assert_contains("${_sdx_service}" "deviceCompilationCacheDirectory"
   "app-owned device-driver cache")
+_ios_assert_contains("${_sdx_service}" "prefixCacheDiskDir"
+  "app-owned L3 KV prefix cache directory")
 _ios_assert_contains("${_sdx_service}" "SdxAffineExecutor"
   "Graal isolate thread-affine executor")
 _ios_assert_contains("${_sdx_service}" "Thread.current === worker"

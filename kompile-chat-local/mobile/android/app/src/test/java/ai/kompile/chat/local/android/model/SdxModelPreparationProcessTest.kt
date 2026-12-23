@@ -520,6 +520,8 @@ class SdxModelPreparationProcessTest {
         assertTrue(sdx.contains("native.sdxLlmUnloadModel(runtime, model)"))
         assertTrue(sdx.contains("native.sdxLlmDestroyRuntime(runtime)"))
         assertTrue(sdx.contains("\"native_generation_report\""))
+        assertTrue(sdx.contains("\"prefixCacheDiskDir\""))
+        assertTrue(sdx.contains("\"prefix_cache_hit_tokens\""))
         assertTrue(sdx.contains("\"decode_tokens_per_second\""))
         assertTrue(sdx.contains("\"native_empty_output\""))
         assertTrue(sdx.contains("SDX returned no assistant text after compiled generation"))

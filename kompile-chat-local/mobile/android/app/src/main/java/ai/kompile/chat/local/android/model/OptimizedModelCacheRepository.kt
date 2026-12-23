@@ -53,6 +53,9 @@ internal object SdxStorageLayout {
     fun dspCacheRoot(context: Context): File =
         File(context.applicationContext.noBackupFilesDir, "sdx-dsp-cache")
 
+    fun kvPrefixCacheRoot(context: Context): File =
+        File(context.applicationContext.noBackupFilesDir, "sdx-kv-prefix-cache")
+
     fun legacyDspCacheRoot(context: Context): File =
         File(context.applicationContext.codeCacheDir, "sdx-device-compilation")
 
@@ -68,6 +71,7 @@ internal class OptimizedModelCacheRepository(context: Context) {
     private val labelDirectory = File(applicationContext.filesDir, "models/optimized-catalog")
     private val retainedModelsDirectory = SdxStorageLayout.retainedModelsRoot(applicationContext)
     private val dspCacheDirectory = SdxStorageLayout.dspCacheRoot(applicationContext)
+    private val kvPrefixCacheDirectory = SdxStorageLayout.kvPrefixCacheRoot(applicationContext)
     private val legacyDspCacheDirectory = SdxStorageLayout.legacyDspCacheRoot(applicationContext)
 
     fun snapshot(targetProfile: String, activeModelPath: String): OptimizedModelStorageSnapshot {
@@ -106,6 +110,7 @@ internal class OptimizedModelCacheRepository(context: Context) {
         val retainedBytes = regularFileBytes(retainedModelsDirectory)
         val deviceBytes = addExact(
             regularFileBytes(dspCacheDirectory),
+            regularFileBytes(kvPrefixCacheDirectory),
             regularFileBytes(legacyDspCacheDirectory),
         )
         val totalBytes = addExact(
@@ -126,9 +131,11 @@ internal class OptimizedModelCacheRepository(context: Context) {
     fun clearDspDiskCache(): Long {
         val bytes = addExact(
             regularFileBytes(dspCacheDirectory),
+            regularFileBytes(kvPrefixCacheDirectory),
             regularFileBytes(legacyDspCacheDirectory),
         )
         deleteOwnedTree(dspCacheDirectory)
+        deleteOwnedTree(kvPrefixCacheDirectory)
         deleteOwnedTree(legacyDspCacheDirectory)
         return bytes
     }
@@ -141,6 +148,7 @@ internal class OptimizedModelCacheRepository(context: Context) {
         )
         val dspBytes = addExact(
             regularFileBytes(dspCacheDirectory),
+            regularFileBytes(kvPrefixCacheDirectory),
             regularFileBytes(legacyDspCacheDirectory),
         )
         // The runtime/import workers are retired by the ViewModel before this call,
@@ -148,6 +156,7 @@ internal class OptimizedModelCacheRepository(context: Context) {
         deleteOwnedTree(cacheDirectory)
         deleteOwnedTree(retainedModelsDirectory)
         deleteOwnedTree(dspCacheDirectory)
+        deleteOwnedTree(kvPrefixCacheDirectory)
         deleteOwnedTree(legacyDspCacheDirectory)
         return ClearedModelStorage(modelBytes, dspBytes)
     }

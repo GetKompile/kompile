@@ -137,9 +137,16 @@ final class SdxLlmService: ObservableObject {
                 case .canonicalSdz:
                     do {
                         let cache = try self.deviceCompilationCacheDirectory()
+                        let kvCache = try self.kvPrefixCacheDirectory()
+                        let fingerprint = "target=\(bundle.targetProfile)|bundle=\(bundle.modelPath)"
                         let data = try JSONSerialization.data(
                             withJSONObject: [
-                                "deviceCompilationCacheDirectory": cache.path
+                                "deviceCompilationCacheDirectory": cache.path,
+                                "prefixCacheDiskEnabled": true,
+                                "prefixCacheDiskDir": kvCache.path,
+                                "prefixCacheDiskMaxBytes": 512 * 1024 * 1024,
+                                "prefixCacheDiskMinTokens": 64,
+                                "prefixCacheModelFingerprint": fingerprint
                             ],
                             options: []
                         )
@@ -165,11 +172,28 @@ final class SdxLlmService: ObservableObject {
                         return
                     }
                 case .manualComponents:
+                    let manualOptions: String?
+                    if let kvCache = try? self.kvPrefixCacheDirectory(),
+                       let data = try? JSONSerialization.data(
+                           withJSONObject: [
+                               "prefixCacheEnabled": true,
+                               "prefixCacheDiskEnabled": true,
+                               "prefixCacheDiskDir": kvCache.path,
+                               "prefixCacheDiskMaxBytes": 512 * 1024 * 1024,
+                               "prefixCacheDiskMinTokens": 64,
+                               "prefixCacheModelFingerprint": "manual|model=\(bundle.modelPath)"
+                           ],
+                           options: []
+                       ) {
+                        manualOptions = String(data: data, encoding: .utf8)
+                    } else {
+                        manualOptions = nil
+                    }
                     handle = sdxLlmLoadModel(
                         rt,
                         bundle.modelPath,
                         bundle.tokenizerPath,
-                        nil
+                        manualOptions
                     )
                 }
 
@@ -419,6 +443,24 @@ final class SdxLlmService: ObservableObject {
         )
         let directory = caches.appendingPathComponent(
             "SDXDeviceCompilation",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        return directory
+    }
+
+    private func kvPrefixCacheDirectory() throws -> URL {
+        let caches = try FileManager.default.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let directory = caches.appendingPathComponent(
+            "SDXKvPrefixCache",
             isDirectory: true
         )
         try FileManager.default.createDirectory(
