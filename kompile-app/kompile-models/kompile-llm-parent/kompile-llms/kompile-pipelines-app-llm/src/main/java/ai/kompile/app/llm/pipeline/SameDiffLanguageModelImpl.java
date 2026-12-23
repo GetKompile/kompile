@@ -733,10 +733,21 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             if (frequencyPenalty != null) builder.frequencyPenalty(frequencyPenalty);
             if (presencePenalty != null) builder.presencePenalty(presencePenalty);
             if (seed != null) builder.seed(seed);
+            boolean effectiveDoSample;
             if (doSample != null) {
-                builder.doSample(doSample && effectiveTemp > 0.0d);
+                effectiveDoSample = doSample && effectiveTemp > 0.0d;
+                builder.doSample(effectiveDoSample);
             } else if (temperature != null || topK != null) {
-                builder.doSample(effectiveTemp > 0.0d && effectiveTopK != 1);
+                effectiveDoSample = effectiveTemp > 0.0d && effectiveTopK != 1;
+                builder.doSample(effectiveDoSample);
+            } else {
+                effectiveDoSample = source.isDoSample();
+            }
+            SamplingConfig.DecodeStrategy sourceStrategy = source.getDecodeStrategy();
+            if (!effectiveDoSample && sourceStrategy == SamplingConfig.DecodeStrategy.SAMPLE) {
+                builder.decodeStrategy(SamplingConfig.DecodeStrategy.GREEDY);
+            } else if (effectiveDoSample && sourceStrategy == SamplingConfig.DecodeStrategy.GREEDY) {
+                builder.decodeStrategy(SamplingConfig.DecodeStrategy.SAMPLE);
             }
             return builder.build();
         }
@@ -2441,7 +2452,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         double topP = doubleOpt(opts, "topP", defaults.getTopP());
         boolean doSample;
         if (opts.containsKey("doSample")) {
-            doSample = booleanOpt(opts, "doSample", defaults.isDoSample());
+            doSample = booleanOpt(opts, "doSample", defaults.isDoSample()) && temperature > 0.0d;
         } else if (opts.containsKey("temperature") || opts.containsKey("topK")) {
             doSample = temperature > 0.0d && topK != 1;
         } else {

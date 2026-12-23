@@ -695,6 +695,44 @@ class SameDiffLanguageModelImplTest {
     }
 
     @Test
+    void samplingOverridesReconcileDecodeStrategyWhenSwitchingBetweenSampleAndGreedy() {
+        SamplingConfig sampleBase = SamplingConfig.sample(0.7, 40, 0.95);
+        assertEquals(SamplingConfig.DecodeStrategy.SAMPLE, sampleBase.getDecodeStrategy());
+
+        // temperature=0.0 on a SAMPLE base must switch decodeStrategy to GREEDY (never fail resolveDecodePolicy)
+        SamplingConfig zeroTemp = new SameDiffLanguageModelImpl.SamplingOverrides(
+                0.0, null, null, null, null, null, null, null, null, List.of())
+                .applyTo(sampleBase, 64);
+        assertEquals(0.0, zeroTemp.getTemperature(), 1e-6);
+        assertFalse(zeroTemp.isDoSample());
+        assertEquals(SamplingConfig.DecodeStrategy.GREEDY, zeroTemp.getDecodeStrategy());
+
+        // explicit doSample=false on a SAMPLE base must switch decodeStrategy to GREEDY
+        SamplingConfig noSample = new SameDiffLanguageModelImpl.SamplingOverrides(
+                null, null, null, null, null, null, null, null, false, List.of())
+                .applyTo(sampleBase, 64);
+        assertFalse(noSample.isDoSample());
+        assertEquals(SamplingConfig.DecodeStrategy.GREEDY, noSample.getDecodeStrategy());
+
+        // topK=1 on a SAMPLE base must switch decodeStrategy to GREEDY
+        SamplingConfig topKOne = new SameDiffLanguageModelImpl.SamplingOverrides(
+                null, 1, null, null, null, null, null, null, null, List.of())
+                .applyTo(sampleBase, 64);
+        assertFalse(topKOne.isDoSample());
+        assertEquals(SamplingConfig.DecodeStrategy.GREEDY, topKOne.getDecodeStrategy());
+
+        // temperature>0 on a GREEDY base must switch decodeStrategy to SAMPLE
+        SamplingConfig greedyBase = SamplingConfig.greedy();
+        assertEquals(SamplingConfig.DecodeStrategy.GREEDY, greedyBase.getDecodeStrategy());
+        SamplingConfig warmOverride = new SameDiffLanguageModelImpl.SamplingOverrides(
+                0.7, 40, 0.9, null, null, null, null, null, null, List.of())
+                .applyTo(greedyBase, 64);
+        assertTrue(warmOverride.isDoSample());
+        assertEquals(0.7, warmOverride.getTemperature(), 1e-6);
+        assertEquals(SamplingConfig.DecodeStrategy.SAMPLE, warmOverride.getDecodeStrategy());
+    }
+
+    @Test
     void generateChatStreamingAndCancelDelegateToLoadedBackend() throws Exception {
         injectLoadedModel(impl, "stream-model", mockStructuredBackend);
         when(mockStructuredBackend.generateChatStream(any(), eq(64), any(), any()))
