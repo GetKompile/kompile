@@ -83,6 +83,7 @@ import ai.kompile.chat.local.android.viewmodel.ImportOperationKind
 import ai.kompile.chat.local.android.viewmodel.ModelSmokeUiState
 import ai.kompile.chat.local.android.viewmodel.ModelUiState
 import ai.kompile.chat.local.android.viewmodel.ProjectImportOutcome
+import ai.kompile.chat.local.android.viewmodel.backendDisplayLabel
 import ai.kompile.chat.local.android.viewmodel.effectiveMaxTokensForTarget
 import ai.kompile.chat.local.android.viewmodel.maxGenerationTokensForTarget
 import ai.kompile.chat.local.android.viewmodel.stagingUrlProblem
@@ -450,6 +451,12 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Text(
+                        text = "Backend: " + backendDisplayLabel(BuildConfig.SDX_TARGET_PROFILE) +
+                            " (" + BuildConfig.ACCELERATOR_PROVIDER + ")",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                     Text(
                         text = "Target: " + BuildConfig.SDX_TARGET_PROFILE,
                         style = MaterialTheme.typography.bodySmall,

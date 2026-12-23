@@ -91,6 +91,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ai.kompile.chat.local.android.BuildConfig
 import ai.kompile.chat.local.android.R
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnostic
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
@@ -112,6 +113,7 @@ import ai.kompile.chat.local.android.viewmodel.StreamingUiState
 import ai.kompile.chat.local.android.viewmodel.ToolActivityUi
 import ai.kompile.chat.local.android.viewmodel.ToolRoundUi
 import ai.kompile.chat.local.android.viewmodel.UiMessage
+import ai.kompile.chat.local.android.viewmodel.backendDisplayLabel
 import ai.kompile.chat.local.android.viewmodel.engineNotice
 import ai.kompile.chat.local.android.viewmodel.modelStatusUi
 import ai.kompile.chat.local.android.viewmodel.routeBadgeUi
@@ -553,8 +555,12 @@ fun ChatScreen(
                                 text = "Kompile Chat",
                                 style = MaterialTheme.typography.titleMedium
                             )
-                            // Route badge names the exact device provider.
-                            RouteBadge(route = route)
+                            // Route badge names the exact device backend even before a model loads.
+                            RouteBadge(
+                                route = route,
+                                targetProfile = BuildConfig.SDX_TARGET_PROFILE,
+                                remoteRoute = useHarnessRoute,
+                            )
                         }
                     }
                 },
@@ -658,7 +664,7 @@ fun ChatScreen(
                                 text = if (useHarnessRoute) {
                                     "Route: ${harnessConfig.provider}${if (harnessConfig.model.isNotBlank()) " / ${harnessConfig.model}" else ""}"
                                 } else {
-                                    "Route: Local SDX"
+                                    "Backend: ${backendDisplayLabel(BuildConfig.SDX_TARGET_PROFILE)}"
                                 },
                                 maxLines = 1,
                                 style = MaterialTheme.typography.labelMedium,
@@ -1097,8 +1103,16 @@ private fun ToolUsageIndicator(
 }
 
 @Composable
-private fun RouteBadge(route: String) {
-    val badge = routeBadgeUi(route)
+private fun RouteBadge(
+    route: String,
+    targetProfile: String = "",
+    remoteRoute: Boolean = false,
+) {
+    val badge = routeBadgeUi(
+        route = route,
+        targetProfile = targetProfile,
+        remoteRoute = remoteRoute,
+    )
     val color = if (badge.active) {
         MaterialTheme.colorScheme.tertiary
     } else {

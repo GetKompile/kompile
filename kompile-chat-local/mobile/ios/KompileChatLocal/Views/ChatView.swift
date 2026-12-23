@@ -524,8 +524,8 @@ struct ChatView: View {
                 return (harnessVm.activeConfig.provider.uppercased(), .blue)
             }
             switch inferenceRouter.activeRoute {
-            case .local: return ("LOCAL", .green)
-            case .unavailable: return ("MODEL REQUIRED", .red)
+            case .local: return ("METAL GPU", .green)
+            case .unavailable: return ("METAL · NO MODEL", .red)
             }
         }()
         return Text(label)

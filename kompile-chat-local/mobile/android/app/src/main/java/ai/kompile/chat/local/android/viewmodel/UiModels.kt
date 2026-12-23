@@ -171,10 +171,12 @@ internal fun modelStatusUi(
     return when (modelState) {
         is ModelUiState.Ready -> ModelStatusUi(
             title = modelState.path.substringAfterLast('/').ifBlank { "Local model" },
-            detail = if (modelState.route == "LOCAL_TENSOR_G3_NNAPI") {
-                "Ready · google-edgetpu NNAPI islands + ARM64 replay"
-            } else {
-                "Loaded and ready for chat"
+            detail = when (modelState.route) {
+                "LOCAL_TENSOR_G3_NNAPI" -> "Ready · google-edgetpu NNAPI islands + ARM64 replay"
+                "LOCAL_VULKAN" -> "Ready · Vulkan GPU (MLIR → SPIR-V)"
+                "LOCAL_HEXAGON" -> "Ready · Hexagon HTP DSP"
+                "LOCAL_TENSOR_G5" -> "Ready · Google Tensor G5"
+                else -> "Loaded and ready for chat"
             },
         )
         ModelUiState.Missing -> ModelStatusUi(
@@ -833,16 +835,47 @@ internal fun shouldActivateBundledGraph(
  */
 internal data class EngineNotice(val message: String, val actionable: Boolean)
 
+/** Human-readable backend name for the compiled Android flavor target profile. */
+internal fun backendDisplayLabel(targetProfile: String): String = when (targetProfile) {
+    "android-arm64-vulkan" -> "Vulkan GPU"
+    "android-arm64-nnapi-accelerator" -> "Tensor G3 NNAPI"
+    "android-arm64-hexagon-htp" -> "Hexagon HTP"
+    "android-arm64-google-tensor-g5" -> "Tensor G5"
+    else -> targetProfile.ifBlank { "Local SDX" }
+}
+
+/** Short uppercase backend tag used in the Chat header badge even before a model is loaded. */
+internal fun backendShortLabel(targetProfile: String): String = when (targetProfile) {
+    "android-arm64-vulkan" -> "VULKAN GPU"
+    "android-arm64-nnapi-accelerator" -> "TENSOR G3 · NNAPI"
+    "android-arm64-hexagon-htp" -> "HEXAGON HTP"
+    "android-arm64-google-tensor-g5" -> "TENSOR G5"
+    else -> ""
+}
+
 /** Pure route-to-label mapping so every executable SDX route is testable without Compose. */
 internal data class RouteBadgeUi(val label: String, val active: Boolean)
 
-internal fun routeBadgeUi(route: String): RouteBadgeUi = when (route) {
-    "LOCAL_VULKAN" -> RouteBadgeUi("VULKAN", active = true)
-    "LOCAL_HEXAGON" -> RouteBadgeUi("HEXAGON", active = true)
-    "LOCAL_TENSOR_G3_NNAPI" -> RouteBadgeUi("TENSOR G3", active = true)
-    "LOCAL_TENSOR_G5" -> RouteBadgeUi("TENSOR G5", active = true)
-    "SDX_GGUF_AOT" -> RouteBadgeUi("SDX GGUF", active = true)
-    else -> RouteBadgeUi("NO MODEL", active = false)
+internal fun routeBadgeUi(
+    route: String,
+    targetProfile: String = "",
+    remoteRoute: Boolean = false,
+): RouteBadgeUi {
+    if (remoteRoute && route.isNotBlank()) {
+        return RouteBadgeUi(route, active = true)
+    }
+    return when (route) {
+        "LOCAL_VULKAN" -> RouteBadgeUi("VULKAN GPU", active = true)
+        "LOCAL_HEXAGON" -> RouteBadgeUi("HEXAGON HTP", active = true)
+        "LOCAL_TENSOR_G3_NNAPI" -> RouteBadgeUi("TENSOR G3 · NNAPI", active = true)
+        "LOCAL_TENSOR_G5" -> RouteBadgeUi("TENSOR G5", active = true)
+        "SDX_GGUF_AOT" -> RouteBadgeUi("SDX GGUF", active = true)
+        else -> {
+            val backend = backendShortLabel(targetProfile)
+            val label = if (backend.isNotBlank()) "$backend · NO MODEL" else "NO MODEL"
+            RouteBadgeUi(label, active = false)
+        }
+    }
 }
 
 /** Raw ABI-v2 GGUF generation is blocking; only prepared provider sessions can cancel. */

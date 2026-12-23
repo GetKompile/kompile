@@ -345,12 +345,35 @@ class UiValidationTest {
 
     @Test
     fun everyExecutableRouteHasAnActiveBadgeIncludingRawGguf() {
-        assertEquals(RouteBadgeUi("VULKAN", true), routeBadgeUi("LOCAL_VULKAN"))
-        assertEquals(RouteBadgeUi("HEXAGON", true), routeBadgeUi("LOCAL_HEXAGON"))
-        assertEquals(RouteBadgeUi("TENSOR G3", true), routeBadgeUi("LOCAL_TENSOR_G3_NNAPI"))
+        assertEquals(RouteBadgeUi("VULKAN GPU", true), routeBadgeUi("LOCAL_VULKAN"))
+        assertEquals(RouteBadgeUi("HEXAGON HTP", true), routeBadgeUi("LOCAL_HEXAGON"))
+        assertEquals(RouteBadgeUi("TENSOR G3 · NNAPI", true), routeBadgeUi("LOCAL_TENSOR_G3_NNAPI"))
         assertEquals(RouteBadgeUi("TENSOR G5", true), routeBadgeUi("LOCAL_TENSOR_G5"))
         assertEquals(RouteBadgeUi("SDX GGUF", true), routeBadgeUi("SDX_GGUF_AOT"))
         assertEquals(RouteBadgeUi("NO MODEL", false), routeBadgeUi("NONE"))
+        assertEquals(
+            RouteBadgeUi("VULKAN GPU · NO MODEL", false),
+            routeBadgeUi("NONE", targetProfile = "android-arm64-vulkan")
+        )
+        assertEquals(
+            RouteBadgeUi("TENSOR G3 · NNAPI · NO MODEL", false),
+            routeBadgeUi("NONE", targetProfile = "android-arm64-nnapi-accelerator")
+        )
+        assertEquals(
+            RouteBadgeUi("ANTHROPIC · claude", true),
+            routeBadgeUi("ANTHROPIC · claude", targetProfile = "android-arm64-vulkan", remoteRoute = true)
+        )
+        assertEquals("Vulkan GPU", backendDisplayLabel("android-arm64-vulkan"))
+        assertEquals("Tensor G3 NNAPI", backendDisplayLabel("android-arm64-nnapi-accelerator"))
+        assertEquals("Hexagon HTP", backendDisplayLabel("android-arm64-hexagon-htp"))
+        assertEquals("Tensor G5", backendDisplayLabel("android-arm64-google-tensor-g5"))
+        assertEquals(
+            ModelStatusUi("model.sdz", "Ready · Vulkan GPU (MLIR → SPIR-V)"),
+            modelStatusUi(
+                ModelUiState.Ready("/models/model.sdz", "LOCAL_VULKAN"),
+                ImportOperationKind.NONE,
+            ),
+        )
     }
 
     @Test
