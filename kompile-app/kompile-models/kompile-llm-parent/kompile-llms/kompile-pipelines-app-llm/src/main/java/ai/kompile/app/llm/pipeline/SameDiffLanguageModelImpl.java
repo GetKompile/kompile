@@ -2038,6 +2038,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 .prefixCacheEnabled(prefixCache.enabled())
                                 .prefixCacheMaxBytes(prefixCache.maxBytes())
                                 .prefixCacheBlockSize(prefixCache.blockSize())
+                                .prefixCacheDiskEnabled(prefixCache.diskEnabled())
+                                .prefixCacheDiskDir(prefixCache.diskDir())
+                                .prefixCacheDiskMaxBytes(prefixCache.diskMaxBytes())
+                                .prefixCacheDiskMinTokens(prefixCache.diskMinTokens())
+                                .prefixCacheModelFingerprint(buildPrefixCacheModelFingerprint(modelId, modelFile))
                                 .graphOptimizerEnabled(booleanOpt(opts, "graphOptimizerEnabled", true))
                                 .dspEnabled(booleanOpt(opts, "dspEnabled", true))
                                 .prefillLastPositionLogitsEnabled(prefillLastPositionLogitsEnabled(opts))
@@ -2654,7 +2659,55 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         }
     }
 
-    record PrefixCacheOptions(boolean enabled, long maxBytes, int blockSize) {
+    static final long DEFAULT_PREFIX_CACHE_DISK_MAX_BYTES = 16L * 1024L * 1024L * 1024L;
+    static final int DEFAULT_PREFIX_CACHE_DISK_MIN_TOKENS = 1024;
+
+    record PrefixCacheOptions(boolean enabled,
+                              long maxBytes,
+                              int blockSize,
+                              boolean diskEnabled,
+                              Path diskDir,
+                              long diskMaxBytes,
+                              int diskMinTokens) {
+        PrefixCacheOptions(boolean enabled, long maxBytes, int blockSize) {
+            this(enabled, maxBytes, blockSize, enabled,
+                    enabled ? defaultPrefixCacheDiskDir() : null,
+                    DEFAULT_PREFIX_CACHE_DISK_MAX_BYTES,
+                    DEFAULT_PREFIX_CACHE_DISK_MIN_TOKENS);
+        }
+    }
+
+    static Path defaultPrefixCacheDiskDir() {
+        String configured = System.getProperty("kompile.llm.prefixCacheDiskDir");
+        if (configured != null && !configured.isBlank()) {
+            return Path.of(configured.trim());
+        }
+        String kompileHome = System.getProperty("kompile.home");
+        if (kompileHome == null || kompileHome.isBlank()) {
+            kompileHome = System.getenv("KOMPILE_HOME");
+        }
+        Path base = (kompileHome != null && !kompileHome.isBlank())
+                ? Path.of(kompileHome.trim())
+                : Path.of(System.getProperty("user.home", "."), ".kompile");
+        return base.resolve("cache").resolve("kv");
+    }
+
+    private static String buildPrefixCacheModelFingerprint(String modelId, Path modelFile) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("model=").append(modelId == null ? "" : modelId);
+        if (modelFile != null) {
+            Path abs = modelFile.toAbsolutePath().normalize();
+            sb.append("|file=").append(abs);
+            try {
+                if (Files.exists(abs)) {
+                    sb.append("|size=").append(Files.size(abs))
+                            .append("|mtime=").append(Files.getLastModifiedTime(abs).toMillis());
+                }
+            } catch (IOException ignore) {
+                // best effort
+            }
+        }
+        return sb.toString();
     }
 
     static PrefixCacheOptions prefixCacheOptions(
@@ -2673,7 +2726,31 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             throw new IllegalArgumentException(
                     "prefixCacheEnabled requires kvCacheType=STATIC or PAGED, got " + kvCacheStrategy);
         }
-        return new PrefixCacheOptions(enabled, maxBytes, blockSize);
+        boolean defaultDiskEnabled = enabled && !"false".equalsIgnoreCase(
+                System.getProperty("kompile.llm.prefixCacheDiskEnabled", "true"));
+        boolean diskEnabled = booleanOpt(opts, "prefixCacheDiskEnabled", defaultDiskEnabled) && enabled;
+        String configuredDiskDir = stringOpt(opts, "prefixCacheDiskDir", "");
+        Path diskDir = null;
+        if (diskEnabled) {
+            diskDir = !configuredDiskDir.isBlank()
+                    ? Path.of(configuredDiskDir.trim())
+                    : defaultPrefixCacheDiskDir();
+        }
+        long defaultDiskMaxBytes = Long.getLong(
+                "kompile.llm.prefixCacheDiskMaxBytes", DEFAULT_PREFIX_CACHE_DISK_MAX_BYTES);
+        Long configuredDiskMaxBytes = nullableLongOpt(opts, "prefixCacheDiskMaxBytes");
+        long diskMaxBytes = configuredDiskMaxBytes != null ? configuredDiskMaxBytes : defaultDiskMaxBytes;
+        if (diskMaxBytes < 0L) {
+            throw new IllegalArgumentException("prefixCacheDiskMaxBytes must be >= 0: " + diskMaxBytes);
+        }
+        int defaultDiskMinTokens = Integer.getInteger(
+                "kompile.llm.prefixCacheDiskMinTokens", DEFAULT_PREFIX_CACHE_DISK_MIN_TOKENS);
+        int diskMinTokens = intOpt(opts, "prefixCacheDiskMinTokens", defaultDiskMinTokens);
+        if (diskMinTokens < 0) {
+            throw new IllegalArgumentException("prefixCacheDiskMinTokens must be >= 0: " + diskMinTokens);
+        }
+        return new PrefixCacheOptions(
+                enabled, maxBytes, blockSize, diskEnabled, diskDir, diskMaxBytes, diskMinTokens);
     }
 
     static boolean prefillLastPositionLogitsEnabled(Map<String, Object> opts) {

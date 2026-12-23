@@ -86,6 +86,30 @@ class SameDiffLanguageModelImplTest {
         assertTrue(options.enabled());
         assertEquals(268_435_456L, options.maxBytes());
         assertEquals(32, options.blockSize());
+        assertTrue(options.diskEnabled(), "disk L3 prefix cache must be enabled by default when prefixCacheEnabled=true");
+        assertNotNull(options.diskDir());
+        assertEquals(SameDiffLanguageModelImpl.DEFAULT_PREFIX_CACHE_DISK_MAX_BYTES, options.diskMaxBytes());
+        assertEquals(SameDiffLanguageModelImpl.DEFAULT_PREFIX_CACHE_DISK_MIN_TOKENS, options.diskMinTokens());
+
+        SameDiffLanguageModelImpl.PrefixCacheOptions diskDisabled =
+                SameDiffLanguageModelImpl.prefixCacheOptions(
+                        Map.of("prefixCacheEnabled", true, "prefixCacheDiskEnabled", false),
+                        KvCacheStrategy.STATIC);
+        assertTrue(diskDisabled.enabled());
+        assertFalse(diskDisabled.diskEnabled());
+        assertNull(diskDisabled.diskDir());
+
+        SameDiffLanguageModelImpl.PrefixCacheOptions customDisk =
+                SameDiffLanguageModelImpl.prefixCacheOptions(
+                        Map.of("prefixCacheEnabled", true,
+                                "prefixCacheDiskDir", "/tmp/custom-kv-cache",
+                                "prefixCacheDiskMaxBytes", 4_294_967_296L,
+                                "prefixCacheDiskMinTokens", 512),
+                        KvCacheStrategy.STATIC);
+        assertTrue(customDisk.diskEnabled());
+        assertEquals(java.nio.file.Path.of("/tmp/custom-kv-cache"), customDisk.diskDir());
+        assertEquals(4_294_967_296L, customDisk.diskMaxBytes());
+        assertEquals(512, customDisk.diskMinTokens());
 
         SameDiffLanguageModelImpl.PrefixCacheOptions pagedOptions =
                 SameDiffLanguageModelImpl.prefixCacheOptions(
