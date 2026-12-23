@@ -189,6 +189,23 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
 
         // Build GenerationPipeline
         KvCacheStrategy kvStrategy = maxStreams > 1 ? KvCacheStrategy.PAGED : KvCacheStrategy.STATIC;
+        boolean prefixCacheDiskEnabled = prefixCacheEnabled
+                && !"false".equalsIgnoreCase(System.getProperty("kompile.llm.prefixCacheDiskEnabled", "true"));
+        java.nio.file.Path prefixCacheDiskDir = null;
+        if (prefixCacheDiskEnabled) {
+            String configuredDiskDir = System.getProperty("kompile.llm.prefixCacheDiskDir");
+            if (configuredDiskDir != null && !configuredDiskDir.isBlank()) {
+                prefixCacheDiskDir = java.nio.file.Path.of(configuredDiskDir.trim());
+            } else {
+                String kompileHome = System.getProperty("kompile.home");
+                if (kompileHome == null || kompileHome.isBlank()) {
+                    kompileHome = System.getenv("KOMPILE_HOME");
+                }
+                prefixCacheDiskDir = (kompileHome != null && !kompileHome.isBlank())
+                        ? java.nio.file.Path.of(kompileHome.trim(), "cache", "kv")
+                        : java.nio.file.Path.of(System.getProperty("user.home", "."), ".kompile", "cache", "kv");
+            }
+        }
         GenerationPipelineConfig pipelineConfig = GenerationPipelineConfig.builder()
                 .decoder(model)
                 .tokenizer(tokenizer)
@@ -202,6 +219,13 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
                 .decodePipelineDepth(Math.max(1, decodePipelineDepth))
                 .prefixCacheEnabled(prefixCacheEnabled)
                 .prefixCacheBlockSize(Math.max(0, pagedKvBlockSize))
+                .prefixCacheDiskEnabled(prefixCacheDiskEnabled)
+                .prefixCacheDiskDir(prefixCacheDiskDir)
+                .prefixCacheDiskMaxBytes(Math.max(0L, Long.getLong(
+                        "kompile.llm.prefixCacheDiskMaxBytes", 16L * 1024L * 1024L * 1024L)))
+                .prefixCacheDiskMinTokens(Math.max(0, Integer.getInteger(
+                        "kompile.llm.prefixCacheDiskMinTokens", 1024)))
+                .prefixCacheModelFingerprint("model=" + modelId + "|dir=" + modelDir.getAbsolutePath())
                 .prefillLastPositionLogitsEnabled(true)
                 .build();
         GenerationPipeline pipeline = GenerationPipeline.create(pipelineConfig);

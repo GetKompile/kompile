@@ -310,19 +310,30 @@ public class LlmExecutionService {
 
                 boolean prefixCacheEnabled = (cacheStrategy == KvCacheStrategy.STATIC
                         || cacheStrategy == KvCacheStrategy.PAGED) && isPrefixCacheEnabled();
+                boolean prefixCacheDiskEnabled = prefixCacheEnabled && isPrefixCacheDiskEnabled();
+                Path prefixCacheDiskDir = prefixCacheDiskEnabled ? resolvePrefixCacheDiskDir() : null;
+                long prefixCacheDiskMaxBytes = Math.max(0L, Long.getLong(
+                        "kompile.llm.prefixCacheDiskMaxBytes", 16L * 1024L * 1024L * 1024L));
+                int prefixCacheDiskMinTokens = Math.max(0, Integer.getInteger(
+                        "kompile.llm.prefixCacheDiskMinTokens", 1024));
                 boolean failClosedMemoryAdmission = Boolean.getBoolean("kompile.llm.failClosedMemoryAdmission");
                 int decodePipelineDepth = Math.max(1, Integer.getInteger("kompile.llm.decodePipelineDepth", 1));
                 boolean pagedKvAttention = cacheStrategy == KvCacheStrategy.PAGED
                         || Boolean.getBoolean("kompile.llm.pagedKvAttention");
                 int pagedKvBlockSize = Math.max(1, Integer.getInteger("kompile.llm.pagedKvBlockSize", 64));
                 long fileBytesHint = 0L;
+                long fileMtimeHint = 0L;
                 try {
                     if (Files.isRegularFile(decoderPathObj)) {
                         fileBytesHint = Files.size(decoderPathObj);
+                        fileMtimeHint = Files.getLastModifiedTime(decoderPathObj).toMillis();
                     }
                 } catch (IOException ignored) {
                     // best effort
                 }
+                String prefixCacheModelFingerprint = "model=" + (modelId == null ? "" : modelId)
+                        + "|file=" + decoderPathObj.toAbsolutePath().normalize()
+                        + "|size=" + fileBytesHint + "|mtime=" + fileMtimeHint;
                 GenerationPipelineConfig.GenerationPipelineConfigBuilder configBuilder = GenerationPipelineConfig.builder()
                         .decoderPath(modelPath)
                         .samplingConfig(defaultConfig)
@@ -333,6 +344,11 @@ public class LlmExecutionService {
                         .prefixCacheEnabled(prefixCacheEnabled)
                         .prefixCacheMaxBytes(prefixCacheEnabled ? PREFIX_CACHE_MAX_BYTES_DEFAULT : 0L)
                         .prefixCacheBlockSize(pagedKvBlockSize)
+                        .prefixCacheDiskEnabled(prefixCacheDiskEnabled)
+                        .prefixCacheDiskDir(prefixCacheDiskDir)
+                        .prefixCacheDiskMaxBytes(prefixCacheDiskMaxBytes)
+                        .prefixCacheDiskMinTokens(prefixCacheDiskMinTokens)
+                        .prefixCacheModelFingerprint(prefixCacheModelFingerprint)
                         .autoSizeRuntimeEnvelope(autoSize)
                         .failClosedMemoryAdmission(failClosedMemoryAdmission)
                         .decodePipelineDepth(decodePipelineDepth)
@@ -1500,6 +1516,25 @@ public class LlmExecutionService {
             return true;
         }
         return Boolean.parseBoolean(raw.trim());
+    }
+
+    static boolean isPrefixCacheDiskEnabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("kompile.llm.prefixCacheDiskEnabled", "true"));
+    }
+
+    static Path resolvePrefixCacheDiskDir() {
+        String configured = System.getProperty("kompile.llm.prefixCacheDiskDir");
+        if (configured != null && !configured.isBlank()) {
+            return Path.of(configured.trim());
+        }
+        String kompileHome = System.getProperty("kompile.home");
+        if (kompileHome == null || kompileHome.isBlank()) {
+            kompileHome = System.getenv("KOMPILE_HOME");
+        }
+        if (kompileHome != null && !kompileHome.isBlank()) {
+            return Path.of(kompileHome.trim(), "cache", "kv");
+        }
+        return Path.of(System.getProperty("user.home", "."), ".kompile", "cache", "kv");
     }
 
     private static void trimGpuMemoryPoolsAfterOperation() {
