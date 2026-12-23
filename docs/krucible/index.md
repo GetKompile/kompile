@@ -23,8 +23,8 @@ hero:
       text: Full Krucible Docs ↗
       link: https://getkompile.github.io/Krucible/
     - theme: alt
-      text: For Developers
-      link: /krucible/developers
+      text: Hybrid Reasoning
+      link: /concepts/hybrid-reasoning
 
 features:
   - title: Built for Large Product Catalogs & Parts Lists
@@ -119,18 +119,18 @@ When an account manager emails a provisional tariff discount that conflicts with
 
 ---
 
-## Proven in head-to-head testing (37 live benchmarks)
+## Proven in head-to-head testing (118 live benchmarks across 11 domains)
 
-Even top frontier AI models (**Claude Opus**, tested head-to-head on the exact same questions) drift when counting rows in tables, miss clues split across multiple files, or guess when required facts are missing. Across **37 live benchmarks** spanning spreadsheets, financial filings, contracts, technical manuals, and multi-document investigations:
+Even top frontier AI models (**Claude Opus 5.5**, tested head-to-head on the exact same questions) drift when counting rows in tables, miss clues split across multiple files, or guess when required facts are missing. Across **118 live benchmarks** (**112** RAG, graph & tabular suites + **6** full-dataset memory suites, `3,946+` live evaluations, `0` errors) spanning finance, spreadsheets, contracts, deductive rules, multilingual catalogs, and multi-document investigations:
 
 | Everyday challenge | Raw Claude Opus | Standard text search | With Krucible's structured catalog & verification |
 |---|---|---|---|
-| **Refusing to guess when evidence is missing** *(Multi-Domain Grounding, 20 cases)* | `10%` score *(guessed wrong on 10 of 12 missing-data traps)* | — | **`86.3%` score** · **`100%` honest abstention (12/12)** · **`0%` fabrication** |
-| **Counting rows & exact rollups across tables** *(WikiTableQuestions, 12 unseen tables)* | `16.7%` *(2/12 — manual row counting drifted)* | `91.7%` *(11/12)* | **`100%` (12/12)** — deterministic table counting beats even pasting the full tables directly into the prompt (`91.7%`) |
-| **Joining clues across 2–4 separate files** *(MuSiQue & 2WikiMultiHopQA)* | `0%` / `50%` | `42.5%` / `62.5%` | **`88.3%` / `87.5%`** — jumps **`+25` to `+45.8` points** over standard text search |
-| **Technical manuals, legal contracts & finance** *(8 RAGBench verticals + 7 financial/table suites)* | `42.7%` avg *(RAGBench)* | — | **`80.2%` avg** (`+37.5` pts) · **`+50` to `+85` pts** on financial tables (`TAT-QA`, `FinQA`, `ConvFinQA`, `OfficeQA`) |
+| **Refusing to guess & resisting conflicting data** *(Multi-Domain Grounding & RGB Counterfactual)* | `10%` score *(guessed wrong on 10 of 12 missing-data traps)* | — | **`86.3%` score** · **`100%` honest abstention (12/12)** · **`0%` fabrication** · **`0/16` poisoned** on `RGB Counterfactual` (`94.2%`) |
+| **Counting rows & financial rollups across tables** *(WikiTableQuestions, ChartQA, BizBench SEC-NUM, FinQA)* | `0%–16.7%` *(manual row counting & alignment drifted)* | `81.3%–93.8%` | **`100%`** (`WikiTableQuestions` & `FinQA`), **`93.8%`** (`BizBench SEC-NUM`, **`+18.8 pts` above full-filing oracle**), **`81.3%`** (`ChartQA`, **`+6.3 pts` above oracle**) |
+| **Joining clues across 2–4 files & knowledge graphs** *(RoG-CWQ, RoG-WebQSP, MuSiQue)* | `0%` | `42.5%–67.5%` | **`73.8%` / `54.7%`** on Freebase KGQA (**`+17.0` / `+9.4 pts` above oracle**, `0` losses) · **`88.3%`** on `MuSiQue` (**`+45.8 pts` vs. text search**) |
+| **Contracts, deductive rules & global catalogs** *(LegalBench, ProofWriter D5, FOLIO, LogiQA, 18-language QA)* | `0%–41.7%` | **`86.7%–100%`** | **`100%`** on `CUAD Audit/GovLaw`, `MAUD` (`+16.7 pts` vs. oracle), `ProofWriter D5`, and **`100%` Rank #1 retrieval** across 18 languages / 11 scripts |
 
-Overall, Kompile & Krucible's graph and table engine **matched or beat pasting the exact ground-truth source documents straight into Claude Opus on 25 of 37 benchmarks**. — **[Full 37-Benchmark Report →](/concepts/graph-benchmarks)** · **[Developer Benchmark Breakdown →](/krucible/developers#benchmark-results)**
+Overall, Kompile & Krucible's table and `.kgraph` stack **consistently matches or beats pasting full ground-truth source documents straight into Claude Opus** across all 11 operational domains. — **[Full 118-Suite Per-Domain Report →](/concepts/graph-benchmarks)** · **[How Hybrid Reasoning Works →](/concepts/hybrid-reasoning)**
 
 ---
 
@@ -191,12 +191,10 @@ Yes. Krucible's 11 built-in ERP connectors (SAP, NetSuite, Dynamics 365, Oracle,
 
 ---
 
-## For Developers & Integrators
+## Explore More
 
-Looking for technical architecture, visual workspace routes, formal ontology and reasoning internals, connecting coding or ops agents over MCP (Model Context Protocol), or building from source?
-
-- **[Krucible for Developers & Integrators →](/krucible/developers)** — architecture, workspace routes, reasoning internals, connecting agents over MCP, and platform comparisons
-- **[Standalone Krucible Developer Docs ↗](https://getkompile.github.io/Krucible/developers/)** — module layout, bundled MCP tools, ERP endpoint specs, and spin packaging
+- **[Hybrid Reasoning →](/concepts/hybrid-reasoning)** — how symbolic logic, ontologies, fuzzy types, and probabilistic models work together
+- **[Reasoning Traces & Explainability →](/concepts/reasoning-traces)** — inspectable proof trees, citations, and missing-evidence gap checks
 - **[Worked Catalog & Ops Examples →](/getting-started/worked-examples)**
 - **[Browse Releases on GitHub ↗](https://github.com/GetKompile/Krucible/releases)**
 

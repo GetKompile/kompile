@@ -270,28 +270,27 @@ kompile spin support-bundle --home ~/.my-product -o my-product-support.zip
 kompile spin uninstall --home ~/.my-product
 ```
 
-## Declarative vertical web chat (`ProductChatPolicy`)
+## Declarative vertical web chat
 
 Vertical products that ship `--web --single-chat` can configure their domain proxy routes
-and product-chat UI surface declaratively in their product profile policy JSON (no Java or
-Angular edits required):
+and product-chat UI surface declaratively in their product profile policy JSON (no code edits required):
 
 - `nativeActionPolicy`: validated policy id (`kompile.content.v1`, `<vertical>.content.v1`, etc.)
 - `domainProxy`: optional `{ runtimeHeader, connectionSchema, routes: [{ path, methods, queryParams }] }`
-  routing `/api/agents/chat/product/domain/**` to a loopback domain service specified in `runtimeHeader`.
+  routing product domain actions to a loopback domain service specified in `runtimeHeader`.
 - `ui`: optional `{ subtitle, panelProtocol, panelTitle, sessionLabel, approvalsLabel, scopeFields: [{ key, label, type }] }`.
 - `channels`: optional `{ defaultAgent }`. It opens the harness's central chat-channel management
-  (the same `/#/channels` page and `/api/channel-integrations/**` control plane as the Web Harness) inside
+  (the same `/#/channels` page as the Web Harness) inside
   the product host. The play view shows a **Chat Channels** button that opens it in its own tab, and
   `defaultAgent` (for example a vertical's channel agent from `.kompile/agents/`) pre-fills the Harness
   Agent for new connections. Without `channels`, those routes stay closed in product mode. Browser login-code
   minting and provider webhooks always stay closed, because the product host is loopback-only.
   With `channels` declared, an open product session also registers as a live channel listener for its
-  server-owned session id. A channel attached to that id (Target chat session, or `!attach <id>`) has its
+  session id. A channel attached to that id (Target chat session, or `!attach <id>`) has its
   messages admitted as ordinary turns of the same session worker, one at a time behind browser turns, and
   each final reply goes back to the channel. When the session is closed or idle-expired, the channel falls
   back to resumed headless turns.
-- Nested SPA assets under the product's `web` directory are served recursively via `/api/agents/chat/product/assets/**`
+- Nested web assets under the product's `web` directory are served recursively
   with strict non-symlink containment checks.
 
 Inside `kompile chat`, use `/spin` (or the `spin` tool) to inspect the active spin

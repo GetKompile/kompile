@@ -25,7 +25,7 @@ Created when you install Kompile or launch your first session, `~/.kompile/` (`%
 | Path | What it holds | How it is managed |
 |---|---|---|
 | `bin/` | `kompile` launcher (or native binary) and companion launcher scripts (`kompile-chat`, `kompile-coding-tools`, `kompile-contextual-intelligence`, etc.) | [Installation & Updates](../getting-started/installation.md), `kompile update` |
-| `lib/` | Core harness JARs and installed companion overlays (`kompile-chat-harness.jar`, `kompile-local-runtime.jar`, etc.) | `kompile list`, `kompile install <component>`, `kompile uninstall <component>` |
+| `lib/` | Installed companion modules (`local-runtime`, `coding-tools`, `contextual-intelligence`, etc.) | `kompile list`, `kompile install <component>`, `kompile uninstall <component>` |
 | `components/` | Versioned component jars resolved by `ComponentRegistry` | `kompile install`, `kompile update` |
 | `extensions/` | Installed CLI extensions / plugins (`/extension`) | `/extension`, `kompile sources install`, peer artifact sync (`plugins`) |
 | `.dist-info.json`, `manifest.sha256`, `.local-runtime-info.json` | Distribution lane metadata, SHA-256 verification manifest, and active `local-runtime` backend record | Written by `install.sh` / `install.ps1` / `kompile update` |
@@ -58,7 +58,7 @@ Created when you install Kompile or launch your first session, `~/.kompile/` (`%
 |---|---|---|
 | `auth.json` | Stored provider API keys, OAuth tokens, and blob-store secrets | `0600` owner-only, no-follow I/O; hard-excluded from unified sources |
 | `peer/identity/` | Pinned TLS certificate (`identity.p12`), password, and bearer token | `0600` / `0700` owner-only; never synced or broadcast |
-| `config/nd4j-environment-config.json`, `subprocess-backend-config.json`, `gpu-limits.json`, `hardware-profile.json`, `local-serving.json` | Machine-specific GPU, ND4J/DSP diagnostics, and backend jar resolution config | Excluded from portable sync so one machine's GPU layout never breaks another |
+| `config/gpu-limits.json`, `hardware-profile.json`, `local-serving.json` | Machine-specific GPU, hardware acceleration, and local model runtime configuration | Excluded from portable sync so one machine's GPU layout never breaks another |
 
 ### Runtime logs, active sessions & caches
 
@@ -66,7 +66,7 @@ Created when you install Kompile or launch your first session, `~/.kompile/` (`%
 |---|---|---|
 | `logs/` | `cli/` probe & harness logs, `llm-failures/` error artifacts, `subprocesses/<id>.log` (including nested `model-serving/`), `transcripts/`, `lsp/` | `log-retention.json`, `/process-logs`, Web Harness **`/#/logs`** |
 | `process-output/` | Global background command logs (`proc-NNN.log`) | `/gc` (`process-output`, 7-day idle TTL) |
-| `instances/`, `sessions/`, `queues/`, `run/`, `web-session-state/` | Live JVM instance registrations (`HarnessInstanceRegistrar`), active session locks, queued messages, staged web attachments | Cleaned automatically / `/gc` (`aux-state`, `temp`) |
+| `instances/`, `sessions/`, `queues/`, `run/`, `web-session-state/` | Live harness instance registrations, active session locks, queued messages, staged web attachments | Cleaned automatically / `/gc` (`aux-state`, `temp`) |
 | `cache/`, `tmp/`, `truncated-outputs/`, `memory-backups/` | DSP plan disk cache (`cache/dsp/`), CDS startup archive (`cache/cds/`), update-check cache, spillover tool outputs, memory snapshots | `/gc` (`temp`, `session-tmp`, `aux-state`), Web Harness **`/#/storage`** |
 
 ---

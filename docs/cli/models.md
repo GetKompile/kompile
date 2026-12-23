@@ -16,7 +16,7 @@ kompile model import
 
 Supported input formats: TensorFlow (.pb, checkpoints), ONNX (.onnx), Keras (.h5, .keras).
 
-Supported output formats: DeepLearning4j (.zip), SameDiff (.fb), ONNX Runtime.
+Supported output formats: portable Kompile model packages (`.sdz`, `.fb`) and ONNX Runtime.
 
 ```bash
 # Convert TensorFlow model

@@ -124,7 +124,7 @@ The default `cli-harness` install downloads `cli-harness-any` (portable shaded J
 # Default: portable JBang zero-JDK archive (cli-harness-any)
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
 
-# Opt into the GraalVM native binary (faster cold start, lower RSS)
+# Opt into the standalone native binary (faster cold start, lower memory)
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --native
 
 # Switch back to portable JBang explicitly
@@ -228,7 +228,7 @@ published as `tar.gz`, which the install script prefers on Linux and macOS. For 
 | Model Staging Companion | `kompile-dist-0.1.0-rc.3-model-staging-linux-x86_64.zip` (`linux-arm64`, `macosx-arm64`, `windows-x86_64`) |
 | Pipeline Serving Companion | `kompile-dist-0.1.0-rc.3-pipeline-serving-linux-x86_64.zip` (`linux-arm64`, `macosx-arm64`, `windows-x86_64`) |
 | Native CLI Harness (Linux / macOS / Windows) | `kompile-dist-0.1.0-rc.3-cli-harness-linux-x86_64.tar.gz` (`linux-arm64`, `macosx-arm64`, `windows-x86_64.zip`) |
-| Android ARM64 C SDK | `kompile-cli-mobile-aot-0.1.0-rc.3-android-arm64.zip` ([Embeddable Mobile Harness](/concepts/mobile-embeddable-harness)) |
+| Android ARM64 Package | `kompile-cli-mobile-aot-0.1.0-rc.3-android-arm64.zip` |
 
 Extract and add `bin/` to your PATH:
 
@@ -252,7 +252,7 @@ If you are building from source, the CLI can install its own dependencies:
 # Initialize Kompile directory (~/.kompile)
 kompile bootstrap
 
-# Install all dependencies (GraalVM, Maven, Anaconda)
+# Install optional companion runtimes and dependencies
 kompile install all
 
 # Install specific components

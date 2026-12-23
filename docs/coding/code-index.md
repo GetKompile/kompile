@@ -8,11 +8,11 @@ Kompile's **Local Code Index** (`local_code_index` MCP tool and `kompile code-in
 
 ### 1. Offline parsing & storage (`~/.kompile/code-index/<projectId>/`)
 - **Multi-language entity & relation extraction**: Walks the repository and extracts `FILE`, `PACKAGE`, `CLASS`, `INTERFACE`, `METHOD`, `FUNCTION`, `FIELD`, `IMPORT`, `TYPE_ALIAS`, and `RATIONALE` entities (plus structural call/import/inheritance relations) across Java, Kotlin, Scala, Groovy, C, C++, C#, JavaScript/TypeScript, Python, Go, Rust, Swift, Ruby, PHP, Bash, SQL, JSON, YAML, TOML, XML, HTML, CSS, Markdown, Protobuf, ANTLR, and `.splan`.
-- **SQLite WAL + FTS5 (`index.db`)**: Stores entities, relations, and full-text search tables in a local SQLite database in WAL mode so concurrent readers (including [File Context](./file-context.md)) never block on background writers. Cross-process write safety is coordinated via `IndexLockManager`.
+- **Local full-text & symbol database (`index.db`)**: Stores entities, relations, and full-text search tables locally with concurrent non-blocking reads so [File Context](./file-context.md) never stalls behind background indexing, with cross-process write locking.
 - **Incremental fingerprinting**: Each file is fingerprinted by `mtime + size + SHA-256`, so re-indexing only re-parses files that actually changed and removes deleted files.
 - **Auto-resolved `project_id`**: You rarely need to pass `project_id` — Kompile resolves the owning repository root automatically from your working directory.
 
-### 2. Background freshness (`BackgroundIndexService`)
+### 2. Automatic background freshness
 You don't have to manually re-run indexing after every edit:
 - **Background index jobs**: `action=index` runs asynchronously by default (`background=true`), waits up to `wait_seconds` (default `10`s, max `120`s), and returns a job handle if still running (poll with `action=index_status`).
 - **Auto-started file watchers**: The first read or completed index job starts an `IndexFileWatcher` (LRU-evicted, capped at `8` watchers by default) so filesystem edits trigger incremental updates within seconds.

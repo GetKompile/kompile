@@ -128,7 +128,7 @@ kompile resume -t <session-uuid> --agent kompile       # Continue in Kompile Sta
 kompile resume-all --agent opencode                    # Restore recent OpenCode windows
 ```
 
-When handing a long conversation **into** OpenCode from another vendor (e.g., Claude, Codex, or Antigravity), `CrossAgentResumeCompactor` queries OpenCode's live model metadata (`OpenCodeModelMetadataResolver`) so the exported handoff is sized accurately to your target OpenCode model's context window.
+When handing a long conversation **into** OpenCode from another vendor (e.g., Claude, Codex, or Antigravity), Kompile checks OpenCode's live model metadata so the exported handoff is sized accurately to your target OpenCode model's context window.
 
 See [Import & Resume](../concepts/import-and-resume.md) for full CLI, `/resume`, and MCP details.
 

@@ -87,7 +87,7 @@ Pass `overlay=<dir>` (and optional `overlay_root=<dir>`, defaulting to the proje
 
 ---
 
-## How Kompile manages language servers (`LspServerManager`)
+## How Kompile manages language servers
 
 - **Lazy startup & pooling**: Servers start on first use and are pooled process-wide by `root|language` (or `root|language#variant` for compile-database variants).
 - **Idle reaping**: A background reaper stops idle servers after **10 minutes** (or **30 minutes** for Java / `jdtls`, whose initial project indexing is heavier).

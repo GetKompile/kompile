@@ -311,6 +311,4 @@ process status/list. Callback errors have an explicit unknown outcome and still 
 cooldown, since signalling may already have happened. The monitor is a daemon and
 is closed with its owning process manager; status reads never advance enforcement.
 
-The CLI launcher (`kompile`, and JVM CLI children started by `CliProcessLauncher`) caps
-the chat/MCP JVM heap at min(8 GiB, 25% of RAM). `KOMPILE_CLI_MAX_HEAP=<size>` overrides
-the cap; `KOMPILE_CLI_MAX_HEAP=off` keeps the JVM's ergonomic maximum.
+The CLI launcher (`kompile`) caps its default memory ceiling at min(8 GiB, 25% of RAM). Set `KOMPILE_CLI_MAX_HEAP=<size>` to override the cap, or `KOMPILE_CLI_MAX_HEAP=off` to leave memory uncapped.

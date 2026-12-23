@@ -8,12 +8,12 @@ It also provides the local compute engine automatically used by **[Contextual In
 
 ## 1. What it does
 
-Once `lib/kompile-local-runtime.jar` is present in your Kompile install root, Kompile activates **five built-in extension families** automatically on the next `kompile` invocation:
+Once `local-runtime` is installed, Kompile activates **five built-in capability groups** automatically on the next `kompile` run:
 
 | Extension Family | Capabilities & MCP Tools Activated |
 |---|---|
 | **`builtin.model`** | First-party `kompile-local` GGUF LLM chat serving (`kompile local-models`), `model_runtime`, `subprocess_watchdog`, `vlm_model_definition` |
-| **`builtin.knowledge`** | Anserini Lucene + SameDiff dense vector embeddings (upgrades `semantic_memory` from TF-IDF to dense embeddings), hybrid RAG: `knowledge_search`, `knowledge_status`, `rag_search`, `graph_search` |
+| **`builtin.knowledge`** | Local dense embeddings (upgrades `semantic_memory` from lexical to dense semantic recall) and hybrid RAG: `knowledge_search`, `knowledge_status`, `rag_search`, `graph_search` |
 | **`builtin.graph`** | Folder-local `.kgraph` knowledge graphs & reasoning (OWL-RL, Datalog/FOL/TMS, PSL, MEBN, Bayes, KGE, simulation, process mining): `knowledge_graph`, `ask_graph_*`, `graph_reason`, `graph_psl`, `graph_bayes`, `graph_embeddings`, `graph_simulate`, `process_mining`, `graph_import`/`export` |
 | **`builtin.crawl`** | Offline document parsing across **18+ formats** (PDF, scanned PDF via VLM OCR, Office, Markdown, HTML, Mail, Slack, Confluence, Jira, Notion): `crawl_discover`, `crawl_source`, `crawl_documents`, `crawl_control`, `crawl_result` |
 | **`builtin.pipeline`** | Local unified ML pipeline execution: `pipeline` |
@@ -69,7 +69,7 @@ kompile doctor
 kompile local-models status
 ```
 
-*(Team or air-gapped setup? Install from a configured source with `--from-source <name>`, a local archive with `--local /path/to/kompile-local-runtime.jar`, or sync directly from a paired peer via `kompile sync <peer> --artifacts local-runtime`.)*
+*(Team or air-gapped setup? Install from a configured source with `--from-source <name>`, from a local bundle with `--local <path>`, or sync directly from a paired peer via `kompile sync <peer> --artifacts local-runtime`.)*
 
 ### Step 2: Run offline folder-local RAG & `.kgraph` reasoning
 
@@ -100,7 +100,7 @@ kompile chat --provider kompile-local
 In the Web Harness (`kompile chat --web`), open **`/#/sources` → Local & Peer Models** to download, start, stop, or restart local models, adjust context/prefill sizing (`kompile local-models config`), toggle troubleshooting log levels (`kompile local-models diagnostics` with stale-setting drift detection and one-click **Restart**), and open or download complete raw serving logs in **`/#/logs`**. During chat, live load progress streams inline, and models with thinking support expose their template's own thinking levels in the **Thinking/effort** menu and `/thinking`.
 
 > [!NOTE]
-> **Performance & upcoming benchmarks:** `local-runtime` uses a **compiler-first** engine built to run both inference and training across GPUs, Apple Silicon, and CPUs from one unified stack. We are seeing semi-competitive tokens/second numbers across backends and will publish full cross-backend benchmarks as soon as we can — see **[How the Local Runtime Works](../local-models/runtime-architecture.md#compiler-first-philosophy-throughput-upcoming-benchmarks)**. (You can also point Kompile at an existing Ollama, vLLM, or `llama.cpp` server anytime via `--provider custom`.)
+> **Local & external model flexibility:** `local-runtime` runs local open-weight chat models, embeddings, OCR, and training across GPUs, Apple Silicon, and CPUs from one unified install. You can also connect Kompile to an existing Ollama, vLLM, or OpenAI-compatible server anytime via `--provider custom`.
 
 ### Step 4: Pair with Contextual Intelligence (`:8083`) for a full Graph UI (optional)
 
@@ -121,6 +121,6 @@ kompile web --app contextual-intelligence
 
 ## Next steps
 
-- **[Local Models & `local-runtime` Reference](/local-models/)** — hardware backends, DynamicShapePlan (DSP), and `kompile local-models` commands
+- **[Local Models & `local-runtime` Reference](/local-models/)** — installing `local-runtime`, `kompile local-models`, and peer GPU sharing
 - **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)** — step-by-step text + scanned-PDF VLM OCR workflow
 - **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** — add the browser Graph Explorer, Fact Sheets, and OWL RL workspace on top of `local-runtime`

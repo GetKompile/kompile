@@ -16,7 +16,7 @@ const curatedSections = [
   {
     heading: 'Start Here & Ecosystem',
     pages: [
-      { file: 'index.md', url: '/', title: 'Kompile Home', summary: 'Peer-synced, local-first workbench for coding agents (Claude Code, Codex, OpenCode, Hermes, local models).' },
+      { file: 'index.md', url: '/', title: 'Kompile Home', summary: 'Peer-synced, local-first harness for AI agents (Claude Code, Codex, OpenCode, Hermes, local models).' },
       { file: 'getting-started/README.md', url: '/getting-started/', title: 'Quick Start', summary: 'Two-folder mental model (~/.kompile and <project>/.kompile), install, onboard, and first session in under 5 minutes.' },
       { file: 'getting-started/quickstarts.md', url: '/getting-started/quickstarts', title: 'Quickstarts by Audience', summary: 'Setup guides for Codex, Claude Code, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, and Local Models.' },
       { file: 'getting-started/companion-modules.md', url: '/getting-started/companion-modules', title: 'Modular Companion Apps', summary: 'Install local-runtime, Coding Tools (:8084), Contextual Intelligence (:8083), Crawl Manager (:8082), and Model Staging (:8090).' },
@@ -25,26 +25,27 @@ const curatedSections = [
     ]
   },
   {
-    heading: 'Coding Workbench, Guardrails & Peers',
+    heading: 'Harness, Coding Workbench, Guardrails & Peers',
     pages: [
       { file: 'concepts/harness.md', url: '/concepts/harness', title: 'Harness Overview', summary: 'CLI, Web Harness (:8081), Enforcer, Judge, subagent budgets, and peer sync.' },
       { file: 'coding/README.md', url: '/coding/', title: 'Coding Tools (:8084)', summary: 'Dedicated PR/diff, staged-draft, Code Index, and Test Milestone review UI.' },
       { file: 'concepts/memory-layer-for-other-harnesses.md', url: '/concepts/memory-layer-for-other-harnesses', title: 'Peer-Synced Recall & Local Search', summary: 'Local hybrid recall synced across machines over pinned mTLS or S3/R2.' },
-      { file: 'mcp/README.md', url: '/mcp/', title: 'MCP Tools & Integration', summary: 'Model Context Protocol stdio/HTTP server exposing Kompile tools to external coding agents.' },
-      { file: 'cli/README.md', url: '/cli/', title: 'CLI & Slash Commands', summary: 'Kompile CLI reference and interactive slash commands.' },
-      { file: 'server/rest-api.md', url: '/server/rest-api', title: 'REST API Reference', summary: 'HTTP endpoints across Chat, RAG, Graph, Crawl, and Model Staging surfaces.' }
+      { file: 'mcp/README.md', url: '/mcp/', title: 'MCP Tools & Integration', summary: 'Model Context Protocol stdio and local HTTP server exposing Kompile tools to external agents.' },
+      { file: 'cli/README.md', url: '/cli/', title: 'CLI & Slash Commands', summary: 'Kompile CLI reference and interactive slash commands.' }
     ]
   },
   {
-    heading: 'Knowledge Graphs, Benchmarks & Spins (Krucible · Kronicle)',
+    heading: 'Hybrid Reasoning, Reasoning Traces, Graphs & Spins (Krucible · Kronicle)',
     pages: [
-      { file: 'concepts/graphs-and-reasoning.md', url: '/concepts/graphs-and-reasoning', title: 'Knowledge Graphs & Grounded Reasoning', summary: 'Unified .kgraph containers, OWL-RL & fuzzy types, Datalog/FOL/PSL/MEBN reasoning, and 37-suite benchmark highlights.' },
-      { file: 'concepts/graph-benchmarks.md', url: '/concepts/graph-benchmarks', title: 'Graph & Grounded RAG Benchmarks (37 Suites)', summary: 'Full Claude Opus 37-benchmark scoreboard, controlled arms, workload matrix, and 7 live-validated architectural fixes.' },
+      { file: 'concepts/hybrid-reasoning.md', url: '/concepts/hybrid-reasoning', title: 'Hybrid Reasoning', summary: 'Neuro-symbolic verification loop uniting deductive logic, OWL-RL ontologies, fuzzy types, PSL/HL-MRF, MEBN/Bayes, Subjective Logic fusion, QBAF dialectical adjudication, and quantitative models via MCP tools.' },
+      { file: 'concepts/reasoning-traces.md', url: '/concepts/reasoning-traces', title: 'Reasoning Traces & Explainability', summary: 'Unified proof-tree model, 11 step kinds, PSL rule forces, QBAF rebuttals, deterministic gap analysis, W3C PROV lineage, and MCP inspection tools.' },
+      { file: 'concepts/graphs-and-reasoning.md', url: '/concepts/graphs-and-reasoning', title: 'Knowledge Graphs & Grounded Reasoning', summary: 'Portable .kgraph containers, five-step golden path, ontologies & fuzzy types, deployment tiers, and 118-suite benchmark highlights.' },
+      { file: 'concepts/ontologies-and-type-schemas.md', url: '/concepts/ontologies-and-type-schemas', title: 'Ontologies, Type Schemas & Fuzzy Types', summary: 'Declarative type schemas, OWL-RL axioms, crisp vs. graded fuzzy memberships, monotonic inheritance, and conformance audits.' },
+      { file: 'concepts/graph-benchmarks.md', url: '/concepts/graph-benchmarks', title: 'Graph & Grounded RAG Benchmarks (118 Suites)', summary: 'Full 118-suite scoreboard (112 RAG/Graph/OfficeQA + 6 Memory), 11-domain findings, and mode-selection playbook.' },
       { file: 'getting-started/data-wrangling-and-logistics.md', url: '/getting-started/data-wrangling-and-logistics', title: 'Large-Scale Data Wrangling & Catalogs', summary: 'Organizing high-volume SKUs, parts, supplier spreadsheets, PDFs, invoices, and ERP exports.' },
       { file: 'krucible/index.md', url: '/krucible/', title: 'Krucible (Messy Catalogs & Ops Data)', summary: 'Plain-English analyst workbench for product catalogs, parts/SKUs, Excel, PDFs, and 11 read-only ERPs.' },
-      { file: 'krucible/developers.md', url: '/krucible/developers', title: 'Krucible for Developers & Integrators', summary: 'Contextual Intelligence (:8083), .kgraph & MCP verification, and standalone GetKompile/Krucible spin architecture.' },
       { file: 'kronicle/index.md', url: '/kronicle/', title: 'Kronicle (Personal Brain & Knowledge Recorder)', summary: 'Local-first voice memos, notes, clippings, and emergent personal graphs.' },
-      { file: 'local-models/README.md', url: '/local-models/', title: 'Local Models & local-runtime', summary: 'Zero-server local embeddings, OCR/VLM, and open-weight LLM serving.' }
+      { file: 'local-models/README.md', url: '/local-models/', title: 'Local Models & local-runtime', summary: 'Zero-server local embeddings, OCR/VLM, and open-weight model serving.' }
     ]
   }
 ]
@@ -59,13 +60,13 @@ fs.mkdirSync(publicDir, { recursive: true })
 const llmsLines = [
   '# Kompile',
   '',
-  '> Open-source (Apache-2.0), local-first workbench for coding agents and grounded knowledge-graph reasoning. Connects to Claude Code, Codex, OpenCode, Hermes, Cursor, and local models via CLI, Web Harness (:8081), MCP, and ACP v1.',
+  '> Open-source (Apache-2.0), local-first harness for AI agents with peer-synced recall, hybrid reasoning, inspectable reasoning traces, and mechanical guardrails. Connects to Claude Code, Codex, OpenCode, Hermes, Cursor, and local models via CLI, Web Harness (:8081), MCP, and ACP v1.',
   '',
   '## Machine-Readable Exports & Agent Files',
   '',
-  `- [Full Documentation Export (llms-full.txt)](${baseUrl}/llms-full.txt): Single-file Markdown export of Kompile's core quickstarts, harness guides, graph benchmarks, and spin docs.`,
+  `- [Full Documentation Export (llms-full.txt)](${baseUrl}/llms-full.txt): Single-file Markdown export of Kompile's core quickstarts, harness guides, hybrid reasoning, reasoning traces, graph benchmarks, and spin docs.`,
   `- [Agent Skill (SKILL.md)](${baseUrl}/SKILL.md): Concise operating contract for AI agents using Kompile.`,
-  `- [OpenAPI 3.1 Specification (openapi.json)](${baseUrl}/openapi.json): Machine-readable spec for Kompile's core localhost/server REST endpoints.`,
+  `- [MCP Manifest (.well-known/mcp.json)](${baseUrl}/.well-known/mcp.json): Machine-readable discovery manifest for Kompile's MCP server.`,
   `- [Krucible Docs (llms.txt)](https://getkompile.github.io/Krucible/llms.txt): Dedicated messy-data & catalog decision workbench spin.`,
   ''
 ]

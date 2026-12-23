@@ -43,16 +43,9 @@ Run CLI agents interactively in the browser via the web UI. Provides tool inject
 
 Access from the web UI: KClaw tab.
 
-### ReAct agents
+### Managed tool-calling agents
 
-Server-side agents with tool-calling loops, configurable per-agent API configs, test suites, and evaluation metrics.
-
-```bash
-# Via REST API
-curl -X POST http://localhost:8080/api/agents/chat/stream \
-  -H "Content-Type: application/json" \
-  -d '{"message": "Find all files related to authentication"}'
-```
+Server-side and CLI agents run structured tool-calling loops with configurable provider routing, test suites, and evaluation metrics. Launch and monitor them via `kompile chat`, `kompile exec`, or the Web Harness (`:8081`).
 
 ## Agent-to-Agent Protocol (A2A)
 

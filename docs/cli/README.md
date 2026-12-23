@@ -1,6 +1,6 @@
 # CLI, Slash Commands & Workflows
 
-The `kompile` CLI is the main entry point for everything: interactive coding chat, browser harness hosting, configuration wizards, guardrails, extensions, spins, peer sync, local models, document ingestion, and application builds.
+The `kompile` CLI is the main entry point for everything: interactive coding chat, browser harness hosting, configuration wizards, guardrails, extensions, spins, peer sync, local models, document ingestion, and knowledge graph queries.
 
 > [!TIP]
 > **Start with interactive wizards — you don't need to memorize flags.** Inside `kompile chat`, bare commands such as `/config`, `/enforcer`, `/judge`, `/subagent-config`, `/hooks`, `/resources`, `/workflow`, `/auth`, and `/model` open numbered interactive menus. From your shell, `kompile onboard` and bare `kompile configure` do the same.
@@ -13,8 +13,8 @@ The `kompile` CLI is the main entry point for everything: interactive coding cha
 |---|---|---|
 | **Chat, Wizards & Auth** | **[Slash Commands (`/`)](slash-commands.md)** · **[Interactive Workflows](workflows.md)** · **[Chat & Harness](chat.md)** · **[Headless & Streaming (`exec`)](streaming-and-headless.md)** · **[Authentication](auth.md)** | Daily terminal/web chat, non-interactive `exec` / `stream-json` scripting, multi-agent workflows, and OAuth/API-key credentials |
 | **Guardrails, Hooks & Resources** | **[Policy Enforcer](enforcer.md)** · **[Policy Audits (`/policy-enforce`)](policy-enforce.md)** · **[Hooks (`/hooks`)](hooks.md)** · **[Resource Policies (`/resources`)](../resource-policies.md)** | Locking down project rules, auditing transcripts, pre/post tool hooks, and concurrency lanes |
-| **Extensions, Spins & Peer Sync** | **[Extensions & Plugins](extensions.md)** · **[Spins](spins.md)** · **[Peer Sync](../cli-peer-sync.md)** | Adding custom tools/JAR plugins, packaging personas, and syncing across hosts |
-| **Data, Models & Platform** | **[Ingestion](ingestion.md)** · **[Models](models.md)** · **[Graph](graph-commands.md)** · **[Knowledge](knowledge.md)** · **[Pipelines](pipelines.md)** · **[App](app-commands.md)** · **[Build App](build-app.md)** · **[Sessions](sessions.md)** · **[Manage](manage.md)** · **[SDK](sdk.md)** · **[Cloud](cloud.md)** | Crawling docs, managing local models, querying graphs, and operating Kompile servers |
+| **Extensions, Spins & Peer Sync** | **[Extensions & Plugins](extensions.md)** · **[Spins](spins.md)** · **[Peer Sync](../cli-peer-sync.md)** | Managing installed extensions, packaging personas, and syncing across hosts |
+| **Data, Models & Platform** | **[Ingestion](ingestion.md)** · **[Models](models.md)** · **[Graph](graph-commands.md)** · **[Knowledge](knowledge.md)** · **[Pipelines](pipelines.md)** · **[App](app-commands.md)** · **[Sessions](sessions.md)** · **[Manage](manage.md)** · **[Cloud](cloud.md)** | Crawling docs, managing local models, querying graphs, and operating Kompile companions |
 
 ## Command groups
 
@@ -25,10 +25,8 @@ The `kompile` CLI is the main entry point for everything: interactive coding cha
 | `kompile update` | Self-update managed distributions and switch channels (`kompile update channel`) |
 | `kompile doctor` | Run environment and distribution diagnostics |
 | `kompile project` | Create, open, manage projects |
-| `kompile build app` | Generate RAG applications from presets or custom module selection |
-| `kompile build dist` | Build canonical platform distribution archives |
 | [`kompile spin`](spins.md) | Build installable personas with prompts, MCP tools, and optional models |
-| [`kompile extension`](extensions.md) | Install and inspect process extensions, Java plugin SPI, custom tools, skills, roles, and hooks |
+| [`kompile extension`](extensions.md) | Install and inspect extensions, custom tools, skills, roles, and hooks |
 | [`kompile chat`](chat.md) | Direct LLM chat, server-connected RAG chat, or agent passthrough |
 | [`kompile exec`](streaming-and-headless.md) | Non-interactive one-shot and `stream-json` streaming mode (like `claude -p` / `opencode run` / `codex exec`) |
 | [`kompile acp`](../concepts/acp.md) | Run Kompile CLI chat as an Agent Client Protocol (ACP) v1 stdio server for editors (Zed, JetBrains, Neovim, Emacs) |
@@ -49,6 +47,6 @@ The `kompile` CLI is the main entry point for everything: interactive coding cha
 | `kompile code-index` | Local code search with live re-indexing |
 | `kompile perf` | Model performance analytics and leaderboards |
 | `kompile web` | Launch installed web apps (`kompile web --app contextual-intelligence\|crawl-manager`) |
-| `kompile install` / `uninstall` | Install standalone companions (`contextual-intelligence`, `crawl-manager`, `local-runtime`, `model-staging`, `pipeline-serving`) or dev dependencies (GraalVM, Maven, Python) |
+| `kompile install` / `uninstall` | Install standalone companions (`coding-tools`, `contextual-intelligence`, `crawl-manager`, `local-runtime`, `model-staging`, `pipeline-serving`) |
 | `kompile bootstrap` | Initialize `~/.kompile` directory |
 | `kompile info` | Show system and environment information |

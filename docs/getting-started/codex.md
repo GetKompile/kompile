@@ -147,7 +147,7 @@ Everything is saved in `~/.kompile/config/subagent-config.json`. Once banned, `r
 
 ## What Kompile adds for Codex workflows
 
-- **Prompt cache affinity**: Automatically sets OpenAI `prompt_cache_key` (`ProviderPromptCacheCapabilities`) so multi-turn sessions maximize prefix cache hits.
+- **Prompt cache affinity**: Automatically sets OpenAI `prompt_cache_key` so multi-turn sessions maximize prefix cache hits.
 - **Live model discovery**: Queries `codex app-server` for the current Codex catalog and caches the last-known-good list in `~/.kompile/cache/model-catalogs.json`.
 - **Quota & cost visibility**: Run `/usage` and `/cost` inside chat (or `kompile usage cost`) to inspect token spend, cache hit ratio, and subscription usage.
 - **Subagent fan-out & cross-checking**: Delegate parallel exploration or independent reviews via `task`, `multi_task`, and `quorum_task` — even mixing Codex with Claude or OpenRouter models.

@@ -7,7 +7,7 @@ Kompile plugs into the harnesses you already use over **standard MCP** (stdio, S
 > [!TIP]
 > - **Want to pair two machines right now?** Follow **[Connecting Peers & Remote Storage Walkthrough](../getting-started/peer-walkthroughs.md)** (laptop ↔ workstation over pinned TLS, zero-copy remote search, and remote model leasing).
 > - **Using Nous Research's Hermes Agent?** Jump straight to **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)**.
-> - **Building your own custom harness or IDE?** See **[Integrating Kompile Into Your Custom Harness](./custom-harness-integration.md)** for full vendor guidance covering MCP transports, OpenAI `/v1` local models, CLI `--json`, ACP v1, and the C ABI.
+> - **Connecting an external coding CLI?** See **[MCP Tools & Integration](../mcp/README.md)** and **[ACP v1](./acp.md)** for drop-in configuration across Claude Code, Codex, OpenCode, Hermes, Cursor, and Antigravity.
 
 ---
 
@@ -155,8 +155,9 @@ Agent Client Protocol (ACP) v1 lets a host attach MCP servers directly inside ea
 - **[Connecting Peers & Remote Storage Walkthrough](../getting-started/peer-walkthroughs.md)** — step-by-step laptop ↔ workstation pairing over pinned TLS, remote search, state sync, and remote model serving
 - **[Peers & Sources](./peers-and-sources.md)** — full architecture for pinned-TLS peers, S3/R2/MinIO blob stores, external CLI auto-detection, and workspace sources
 - **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)** — complete MCP + ACP configuration, tool allowlists, skill rules, and verification prompts
-- **[Integrating Kompile Into Your Custom Harness](./custom-harness-integration.md)** — vendor integration guide covering MCP transports, OpenAI `/v1` local models, CLI `--json`, ACP v1, and the C ABI
+- **[MCP Tools & Integration](../mcp/README.md)** — connecting external agents over stdio, shared daemon, or local HTTP/SSE
 - **[Agent Client Protocol (ACP) v1 — Server & Client](./acp.md)** — bidirectional ACP presets, editor configs, client `fs/*` / `terminal/*` containment, and `/acp` commands
-- **[Persistent Memory: Storage, Injection & Search](./memory.md)** — how typed memories, BM25 ranking, dense semantic search, and `ambient_garden` work under the hood
-- **[How the MCP Server Works](../mcp/server-architecture.md)** — transports, schema compaction, and guardrail middleware
+- **[Persistent Memory: Storage, Injection & Search](./memory.md)** — how typed memories, BM25 ranking, dense semantic search, and `ambient_garden` work
+- **[Hybrid Reasoning](./hybrid-reasoning.md)** — combining symbolic logic, probabilistic inference, and dialectical adjudication over your knowledge graph
+- **[Reasoning Traces & Explainability](./reasoning-traces.md)** — walking deterministic proof trees, confidence attribution, and gap analysis
 - **[Headless & Streaming Mode (`kompile -p` & `kompile exec`)](../cli/streaming-and-headless.md)** — running Kompile's agentic mode from scripts or another harness

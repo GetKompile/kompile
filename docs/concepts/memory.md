@@ -80,14 +80,14 @@ effectiveScore = BM25
 
 For conceptual queries where exact keywords don't match, `semantic_memory` searches across memory files, indexed conversation turns (`action=index_turn`), and memory-graph entries:
 
-- **With `local-runtime`**: Uses Kompile's SameDiff **`bge-base-en-v1.5`** encoder (768-dimensional dense vectors, cosine similarity, default `top_k=5`, `threshold=0.15`). To keep CLI startup instant, the GPU/ND4J dense encoder does **not** auto-start at boot by default — load it on demand via `semantic_memory action=load_encoder`, or opt into startup loading with `KOMPILE_MEMORY_DENSE_AUTOSTART=true`.
-- **Automatic TF-IDF fallback**: On slim `cli-harness` installs — or when `KOMPILE_MEMORY_DENSE_ENABLED=false` — `SemanticMemoryEngine` falls back seamlessly to lock-free **TF-IDF cosine similarity** with zero native library load.
+- **With `local-runtime`**: Uses Kompile's local **`bge-base-en-v1.5`** dense encoder (768-dimensional vectors, cosine similarity, default `top_k=5`, `threshold=0.15`). To keep CLI startup instant, the dense encoder does **not** auto-start at boot by default — load it on demand via `semantic_memory action=load_encoder`, or opt into startup loading with `KOMPILE_MEMORY_DENSE_AUTOSTART=true`.
+- **Automatic TF-IDF fallback**: Without `local-runtime` — or when `KOMPILE_MEMORY_DENSE_ENABLED=false` — semantic memory falls back seamlessly to fast local **TF-IDF cosine similarity** with zero model load.
 
 ---
 
-## 4. Enforcing memory recall (`MemoryResponseMandate`)
+## 4. Enforcing memory recall (turn-end memory gate)
 
-Even with `<memory_context>` auto-injection, agents sometimes skip checking deeper memories before making an assumption. Kompile includes a deterministic **turn-end memory mandate** (`MemoryResponseMandate`, **ON by default** — no LLM judge required):
+Even with `<memory_context>` auto-injection, agents sometimes skip checking deeper memories before making an assumption. Kompile includes a deterministic **turn-end memory gate** (**ON by default** — no LLM judge required):
 
 - **What it enforces**: Before delivering a final response, the agent must complete a successful `memory action=recall` for a topic relevant to the request (a recall returning zero matches counts; calling `save` does not substitute for `recall`).
 - **Two modes**:
@@ -127,6 +127,7 @@ Long-lived repositories accumulate hundreds of memories over months. Kompile pre
 
 ## Next steps
 
+- **[Long-Term Memory Benchmarks (LongMemEval, LoCoMo, BEAM 100K–10M)](./memory-benchmarks.md)** — full official dataset standings (`500/500` LongMemEval-S, `1,986/1,986` LoCoMo), BEAM `100K–10M` scale curve, methodological disclaimers, and reproducible commands
 - **[Using Kompile as a Memory Layer for Other Harnesses](./memory-layer-for-other-harnesses.md)** — exposing Kompile memory, `.kgraph` facts, and workspace connectors to external harnesses over standard MCP
 - **[Connecting Hermes Agent to Kompile](../getting-started/hermes-memory-layer.md)** — step-by-step Hermes `config.yaml`, `kompile serve --port`, and verification prompts
 - **[Why Kompile Is Opinionated](./opinionated-harness.md)** — how memory fits alongside the Enforcer, Judge, Subagents, and Auditing

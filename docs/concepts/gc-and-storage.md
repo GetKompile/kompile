@@ -87,17 +87,19 @@ kompile gc                       # Same dry-run report from your shell
 kompile gc report                # Explicit report action
 ```
 
-### Everyday reversible cleanup & compression
+### Everyday cleanup & compression
 
 ```text
-/gc run --yes                    # Clean default reversible targets (chats, logs, temp, session-tmp, process-output, aux-state, compress)
+/gc --yes                        # Shorthand for /gc run --yes (also accepts -y, --apply, --dry-run=false)
+/gc run --yes                    # Clean default targets (chats, logs, temp, session-tmp, process-output, aux-state, compress, native-libs)
 /gc compress --yes               # Losslessly compress pre-existing archives & legacy stores in place
 /gc chats --older-than 14 --yes  # Archive and gzip-pack sessions idle >14 days (reversible)
 /gc memory                       # Dry-run memory deduplication plan (project + global)
-/gc memory apply                 # Apply memory deduplication plan
+/gc memory --yes                 # Apply memory deduplication plan (also accepts 'apply')
+/gc drafts --yes                 # Repack loose draft objects in .kompile/drafts.git
 ```
 
-The standalone CLI mirrors the same actions (`kompile gc run --yes`, `kompile gc compress --yes`, `kompile gc chats --older-than 14 --yes`, `kompile gc memory --yes`, `kompile gc drafts --yes`).
+The standalone CLI mirrors the same actions (`kompile gc --yes`, `kompile gc run --yes`, `kompile gc compress --yes`, `kompile gc chats --older-than 14 --yes`, `kompile gc memory --yes`, `kompile gc drafts --yes`, and `--apply` / `--dry-run=false`).
 
 ### Protect or restore sessions
 
@@ -156,7 +158,7 @@ The standalone CLI mirrors the same actions (`kompile gc run --yes`, `kompile gc
 
 ### 3. Managed & external runtime caches (`ManagedCacheCatalog`)
 
-Both `/gc` and the Web Harness **`/storage`** view also catalog Kompile-managed caches under `~/.kompile/cache/` (including the ND4J DSP plan cache) and sibling runtime caches outside `~/.kompile`:
+Both `/gc` and the Web Harness **`/storage`** view also catalog Kompile-managed caches under `~/.kompile/cache/` and sibling runtime caches outside `~/.kompile`:
 - `~/.nd4j` and `~/.cache/nd4j`
 - `~/.javacpp/cache` and project-local `.kompile/javacpp`
 - `~/.cache/huggingface`
@@ -175,7 +177,7 @@ Kompile keeps user-wide state under `~/.kompile/` and repository-specific state 
 | `<project>/.kompile/test-milestones/` | Immutable harness-captured and manual test milestone JSON records | Protected — never deleted by `/gc` |
 | `<project>/.kompile/enforcer-archive/` & `coordination/` | Archived turn diffs (`/archive`, `/rollback`) and multi-agent edit-lock/mailbox state | Yes — `aux-state` sweeps entries older than `7` days (excluding `*.lock`) |
 | `<project>/.kompile/memory/` | Project-scoped `MEMORY.md` and typed memory files | Optional — `/gc memory [apply]` deduplicates and trims old snapshots (`memoryBackupsKeep`) |
-| `<project>/.kompile/javacpp/` | Project-local JavaCPP native extraction cache | Cataloged in `ManagedCacheCatalog` and visible in Web `/storage` |
+| `<project>/.kompile/cache/` | Project-local runtime and extraction caches | Visible and inspectable in Web `/storage` |
 | `<project>/.kompile/task-registry/` | Parent/child subagent task trees and transcripts for `task_transcript` | Retained for session/task inspection |
 | `<project>/.kompile/*.json` | Project overrides (`chat-config.json`, `enforcer-config.json`, `resource-policy.json`, `hooks.json`, `lsp-check.json`) | Protected — never deleted by `/gc` |
 | `<project>/data/crawls/` | Local `local-runtime` knowledge bases, `semantic-index.jsonl`, and `.kgraph` archives | Protected — never deleted by `/gc` |

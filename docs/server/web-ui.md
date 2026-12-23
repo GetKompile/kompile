@@ -1,71 +1,69 @@
 # Web UI
 
-The kompile-server web UI is a full-stack Angular application accessible at `http://localhost:8080`.
+Kompile's browser workspace provides visual controls for chat, knowledge ingestion, graph exploration, hybrid reasoning, code projects, MCP tools, and settings.
 
 ## Screens
 
-### Chat (default)
+### Chat *(default)*
 
-Conversational RAG with streaming responses, source attribution, multi-turn history, and token metrics. Two modes:
+Conversational workspace with streaming responses, inline source attribution, inspectable reasoning traces, multi-turn history, and token usage metrics. Two modes:
 
-- **RAG mode**: Retrieved documents + LLM generation
-- **Agent mode**: CLI agent (Claude Code, Codex, etc.) with MCP tool injection
+- **Knowledge mode**: Grounded retrieval and hybrid reasoning over indexed documents and knowledge graphs
+- **Agent mode**: Managed external CLI agent (Claude Code, Codex, OpenCode, etc.) with Kompile MCP tools and guardrails
 
 ### Knowledge
 
-- **Document ingestion**: Create crawl jobs from 20+ sources
-- **Knowledge graph**: Browse entities and relationships, visualize the graph
-- **Fact sheets**: Notebook-style knowledge organization with key-value facts
-- **Graph visualization**: Interactive graph explorer
+- **Document ingestion**: Create and monitor crawl jobs across 20+ source types
+- **Knowledge graph**: Browse entities, relations, ontologies, fuzzy types, and interactive graph neighborhoods
+- **Fact sheets**: Notebook-style scoped workspaces with key-value facts and source attachments
+- **Reasoning & traces**: Inspect verification verdicts (`SUPPORTED`, `REFUTED`, `UNKNOWN`), derivation trees, counter-evidence rebuttals, and missing-evidence gaps
 
 ### Code Projects
 
-- Register source code repositories
-- Trigger semantic indexing
-- Browse the code graph (entities, relationships, callers, dependencies)
+- Register source repositories
+- Trigger local structural and semantic indexing
+- Browse symbol graphs (entities, relationships, callers, dependencies)
 - Manage project context for agent sessions
 
 ### Tools
 
 - Configure MCP servers
-- Browse and invoke tools
-- View tool call audit logs
+- Browse and test MCP tools
+- View tool-call audit logs
 - Manage prompt template skills
 
-### KClaw (Agent Hub)
+### Agent Hub
 
-- Run CLI agents interactively in the browser
-- MCP tool injection with permission management
+- Run external CLI agents interactively in the browser
+- Automatic MCP tool injection and permission management
 - Heartbeat monitoring
 - Session history and replay
 
 ### Settings
 
-| Section | What you configure |
-|---------|-------------------|
-| Vector store | Backend (Anserini, pgvector, Chroma, Vespa), index paths |
-| Chunking | Strategy, chunk size, overlap |
-| Embedding | Model, provider, batch size |
-| LLM | Provider, model, API key, base URL |
-| Query | Rewriting, reranking, filter chains |
-| Guardrails | Input/output filters, individual toggles |
-| System prompts | Default prompts for chat and agent modes |
-| Tool gateway | LLM judge rules for tool call approval |
-| ND4J | Threads, BLAS, CUDA, Triton, memory limits |
-| Config archive | Export/import all settings as a zip |
+| Section | What You Configure |
+|---|---|
+| **Search index** | Local built-in hybrid index or external store (pgvector, Chroma, Vespa) and index paths |
+| **Chunking** | Strategy, chunk size, and overlap |
+| **Embeddings** | Model, provider, and batch size |
+| **LLM** | Provider, model, credential reference, and base URL |
+| **Retrieval** | Query rewriting, reranking, and filter chains |
+| **Guardrails** | Input/output filters and verification toggles |
+| **System prompts** | Default prompts for chat and agent modes |
+| **Tool gateway** | Judge rules for automated tool-call review |
+| **Hardware & runtime** | Thread limits, GPU acceleration, and memory ceilings |
+| **Config archive** | Export or import workspace settings as a portable `.zip` archive |
 
-### Developer
+### Diagnostics
 
-- **ND4J framework**: Runtime status, GPU lifecycle, memory pools
-- **Subprocess logs**: Aggregated logs from all subprocesses
-- **Operation timing**: Performance metrics for embeddings, indexing, search
-- **Benchmarks**: Run and compare performance benchmarks
-- **VLM orchestration**: Vision-language model pipeline status
-- **SameDiff graph**: Visualize and debug SameDiff computation graphs
-- **Model debug**: Inspect loaded models and their configuration
+- **Hardware status**: CPU, RAM, and GPU memory utilization
+- **Background logs**: Aggregated logs from active crawl and model workers
+- **Operation timing**: Latency metrics for embeddings, indexing, retrieval, and reasoning
+- **Vision/OCR pipeline**: Status of active document-reading pipelines
+- **Model inspector**: View loaded models and active runtime configuration
 
 ## Connected Services
 
-Manage OAuth connections for cloud data sources. Each provider shows connection status, token expiry, required scopes, and connect/disconnect/refresh actions.
+Manage encrypted OAuth and token connections for external data sources. Each provider displays connection status, expiry, required scopes, and connect/disconnect/refresh actions.
 
-Supported providers: Google Drive, OneDrive, Gmail, Slack, Discord, Confluence, Jira, Notion, Google Workspace.
+Supported providers: Google Drive, OneDrive, Gmail, Slack, Discord, Confluence, Jira, Notion, Google Workspace, and read-only ERP profiles.

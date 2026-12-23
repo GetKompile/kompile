@@ -8,7 +8,7 @@ In a **24/7 software factory** serving an engineering team across a wide variety
 3. **[LSP](./lsp.md)** (`lsp`) — real language-server intelligence (definition, references, call hierarchy, hover, project-wide rename) and a **fail-closed `check` verification gate** across ~45 languages, including multi-backend C/C++/CUDA compile databases.
 
 ### Change Tracking & Verification
-4. **[Draft Workflow](./draft-workflow.md)** (`draft` / `draft_batch`) — a JGit-backed staging repo (`.kompile/drafts.git`) for preparing reviewable or off-tree changes during builds or multi-agent work, with 3-way rebase, atomic drift/lock-checked apply, and clean revert.
+4. **[Draft Workflow](./draft-workflow.md)** (`draft` / `draft_batch`) — an isolated off-tree staging repository (`.kompile/drafts.git`) for preparing reviewable changes during builds or multi-agent work, with 3-way rebase, atomic drift/lock-checked apply, and clean revert.
 5. **[Diff Index](./diff-index.md)** (`diff_index` / `/diffs`) — a searchable, filterable, sortable index of every coding-agent edit and draft revision/apply/revert (including untracked files), attributed to exact session, agent, and model.
 6. **[Automatic Test Milestones](./test-milestones.md)** (`test_milestone` / `/test-milestones`) — deterministic harness capture of real test runs stamped with Git `HEAD` and session/subagent origin, with built-in anti-spoofing safeguards.
 
@@ -40,8 +40,8 @@ In a **24/7 software factory** serving an engineering team across a wide variety
 
 Every layer feeds the next:
 - **`lsp`** can address targets by **`symbol`** instead of manual line/column coordinates by resolving the symbol through the **local code index**.
-- **`file_context`** reads the committed **local code index** (in a non-blocking SQLite WAL transaction) and joins it with the projected **`.kompile/graph.kgraph`**, durable **`file_note`** records, and open **project incidents**.
-- **`BackgroundIndexService`** listens directly to Kompile's `edit` and `write` tools (`noteFileWritten`), so incremental index refreshes kick off immediately after an edit and subsequent reads join cleanly without stalling on directory walks.
+- **`file_context`** reads the committed **local code index** without blocking on active refreshes and joins it with the projected **`.kompile/graph.kgraph`**, durable **`file_note`** records, and open **project incidents**.
+- Incremental background indexing listens directly to Kompile's `edit` and `write` tools, so index refreshes kick off immediately after an edit and subsequent reads join cleanly without stalling on directory walks.
 
 ---
 
@@ -76,7 +76,7 @@ Kompile never treats edits as opaque shell side effects. Every code modification
 | Leave a durable warning/rationale pinned to a file | `file_note action=add` | Survives code reindexing & KGraph replacement; surfaced by `file_context` |
 | Search literal strings, config keys, or non-code files | `grep` / `grep_batch` | Fast exact/regex text search where AST/LSP doesn't apply |
 | Coordinate edits across parallel subagents | `file_activity` + `edit_coordinator` | Tracks reads/writes, change notifications, and file locks |
-| Stage changes for review or during a build window | `draft` / `draft_batch` | Version-controlled JGit drafts (`.kompile/drafts.git`), 3-way rebase, atomic drift/lock-checked apply & revert |
+| Stage changes for review or during a build window | `draft` / `draft_batch` | Version-controlled isolated drafts (`.kompile/drafts.git`), 3-way rebase, atomic drift/lock-checked apply & revert |
 | Search historical coding-agent edits, unified diffs & draft history | `diff_index` / `/diffs` | Searchable, filterable, sortable `old`/`new`/unified diffs across sessions, agents & `kompile-draft` commits (even for untracked files) |
 | Track verified test passes & regressions across commits | `test_milestone` / `/test-milestones` | Automatic harness capture (`source=harness`) across 20+ test runners, anti-spoofing guards, and commit attribution |
 
@@ -85,7 +85,7 @@ Kompile never treats edits as opaque shell side effects. Every code modification
 - **[Languages & Required Tools](./languages.md)** — what works out of the box vs which language servers need to be installed, root markers, build files (`compile_commands.json`, `pom.xml`, `pyproject.toml`, `tsconfig.json`), and install commands for all 45+ languages.
 - **[LSP: Language-Server Intelligence & Edit Gate](./lsp.md)** — all 10 actions, `check` verdicts, C/C++/CUDA compile databases, `overlay` checking, and custom server config.
 - **[Local Code Index & Code Graph](./code-index.md)** — SQLite FTS5 + incremental fingerprinting, background watchers, KGraph projection, all MCP actions, and `kompile code-index` CLI.
-- **[File Context, Notes & Multi-Agent Activity](./file-context.md)** — how `FileContextService` assembles bounded context, durable `file_note` storage, `read(include_context=true)`, and `file_activity`.
-- **[Draft Workflow (`draft` & `draft_batch`)](./draft-workflow.md)** — JGit-backed `.kompile/drafts.git` revisions, 3-way rebase, atomic lock-checked applies, clean reverts, and `DraftEnforcerPolicy`.
-- **[Diff Index (`diff_index`)](./diff-index.md)** — Searchable, filterable, sortable edit history mined from coding-agent transcripts and `kompile-draft` commits, plus `/diffs` and `/api/diff-index`.
+- **[File Context, Notes & Multi-Agent Activity](./file-context.md)** — how bounded per-file context dossiers, durable `file_note` storage, `read(include_context=true)`, and `file_activity` work together.
+- **[Draft Workflow (`draft` & `draft_batch`)](./draft-workflow.md)** — isolated `.kompile/drafts.git` revisions, 3-way rebase, atomic lock-checked applies, clean reverts, and draft enforcer rules.
+- **[Diff Index (`diff_index`)](./diff-index.md)** — Searchable, filterable, sortable edit history mined from coding-agent transcripts and `kompile-draft` commits, plus `/diffs`.
 - **[Automatic Test Milestone Recording](./test-milestones.md)** — zero-config automatic test capture across JVM, JS/TS, Python, Rust, Go, C/C++, and custom runners, anti-spoofing safeguards, `/test-milestones`, and `test_milestone`.

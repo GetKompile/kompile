@@ -94,7 +94,7 @@ Once configured, `/judge` (aliases: `/enforcer`, `/enforce`) controls the live s
 /judge global on | off         # persistent master switch across sessions (/judge-global)
 /judge workflow                # configure required skills, memories, and plan-before-mutation
 /judge direction               # configure goal-drift monitoring
-/judge memory on | off         # toggle MemoryResponseMandate
+/judge memory on | off         # toggle memory-before-response gate
 /judge rules                   # list active policy rules
 /judge judgements              # inspect recorded verdicts from judgements.jsonl
 /judge feedback                # add durable guidance applied to every verdict

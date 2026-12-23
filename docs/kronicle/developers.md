@@ -132,12 +132,12 @@ Alongside Kompile's core `memory`, `semantic_memory`, `ambient_garden`, `dictati
 
 ## 6. Benchmark-Backed Graph Workload Design
 
-Kronicle's default graph and retrieval settings are informed by Kompile's controlled evaluation across **37 public and enterprise benchmarks** (`evals/GRAPH_BENCHMARK_FINDINGS.md`), testing the underlying Kompile graph and retrieval stack that Kronicle runs on.
+Kronicle's default graph and retrieval settings are informed by Kompile's controlled evaluation across **118 public and enterprise benchmarks** (`112` RAG/Graph/OfficeQA + `6` full-dataset AI Agent Memory suites in `evals/GRAPH_BENCHMARK_FINDINGS.md`), testing the underlying Kompile graph, memory, and retrieval stack that Kronicle runs on.
 
 > [!NOTE]
 > **Evaluation Setup & Disclaimer**
 > - **Model & thinking budget:** Every paired arm below was evaluated using **Claude Opus 5.5 on low thinking (`--effort low`)** as the reasoning model (with **Claude Haiku** as the graph extractor on crawled semantic graph runs).
-> - **How it was evaluated:** Paired cases ran through Kompile's evaluation harness (`evals/run.sh`, zero synthetic mocks, `0` runtime errors across `424+` live cases) comparing the exact same model across five arms: **Raw (`no-kb`)** (question only), **Chunk RAG (`rag`)** (BM25 lexical chunks), **Semantic Graph RAG / Symbolic Verification (`graph-rag` / `symbolic-kb`)** (2-hop hub-isolated graph traversal or symbolic verification), **Agentic Graph Tools (`kompile-kb-agent`)** (autonomous MCP tool calls with direct disk access forbidden), and **Oracle Docs (`oracle-docs`)** (ground-truth source documents pasted directly into the prompt).
+> - **How it was evaluated:** Paired cases ran through Kompile's evaluation harness (`evals/run.sh`, zero synthetic mocks, `0` runtime errors across `1,380+` live RAG/Graph/OfficeQA cases and `2,566` full-dataset memory cases) comparing the exact same model across five arms: **Raw (`no-kb`)** (question only), **Chunk RAG (`rag`)** (BM25 lexical chunks), **Semantic Graph RAG / Symbolic Verification (`graph-rag` / `symbolic-kb`)** (2-hop hub-isolated graph traversal or symbolic verification), **Agentic Graph Tools (`kompile-kb-agent`)** (autonomous MCP tool calls with direct disk access forbidden), and **Oracle Docs (`oracle-docs`)** (ground-truth source documents pasted directly into the prompt).
 > - **Benchmarks are not perfect:** Most live suites used **stratified sample sizes of `N = 8–20` cases** on a single model at low thinking so we could iterate rapidly on root causes across many domains. Public benchmarks never perfectly mirror your own notes, voice memos, or workflow — treat these scores as **transparent initial numbers to help you decide** where graphs and Kompile's retrieval tools are worth enabling, not as a guaranteed score on every corpus.
 
 ### Initial Headline Scores (Claude Opus 5.5, Low Thinking)

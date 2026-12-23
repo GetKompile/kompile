@@ -1,15 +1,15 @@
 # Long-Term Memory Benchmarks (`LongMemEval`, `LoCoMo`, `BEAM 100K–10M`)
 
-Kompile evaluates its persistent memory subsystem (`.kompile/memory/`, SQLite FTS5 BM25, 3-tier chronological memory, optional observational consolidation, and tool-using agent recall) directly against the three standard public AI agent long-term memory suites (**six headline results**): **LongMemEval-S**, **LoCoMo**, and **BEAM** across **100K, 500K, 1M, and 10M** token conversation horizons.
+Kompile evaluates its persistent memory subsystem (`.kompile/memory/`, local BM25 full-text search, 3-tier chronological memory, optional observational consolidation, and tool-using agent recall) directly against the three standard public AI agent long-term memory suites (**six headline results**): **LongMemEval-S**, **LoCoMo**, and **BEAM** across **100K, 500K, 1M, and 10M** token conversation horizons.
 
-All loaders, corpus materializers, official upstream LLM judge prompts, retrieval scorers, and comparison reporters run natively inside `kompile-evaluation` (`ai.kompile.evaluation.benchmark`) via **`evals/run.sh`** — pure host-JVM execution with zero Python, zero Docker, and zero mocked memory stores.
+All evaluations run directly against real Kompile `.kompile/memory/` folders and live model sessions using the official upstream scoring prompts and rubrics — zero mocked memory stores.
 
 ---
 
 ## Disclaimers & Evaluation Scope
 
 > [!IMPORTANT]
-> **Date Written & Baseline Snapshot (`2026-12-17`):** Every score, retrieval metric, latency, and wall-clock figure on this page was captured on **December 17, 2026** against this Kompile revision. Models, public leaderboards, and Kompile itself evolve rapidly — always re-run `evals/run.sh` locally when benchmarking newer Kompile commits, newer frontier models, or local quantized models.
+> **Date Written & Baseline Snapshot (`2026-12-17`):** Every score, retrieval metric, latency, and wall-clock figure on this page was captured on **December 17, 2026**. Models, public leaderboards, and Kompile itself evolve rapidly — always validate on your own conversations and model before locking production settings.
 
 > [!WARNING]
 > **Read These Four Methodological Caveats Before Comparing Numbers:**
@@ -80,76 +80,31 @@ All loaders, corpus materializers, official upstream LLM judge prompts, retrieva
 
 ---
 
-## 3. Exactly What Was Run (Datasets, Architecture & Commands)
+## 3. Evaluation Methodology & Memory Layout
 
-### Upstream Datasets & Official Scorers Ported to Pure Java 17
+### Upstream Datasets & Official Rubrics
 
-| Suite | Upstream Source | Official Scorer Ported (`MemoryBenchmarkScorer.java`) | Local Dataset Cache |
-|---|---|---|---|
-| **LongMemEval-S** | `xiaowu0162/longmemeval-cleaned` (`longmemeval_s_cleaned.json`) | Exact verbatim 6-type + `_abs` binary judge prompts from `src/evaluation/evaluate_qa.py` + `SessRecall`/`SessMRR`/`GoldSessCov` | `evals/memory/datasets/longmemeval/` |
-| **LoCoMo** | `snap-research/locomo` (`data/locomo10.json`) | Official category-aware F1 (`task_eval/evaluation.py`) + leaderboard LLM-as-a-judge binary accuracy + session retrieval metrics | `evals/memory/datasets/locomo/` |
-| **BEAM (`100K/500K/1M/10M`)** | `mohammadtavakoli78/BEAM` (pinned commit `3e12035532eb85768f1a7cd779832b650c4b2ef9`, strict 2-file sparse checkout: `chat.json` + `probing_questions/probing_questions.json`) | Exact BEAM rubric grader (`0.0 / 0.5 / 1.0` per rubric item, reporting both `Partial` headline score and `Strict` full-credit score) + turn-to-session `source_chat_ids` retrieval metrics | `evals/memory/datasets/beam/chats/{100K,500K,1M,10M}/` |
+| Suite | Upstream Source | Scoring Method |
+|---|---|---|
+| **LongMemEval-S** | `xiaowu0162/longmemeval-cleaned` (`longmemeval_s_cleaned.json`) | Exact verbatim 6-type + abstention binary judge prompts + session retrieval (`SessRecall`, `SessMRR`, `GoldSessCov`) |
+| **LoCoMo** | `snap-research/locomo` (`data/locomo10.json`) | Official category-aware F1 + leaderboard LLM-as-a-judge binary accuracy + session retrieval metrics |
+| **BEAM (`100K/500K/1M/10M`)** | `mohammadtavakoli78/BEAM` (10 official long-horizon abilities) | Exact BEAM rubric grader (`0.0 / 0.5 / 1.0` per rubric item, reporting both `Partial` headline score and `Strict` full-credit score) + source-session retrieval metrics |
 
-### Kompile Memory Layout & Arms Under Test
+### Three-Tier Memory Layout Tested
 
-Each conversation is materialized in its own isolated Kompile project directory (`conv-<id>/.kompile/memory/` with a `kompile.project.json` root boundary so runs never read global `~/.kompile/memory/` or cross-contaminate):
+Each conversation is stored in an isolated project `.kompile/memory/` directory so global user memory never cross-contaminates benchmark runs:
 
-1. **`type: project` (`session_timeline.md`):** Compact start-to-finish chronological outline (up to `18 KB`; verbatim when all user turns fit, uniformly stride-sampled across all sessions on `500K–10M` histories).
-2. **`type: user` (`uNNNN_timeline.md`):** Lossless chronological user-turn shards (`~3.8 KB` each, excluding verbose assistant essays so FTS5 BM25 ranks user statements without length-normalization dilution).
-3. **`type: reference` (`sNNNN_<id>.md`):** Full verbatim overlapping dated session transcripts (`4,200`-char segments with `350`-char overlap) whose YAML `description:` holds an extractive user-topic snippet — activating Kompile SQLite FTS5's native **5× description BM25 weight** (`bm25(memory_fts, 0, 10, 5, 0, 1, 0)`).
-4. **Optional `memory-observer` (`MemoryObserver.java`):** Parallel Haiku Observer (`oNNNN_obs.md` shards, `type: project`, permanently cached via `.memory-observer-v2.ok`) + hierarchical Reflector (`observations_master.md`) + zero-LLM **temporal-range shard retrieval** (`selectDateMatchedObservationShards()`) whenever a query references explicit calendar dates or date ranges.
-5. **Strict Arm Isolation:** Non-agent arms (`no-memory`, `memory-fts`, `memory-timeline`, `memory-observer`, `memory-hybrid`, `oracle`) run `kompile acp --no-tools` (`ClaudeCliClient` `mode.toolFree()` with `--tools ""`, `--strict-mcp-config`, `--disable-slash-commands`, `--setting-sources ""`, and clean `--system-prompt-file`) in an isolated temp directory; `kompile-memory-agent` runs tool-enabled `kompile acp` scoped strictly to that conversation's `.kompile/memory/`.
+1. **Chronological outline (`type: project`, `session_timeline.md`):** Compact start-to-finish timeline across all sessions (up to `18 KB`; verbatim on shorter histories, uniformly stride-sampled across `500K–10M` histories).
+2. **Lossless user-turn shards (`type: user`, `uNNNN_timeline.md`):** Compact chronological user statements (`~3.8 KB` each, excluding verbose assistant essays so BM25 ranking is not diluted by long replies).
+3. **Dated transcript references (`type: reference`, `sNNNN_<id>.md`):** Full verbatim overlapping session transcripts (`4,200`-char windows with `350`-char overlap) with an extractive topic summary in YAML `description:` so full-text search weights topic matches 5× above raw body text.
+4. **Optional observational consolidation (`memory action=observe`):** Background distillation into dated observation shards plus a hierarchical master reflection and zero-LLM temporal-range shard lookup whenever a question mentions explicit calendar dates or ranges.
+5. **Strict arm isolation:** Non-agent arms (`no-memory`, `memory-fts`, `memory-timeline`, `memory-observer`, `memory-hybrid`, `oracle`) run tool-free so only the supplied memory context is visible; `kompile-memory-agent` runs with MCP memory tools scoped strictly to that conversation's `.kompile/memory/`.
 
-### Exact Commands Run & Reproducible Artifacts
+### Key Improvements Validated by Memory Benchmarks
 
-```bash
-# 1. FULL official LongMemEval-S (all 500 questions, 4-way concurrency + resume, $0 ingest):
-./evals/run.sh longmemeval --arms memory-timeline --limit 500 --top-k 20 \
-  --concurrency 4 --resume --reuse-project evals/memory/projects/cache \
-  --job longmemeval-500-full-timeline-opus55 \
-  --provider anthropic --auth oauth --credential default --model opus --effort low --judge-model opus
-
-# 2. FULL official LoCoMo (all 1,986 questions across all 10 conversations, 4-way concurrency + resume, $0 ingest):
-./evals/run.sh locomo --arms memory-timeline --limit 1986 --top-k 20 \
-  --concurrency 4 --resume --reuse-project evals/memory/projects/cache \
-  --job locomo-1986-full-timeline-opus55 \
-  --provider anthropic --auth oauth --credential default --model opus --effort low --judge-model opus
-
-# 3. BEAM 100K / 500K / 1M ($0-ingest 3-tier memory-timeline — swap tier to beam-100k | beam-500k | beam-1m | beam-10m):
-./evals/run.sh beam-100k --arms memory-timeline,kompile-memory-agent --limit 20 --top-k 20 \
-  --reuse-project evals/memory/projects/cache \
-  --provider anthropic --auth oauth --credential default --model opus --effort low --judge-model opus
-
-# 4. BEAM 10M (10 million tokens — Haiku Observer + hierarchical Reflector + temporal-range shard retrieval):
-./evals/run.sh beam-10m --arms memory-observer --limit 20 --top-k 20 \
-  --observer-model haiku --observer-concurrency 4 --concurrency 2 --resume \
-  --reuse-project evals/memory/projects/cache --job beam-10m-20-observer-v3-temporal \
-  --provider anthropic --auth oauth --credential default --model opus --effort low --judge-model opus
-
-# Scale any BEAM tier to full corpus (e.g., 200 questions across all conversations):
-./evals/run.sh beam-100k --arms memory-timeline --limit 200 --conv-limit 10 --top-k 20 \
-  --concurrency 4 --resume --reuse-project evals/memory/projects/cache \
-  --provider anthropic --auth oauth --credential default --model opus --effort low --judge-model opus
-```
-
-Saved raw reports and per-case JSON traces live in the repository under `evals/memory/runs/`:
-- **LongMemEval-S (`500/500`):** `evals/memory/runs/longmemeval-500-full-timeline-opus55-compare.{md,json}` (+ `-memory-timeline.json`)
-- **LoCoMo (`1,986/1,986`):** `evals/memory/runs/locomo-1986-full-timeline-opus55-compare.{md,json}` (+ `-memory-timeline.json`)
-- **BEAM `100K`:** `evals/memory/runs/beam-100k-20261217T062121Z-compare.{md,json}` (timeline + agent) · `beam-100k-20-observer-v2-compare.{md,json}`
-- **BEAM `500K`:** `evals/memory/runs/beam-500k-20261217T062121Z-compare.{md,json}` (timeline) · `beam-500k-20-observer-v2-compare.{md,json}`
-- **BEAM `1M`:** `evals/memory/runs/beam-1m-20261217T061312Z-compare.{md,json}` (timeline v2) · `beam-1m-20-observer-v2-compare.{md,json}`
-- **BEAM `10M`:** `evals/memory/runs/beam-10m-20-observer-v3-temporal-compare.{md,json}` (observer v3 + temporal) · `beam-10m-20261217T061314Z-compare.{md,json}` (timeline v2)
+- **Morphological full-text recall:** Stripping punctuation, ignoring stopwords when content terms exist, and applying prefix stem matching lifted LoCoMo session recall from **`60%` to `99.1%`** (`1,986` cases) and LongMemEval-S session recall to **`99.4%`** (`500` cases).
+- **Clean tool-free execution:** Disabling extra tool hooks during tool-free baseline passes cut warm answer turn latency **5×** (`19s → 2.6s`) and eliminated false refusals during long-horizon observation passes across 211 BEAM 10M windows.
 
 ---
 
-## 4. Production Kompile Fixes Uncovered & Verified by Memory Evals
-
-| # | Bug Found Under Live Memory Evals | Production Fix (Unit-Tested & Redeployed) | Verified Impact |
-|---|---|---|---|
-| **Fix #13** | `KompileAcpServer` `--no-tools` did not call `llmClient.runToolFree(true, ...)` or disable `memoryMandateAllowed`/`workflowGlobalEnabled`, causing Claude CLI OAuth routes to inject MCP + force a redundant 2nd turn per prompt | Wired `runToolFree(true, config.getThinking())` and disabled memory-mandate/workflow hooks when `--no-tools` is set (`5/5` `KompileAcpServerTest`) | Warm Opus 5.5 turns **5× faster** (`19s → 2.6s`), judge turns **6× faster** (`15s → 1.7s`), clean single output |
-| **Fix #14** | `MemorySearchIndex.escapeFts5()` passed stopwords + trailing punctuation into SQLite FTS5 with zero morphological prefix matching (`research?` missed `researching`) | Stripped edge punctuation, dropped stopwords when content terms exist, and emitted morphological `"<stem>"*` FTS5 prefix clauses (`9/9` `MemorySearchIndexTest`) | Lifted LoCoMo `SessRecall` **`60% → 99.1%`** (`1,986` cases) and LongMemEval-S `SessRecall` to **`99.4%`** (`500` cases) |
-| **Fix #15** | `ClaudeCliClient` `mode.toolFree()` still loaded `~/.claude/CLAUDE.md` and Claude Code's coding-agent system prompt, triggering false refusals on transcript-observation prompts | Added `--setting-sources ""` and replaced the coding-agent prompt via `--system-prompt-file` / `--system-prompt` in `mode.toolFree()` (`85/85` `ClaudeCliClientTest`) | Eliminated `100%` of Haiku Observer `CLAUDE.md` refusals across **211 BEAM 10M windows** (`2.03 MB` clean distilled observations) |
-
----
-
-- **Related:** [Persistent Memory: Storage, Injection & Search →](./memory.md) · [Peer-Synced Recall & Local Search →](./memory-layer-for-other-harnesses.md) · [Graph & Grounded RAG Benchmarks (77 Suites) →](./graph-benchmarks.md) · [Context Compaction (`/compact`) →](./compaction.md)
+- **Related:** [Persistent Memory: Storage, Injection & Search →](./memory.md) · [Peer-Synced Recall & Local Search →](./memory-layer-for-other-harnesses.md) · [Graph & Grounded RAG Benchmarks (118 Suites) →](./graph-benchmarks.md) · [Context Compaction (`/compact`) →](./compaction.md)

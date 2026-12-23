@@ -9,11 +9,11 @@ A crawl job discovers and ingests documents from one or more sources into a sear
 
 You do **not** need `kompile-app` to crawl and index documents on a single machine:
 
-| Mode | Runtime required | How it runs | Best for |
+| Mode | Runtime Required | How It Runs | Best For |
 |---|---|---|---|
-| **Project-local crawl** | CLI Harness + **`local-runtime`** (`kompile install local-runtime`) | In-process/bounded MCP jobs (`crawl_documents`, `crawl_source`, `crawl_discover`, `crawl_control`) via `LocalProjectCrawlBackend` using the 18+ bundled loaders and `kompile-embedding-anserini` (`anserini`) into `<project>/data/crawls/` | Individual developers, local agent sessions, offline/private corpora, and `.kgraph` generation without running a server |
-| **Simple server crawl** | `kompile-app` (`POST /api/crawlers/start`) | Single-source crawl on `kompile-app-crawl-manager` (`:8082`) without graph extraction or VLM | Lightweight shared team sources |
-| **Unified / distributed crawl** | `kompile-app` (`POST /api/unified-crawl/start`) | Multi-source, scheduled Quartz jobs, graph extraction, VLM/OCR, adaptive batching, and multi-node [Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md) | Multi-user shared indices (`pgvector`, Chroma, Vespa, Neo4j), recurring syncs, and clustered GPU/CPU ingestion |
+| **Project-local crawl** | CLI Harness + **`local-runtime`** (`kompile install local-runtime`) | Local MCP jobs (`crawl_documents`, `crawl_source`, `crawl_discover`, `crawl_control`) using 18+ built-in format loaders into `<project>/data/crawls/` | Individual users, offline/private corpora, and local `.kgraph` generation without running a server |
+| **Simple workspace crawl** | Crawl Manager (`:8082`) | Single-source crawl without graph extraction or vision/OCR | Lightweight shared team sources |
+| **Unified workspace crawl** | Crawl Manager (`:8082`) | Multi-source scheduled jobs, graph extraction, VLM/OCR, and adaptive batching | Multi-user shared indices (`pgvector`, Chroma, Vespa, Neo4j) and recurring syncs |
 
 When targeting a `kompile-app` server, the CLI auto-selects: if you enable `--graph`, `--multimodal`, or supply multiple sources, it uses the unified crawl system; otherwise it uses the simple crawl. Without `--url`, MCP crawl tools automatically run project-local crawling.
 
@@ -22,35 +22,27 @@ When targeting a `kompile-app` server, the CLI auto-selects: if you enable `--gr
 Kompile supports 25+ source types. Each maps to a dedicated loader and
 optional crawler implementation:
 
-| Source type | Description | Loader module |
-|-------------|-------------|---------------|
-| `FILE` | Single local file | (auto-detected by extension) |
-| `DIRECTORY` | Recursive directory scan | (auto-detected by extension) |
-| `WEB_CRAWL` | Recursive web crawl with configurable depth | `kompile-loader-web` |
-| `S3` | Amazon S3 buckets | (remote folder crawler) |
-| `SFTP` | SFTP servers | (remote folder crawler) |
-| `SMB` | SMB/CIFS network shares | (remote folder crawler) |
-| `SQL` | SQL databases (table extraction) | `kompile-crawler-core` (SqlCrawler) |
-| `IMAP` | IMAP email server | `kompile-loader-email-imap` |
-| `POP3` | POP3 email server | `kompile-loader-email-imap` |
-| `GMAIL` | Gmail mailbox (OAuth) | `kompile-loader-gmail` |
-| `MBOX` | MBOX mail archives | `kompile-loader-email-inbox` |
-| `MAILDIR` | Maildir directories | `kompile-loader-email-inbox` |
-| `EMLX_DIR` | Apple Mail EMLX files | `kompile-loader-email-inbox` |
-| `PST` | Outlook PST archives | `kompile-loader-email-inbox` |
-| `CONFLUENCE` | Atlassian Confluence (OAuth) | `kompile-source-confluence` |
-| `JIRA` | Atlassian Jira (OAuth) | `kompile-source-jira` |
-| `NOTION` | Notion workspaces (OAuth) | `kompile-source-notion` |
-| `SLACK` | Live Slack channels (OAuth) | `kompile-loader-slack` |
-| `SLACK_HISTORY` | Exported Slack history archives | `kompile-loader-slack` |
-| `DISCORD` | Discord servers (bot token) | `kompile-loader-discord` |
-| `DISCORD_HISTORY` | Exported Discord history | `kompile-loader-discord` |
-| `GDRIVE` | Google Drive (OAuth) | `kompile-loader-gdrive` |
-| `GDOCS` | Google Docs (OAuth) | `kompile-loader-gdocs` |
-| `ONEDRIVE` | Microsoft OneDrive (OAuth) | `kompile-loader-onedrive` |
-| `GOOGLE_WORKSPACE` | Combined Google Workspace (OAuth) | `kompile-loader-google-workspace` |
-| `REDDIT` | Reddit threads (OAuth) | `kompile-source-reddit` |
-| `URL` | Single URL fetch | `kompile-loader-web` |
+| Source Type | Description |
+|-------------|-------------|
+| `FILE` | Single local file (auto-detected by extension) |
+| `DIRECTORY` | Recursive local directory scan |
+| `WEB_CRAWL` | Recursive web crawl with configurable depth |
+| `S3` | Amazon S3 / R2 / MinIO object storage buckets |
+| `SFTP` | SFTP remote file servers |
+| `SMB` | SMB/CIFS network shares |
+| `SQL` | Relational databases (read-only table extraction) |
+| `IMAP` / `POP3` | Live email mailboxes |
+| `GMAIL` | Gmail mailbox (OAuth) |
+| `MBOX` / `MAILDIR` / `EMLX_DIR` / `PST` | Local email archive formats |
+| `CONFLUENCE` | Atlassian Confluence (OAuth) |
+| `JIRA` | Atlassian Jira (OAuth) |
+| `NOTION` | Notion workspaces (OAuth) |
+| `SLACK` / `SLACK_HISTORY` | Live Slack channels (OAuth) or exported archives |
+| `DISCORD` / `DISCORD_HISTORY` | Discord servers (bot token) or exported archives |
+| `GDRIVE` / `GDOCS` / `GOOGLE_WORKSPACE` | Google Drive, Docs, and combined Google Workspace (OAuth) |
+| `ONEDRIVE` | Microsoft OneDrive (OAuth) |
+| `REDDIT` | Reddit threads (OAuth) |
+| `URL` | Single URL fetch |
 
 Cloud-source OAuth connections can be managed through the **Connected Services**
 web screen or with `kompile auth source`. The CLI exposes provider setup, masked
@@ -64,7 +56,7 @@ Each source type maps to a specialized loader that understands the format:
 | Loader | Formats | Notable features |
 |--------|---------|-----------------|
 | PDF extended | `.pdf` | Content classification (text-only/image-based/mixed), table extraction, streaming for large files |
-| PDF tables | `.pdf` | Tabula-based table extraction, formula dependency graphs |
+| PDF tables | `.pdf` | Structured table extraction and cell alignment |
 | Microsoft Office | `.docx`, `.pptx`, `.xlsx` | Word, PowerPoint, Excel; streaming variant for large files |
 | Excel | `.xlsx`, `.xls`, `.xlsm`, `.xlsb` | Formula dependency graph extraction (cell-to-cell, cross-sheet) |
 | Tika | 1000+ formats | Apache Tika fallback for any format not handled by a dedicated loader |
@@ -79,8 +71,7 @@ Each source type maps to a specialized loader that understands the format:
 | Gmail | Google API | Message parsing, thread reconstruction |
 | OneDrive | Microsoft API | File download, metadata extraction |
 
-The **loaders orchestrator** (`ConfigurableDocumentLoadingServiceImpl`) routes
-each document to the correct loader based on source type and configuration.
+Kompile automatically routes each document to the appropriate format loader based on source type and crawl configuration.
 
 ## Crawl configuration
 
@@ -217,7 +208,7 @@ fallback:
 
 | Backend type | Example | Priority |
 |--------------|---------|----------|
-| `LOCAL_MODEL` | Local SameDiff VLM | 1 (highest) |
+| `LOCAL_MODEL` | Local vision-language model (`local-runtime`) | 1 (highest) |
 | `CLI_AGENT` | Claude Code agent | 2 |
 | `API_AGENT` | OpenAI Vision API | 3 |
 
@@ -294,28 +285,7 @@ smoothed throughput metrics visible in the WebSocket progress stream.
 
 ## Memory monitoring
 
-The `CrawlMemoryMonitor` tracks memory across all crawl jobs:
-
-**JVM heap**: updated from `Runtime.getRuntime()` on every check.
-
-**Native memory** (rate-limited to every 2 seconds): JavaCPP
-`Pointer.physicalBytes()`, direct buffer pools via `BufferPoolMXBean`,
-ND4J workspace memory.
-
-**Wait behavior** when memory is under pressure:
-
-1. One-time cleanup: trim native memory + `System.gc()`
-2. Back-off spin: 2s -> 3s -> 4s -> 5s intervals (capped)
-3. GC trigger every ~15 seconds (every 5th iteration)
-4. Timeout after 300 seconds (configurable) -- logs warning and continues
-
-**Native memory trimming** (rate-limited to 5-second intervals):
-
-1. `Pointer.deallocateReferences()`
-2. `Nd4j.getExecutioner().commit()`
-3. `Nd4j.getWorkspaceManager().destroyAllWorkspacesForCurrentThread()`
-4. `Nd4j.getNativeOps().trimMemoryPool()` per CUDA device
-5. Second `deallocateReferences()` pass
+Kompile continuously monitors system RAM and GPU memory headroom across active crawl jobs. When utilization crosses the configured wait threshold (`memoryWaitThresholdPercent`, default `82%`), crawls automatically back off, reclaim unused memory pools, and wait (up to `memoryWaitTimeoutSeconds`, default `300s`) before admitting the next batch so large crawls do not exhaust machine memory.
 
 **Configuration:**
 
@@ -551,55 +521,13 @@ Knowledge tab -> New Crawl Job. The form lets you:
 4. Configure PDF routing (auto/force-VLM/force-text)
 5. Watch progress in real-time: pipeline counters, current phase, memory meters, per-document status
 
-### From the REST API
+### From MCP tools in chat
 
-```bash
-# Simple crawl
-curl -X POST http://localhost:8080/api/crawlers/start \
-  -H "Content-Type: application/json" \
-  -d '{
-    "seed": "/path/to/docs",
-    "sourceType": "FILE",
-    "maxDocuments": 500
-  }'
-
-# Unified crawl with graph extraction
-curl -X POST http://localhost:8080/api/unified-crawl/start \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "docs-crawl",
-    "sources": [
-      {"sourceType": "DIRECTORY", "pathOrUrl": "/data/docs/"}
-    ],
-    "graphExtraction": {
-      "schemaMode": "LENIENT"
-    }
-  }'
-
-# Unified crawl with file uploads
-curl -X POST http://localhost:8080/api/unified-crawl/start-with-files \
-  -F "request=@crawl-config.json;type=application/json" \
-  -F "files=@document1.pdf" \
-  -F "files=@document2.docx"
-
-# Job lifecycle
-curl http://localhost:8080/api/crawlers/jobs/{jobId}
-curl -X POST http://localhost:8080/api/crawlers/jobs/{jobId}/pause
-curl -X POST http://localhost:8080/api/crawlers/jobs/{jobId}/resume
-curl -X POST http://localhost:8080/api/crawlers/jobs/{jobId}/cancel
-curl -X POST http://localhost:8080/api/crawlers/jobs/{jobId}/restart
-
-# List resumable jobs
-curl http://localhost:8080/api/crawlers/jobs/resumable
-
-# Unified crawl status and config
-curl http://localhost:8080/api/unified-crawl/jobs
-curl http://localhost:8080/api/unified-crawl/jobs/active
-curl http://localhost:8080/api/unified-crawl/source-types
-curl http://localhost:8080/api/unified-crawl/processing-route
-curl http://localhost:8080/api/unified-crawl/processing-capacity
-curl http://localhost:8080/api/unified-crawl/graph-stats
-```
+Agents start, inspect, pause, resume, or cancel crawls directly through the MCP crawl tools:
+- `crawl_discover` — inspect available loaders, pipelines, and source types
+- `crawl_source` — crawl a single file, folder, URL, or inline text (supports `dryRun=true` preview)
+- `crawl_documents` — run multi-source batch crawls with optional graph extraction and OCR/VLM routing
+- `crawl_control` & `crawl_result` — monitor progress, pause/resume/cancel jobs, and inspect extraction results
 
 ## Crawl profiles
 

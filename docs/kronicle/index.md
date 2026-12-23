@@ -23,8 +23,8 @@ hero:
       text: Try the Workflow Today
       link: '#try-kronicle'
     - theme: alt
-      text: For Developers & Design Spec
-      link: /kronicle/developers
+      text: Persistent Memory
+      link: /concepts/memory
 
 features:
   - title: Capture Anything in Seconds
@@ -37,16 +37,16 @@ features:
     linkText: How the personal graph works
   - title: Flexible Local Models Built In
     details: Whisper for speech and voice recordings, both compact English and full multilingual BGE search models, swappable vision/OCR for scans and screenshots, and your choice of cloud or offline local AI.
-    link: /kronicle/developers#flexible-model-presets
-    linkText: Flexible model presets
+    link: /local-models/
+    linkText: Local models overview
   - title: Connects to Where Your Knowledge Already Lives
     details: Sync Obsidian vaults (preserving wikilinks and frontmatter), Notion pages, Google Drive, Gmail, Docs, Calendar, Email (IMAP), Slack, Discord, and local Markdown folders — all read-first and under your control.
     link: /concepts/integrations
     linkText: Supported integrations
   - title: Dedicated Personal-Brain Tools
     details: Capture notes, transcribe audio, tidy raw inbox dumps, trace what you thought about a topic over time, surface forgotten follow-ups, and ask questions with exact note and timestamp citations.
-    link: /kronicle/developers#personal-brain-mcp-tools
-    linkText: Personal-brain toolset
+    link: /mcp/tools
+    linkText: Explore MCP tools
   - title: Private, Portable & Open Source
     details: Everything stays on hardware you own in plain Markdown and one portable brain file you can back up, move between machines, or connect to your favorite AI assistants. Apache-2.0 open source.
     link: /concepts/portable-knowledge-bases
@@ -157,7 +157,7 @@ From inside chat or the browser workspace, you can dictate or transcribe audio, 
 |---|---|---|---|
 | **[Kompile](/)** | **Software developers** running coding agents (Claude Code, Codex, OpenCode, and local models) across repositories and machines. | Code index, LSP & project memory | [Kompile Home](/) |
 | **[Krucible](/krucible/)** | **Analysts & ops teams** organizing messy product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports into cited decisions. | Heavy: category trees, fuzzy types, SKU reconciliation & strict audits | [Krucible Overview](/krucible/) |
-| **Kronicle** *(this page)* | **Individuals, writers & researchers** recording thoughts, voice memos, notes, clippings, and synced vaults into a private personal brain. | **Light:** emergent wikilinks, soft tags, timelines & background gardening | [Kronicle Design & Developers](/kronicle/developers) |
+| **Kronicle** *(this page)* | **Individuals, writers & researchers** recording thoughts, voice memos, notes, clippings, and synced vaults into a private personal brain. | **Light:** emergent wikilinks, soft tags, timelines & background gardening | [Try Kronicle](#try-kronicle) |
 | **Elthoria** | **Interactive worlds and tabletop games** built on the same isolated local-first foundation. | Authoritative game state & world lore | [Elthoria Docs ↗](https://elthoria-ai.github.io/elthoria-harness/) |
 
 ---
@@ -178,13 +178,11 @@ Not unless you choose a cloud AI provider for chat. Your notes, transcripts, sea
 
 ---
 
-## For Developers, Contributors & Spin Spec
+## Explore More
 
-Review the full architecture, flexible model presets, integration matrix, and proposed dedicated personal-brain MCP toolset (ideal for refining Kronicle's design before standalone packaging):
-
-- **[Kronicle for Developers & Integrators →](/kronicle/developers)** — spin profile, flexible model slots, integration defaults, personal-brain MCP tools, and how Kronicle compares to Krucible and other PKM tools
 - **[Integrations Overview →](/concepts/integrations)** — Obsidian vaults, NoteSync, Notion, Google, Microsoft, Email, Slack, and Discord
 - **[Persistent Memory & Gardening →](/concepts/memory)** — Markdown memory, semantic recall, and background gardening
-- **[Building a Kompile Spin →](/cli/spins)** — how curated Kompile spins are packaged and isolated
+- **[Local Models & local-runtime →](/local-models/)** — offline Whisper transcription, embeddings, and local chat models
+- **[Kompile Spins →](/cli/spins)** — how curated Kompile spins are packaged and isolated
 
 </div>

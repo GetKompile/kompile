@@ -11,7 +11,7 @@ This section explains how Kompile's **federated data ingestion, type sorting, kn
 | Topic | Page | What it covers |
 |---|---|---|
 | **Ingestion** | **[Crawl Jobs](./crawl-jobs.md)** · **[Ingestion Pipeline](./ingestion-pipeline.md)** | Pulling from 25+ connectors, loading, preprocessing, chunking, and VLM/OCR routing |
-| **Knowledge & Graphs** | **[Knowledge Graphs](./knowledge-graphs.md)** · **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** · **[Reasoning Traces & Explainability](./reasoning-traces.md)** · **[Fact Sheets](./fact-sheets.md)** · **[Portable Knowledge Bases](./portable-knowledge-bases.md)** | Entity/relationship extraction, `GraphSchema` & OWL-RL ontologies, fuzzy types, `.kgraph` portability, reasoning traces & W3C PROV export, Bayesian/PSL/MEBN reasoning, and notebook-scoped facts |
+| **Knowledge, Hybrid Reasoning & Traces** | **[Hybrid Reasoning](./hybrid-reasoning.md)** · **[Reasoning Traces & Explainability](./reasoning-traces.md)** · **[Knowledge Graphs & Grounded Reasoning](./graphs-and-reasoning.md)** · **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** · **[Fact Sheets](./fact-sheets.md)** · **[Portable Knowledge Bases](./portable-knowledge-bases.md)** | Neuro-symbolic reasoning, type schemas & OWL-RL ontologies, fuzzy types, `.kgraph` portability, reasoning traces & W3C PROV export, PSL/MEBN/Bayes/Subjective Logic/QBAF reasoning, and notebook-scoped facts |
 | **Search & Retrieval** | **[Information Retrieval](./information-retrieval.md)** · **[Code Projects](./code-projects.md)** | Dense + sparse hybrid search, Graph RAG, reranking, and repository semantic indexing |
 | **Agents & Safety** | **[Agents](./agents.md)** · **[Skills & Templates](./skills-and-templates.md)** · **[Guardrails & Evaluation](./guardrails-and-evaluation.md)** | Server/passthrough agent modes, prompt templates, and RAG evaluation guardrails |
 
@@ -97,7 +97,7 @@ either alone or both together:
 
 ## Where it runs: `local-runtime` vs. `kompile-app`
 
-- **Single machine / local RAG & `.kgraph` (no server needed):** Install **`local-runtime`** (`kompile install local-runtime`). It bundles `kompile-embedding-anserini` (`io.anserini:anserini` dense SameDiff encoders + Lucene), 18+ document/source loaders, and `.kgraph` reasoning directly into the CLI and `mcp-stdio` harness — persisting knowledge bases under `<project>/data/crawls/` for `rag_search`, `knowledge_search`, `crawl_documents`, and `ask_graph_*`.
+- **Single machine / local RAG & `.kgraph` (no server needed):** Install **`local-runtime`** (`kompile install local-runtime`). It adds local dense embeddings, 18+ document/source loaders, and `.kgraph` hybrid reasoning directly into the CLI and `mcp-stdio` harness — persisting knowledge bases under `<project>/data/crawls/` for `rag_search`, `knowledge_search`, `crawl_documents`, and `ask_graph_*`.
 - **Larger distributed systems & team collaboration (`kompile-app`):** Deploy the 3-process server stack (`kompile-server` `:8080`, `kompile-chat` `:8081`, `kompile-crawl-manager` `:8082`) when multiple users or remote agents share external vector/graph stores (`pgvector`, Chroma, Vespa, Neo4j), scheduled or clustered multi-node crawls, inbound messaging channels, or server-side query transformers and rerankers.
 
 ## The three ways to interact
@@ -106,7 +106,7 @@ either alone or both together:
 
 ```bash
 kompile chat                     # Terminal harness (or `kompile chat --web` for local browser UI)
-kompile install local-runtime    # Adds local Anserini RAG, 18+ loaders, .kgraph reasoning & local LLMs
+kompile install local-runtime    # Adds local hybrid RAG, 18+ loaders, .kgraph reasoning & local LLMs
 kompile code-index search "fn"   # Local semantic code search
 kompile mcp-stdio                # Serve MCP tools + local RAG/graph/memory to external agents
 ```
@@ -130,13 +130,13 @@ See [MCP Integration](/mcp/) for tool profiles and transport modes.
 
 ### 3. `kompile-app` Multi-User Web UI (`:8080` / `:8081` / `:8082`)
 
-When running the distributed `kompile-app` server stack for a team, the Angular frontends expose dedicated persona consoles (see [App Persona Boundary](../architecture/app-persona-boundary.md) and [Web UI](../server/web-ui.md)):
+When running the companion workspace for a team, dedicated browser apps expose focused surfaces (see [Web UI](../server/web-ui.md)):
 
 | Screen | What you do there |
 |--------|------------------|
 | **Chat** (`:8081`) | Multi-user RAG chat with source attribution over shared team indices and fact sheets |
 | **Knowledge / Crawl Manager** (`:8082`) | Scheduled & clustered crawl jobs, shared knowledge graphs, collaborative fact sheets |
-| **Admin / KClaw / Developer** (`:8080`) | Browser agent hub, inbound team channels, MCP audit logs, ND4J/GPU diagnostics, cluster settings |
+| **Admin / Agent Hub / Diagnostics** (`:8080`) | Browser agent hub, inbound team channels, MCP audit logs, hardware diagnostics, workspace settings |
 
 ## How crawls feed everything
 
@@ -328,8 +328,8 @@ with a GUI. The REST API gives you programmatic access.
 guardrails, query transformation, contextual RAG, tool gateway, KV cache,
 Graph RAG, multi-modal. Enable what you need.
 
-**Auto-configuration** (`POST /api/auto-configure/apply`) probes your
-hardware and sets optimal values for subprocess counts, ND4J threads,
+**Hardware auto-configuration** (from Admin Console → **Settings**) probes your
+hardware and sets optimal values for worker counts, memory limits,
 batch sizes, and memory limits.
 
 See [Configuration](/configuration/) for the full config

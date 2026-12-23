@@ -210,7 +210,7 @@ Suppose your warehouse team moves `SKU-4410` from ambient warehouse `WH-NE-02` t
 ### Troubleshooting
 
 - **Missing local compute:** Run `kompile install local-runtime` and restart `kompile web --app ci`.
-- **Fact Sheet shows Built-in Catalog instead of `MCP Harness Ready`:** Make sure `kompile` is on your `PATH` (or in `~/.kompile/bin/kompile`) and verify `curl -s http://localhost:8083/api/interop/topology` reports `"harnessMcpAvailable": true`.
+- **Fact Sheet shows Built-in Catalog instead of `MCP Harness Ready`:** Make sure `kompile` is on your `PATH` (or in `~/.kompile/bin/kompile`) and run `kompile explain` to verify the harness is reachable.
 - **Starting with an empty graph:** Use the banner's **Load `<archive>.kgraph`** or **Launch Graph Simulator (Demo)** button, or pick an archive in the top **Active Graph** dropdown.
 - **Port `8083` in use:** Start on another port (`kompile web --app ci --port 8085`) and export `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://localhost:8085`.
 
@@ -221,4 +221,4 @@ Suppose your warehouse team moves `SKU-4410` from ambient warehouse `WH-NE-02` t
 - **[Vertical Guide: SKUs, Logistics, E-Commerce & Type Hierarchies](./sku-catalog-type-hierarchies.md)** — deep dive into how item category taxonomies, subclass inheritance, and fuzzy memberships help agents understand what type an item is
 - **[Worked Examples & Test Cases (Large SKUs & Invoices)](./worked-examples.md)** — scale this exact pattern to 1,870-SKU catalogs and 2,400-row invoice/transaction ledgers with pass/fail acceptance checklists
 - **[Ontologies, Type Schemas & Fuzzy Types](../concepts/ontologies-and-type-schemas.md)** & **[Reasoning Traces & Explainability](../concepts/reasoning-traces.md)** — deeper reference on the typing and trace contracts
-- **[Kompile App Interop Framework](../architecture/app-interop-framework.md)** — developer architecture for `/api/interop`, `HarnessMcpClient`, and companion apps
+- **[Hybrid Reasoning](../concepts/hybrid-reasoning.md)** & **[Reasoning Traces](../concepts/reasoning-traces.md)** — how verification verdicts, opinions, and proof trees work in Contextual Intelligence

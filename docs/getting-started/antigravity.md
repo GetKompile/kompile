@@ -75,7 +75,7 @@ Understanding these three mechanics explains why an `agy` session inside Kompile
 ### Long-lived ACP session + compaction reload
 Kompile keeps a single `agy acp` subprocess alive per client (`AgyCliClient` / `AgyAcpSession`). Each user turn is a `session/prompt`, `session/update` events stream directly into Kompile's TUI, and restarts resume with `session/resume`. When `agy` compacts its context, Kompile automatically re-delivers the memory files and skills the conversation loaded (`NativeCompactionReload`).
 
-### Native tool guard (`AgyNativeToolGuard`)
+### Native tool guard
 Kompile passes an extra Kompile-owned workspace (`~/.kompile/guards/agy-native-tools`) via `--add-dir`. That directory contains:
 - **`.agents/hooks.json`** with three `PreToolUse` guards:
   - `kompile-native-tool-guard`: denies `agy`'s built-in file, shell, search, and web tools (`read_file`, `view_file`, `write_file`, `edit_file`, `run_command`, `list_dir`, `find_by_name`, `grep_search`, `search_web`, `read_url_content`, etc.) and redirects the model to `mcp_kompile_<tool>` (`read`, `write`, `edit`, `bash`, `process`, `list`, `glob`, `grep`, `websearch`, `webfetch`).
@@ -151,7 +151,7 @@ Configure these defaults once in `~/.kompile/config/subagent-config.json` (subag
 
 - **Unified Enforcer & Judge**: Every file edit, search, and shell command passes through Kompile's MCP layer, so build lanes, read-before-edit, diff indexing, and judge rules apply identically to `agy` sessions.
 - **Cross-agent persistent memory**: Memories saved via `mcp_kompile_memory` are immediately visible to Claude, Codex, and direct-API sessions in the same repo.
-- **Quota & usage reporting**: `/usage` queries Antigravity's quota state alongside Kompile's local tool/token ledger (`VendorUsageService`).
+- **Quota & usage reporting**: `/usage` queries Antigravity's quota state alongside Kompile's local tool and token ledger.
 - **Contained subagents**: When Kompile spawns an `agy` worker (`~/.kompile/guards/agy-worker`), it declares `tools: []` so the worker uses only Kompile's shared MCP surface and respects `KOMPILE_SUBAGENT_DEPTH`.
 
 ## Importing & resuming Antigravity sessions

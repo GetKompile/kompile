@@ -101,7 +101,7 @@ Code Projects screen in the web UI. Register repositories, trigger indexing, bro
 ## Deep dives
 
 - **[Coding Tools Overview](/coding/)** — how the code index, file context, and LSP work together
-- **[Local Code Index & Code Graph](../coding/code-index.md)** — SQLite WAL + FTS5 internals, background watchers, KGraph projection, and all `local_code_index` MCP actions
+- **[Local Code Index & Code Graph](../coding/code-index.md)** — local symbol & full-text index, background watchers, `.kgraph` projection, and all `local_code_index` MCP actions
 - **[File Context, Notes & Activity](../coding/file-context.md)** — bounded file dossiers (`file_context`), durable `file_note` annotations, and `file_activity`
 - **[LSP & Edit Verification Gate](../coding/lsp.md)** — compiler-exact navigation, safe `rename`, and fail-closed `lsp action=check`
 

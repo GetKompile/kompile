@@ -422,20 +422,19 @@ kompile resume --filter-agent claude --filter-source kompile
 # Shows only kompile sessions where the agent was claude
 ```
 
-## Advanced Usage
+## MCP Tool Reference
 
-### Programmatic Access
+The `resume` MCP tool lets agents search, view, migrate, and resume past sessions directly inside chat:
 
-The ResumeTool can be used as a CliTool within the agentic chat loop:
-
-```java
-ResumeTool tool = new ResumeTool();
-ObjectNode params = om.createObjectNode();
-params.put("action", "search");
-params.put("query", "database");
-params.put("agent", "claude");
-
-ToolResult result = tool.execute(params, context);
+```json
+{
+  "tool": "resume",
+  "arguments": {
+    "action": "search",
+    "query": "database",
+    "agent": "claude"
+  }
+}
 ```
 
 ### Supported Actions

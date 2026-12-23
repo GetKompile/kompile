@@ -71,24 +71,25 @@ Any MCP-compatible client — including **Claude Code**, **Codex**, **OpenCode**
 
 ---
 
-## Live Benchmark Results (37 Suites on Claude Opus) {#benchmark-results}
+## Live Benchmark Results (118 Suites Across 11 Domains on Claude Opus 5.5) {#benchmark-results}
 
-All numbers below come from paired live runs on the exact same frontier model (**Claude Opus**, `--effort low`, `424+` live cases across **37 benchmarks**, `0` runtime errors, pure-Java `evals/run.sh`), audited in **[Graph & Grounded RAG Benchmarks →](/concepts/graph-benchmarks)**:
+All numbers below come from paired live runs on the exact same frontier model (**Claude Opus 5.5**, `--effort low`, **112 RAG/Graph/OfficeQA suites** [`1,380+` live cases] + **6 full-dataset AI Agent Memory suites** [`2,566` live cases] = **118 total live benchmarks**, `0` runtime errors, pure-Java `evals/run.sh`), audited with full per-domain takeaways in **[Graph & Grounded RAG Benchmarks →](/concepts/graph-benchmarks)**:
 
-| Benchmark | Cases | Opus Raw (`no-kb`) | Chunk RAG (`rag`) | Semantic `graph-rag` / `symbolic-kb` | Agentic Graph Tools (`kompile-kb-agent`) | `oracle-docs` | Graph Gain vs. Chunk RAG |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Multi-Domain Grounding** *(Score / Abstain / Fab)* | 20 | `0.100` *(16.7% / 8.3%)* | — | **`0.863`** *(**100% / 0.0%**)* | — | — | **`+76.3 pp`** vs. raw |
-| **MuSiQue** *(2–4 hop F1)* | 8 | `0.000` | `0.425` | **`0.675`** | **`0.883`** | `0.883` | **`+25.0 pp`** (`graph-rag`) / **`+45.8 pp`** (`kb-agent`) |
-| **2WikiMultiHopQA** *(4-type F1)* | 8 | `0.500` | `0.625` | **`0.750`** | **`0.875`** | `0.875` | **`+12.5 pp`** (`graph-rag`) / **`+25.0 pp`** (`kb-agent`) |
-| **HotpotQA** *(bridge + compare F1)* | 10 | `0.100` | `0.900` | **`0.938`** | — | `0.833` | **`+3.8 pp`** *(`+10.5 pp` vs. oracle)* |
-| **WikiTableQuestions** *(12 unseen tables, Acc@1%)* | 12 | `0.167` | `0.917` | — | **`1.000`** *(live `graph_aggregate`)* | `0.917` | **`+8.3 pp`** *(`+8.3 pp` vs. oracle)* |
-| **HybridQA** *(table + entity multi-hop F1)* | 8 | `0.125` | `0.375` | — | **`0.625`** | `0.625` | **`+25.0 pp`** |
+| Benchmark | Cases | Opus Raw (`no-kb`) | Chunk RAG (`rag`) | Semantic `graph-rag` / `symbolic-kb` | Agentic Graph Tools (`kompile-kb-agent`) | `oracle-docs` | Key Gain |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Multi-Domain Grounding** *(Score / Abstain / Fab)* | 20 | `0.100` *(16.7% / 8.3%)* | — | **`0.863`** *(**100% / 0.0%**)* | — | — | **`+76.3 pp`** vs. raw (`0.0%` fabrication) |
+| **RoG-CWQ & RoG-WebQSP** *(Freebase KGQA, `2K+` entities)* | 32 | `0.000` | `0.675` / `0.442` | — | **`0.738`** / **`0.547`** *(live `graph_search`)* | `0.568` / `0.453` | **`+17.0 pp`** / **`+9.4 pp` ABOVE oracle** (`5/27/0` W/T/L) |
+| **MuSiQue & MuSiQue-Hard v2** *(2–4 hop F1)* | 16 | `0.000` / `0.208` | `0.425` / `0.625` | **`0.675`** / `0.625` | **`0.883`** / **`0.750`** *(`3hop 1.000`)* | `0.883` / `0.750` | **`+45.8 pp`** vs. RAG / **`+50.0 pp`** 3-hop |
+| **BizBench SEC-NUM & FinQA** *(SEC tables, Acc@1%)* | 28 | `0.000` / `0.167` | **`0.938`** / `0.917` | — | **`0.875`** / **`1.000`** | `0.750` / `0.833` | **`+18.8 pp`** / **`+16.7 pp` ABOVE oracle** |
+| **WikiTableQuestions & ChartQA** *(Tables, Acc@1%)* | 28 | `0.167` / `0.063` | `0.917` / **`0.813`** | — | **`1.000`** / **`0.750`** *(live `graph_aggregate`)* | `0.917` / `0.750` | **`+8.3 pp`** / **`+6.3 pp` ABOVE oracle** |
+| **ProofWriter D5, FOLIO & LogiQA** *(Deductive logic)* | 46 | `0.000` / `0.067` / `0.375` | **`1.000`** / **`0.867`** / **`0.938`** | — | **`1.000`** / **`0.867`** / — | `1.000` / `0.867` / `0.813` | **`0` losses vs. oracle** (`LogiQA +12.5 pp` above oracle) |
 | **RAGBench 8-Domain Mean** *(96 enterprise cases)* | 96 | `0.427` | **`0.802`** | — | — | `0.781` | **`+37.5 pp`** vs. raw *(`+2.1 pp` vs. oracle)* |
 
-**Key architectural takeaways validated live:**
-- **Deterministic Table-to-Graph Extraction (`LocalTableGraphExtractor` + `TableMemberOntologyBridge` + `graph_aggregate`):** Projects Markdown, CSV/TSV, and fixed-width ASCII tables into typed `TABLE`/`TABLE_ROW` graph entities at zero LLM crawl cost (`437` entities / `1,767` relations on WikiTableQuestions in < 2s; `94` entities / `175` relations on OfficeQA Treasury Bulletins), eliminating manual LLM row-counting drift.
-- **Container Super-Hub Isolation in Semantic PPR:** Excluding `DOCUMENT`/`CHUNK`/`FOLDER`/`KNOWLEDGE_BASE` hubs from 2-hop Personalized PageRank in `graph_search` drove the `+25.0 pp` MuSiQue and `+12.5 pp` 2WikiMultiHopQA gains over chunk RAG.
-- **Zero-Fabrication Symbolic Verification:** Open-schema 32K prompt budgets + `ask_graph_verify` / `ask_graph_query` hit `100%` abstention (`12/12`) and `0.000` fabrication on adversarial unanswerable cases.
+**Key architectural takeaways validated live across 25 production fixes:**
+- **Deterministic Table-to-Graph Extraction (`LocalTableGraphExtractor` + `TableMemberOntologyBridge` + `graph_aggregate`):** Projects Markdown, CSV/TSV, HTML, and fixed-width ASCII tables into typed `TABLE`/`TABLE_ROW` graph entities at zero LLM crawl cost (scaling cleanly to `16,553` entities on full 600 KB 10-K filings in `DocFinQA`), eliminating manual LLM row-counting drift.
+- **Container Super-Hub Isolation & Agentic `.kgraph` Traversal:** Excluding container hubs from 2-hop semantic PPR and exposing live `graph_search` drove `+25.0–45.8 pp` gains on `MuSiQue`/`2Wiki` and zero-loss wins over `oracle-docs` on Freebase KGQA (`CWQ +17.0 pp`, `WebQSP +9.4 pp`).
+- **Zero-Fabrication Symbolic Verification & Conflict Immunity:** Open-schema 32K prompt budgets + `ask_graph_verify` / `ask_graph_query` hit `100%` abstention (`12/12`), `0.000` fabrication, and `0/16` poisoned answers on `RGB Counterfactual` (`0.942`).
+- **Practical Mode Recommendations & Disclaimers:** Start with `$0` lexical + deterministic table `.kgraph` (`spreadsheets-and-erp`), escalate to semantic `.kgraph` + `graph_search` / `ask_graph_verify` (`deep-reconciliation-audit`) for multi-hop joins, `100 KB+` binders, or compliance gating, and enable hybrid dense + `.kgraph` (`VECTOR_INDEXING`, `optimizerFp16: false`) for anchor-stripped queries. *Disclaimer (`2026-12-17` snapshot): single-model baseline on Claude Opus 5.5 (`--effort low`) + Claude Haiku extractor over stratified `N = 4–20` RAG slices and full-dataset memory (`LongMemEval-S` / `LoCoMo`); re-run `evals/run.sh` on your own model and corpus before locking production defaults.* See **[Kompile Practical Recommendations →](/concepts/graph-benchmarks#practical-recommendations)** and **[Krucible Operational Recommendations & Benchmarks ↗](https://getkompile.github.io/Krucible/concepts/benchmarks-by-domain#operational-recommendations)**.
 
 ---
 

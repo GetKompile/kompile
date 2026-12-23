@@ -1,6 +1,6 @@
 # Draft Workflow (`draft` & `draft_batch`)
 
-When an agent is not ready to mutate your live working tree — because a build is running, another agent holds an edit lock, you want a human or quorum reviewer to inspect a diff first, or a subagent is running in read-and-draft mode — Kompile provides a **version-controlled draft store** backed by a bare JGit repository at `<project>/.kompile/drafts.git`.
+When an agent is not ready to mutate your live working tree — because a build is running, another agent holds an edit lock, you want a human or quorum reviewer to inspect a diff first, or a subagent is running in read-and-draft mode — Kompile provides an **isolated version-controlled draft store** at `<project>/.kompile/drafts.git`.
 
 Every draft revision, apply, and revert is attributed to the exact **session**, **agent**, and **model**, checked against live file drift and `edit_coordinator` locks, and automatically recorded in `diff_index`.
 
@@ -27,7 +27,7 @@ flowchart LR
 
 ## How drafts are stored & audited
 
-- **Bare JGit repository**: `<project>/.kompile/drafts.git` — completely isolated from your project's own `.git` history and working tree until you explicitly `apply`.
+- **Isolated bare Git repository**: `<project>/.kompile/drafts.git` — completely isolated from your project's own `.git` history and working tree until you explicitly `apply`.
 - **Refs**:
   - Draft heads: `refs/kompile/drafts/<draft_id>`
   - Apply/revert records: `refs/kompile/applies/<apply_id>`

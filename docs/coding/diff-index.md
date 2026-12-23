@@ -22,7 +22,7 @@ Unlike `grep` (which only sees current files on disk) or `file_activity` (which 
 | Search current file contents on disk | `grep` / `grep_batch` | Live workspace text/regex search |
 | See if another parallel agent just touched a file you read | `file_activity` | Live path-level read/write notifications |
 | Search raw conversation prose or non-edit tool calls | `transcript_search` / `tool_call_catalog` | Full transcript text or general tool-call catalog |
-| Stage, rebase, apply, or revert uncommitted edits | `draft` / `draft_batch` | JGit-backed `.kompile/drafts.git` commits (automatically mirrored into `diff_index`) |
+| Stage, rebase, apply, or revert uncommitted edits | `draft` / `draft_batch` | Isolated `.kompile/drafts.git` commits (automatically mirrored into `diff_index`) |
 
 ---
 
@@ -37,11 +37,11 @@ In local CLI / MCP mode (default), `diff_index` is strictly **project-scoped** u
 | **Project (default)** | `scope="project"` | `<project>/.kompile/agent-state/diff-index/` |
 | **Global (cross-project)** | `scope="global"` | `~/.kompile/agent-state/diff-index/` |
 
-`DiffIndexService` keeps only lightweight **entry metadata** in memory and hydrates full `oldString`/`newString`/`unifiedDiff` payloads on demand through a bounded LRU content cache (up to 64 entries / 8 MiB), so large edit histories stay fast and memory-safe.
+The diff index keeps only lightweight **entry metadata** in memory and loads full before/after and unified-diff payloads on demand through a bounded cache, so large edit histories stay fast and memory-safe.
 
 ### Mined sources & edit tools
 
-`DiffIndexService` automatically extracts file-edit tool calls across major coding-agent transcripts and Kompile's own draft store:
+Kompile automatically extracts file-edit tool calls across major coding-agent transcripts and Kompile's own draft store:
 
 - **Transcript sources**: Claude Code (including durable `<session>/subagents/*.jsonl` worker transcripts and legacy task outputs, retaining worker provenance without double-counting duplicate tool IDs), Codex, OpenCode, Qwen, Cline, Cursor, Continue, Aider, Gemini, Pi, and Kompile structured journals.
 - **Mined edit tools**: `edit`, `write`, `edit_batch`, `edit_patch`, `patch`, `apply_patch`, `apply_diff`, `edit_file`, `write_file`, `write_to_file`, `replace_in_file`, `insert_code_block`, `create_file`, `str_replace_editor`, `file_editor`, `notebookedit` (plus extractable shell file writes). Multi-file calls (`edit_batch`, `edit_patch`, and pathless multi-file patches) are expanded and deduplicated per individual edit.
@@ -64,7 +64,7 @@ In local CLI / MCP mode (default), `diff_index` is strictly **project-scoped** u
 | `projects` | — | Indexed project directories with entry counts |
 | `agents` | — | Indexed coding agents with entry counts |
 | `stats` | — | Total entries, indexing status (`indexing: true/false`), and scope metadata |
-| `refresh` | — | Requests a rescan of growing local transcripts (in remote mode, use `POST /api/diff-index/reindex`) |
+| `refresh` | — | Requests a rescan of growing local transcripts |
 
 ### Parameters
 
@@ -95,13 +95,13 @@ You never need to write query JSON by hand — ask your agent in plain English a
 
 ### 1. Trace every edit to a file across a time window
 
-> **Ask in chat:** *"Use `diff_index` to show every edit made to `AgenticChatLoop.java` between Dec 1 and Dec 4, oldest first."*
+> **Ask in chat:** *"Use `diff_index` to show every edit made to `billing/invoice.ts` between Dec 1 and Dec 4, oldest first."*
 
-The agent searches `file_path="src/**/AgenticChatLoop.java"` with `since`/`until` bounds and `sort_by="timestamp"`, `sort_dir="asc"`, automatically paging with `next_offset` whenever `has_more` is `true`.
+The agent searches `file_path="src/**/invoice.ts"` with `since`/`until` bounds and `sort_by="timestamp"`, `sort_dir="asc"`, automatically paging with `next_offset` whenever `has_more` is `true`.
 
 ### 2. Find who removed or changed a specific symbol
 
-> **Ask in chat:** *"Search `diff_index` for `CliToolGatewayInterceptor`, newest first, and show me the full unified diff for the commit where it was modified."*
+> **Ask in chat:** *"Search `diff_index` for `validateCoupon`, newest first, and show me the full unified diff for the commit where it was modified."*
 
 The agent searches matching snippets first (keeping context small), then pulls only the target entry's full before/after diff via `diff_index` (`action="get"`).
 
@@ -128,7 +128,7 @@ The agent queries `diff_index` (`action="session"`, `sort_by="total_changes"`, `
 
 ---
 
-## Interactive `/diffs` & Server REST API
+## Interactive `/diffs` & Browser Review (`:8084`)
 
 ### Quick session view in chat (`/diffs`)
 
@@ -139,20 +139,9 @@ Inside `kompile chat` and the Web Harness, `/diffs [count]` (default `20`, range
 /diffs 50       # Newest 50 edit calls in this session
 ```
 
-### Server REST API (`kompile-app-main` `:8080`)
+### Reviewing diffs in Coding Tools (`:8084`)
 
-When running the distributed admin server (`kompile-app-main` on `:8080`, or when `diff_index` is configured with a remote server `--url`), the same `DiffIndexService` is exposed via `/api/diff-index`:
-
-| Method | Endpoint | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/diff-index/search` | Query by `agent`, `projectDirectory`, `filePath`, `contentQuery`, `source`, `since`, `until`, `sessionId`, `sortBy`, `sortDir`, `limit`, `offset` |
-| `GET` | `/api/diff-index/entries/{id}` | Retrieve one full `DiffIndexEntry` |
-| `GET` | `/api/diff-index/projects` | List indexed projects |
-| `GET` | `/api/diff-index/agents` | List indexed agents |
-| `GET` | `/api/diff-index/sessions` | List indexed sessions with aggregates |
-| `GET` | `/api/diff-index/sessions/{sessionId}` | List all diff entries in one session |
-| `GET` | `/api/diff-index/stats` | Index totals and active indexing status |
-| `POST` | `/api/diff-index/reindex` | Trigger an asynchronous server-side reindex |
+Install and launch **[Coding Tools](/coding/)** (`kompile install coding-tools && kompile web --app coding-tools`) to filter, sort, and inspect agent-attributed diffs alongside staged Drafts and Test Milestones in the browser.
 
 ---
 
@@ -163,4 +152,3 @@ When running the distributed admin server (`kompile-app-main` on `:8080`, or whe
 - **[File Context, Notes & Activity](./file-context.md)** — Live per-file context dossiers and multi-agent read/write notifications
 - **[Automatic Test Milestone Recording](./test-milestones.md)** — Pairing historical edits with observed test milestones
 - **[Auditing & Provenance](../concepts/auditing.md)** — How `diff_index` fits into Kompile's compaction-safe audit trail
-- **[CLI Transcript Storage](https://github.com/GetKompile/kompile/blob/main/docs/architecture/cli-transcript-storage.md)** — Low-level storage, deduplication, and retention invariants

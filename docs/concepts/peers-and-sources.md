@@ -194,7 +194,7 @@ kompile sync gpu-box --artifacts harness --artifacts-only --yes
 Streams in 1 MiB SHA-256-verified chunks to allowlisted targets (`bin/kompile`, `lib/kompile-*.jar`, `.dist-info.json`) and automatically purges stale `lib/.boot-inf-extracted/` caches on JAR swaps.
 
 #### D. Share a GPU workstation's local models (`--allow-models`)
-Start the listener on your GPU box with `--allow-models`. `PeerModelHandler` (`model_status`, `model_list`, `model_chat`) routes authenticated mTLS inference requests from thin laptops to your workstation's running local model server, `kompile-model-staging`, or an on-demand `LocalServingRuntimePool` lease — **without ever opening an unauthenticated LAN HTTP port**.
+Start the listener on your GPU box with `--allow-models`. Authenticated mTLS inference requests from thin laptops route cleanly to your workstation's running local model server or Model Staging — **without ever opening an unauthenticated LAN HTTP port**.
 
 #### E. Agent-to-agent messaging
 When paired in both directions, agents in different machines/projects can coordinate asynchronously through durable project mailboxes:

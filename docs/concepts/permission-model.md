@@ -59,7 +59,7 @@ Every Enforcer block returns a clear, actionable re-comply message so the agent 
 Parallel agents running heavy compiles or test suites at the same time can exhaust host RAM or crash a workstation.
 
 - **Admission lanes (`low` / `high`)**: Project and user policies (`.kompile/resource-policy.json` and `~/.kompile/resource-policy.json` — see **[Projects](../getting-started/projects.md)**) serialize high-memory or heavy build commands automatically instead of letting concurrent agents collide.
-- **Memory guards (`HighMemoryToolCallGuard`)**: Protects long-running sessions and background workers from unbounded output or memory blowups.
+- **Memory guards**: Protects long-running sessions and background workers from unbounded output or memory blowups.
 
 ### 4. Subagent containment, budgets & no self-escalation ([Subagents](./subagents.md))
 
@@ -67,7 +67,7 @@ Delegated child agents (`task`, `multi_task`, `quorum_task`) operate under stric
 
 - **No silent credential inheritance**: Subagents never borrow the parent's Kompile-managed credentials implicitly; allowed worker models and bans are set via `/subagent-config`.
 - **4-state budget machine**: Every child runs within explicit token/spend limits (`NORMAL` → `WARN` → `CHECKPOINT` → `HARD_STOP`).
-- **No self-escalation (`SubagentDelegationGuard`)**: Subagents cannot modify permission files, weaken Enforcer rules, register hooks, alter peer exposure, run `gc`, or reset their own budgets.
+- **No self-escalation**: Subagents cannot modify permission files, weaken Enforcer rules, register hooks, alter peer exposure, run `gc`, or reset their own budgets.
 - **Read-only role scoping**: Use `role_manager` to give research or review subagents read-only tool allowlists so they physically cannot edit files.
 
 ### 5. Optional supervision, fail-closed checks & rollback

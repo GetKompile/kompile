@@ -95,7 +95,7 @@ kompile chat --provider anthropic --auth api-key --model claude-sonnet-4-5 \
   --prompt-cache-retention long
 ```
 
-Use `--prompt-cache-retention long` (default extended tier), `short`, or `none` (or set `KOMPILE_CACHE_RETENTION`). Kompile activates explicit Anthropic cache breakpoints automatically via `ProviderPromptCacheCapabilities`.
+Use `--prompt-cache-retention long` (default extended tier), `short`, or `none` (or set `KOMPILE_CACHE_RETENTION`). Kompile activates explicit Anthropic cache breakpoints automatically.
 
 ---
 

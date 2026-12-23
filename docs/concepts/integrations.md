@@ -22,7 +22,7 @@ Kompile separates **read-only data integrations** from **bidirectional messaging
 | **Chat Channels** | `/#/channels` | Receive inbound messages from teammates and reply or execute agent turns across Telegram, Slack, Discord, WhatsApp, and Email. See **[Channels](./channels.md)**. |
 
 **Bilateral credential sharing (Slack, Discord & Email):**
-Providers that exist as both an Integration and a Channel — **`slack`**, **`discord`**, and **`email`** — share credentials automatically via `SharedIntegrationCredentialReader` and `LocalChannelCredentialBridge`:
+Providers that exist as both an Integration and a Channel — **`slack`**, **`discord`**, and **`email`** — share encrypted credentials automatically across both surfaces:
 - Authenticate Slack, Discord, or Email once in **`/#/integrations`** (no environment variables needed) and **`/#/channels`** automatically reuses your saved `botToken` or IMAP `password`/`username`/`imapHost`/`imapPort` (leave the secret field blank to share, or paste a token to override).
 - Conversely, credentials saved in **`/#/channels`** appear as active channel-backed entries in **`/#/integrations`** with a **Manage in Channels** link.
 

@@ -69,8 +69,6 @@ Enable it conversationally in chat (*"Turn on deflection monitoring in report-on
 - **Pattern vs. semantic mode (`deflectionMode`)**: Defaults to deterministic `pattern` matching; `semantic` additionally enables synonym/embedding paraphrase matching (configurable confidence threshold, max corrections, cross-turn limit, extra patterns, and whitelist phrases).
 - **Ownership mandate on violation**: The agent must run one diagnostic now, classify with evidence, and if genuinely out of scope, cite the artifact + owner and record the handoff. Repeated deflection escalates to an evidence-first mandate, then blocks the turn.
 
-Design and test contract: `docs/architecture/enforcer-deflection-design.md`.
-
 ---
 
 ## Non-Interactive & Scripting Flags (CI / Automation)

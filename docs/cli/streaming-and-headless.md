@@ -189,14 +189,14 @@ With `--json` or `--output-format stream-json`, every line on `stdout` is a sing
 ### Extract live text as it streams (`jq`)
 
 ```bash
-kompile exec --json "Explain the build graph in pom.xml" \
+kompile exec --json "Explain the service dependency graph in this repository" \
   | jq -r --unbuffered 'select(.type == "text") | .text' -j
 ```
 
 ### Log every tool call and its latency
 
 ```bash
-kompile exec --json "Fix the failing unit test in kompile-cli-main" \
+kompile exec --json "Fix the failing unit test in the billing module" \
   | jq -r --unbuffered 'select(.type == "tool") | "\(.name)\tok=\(.ok)\t\(.ms)ms"'
 ```
 
@@ -205,7 +205,7 @@ kompile exec --json "Fix the failing unit test in kompile-cli-main" \
 ```bash
 OUT=$(mktemp)
 kompile exec --json --timeout 600 --output-last-message review.md \
-  "Review PR changes against docs/architecture/app-persona-boundary.md" > "$OUT"
+  "Review PR changes against our release checklist" > "$OUT"
 STATUS=$?
 
 SESSION_ID=$(jq -r 'select(.type == "result") | .session_id' "$OUT")

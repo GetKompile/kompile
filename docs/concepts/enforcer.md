@@ -2,7 +2,7 @@
 
 Kompile's **Enforcer** plane is the hard, deterministic layer that runs before tool calls execute and before a turn finishes. Unlike the LLM [Judge](judge.md), deterministic enforcers use **no LLM, add sub-millisecond overhead, and fail closed** — closing the gap where prompt instructions and probabilistic judges let shell workarounds slip through.
 
-The same deterministic policy (`ShellMandatePolicy`) is wired into every tool-validation path: MCP stdio & daemon sessions (`EnforcerToolCallGuard`), inline judge evaluation (`EnforcerJudge`), inline keyword evaluation (`KeywordEnforcerEvaluator`), and native provider `PreToolUse` hooks (`ShellMandateHook`).
+The same deterministic shell-mandate policy runs across every tool-validation path: MCP stdio and daemon sessions, inline judge and keyword evaluation, and native provider `PreToolUse` hooks.
 
 ::: tip Configure With the Guided Wizard (No Hand-Editing Required)
 To set up project enforcer rules interactively without typing flags or editing JSON:
@@ -64,9 +64,9 @@ Native file mutations and non-read-only shell commands targeting `/tmp` are bloc
 
 ---
 
-## 4. Memory-Before-Response Mandate (`MemoryResponseMandate`)
+## 4. Memory-Before-Response Gate
 
-Agents frequently ignore persistent memory unless forced to query it. Kompile's `MemoryResponseMandate` is a **deterministic turn-end gate** (no LLM):
+Agents frequently ignore persistent memory unless required to check it. Kompile's turn-end memory gate is a **deterministic check** (no LLM):
 
 - **On by default** (a missing `.kompile/enforcer-config.json` means ON).
 - Before delivering a final response to the user, the agent must complete at least one successful `memory` tool call with `action=recall` in that same turn (a recall returning zero matches still counts; `action=save` does not satisfy recall).

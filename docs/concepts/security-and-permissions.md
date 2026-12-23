@@ -36,7 +36,7 @@ Kompile's CLI and Web Harness share a three-tier permission model (`ALLOW`, `ASK
 
 - **Tighten interactively**: Use `/permissions` in chat (or the Web Harness permissions editor) to switch any key — such as `bash.destructive`, `write`, `edit`, `external_directory`, or `task` — to `ASK` or `DENY`.
 - **Fail-closed web overrides (`WebPermissionSettings`)**: Per-web-chat overrides live in `~/.kompile/conversations/<session>.web-permissions.json`, validate their exact canonical `workspace` path and `64 KiB` size cap, reject symlinks, and **fail closed** if malformed or foreign rather than silently falling back to default access. Saving any web policy automatically disables launcher-wide `autoApproveAll` for that session.
-- **Server-side MCP permissions (`ToolPermissionService`)**: `kompile-app-mcp` supports `ALLOW` / `DENY` rules resolved by `tool override → category rule → default` in `tool-permissions.json`.
+- **Workspace MCP permissions**: Workspace MCP endpoints support `ALLOW` / `DENY` rules resolved by `tool override → category rule → default` in `tool-permissions.json`.
 
 ---
 
@@ -45,7 +45,7 @@ Kompile's CLI and Web Harness share a three-tier permission model (`ALLOW`, `ASK
 Delegated children (`task`, `multi_task`, `quorum_task`, `subagent_resume`) cannot silently escalate privileges:
 
 - **No silent credential inheritance**: Subagents never silently borrow the parent chat's Kompile-managed credential; routes must be explicitly configured via `/subagent-config`.
-- **No self-escalation (`SubagentDelegationGuard`)**: Delegated children cannot edit permission stores, change peer exposure/profile state, authorize remote peer judge spend, mutate `gc`, or reset their own token/cost budgets (only the user can run `/subagent-config refresh <id>`).
+- **No self-escalation**: Delegated children cannot edit permission stores, change peer exposure/profile state, authorize remote peer judge spend, mutate `gc`, or reset their own token/cost budgets (only the user can run `/subagent-config refresh <id>`).
 - **Fail-closed CLI permission ceiling**: Vendor CLIs (`claude`, `codex`, `opencode`, etc.) cannot enforce a restricted native caller's filtered tool allowlist. If a restricted caller tries to resume a child via a full-access vendor CLI, `SubagentResumeTool.checkCliPermissionCeiling` fails closed and requires a native `agent_type` / `role` instead.
 - **Role scoping**: Use `role_manager` to give exploration or audit subagents read-only tool allowlists (`read, grep, glob, code_search, lsp`) so they physically cannot edit files.
 
@@ -55,8 +55,8 @@ Delegated children (`task`, `multi_task`, `quorum_task`, `subagent_resume`) cann
 
 Kompile's web processes deliberately keep authentication minimal:
 
-- **No built-in HTTP login wall**: None of the web processes (`:8080` `kompile-app-main`, `:8081` `kompile-chat-harness` / `kompile-chat`, `:8082` `kompile-app-crawl-manager`, `:8083` `kompile-app-contextual-intelligence`, `:8084` `kompile-app-coding-tools`) ship a built-in user login wall. Anyone who can reach a process's HTTP port can call the endpoints that process mounts.
-- **Classpath persona isolation**: Instead of UI hiding, Kompile separates admin (`:8080`), end-user chat (`:8081`), crawl manager (`:8082`), contextual intelligence (`:8083`), and coding tools (`:8084`) into separate processes whose disallowed controllers are **not on the classpath** (`404`). See [App Persona Boundary](../architecture/app-persona-boundary.md).
+- **No built-in HTTP login wall**: Local companion browser apps (`:8080` Admin, `:8081` Web Harness/Chat, `:8082` Crawl Manager, `:8083` Contextual Intelligence, `:8084` Coding Tools) bind to localhost by default and do not ship a built-in login wall. Keep them bound to loopback or behind your own authenticating reverse proxy.
+- **Process-level surface separation**: Admin (`:8080`), Web Harness (`:8081`), Crawl Manager (`:8082`), Contextual Intelligence (`:8083`), and Coding Tools (`:8084`) run as separate processes, so each port only exposes the capabilities of that companion app.
 - **Explicit protections where mounted**:
   - **Embedded PTY terminal** (`/api/agents/chat/terminal` and `/api/agents/chat/terminal/socket/*`): available to any browser that can reach the harness (local, LAN, or Tailscale — matching the machine reach its agents already have), while requiring a local `kompile chat --web` launch folder (`WebChatContext.workingDirectory()`), strict same-origin `Origin` checks, the `X-Kompile-Terminal: 1` header on mutations (`POST`/`DELETE`), a bound HTTP session, and hard refusal of public-internet Tailscale Funnel traffic (`Tailscale-Funnel-Request` header).
   - **Workspace roots** (`~/.kompile/chat-workspace.json`): canonical directories must be registered explicitly (plus safe scratch/handoff roots) — registering a parent folder never implicitly authorizes arbitrary subdirectories.
@@ -97,6 +97,6 @@ Even with a minimal permission philosophy, Kompile enforces strict hygiene aroun
 
 - [Why Kompile Is Opinionated](./opinionated-harness.md) — Operational guardrails vs. probabilistic supervision
 - [The Enforcer](./enforcer.md) & [The Judge](./judge.md) — Pre-tool enforcement and evidence-backed auditing
-- [App Persona Boundary](../architecture/app-persona-boundary.md) — Process and classpath isolation for `:8080`, `:8081`, and `:8082`
+- [Kompile Companion Apps](../server/README.md) — Surface separation across `:8080`, `:8081`, `:8082`, `:8083`, and `:8084`
 - [Peers & Sources](./peers-and-sources.md) — Pinned-TLS pairing, component exclusions, and untrusted peer message boundaries
-- [How the Kompile MCP Server Works](../mcp/server-architecture.md) — Permission, Enforcer, and gateway checks inside every MCP call
+- [MCP Tools & Integration](../mcp/README.md) — Permission, Enforcer, and gateway checks inside every MCP call

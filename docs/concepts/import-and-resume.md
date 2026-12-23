@@ -27,7 +27,7 @@ flowchart LR
 
 ## Supported import sources (11 external adapters + Kompile)
 
-Kompile's `ChatSourceRegistry` discovers and reads conversations directly from each tool's native on-disk storage — no manual copy-paste or cloud export required:
+Kompile discovers and reads conversations directly from each tool's native on-disk storage — no manual copy-paste or cloud export required:
 
 | Source ID | Tool / IDE | Default On-Disk Location | Notes / Env Overrides |
 |---|---|---|---|
@@ -187,7 +187,7 @@ What Kompile preserves when you switch mid-conversation (`AgenticChatLoop.change
 - **Same provider & same route** (for provider-owned sessions such as Claude Code or OpenCode — e.g., changing from Sonnet to Opus or adjusting `/thinking` / `/fast`): Kompile keeps the provider's live session and child process intact (`keptProviderSession=true`), preserves running background tasks, and syncs the updated model/effort/fast settings immediately.
 - **Different vendor, auth method, credential, or base URL** (e.g., Claude Code → OpenAI ChatGPT OAuth, Anthropic API → OpenRouter/Fireworks/Together/GitHub Copilot, or switching between two named credentials on the same vendor):
   - Kompile keeps the **same REPL, session ID, saved transcript, `ConversationLedger`, and owned background processes** (even background tasks started under Claude Code remain controllable in your process panel).
-  - Because provider-specific tool-call wire envelopes cannot safely cross API formats, `rebuildDirectHistoryForProviderSwitch()` clears the old wire envelope and replays the **provider-neutral canonical transcript** from `ConversationLedger` onto the new vendor's API format.
+  - Because provider-specific tool-call wire formats cannot safely cross APIs, Kompile clears the old wire envelope and replays the **provider-neutral canonical transcript** onto the new vendor's format.
   - Native provider compaction checkpoints are replayed only when the provider and model still match; otherwise Kompile replays the portable ledger entries cleanly.
   - Session metrics, context-window display, billing attribution (`/cost`), and Judge backends (`route-switch`) update immediately for the new vendor.
 - **Mid-turn streaming safety guard**: If you attempt a **route switch** (changing vendor, auth method, credential, or base URL) while an assistant response is actively streaming, Kompile refuses the switch cleanly (`Provider route change refused mid-turn — retry after the response finishes`) so an in-flight turn's wire history is never corrupted. Same-route model, effort, and fast-mode tweaks still apply safely.
@@ -209,7 +209,7 @@ In the browser workspace and native passthrough sessions, you can switch freely 
 
 What happens under the hood when crossing between passthrough frameworks and standard vendors:
 
-- **Passthrough framework → Standard vendor**: Kompile hands the chat's saved transcript to Kompile's own harness (`WebCommandResolver.switchToStandardVendor`) and continues on the chosen vendor/model.
+- **Passthrough framework → Standard vendor**: Kompile hands the chat's saved transcript to Kompile's own harness and continues on the chosen vendor/model.
 - **Standard vendor or Framework A → Framework B**: Kompile calls `NativeResumeCoordinator.seed(...)` to create a **brand-new native session** pre-seeded with the chat's transcript (compacted for the target model's context window if needed), ensuring no previously recorded native session ID from another framework is ever overwritten.
 
 ### 3. Automatic mid-conversation failover (`/model failover`)
@@ -222,14 +222,14 @@ If your active vendor or account hits a quota wall (`QUOTA_EXHAUSTED`) or config
 /subagent-config failover     # Independent failover ladder for delegated subagents
 ```
 
-How automatic mid-conversation failover stays safe (`SessionModelLadder` + `ModelFailoverController`):
+How automatic mid-conversation failover stays safe:
 
 - **Multi-vendor and multi-account rungs**: Each rung specifies a provider, authentication route, named credential (or native login), model, and supported thinking effort — so you can fail over from Claude Account A → Claude Account B → OpenAI Codex → OpenRouter → local model in exact order.
 - **Layered config**: Stored in `~/.kompile/model-ladder.json` (global default) with per-session overrides and runtime cooldown state in `~/.kompile/conversations/<id>.model-ladder.json`. Credentials are stored by **reference name only**, never raw secrets.
 - **Volatile by design**: Automatic failover switches the live session via `updateChatConfigForFailover(...)` **without overwriting your saved primary provider/model** — your next session (or an explicit `/model` / `/auth` choice) returns to your preferred primary.
 - **Replay-safe request boundaries only**: Failover only retries when the failed request produced no partial output or provider-native tool side effects. Completed Kompile tool calls/results stay in the transcript once; model refusals **never** trigger failover. If every rung in the ladder is exhausted, Kompile falls back to its existing wait-for-reset watchdog (`UsageLimitAutoContinue`).
 
-See [Session Model Failover Ladder](https://github.com/GetKompile/kompile/blob/main/docs/architecture/chat-session-model-failover.md) for the full ladder schema and cooldown rules.
+Configure your failover ladder anytime in chat via `/model failover` (main chat) and `/subagent-config failover` (subagents).
 
 ---
 
@@ -248,7 +248,7 @@ Two internal components make resuming reliable even when native files disappear 
 
 Moving a long conversation from a 1M-token model (e.g., Gemini or Claude) onto a smaller context window — or handing off a dense multi-hour session — would normally overflow the target model's prompt limit. `CrossAgentResumeCompactor` prevents that automatically:
 
-- **Target-model window lookup**: Computes the safe export budget from the **target** provider and model (`ModelContextWindows`, plus live `OpenCodeModelMetadataResolver` metadata when targeting OpenCode) — reserving headroom for system instructions and model output.
+- **Target-model window lookup**: Computes the safe export budget from the **target** provider and model context window — reserving headroom for system instructions and model output.
 - **Verbatim recent tail**: Preserves the **2 to 8 most recent turns** verbatim (capped at one-third of the export budget / 40k tokens) so exact code snippets, diffs, and current instructions stay intact.
 - **Staged summarization**: Older history is summarized in 16k-token chunks (up to 8 compaction stages) until the reconstructed handoff fits cleanly inside the target model's context window.
 

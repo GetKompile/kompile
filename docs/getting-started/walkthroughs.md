@@ -20,7 +20,7 @@ Once Kompile is installed and you have run your first session ([Quick Start](/ge
 | **Add standalone Contextual Intelligence (`:8083`), Crawl Manager (`:8082`), Model Staging (`:8090`), or Pipeline Serving** | **[Modular Companion Apps Quickstart](./companion-modules.md)** | ~5 min | Add independent companion apps onto Kompile, auto-detect them from CLI/Web Chat (`:8081`), and share the `:8096` graph-matrix authority |
 | **Crawl PDFs into a queryable, verifiable knowledge graph (local or remote)** | **[Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)** | ~10 min | Local (`local-runtime`) vs. server (`kompile-app`) PDF + scanned-PDF crawls into portable [Knowledge Graphs](../concepts/graphs-and-reasoning.md) |
 | **Package a curated agent persona with prompts, tools, and optional models** | **[Building a Kompile Spin](./spin-walkthrough.md)** | ~15 min | Reusable [Spins](../cli/spins.md) (`kompile.spin.yaml`), bundled prompts/skills/MCP config, and installable `kompile spin` archives |
-| **Add custom tools, process extensions, or drop-in plugin packages** | **[Building & Managing Extensions](./extension-walkthrough.md)** | ~15 min | Default built-in [Extensions](../cli/extensions.md), declarative JSON & executable process packages, and drop-in plugin archives |
+| **Inspect, enable, or install ready-made extensions** | **[Managing Extensions](../cli/extensions.md)** | ~5 min | Built-in capability groups and prebuilt extension packages |
 
 ## Companion module walkthroughs (what each does, how it works, what it requires)
 

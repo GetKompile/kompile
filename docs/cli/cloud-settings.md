@@ -76,15 +76,4 @@ kompile cloud settings delete default --expected-version 5 --yes
 
 A stale write returns a conflict without changing the profile. Retrieve the current profile, review it, and retry with the current revision.
 
-## SaaS API
-
-Authenticated `user` and `admin` JWTs can use:
-
-```text
-GET    /api/cli-settings
-GET    /api/cli-settings/{profileKey}
-PUT    /api/cli-settings/{profileKey}
-DELETE /api/cli-settings/{profileKey}?expectedVersion=N
-```
-
-Profiles are scoped to the authenticated database user. A profile belonging to another user is indistinguishable from a missing profile. List responses contain metadata only; `GET` returns the settings bundle. The server bounds request bytes and JSON depth before DTO materialization, then limits profile count, file count, bundle depth, and stored payload size.
+Profiles are scoped strictly to the authenticated user account, with bounded payload size, file count, and nesting limits.

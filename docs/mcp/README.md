@@ -6,12 +6,11 @@ Kompile exposes its full tool set to any MCP-compatible agent (Claude Code, Code
 
 | Order | Page | What it covers |
 |---|---|---|
-| **1** | **MCP Integration** *(this page)* | Transport modes (`mcp-stdio`, offline crawl pipelines, managed connectors, and `.mcp.json` wiring) |
-| **2** | **[How the MCP Server Works](./server-architecture.md)** | Stdio vs. shared daemon (`kompile serve`) vs. SSE/Streamable HTTP, `--profile` & `--schema-level` compaction, `activate_tools`, Enforcer middleware, and `ToolResultReferenceCache` (`ref:ID`) |
-| **3** | **[MCP Tool Reference](./tools.md)** | Complete catalog of file, search, code, build, process, memory, graph, crawl, and delegation tools |
-| **4** | **[Custom MCP Servers](./custom-servers.md)** | Registering external MCP servers at user or project scope (`kompile mcp add`) |
-| **5** | **[Configuration Reference](/configuration/)** | Full map of `~/.kompile/` user config, `<project>/.kompile/` overrides, and interactive CLI wizards |
-| **6** | **[Custom Harness & Vendor Integration](/concepts/custom-harness-integration)** | Controlling Kompile programmatically from your own custom harness or IDE (MCP, OpenAI `/v1` local models, CLI `--json`, ACP v1, C ABI) |
+| **1** | **MCP Integration** *(this page)* | Transport modes (`mcp-stdio`, shared daemon, local HTTP/SSE, offline crawl pipelines, managed connectors, and `.mcp.json` wiring) |
+| **2** | **[MCP Tool Reference](./tools.md)** | Complete catalog of file, search, code, build, process, memory, hybrid reasoning, reasoning traces, graph, crawl, and delegation tools |
+| **3** | **[Custom MCP Servers](./custom-servers.md)** | Registering external MCP servers at user or project scope (`kompile mcp add`) |
+| **4** | **[Configuration Reference](/configuration/)** | Full map of `~/.kompile/` user config, `<project>/.kompile/` overrides, and interactive CLI wizards |
+| **5** | **[Hybrid Reasoning](/concepts/hybrid-reasoning)** & **[Reasoning Traces](/concepts/reasoning-traces)** | Conceptual and mathematical framework behind Kompile's graph verification and explanation MCP tools |
 
 ## Transport modes
 
@@ -370,10 +369,7 @@ learning). Three watchdog layers protect them:
   device-agnostic: it admits when any device has the configured fractional and optional absolute
   headroom, preserving lower-level device failover rather than pinning a card.
 
-- **Child-internal** — each serving/learning child runs its own heap/GPU/off-heap
-  `SubprocessMemoryWatchdog` from its args thresholds (kill exits the child; the crawl job fails
-  with the child's diagnostics). `GET /api/llm/status` on a serving child embeds the live
-  `memoryWatchdog` snapshot.
+- **Worker-internal** — each serving or learning worker monitors its own RAM and GPU memory limits and exits cleanly with diagnostics if a configured ceiling is breached.
 - **Parent-side** — the MCP host tracks every pooled child PID, samples RSS, and force-kills
   children exceeding `min(maxRssMb, maxRssFraction × system RAM)` for `breachCount` consecutive
   checks (a `graceSeconds` window exempts model-load spikes). Enforcement is off until a limit is

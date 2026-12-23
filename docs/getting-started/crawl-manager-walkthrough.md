@@ -1,6 +1,6 @@
 # Walkthrough: Crawl Manager (`:8082`)
 
-**Crawl Manager** (`kompile-app-crawl-manager`) is Kompile's standalone ingestion, scheduling, indexing, and crawl-pool service running on port **`:8082`**.
+**Crawl Manager** is Kompile's standalone ingestion, scheduling, indexing, and crawl-pool companion running on port **`:8082`**.
 
 Use it when you have large document collections, recurring connector syncs, or multi-stage enrichment jobs that belong in a dedicated managed background service rather than one-off folder-local CLI crawls.
 
@@ -8,7 +8,7 @@ Use it when you have large document collections, recurring connector syncs, or m
 
 ## 1. What it does
 
-Crawl Manager provides a dedicated Angular UI and REST surface for everything related to getting data into Kompile cleanly and keeping indices fresh:
+Crawl Manager provides a dedicated web interface and MCP surface for everything related to getting data into Kompile cleanly and keeping indices fresh:
 
 | UI Route (`http://localhost:8082/#/…`) | Purpose |
 |---|---|
@@ -26,7 +26,7 @@ Crawl Manager provides a dedicated Angular UI and REST surface for everything re
 
 ```mermaid
 flowchart LR
-    SRC["Sources\nLocal folders, PDFs, Office,\nConfluence, Jira, Slack, Drive, S3"] --> CM["kompile-crawl-manager (:8082)\nCrawl Pool, Quartz Schedules, Enrichment"]
+    SRC["Sources\nLocal folders, PDFs, Office,\nConfluence, Jira, Slack, Drive, S3"] --> CM["Crawl Manager (:8082)\nCrawl Pool, Scheduled Crawls, Enrichment"]
     CM -->|"--subprocess=ingest"| ING["Ingest Subprocess\n(load, OCR/VLM, chunk)"]
     CM -->|"--subprocess=vector / graph"| GM["Graph-Matrix Authority (:8096)\n(embeddings, vector store, graph)"]
     CI["Contextual Intelligence (:8083)"] -->|"Attaches when dataDir + indexPath match"| GM
@@ -61,7 +61,7 @@ flowchart LR
 kompile install crawl-manager
 ```
 
-*(To stage a custom build or mirror, pass `--url <base-url>`, `--version <ver>`, or `--local /path/to/kompile-crawl-manager.jar`.)*
+*(To stage a custom build or mirror, pass `--url <base-url>`, `--version <ver>`, or `--local <path-to-bundle>`.)*
 
 ### Step 2: Launch Crawl Manager on `:8082`
 
@@ -78,8 +78,8 @@ kompile web --app crawl --port 8082 --no-open
 Verify readiness and check active jobs from another terminal:
 
 ```bash
-curl -s http://localhost:8082/api/setup/status
-curl -s http://localhost:8082/api/unified-crawl/jobs/active
+kompile crawl status
+kompile app crawl jobs
 ```
 
 ### Step 3: Run a dry-run preview and a managed crawl
@@ -114,7 +114,7 @@ Or ask in `kompile chat` / `kompile chat --web` (after setting `KOMPILE_CRAWL_MA
 
 ## 5. Troubleshooting
 
-- **Active crawl jobs appear stuck during enrichment**: Inspect the rotated subprocess log at `~/.kompile/logs/subprocesses/<id>.log` (prior run is `.log.1`). Cancel a runaway job cleanly via `POST http://localhost:8082/api/unified-crawl/jobs/<jobId>/cancel` or the `crawl_control` MCP tool.
+- **Active crawl jobs appear stuck during enrichment**: Inspect the rotated subprocess log at `~/.kompile/logs/subprocesses/<id>.log` (prior run is `.log.1`). Cancel a runaway job cleanly from the Crawl Manager UI or via the `crawl_control` MCP tool.
 - **Want GPU acceleration for Crawl Manager embeddings/OCR?** Pair Crawl Manager with a GPU-backed **Model Staging (`:8090`)** instance in `http://localhost:8082/#/settings`, or install the GPU `full` distribution so `lib/backends/<backend>` resolves on subprocess launch.
 - **Folder-local crawl not using `:8082`?** That is intentional: folder-local `local-runtime` crawls stay self-contained in your project directory unless you explicitly set `KOMPILE_CRAWL_MANAGER_URL` or pass `--url http://localhost:8082`.
 
@@ -122,4 +122,4 @@ Or ask in `kompile chat` / `kompile chat --web` (after setting `KOMPILE_CRAWL_MA
 
 - **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** — explore, reason over, and audit the graphs built by Crawl Manager
 - **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)** — end-to-end PDF text + scanned-PDF VLM OCR workflow
-- **[Crawl Jobs](../concepts/crawl-jobs.md)** & **[Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md)** — scaling from single-node Crawl Manager to multi-worker clusters
+- **[Crawl Jobs](../concepts/crawl-jobs.md)** & **[Ingestion Pipeline](../concepts/ingestion-pipeline.md)** — how Crawl Manager orchestrates multi-source crawls and indexing

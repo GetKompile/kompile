@@ -73,8 +73,8 @@ kompile chat --provider openrouter --model anthropic/claude-sonnet-4-5 \
 
 Kompile configures OpenRouter-specific transport features automatically:
 
-- **Routed prompt caching & session affinity**: Sends OpenRouter's session affinity header and retention hints (`ProviderPromptCacheCapabilities`: `Activation.ROUTED`, `SessionAffinity.OPENROUTER_SESSION_HEADER`, `RetentionControl.OPENROUTER`). Tune with `--prompt-cache-retention long|short|none` (defaults to `long`).
-- **Live key telemetry (`/usage`)**: `VendorUsageService` queries `https://openrouter.ai/api/v1/key` with your bearer token to display live key usage and limits right inside `/usage`. (Account-level credit balances require a separate management key at `https://openrouter.ai/settings/credits`.)
+- **Routed prompt caching & session affinity**: Sends OpenRouter's session affinity header and retention hints automatically. Tune with `--prompt-cache-retention long|short|none` (defaults to `long`).
+- **Live key telemetry (`/usage`)**: Queries OpenRouter's key usage endpoint with your stored token to display live key usage and limits right inside `/usage`. (Account-level credit balances require a separate management key at `https://openrouter.ai/settings/credits`.)
 - **Structured outputs**: Supported directly (`ProviderStructuredOutputCapabilities`), which keeps Kompile's JSON tool calls and judge verdicts reliable.
 
 ---

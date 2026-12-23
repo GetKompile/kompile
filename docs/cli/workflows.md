@@ -103,7 +103,7 @@ Protect shared dev boxes and GPUs — and eliminate wasteful `sleep` / `timeout`
    ```text
    /resources setup                           # interactive guided rule wizard
    /resources rule mvn-build high mvn         # direct shortcut: add one rule
-   /resources check "mvn -pl :kompile-cli-main test"
+   /resources check "cargo test --workspace"
    ```
    Commands classed `high` are admitted through the shared activity lane and RAM/GPU guards. When blocked, the agent receives `resourceWaitId` and `wakeSupported=true` so it can pause cleanly and resume automatically once resources free up. See [Resource Policies](../resource-policies.md).
 2. **Use event-driven monitors & bound runtimes** with `process`, `process_notify`, `edit_coordinator`, and `/process-config`:

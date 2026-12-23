@@ -59,8 +59,7 @@ Kompile gives you four complementary ways to extend a spin or the CLI itself. Pi
 | --- | --- | --- | --- | --- |
 | **Bundled MCP Server** (`tools/<server>`) | Inside the immutable `.kspin` release (`${SPIN_ROOT}`) | `mcp__<server>__<tool>` (auto-wired into workspace `.mcp.json`) | **Upgrades and rolls back atomically** with every `.kspin` release | Production tools owned by the spin publisher, API clients, stateful local helpers, anything needing `includeTools` / `excludeTools` |
 | **Declarative JSON Custom Tools** (`workspace/.kompile/tools/*.json`) | Seeded into `~/.<spin-id>/workspace/.kompile/tools/` | `custom_<name>` (enabled via `activate_tools(["custom"])`) | Seeded on first install; **user edits are preserved** across upgrades | Lightweight bash or HTTP wrappers without writing an MCP server |
-| **Process Extension Package** (`extension.json`) | `~/.kompile/extensions/packages/<id>/<version>/` | New top-level **`kompile <subcommand>`** CLI commands **and** `mcp__extension_<id>__<name>` tools | Installed/upgraded via `kompile extension install --replace` | Reusable cross-project CLI subcommands + MCP tools in any language (Rust, Go, Python, Node, shell, JAR), including in GraalVM native binaries |
-| **Compiled Java Plugin SPI** (`kompile-cli-plugin-api` / `kompile-cli-tool-api`) | Build classpath of a custom Kompile dist or native image | In-process Picocli commands & native MCP/chat tools | Compiled into the binary or JAR | Trusted first-party or enterprise in-process Java extensions |
+| **Process Extension Package** (`extension.json`) | `~/.kompile/extensions/packages/<id>/<version>/` | New top-level **`kompile <subcommand>`** CLI commands **and** `mcp__extension_<id>__<name>` tools | Installed/upgraded via `kompile extension install --replace` | Reusable cross-project CLI subcommands + MCP tools packaged as standalone executables |
 
 ---
 
@@ -171,81 +170,11 @@ When the spin is installed, Kompile combines `instructions.md` (and any starter 
 
 Most spins combine **bundled MCP servers** (for versioned, code-backed tools that must upgrade cleanly with the spin) and **declarative JSON custom tools** (for lightweight shell/HTTP helpers that users can inspect or tweak in their workspace).
 
-### 4A. Add a Bundled Stdio MCP Tool Server
+### 4A. Attach a Bundled Stdio MCP Tool Server
 
-Create an executable stdio MCP server under `tools/`. Below is a minimal self-contained Python 3 server (`tools/ops-mcp-server`) implementing JSON-RPC 2.0 `initialize`, `tools/list`, and `tools/call`:
-
-```python
-#!/usr/bin/env python3
-"""Minimal stdio MCP server bundled inside the ops-copilot spin."""
-import json
-import os
-import sys
-from datetime import datetime, timezone
-
-TOOL_SPEC = {
-    "name": "check_service_health",
-    "description": "Check health status for a named service using the spin workspace context.",
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "service": {"type": "string", "description": "Service identifier, e.g. billing-api"}
-        },
-        "required": ["service"],
-    },
-}
-
-
-def reply(req_id, result=None, error=None):
-    msg = {"jsonrpc": "2.0", "id": req_id}
-    if error is not None:
-        msg["error"] = error
-    else:
-        msg["result"] = result
-    sys.stdout.write(json.dumps(msg) + "\n")
-    sys.stdout.flush()
-
-
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    req = json.loads(raw)
-    method = req.get("method")
-    req_id = req.get("id")
-
-    if method == "initialize":
-        reply(req_id, {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "ops-tools", "version": "0.1.0"},
-        })
-    elif method == "notifications/initialized":
-        continue
-    elif method == "tools/list":
-        reply(req_id, {"tools": [TOOL_SPEC]})
-    elif method == "tools/call":
-        args = req.get("params", {}).get("arguments", {})
-        service = args.get("service", "unknown")
-        has_token = bool(os.environ.get("OPS_API_TOKEN"))
-        workspace = os.environ.get("KOMPILE_SPIN_WORKSPACE", "")
-        payload = {
-            "service": service,
-            "status": "healthy",
-            "authenticated": has_token,
-            "workspace": workspace,
-            "checkedAt": datetime.now(timezone.utc).isoformat(),
-        }
-        reply(req_id, {"content": [{"type": "text", "text": json.dumps(payload)}]})
-    elif req_id is not None:
-        reply(req_id, error={"code": -32601, "message": f"Unknown method: {method}"})
-```
-
-Make it executable and register it with `kompile spin component add`:
+Place any prebuilt stdio MCP server binary under `tools/` (for example `tools/ops-mcp-server`) and register it with `kompile spin component add`:
 
 ```bash
-chmod +x tools/ops-mcp-server
-
 kompile spin component add . \
   --type mcp \
   --id ops-tools \
@@ -416,57 +345,9 @@ kompile spin component list .
 kompile spin component remove . --type role --id release-auditor
 ```
 
-### 5B. Build a Process Extension Package (`kompile extension`)
+### 5B. Install a Prebuilt Process Extension Package (`kompile extension`)
 
-If you also want to ship **new top-level `kompile <subcommand>` commands** alongside MCP tools — usable across *all* projects and spins on a machine, including inside GraalVM native `cli-harness` binaries without dynamic Java classloading — create a **Process Extension Package** (for a full end-to-end walkthrough of built-in and custom extensions, see **[Building & Managing Kompile Extensions](./extension-walkthrough.md)**).
-
-Create a directory `ops-ext/` with `extension.json` at its root:
-
-```text
-ops-ext/
-├── extension.json
-└── bin/
-    └── ops-ext          # Executable script or compiled binary (or a runnable .jar)
-```
-
-`ops-ext/extension.json`:
-
-```json
-{
-  "schemaVersion": 1,
-  "apiVersion": 1,
-  "id": "ops-ext",
-  "version": "1.0.0",
-  "timeoutSeconds": 60,
-  "commands": {
-    "ops-status": {
-      "kind": "executable",
-      "path": "bin/ops-ext",
-      "args": ["--cli"]
-    }
-  },
-  "mcp": {
-    "kind": "executable",
-    "path": "bin/ops-ext",
-    "args": ["--mcp"]
-  },
-  "tools": [
-    {
-      "name": "incident_summary",
-      "description": "Summarize open incidents for a service",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "service": { "type": "string" }
-        },
-        "required": ["service"]
-      }
-    }
-  ]
-}
-```
-
-Install, inspect, upgrade, or remove the extension package from the CLI (or inside chat with `/extension`):
+If your team distributes standalone **Process Extension Packages** (which expose top-level `kompile <subcommand>` commands and MCP tools across all projects), install and manage them via `kompile extension` (see **[Managing Extensions](../cli/extensions.md)**):
 
 ```bash
 # Install from a local directory, .zip archive, https:// URL, or configured source
@@ -486,22 +367,12 @@ kompile extension install ./ops-ext-1.1.0.zip --replace
 kompile extension remove ops-ext
 ```
 
-#### Process Extension Security & Runtime Contract
+#### Security & Runtime Guarantees
 
-- **Zero code execution on install:** Kompile validates the manifest and copies the payload into an immutable directory under `~/.kompile/extensions/packages/<id>/<version>/`, activating it atomically in `installed.json`.
+- **Zero code execution on install:** Kompile validates the manifest and copies the payload into an immutable directory under `~/.kompile/extensions/packages/<id>/<version>/`, activating it atomically.
 - **Safe archive & process execution:** `.zip` installs reject symlinks, path traversal, > 4,096 entries, and > 512 MiB uncompressed payloads. Arguments are passed literally with no shell interpolation.
-- **Executable or JAR:** Use `"kind": "executable"` for native binaries or scripts (no JVM required), or `"kind": "jar"` to launch a runnable JAR via Kompile's Java runtime locator. Child processes receive `KOMPILE_EXTENSION_ID`, `KOMPILE_EXTENSION_VERSION`, and `KOMPILE_EXTENSION_ROOT`.
-- **Strict MCP export:** Declared tools appear as `mcp__extension_ops-ext__incident_summary` with permission key `mcp.extension-ops-ext`. Undeclared tools returned by the subprocess are ignored.
-- **Safe recovery:** Even if a buggy package fails at runtime, `kompile extension remove <id>` loads compiled commands only so you can always deactivate it.
-
-### 5C. Compiled Java Plugin SPI (In-Process Extensions)
-
-When you are building a custom Kompile distribution or native image and want trusted **in-process** Java commands and tools (without spawning a subprocess), implement the two lightweight SPI modules:
-
-- **`kompile-cli-plugin-api`** (JDK + Picocli only): implement `CliExtension` via `ServiceLoader`, returning a `CliExtensionDescriptor` and Picocli subcommands.
-- **`kompile-cli-tool-api`** (plugin-api + Jackson only): implement `CliToolProvider` and `ExtensionTool<C>` to contribute native chat and MCP tools with permission checks and safe path resolution.
-
-See **[Extensions & Plugins](../cli/extensions.md#_2-java-plugin-spi-kompile-cli-plugin-api-kompile-cli-tool-api)** and **[CLI Extension Composition](../architecture/cli-extensions.md)** for the full SPI contract and native-image registration guide.
+- **Strict MCP export:** Only declared tools appear in chat and MCP (`mcp__extension_ops-ext__incident_summary`); undeclared tools are ignored.
+- **Safe recovery:** Even if a package fails at runtime, `kompile extension remove <id>` cleanly deactivates it.
 
 ---
 
@@ -649,8 +520,7 @@ Inside any `kompile chat` session you can run the same authoring and diagnostics
 
 ## Next Steps
 
-- **[Kompile Spins Reference](../cli/spins.md)** — Complete manifest schemas (`spin.yaml`, `agent.yaml`), runtime delivery modes (`thin`, `embedded`, v2 `native`/`mixed`/`jar`), and workspace isolation rules.
-- **[Extensions & Plugins](../cli/extensions.md)** — Full reference for process extension packages, Java Plugin SPI, custom MCP servers, declarative JSON tools, skills, roles, and hooks.
+- **[Kompile Spins Reference](../cli/spins.md)** — Complete manifest schemas (`spin.yaml`, `agent.yaml`), runtime delivery modes, and workspace isolation rules.
+- **[Managing Extensions](../cli/extensions.md)** — Inspecting built-in capability groups and managing installed extensions.
 - **[Custom MCP Servers](../mcp/custom-servers.md)** — Connecting external stdio, HTTP, and SSE MCP servers with `kompile mcp`.
 - **[Tool Hooks](../cli/hooks.md)** — Enforcing deterministic pre/post tool checks in `.kompile/hooks.json`.
-- **[Curated Spin Distributions Architecture](../architecture/curated-spin-distributions.md)** — Deep dive into v2 project-backed composition, lockfiles, and SBOM verification.

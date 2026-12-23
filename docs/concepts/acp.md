@@ -100,16 +100,16 @@ To pin a specific agent mode, model, or diagnostic log file:
 | **Session Management** | `session/new` (with per-session `cwd` and `mcpServers`), `session/load` (replays persisted history), `session/resume`, `session/list` (paginated, 50/page), `session/close`, `session/delete` |
 | **Turns & Control** | `session/prompt`, `session/cancel` (notification), `session/set_mode`, `session/set_model`, `session/set_config_option` |
 | **Streaming Updates (`session/update`)** | `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `config_option_update`, `session_info_update`, `usage_update` |
-| **Prompt & MCP Capabilities** | `promptImage: true`, `promptEmbeddedContext: true`, `promptAudio: false`, `mcpHttp: true`, `mcpSse: true` — MCP servers passed in `session/new` `mcpServers` are mounted directly into the session `ToolRegistry` via `McpBundleToolLoader.loadExplicit` |
+| **Prompt & MCP Capabilities** | `promptImage: true`, `promptEmbeddedContext: true`, `promptAudio: false`, `mcpHttp: true`, `mcpSse: true` — MCP servers passed in `session/new` `mcpServers` are mounted directly into the active session |
 | **In-Session Slash Commands** | Advertised via `available_commands_update`: `/help`, `/status`, `/mode <id>`, `/model <id>`, `/thinking <level>`, `/clear` |
 
 ### Client Delegation (`fs/*`, `terminal/*`) & Permission Bridge
 
 When the connecting ACP client advertises capabilities during `initialize`, Kompile integrates natively with the editor rather than bypassing it:
 
-- **File delegation (`AcpClientToolBridge`):** when `fs.readTextFile` / `fs.writeTextFile` are advertised (and `--no-client-fs` is not set), Kompile wraps `read`, `write`, and `edit` so reads see unsaved editor buffers and writes/edits emit structured diff metadata (`acp_diff_path`, `acp_diff_old`, `acp_diff_new`) for native editor review. Binary files stay on the local path.
-- **Terminal delegation (`AcpClientToolBridge`):** when `terminal` is advertised (and `--no-client-terminal` is not set), Kompile routes `bash` execution through `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, and `terminal/release` so commands stream inside the editor's embedded terminal UI.
-- **Permission prompts (`AcpPermissionBridge`):** unless `--dangerously-skip-permissions` is set, Kompile's `PermissionService` translates interactive approvals into ACP `session/request_permission` requests with four standard ACP options: `allow_once`, `allow_always`, `reject_once`, and `reject_always`.
+- **File delegation:** when `fs.readTextFile` / `fs.writeTextFile` are advertised (and `--no-client-fs` is not set), Kompile routes `read`, `write`, and `edit` through the editor so reads see unsaved buffers and writes/edits emit structured diff previews for native editor review. Binary files stay on the local path.
+- **Terminal delegation:** when `terminal` is advertised (and `--no-client-terminal` is not set), Kompile routes `bash` execution through the editor's embedded terminal UI.
+- **Permission prompts:** unless `--dangerously-skip-permissions` is set, Kompile translates interactive approvals into standard ACP permission requests (`allow_once`, `allow_always`, `reject_once`, `reject_always`).
 
 ---
 
@@ -188,7 +188,7 @@ ACP client settings persist cleanly in project `.kompile/chat-config.json` or `~
 
 ### Workspace Containment for External ACP Agents
 
-When Kompile acts as the ACP client (`acpExposeClientFs` / `acpExposeClientTerminal` enabled), `AcpClientHandlers.LocalHandlers` enforces **strict workspace root containment** on every incoming `fs/read_text_file`, `fs/write_text_file`, and `terminal/create` request so an external ACP agent cannot read, write, or spawn terminals outside the session's workspace roots.
+When Kompile acts as the ACP client (`acpExposeClientFs` / `acpExposeClientTerminal` enabled), Kompile enforces **strict workspace root containment** on every incoming file and terminal request so an external ACP agent cannot read, write, or spawn terminals outside the session's workspace roots.
 
 ---
 
@@ -202,6 +202,6 @@ When Kompile acts as the ACP client (`acpExposeClientFs` / `acpExposeClientTermi
 ## Related Documentation
 
 - **[CLI Harness (TUI & Config)](/concepts/cli-harness)** — Kompile CLI harness architecture and configuration layers.
-- **[How the MCP Server Works](/mcp/server-architecture)** — Exposing Kompile tools over MCP stdio / HTTP / Unix socket.
+- **[MCP Tools & Integration](/mcp/)** — Exposing Kompile tools over MCP stdio / HTTP / Unix socket.
 - **[Slash Commands (`/`)](/cli/slash-commands)** — Full list of chat REPL commands, including `/acp`.
 - **[Antigravity (`agy`) Users](/getting-started/antigravity)** — Dedicated `agy acp` setup and model discovery.

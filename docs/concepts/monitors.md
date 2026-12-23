@@ -37,7 +37,7 @@ flowchart LR
 
 ## 1. Process Completion Monitors (`process`)
 
-Every background process launched through `process action=launch` is **monitored by default** (`BackgroundProcessManager.launchMonitored`):
+Every background process launched through `process action=launch` is **monitored by default**:
 
 - **Required by the harness:** even if an agent passes `monitor=false`, Kompile forces a completion monitor on launch (`monitorForced: true`) so background jobs are never orphaned silently.
 - **Custom wake-up instructions (`monitor_message`):** attach a short reminder of what to do on exit (for example, *"Inspect proc-042 output; if green, run integration tests"*). Kompile echoes it right inside the completion wake-up.

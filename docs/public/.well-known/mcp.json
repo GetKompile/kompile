@@ -9,7 +9,6 @@
   "toolReference": "https://getkompile.github.io/kompile/mcp/tools.md",
   "agentSkill": "https://getkompile.github.io/kompile/SKILL.md",
   "llmsTxt": "https://getkompile.github.io/kompile/llms.txt",
-  "openApi": "https://getkompile.github.io/kompile/openapi.json",
   "transports": [
     {
       "type": "stdio",

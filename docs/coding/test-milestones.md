@@ -2,7 +2,7 @@
 
 In long agentic coding sessions, it is easy to lose track of which commit last had a green test suite — or for an agent to claim *"tests pass"* based on a compile-only run or a stale log.
 
-Kompile solves this at the harness layer with **Automatic Test Milestone Recording** (`TestMilestoneCapture`): whenever an authorized test command runs through `build`, `process`, or `bash`, Kompile observes the real execution, parses structured test results, tags the Git `HEAD` commit and session/subagent origin, and writes an immutable milestone snapshot under `<repo>/.kompile/test-milestones/milestones/<id>.json`.
+Kompile solves this at the harness layer with **Automatic Test Milestone Recording**: whenever an authorized test command runs through `build`, `process`, or `bash`, Kompile observes the real execution, parses structured test results, tags the Git `HEAD` commit and session/subagent origin, and writes an immutable milestone snapshot under `<repo>/.kompile/test-milestones/milestones/<id>.json`.
 
 ---
 
@@ -11,8 +11,8 @@ Kompile solves this at the harness layer with **Automatic Test Milestone Recordi
 ```mermaid
 flowchart LR
     CMD["Authorized Test Command\n(build / process / bash)"] --> DET["TestRunDetector\n(Command intent + runner detection;\nrejects compiles, dry-runs & log replays)"]
-    DET --> OBS["TestMilestoneCapture\nLive stdout/stderr line parsing +\nTestReportReader + JGit HEAD revision"]
-    OBS --> STORE["TestMilestoneStore\nAtomic write (.kompile/test-milestones/)\nsource=harness • executionId • logReference"]
+    DET --> OBS["Automatic Test Capture\nLive output parsing +\nStructured test reports + Git HEAD"]
+    OBS --> STORE["Milestone Store\nAtomic write (.kompile/test-milestones/)\nsource=harness • executionId • logReference"]
     STORE --> LIVE["Live Harness Visibility\nTestMilestoneDisplay card (TUI) +\nTranscript system notice + /test-milestones + Web /insights"]
 ```
 
@@ -22,7 +22,7 @@ Kompile clearly distinguishes the two writers to the milestone store so you can 
 
 | Writer | `source` | Attribution & Safeguards |
 |---|---|---|
-| **Automatic harness capture** (`TestMilestoneCapture`) | `harness` | Created **only after command authorization**, never from model prose. Stamps `executionId`, `logReference`, `framework`, parsed counts (`totalTests`, `passed`, `failed`, `errors`, `skipped`), `outcome`, `module`, and launch Git `HEAD` (via JGit, without spawning a git subprocess). |
+| **Automatic harness capture** | `harness` | Created **only after command authorization**, never from model prose. Stamps `executionId`, `logReference`, `framework`, parsed counts (`totalTests`, `passed`, `failed`, `errors`, `skipped`), `outcome`, `module`, and launch Git `HEAD`. |
 | **Manual MCP call** (`test_milestone action=record\|fail`) | `manual` | Explicitly tagged `source=manual`, `basis=agent-reported`. Validates nonnegative integer counts and refuses a `passing=true` record with non-zero failures. |
 
 ### Built-in anti-spoofing & accuracy safeguards
@@ -33,7 +33,7 @@ Kompile clearly distinguishes the two writers to the milestone store so you can 
 - **Dry-runs and skipped suites are suppressed**: Flags like `-DskipTests`, `-Dmaven.test.skip`, `--no-run`, `--collect-only`, `--list-tests`, `--gtest_list_tests`, `cargo test -- --list`, `go test -c|-list`, `ctest -N`, `--dry-run`, and `--without-testing` are suppressed automatically.
 - **Replayed output cannot spoof a run**: Commands containing output-replay utilities (`cat`, `grep`, `tail`, `head`, `echo`, `sed`, `awk`, `git`) are excluded so printing an old test summary never records a fake milestone.
 - **Command substitution fails closed**: Shell substitutions (`$(...)`, backticks, `<(...)`, `>(...)`) disable automatic attribution rather than guessing which command ran.
-- **Atomic writes & duplicate-free live delivery**: `TestMilestoneStore` writes to a temp file and hard-links atomically without overwriting existing IDs. If live activity-journal delivery hits lock contention, it retries **only the journal delivery** (never re-running tests) and surfaces an explicit saved-ID warning so the agent never reruns or duplicates a record.
+- **Atomic writes & duplicate-free live delivery**: Milestones are written atomically without overwriting existing IDs. If live activity-journal delivery hits lock contention, Kompile retries **only the journal delivery** (never re-running tests) and surfaces an explicit saved-ID warning so the agent never reruns or duplicates a record.
 
 ---
 

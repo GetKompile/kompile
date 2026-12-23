@@ -17,7 +17,7 @@ kompile chat             # Launches SetupWizard on first run (or `kompile chat -
 ## 1. Authenticate (important: managed store only)
 
 > [!IMPORTANT]
-> Together AI keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `TOGETHER_API_KEY` environment-variable fallback (`TogetherChatProvider`). Always register your key once via **`kompile auth login`** (or **`/auth`** inside chat).
+> Together AI keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `TOGETHER_API_KEY` environment-variable fallback. Always register your key once via **`kompile auth login`** (or **`/auth`** inside chat).
 
 Direct CLI commands for scripts, CI, or multiple named accounts:
 
@@ -139,7 +139,7 @@ kompile chat --resume <id> --provider together --model <org/Model-Name>
 
 ## Common gotchas
 
-- **"No credential found" even with `TOGETHER_API_KEY` exported**: By design, `TogetherChatProvider` does not auto-read ambient environment variables. Run `kompile auth login together --from-env TOGETHER_API_KEY` (or `kompile auth login together`) once to bind it in Kompile's managed store.
+- **"No credential found" even with `TOGETHER_API_KEY` exported**: By design, Kompile does not auto-read ambient environment variables for Together AI. Run `kompile auth login together --from-env TOGETHER_API_KEY` (or `kompile auth login together`) once to bind it in Kompile's managed store.
 - **Exact casing on Together model IDs**: Together model IDs are case-sensitive (`org/Model-Name`). Use `kompile chat --setup` or `/model` to select directly from the live `/v1/models` catalog.
 - **Structured tool discipline**: Kompile's [Enforcer](../concepts/enforcer.md) keeps open-weight models using exact `read`/`edit`/`grep`/`lsp` tools instead of fragile shell pipelines, cutting retries and token waste.
 

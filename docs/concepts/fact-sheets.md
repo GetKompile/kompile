@@ -50,25 +50,7 @@ organize facts with a notebook-style interface.
 
 ### CLI
 
-```bash
-# Manage via the web UI or REST API
-# CLI access is through the MCP tool or REST calls
-```
-
-### REST API
-
-```bash
-# List fact sheets
-curl http://localhost:8080/api/fact-sheets
-
-# Create a fact sheet
-curl -X POST http://localhost:8080/api/fact-sheets \
-  -H "Content-Type: application/json" \
-  -d '{"name": "Product Knowledge", "facts": [{"key": "Version", "value": "2.0"}]}'
-
-# Derive facts automatically from content
-curl -X POST http://localhost:8080/api/fact-sheets/{id}/derive
-```
+Manage fact sheets from the **Contextual Intelligence (`:8083`)** or **Crawl Manager (`:8082`)** browser UI, or directly via MCP tools in chat:
 
 ### MCP tools (for agents)
 

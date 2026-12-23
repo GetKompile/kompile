@@ -17,7 +17,7 @@ kompile chat             # Launches SetupWizard on first run (or `kompile chat -
 ## 1. Authenticate (important: managed store only)
 
 > [!IMPORTANT]
-> Fireworks keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `FIREWORKS_API_KEY` environment-variable fallback (`FireworksChatProvider`). Always register your key once via **`kompile auth login`** (or **`/auth`** inside chat).
+> Fireworks keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `FIREWORKS_API_KEY` environment-variable fallback. Always register your key once via **`kompile auth login`** (or **`/auth`** inside chat).
 
 Direct CLI commands for scripts, CI, or multiple named accounts:
 
@@ -144,7 +144,7 @@ kompile chat --resume <id> --provider fireworks --model <fireworks-model-id>
 
 ## Common gotchas
 
-- **"No credential found" even with `FIREWORKS_API_KEY` exported**: By design, `FireworksChatProvider` does not read ambient environment variables automatically. Run `kompile auth login fireworks --from-env FIREWORKS_API_KEY` (or `kompile auth login fireworks`) once so Kompile's credential store knows about it.
+- **"No credential found" even with `FIREWORKS_API_KEY` exported**: By design, Kompile does not read ambient environment variables automatically for Fireworks. Run `kompile auth login fireworks --from-env FIREWORKS_API_KEY` (or `kompile auth login fireworks`) once so Kompile's credential store knows about it.
 - **Custom / dedicated Fireworks deployments**: Use the full model resource path shown in your Fireworks console (e.g., `accounts/<your-account>/deployedModels/<id>`), or override the endpoint with `--base-url` if using a private proxy.
 - **Keep Kompile tools enabled**: Open-weight models perform dramatically better when reading targeted line ranges (`read`, `grep`, `code_search`, `lsp`) instead of dumping whole files via shell commands — Kompile's [Enforcer](../concepts/enforcer.md) nudges the model onto those dedicated tools automatically.
 

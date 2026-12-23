@@ -6,7 +6,7 @@ Before an agent reads a 1,500-line file — or runs five `grep` queries to figur
 
 ## What `file_context` returns
 
-`file_context` **never reads the raw file text, never builds an index, and never launches an LLM**. Instead, `FileContextService` assembles four live signals into one bounded summary (default `6,000` chars, configurable via `max_chars` from `512` to `16,000`):
+`file_context` **never reads the raw file text, never builds an index, and never launches an LLM**. Instead, it assembles four live signals into one bounded summary (default `6,000` chars, configurable via `max_chars` from `512` to `16,000`):
 
 1. **Open project incidents (`IncidentStore`)**: Matching open warnings/invariants tied to that file path (up to half of `max_chars`, max `2,000` chars) so agents don't repeat known traps.
 2. **Durable per-file notes (`file-notes.json`)**: Every pinned note attached to the file via `file_note`, newest first, with note IDs, authors, and summaries.
@@ -25,21 +25,21 @@ Note ids (newest first):
 Note summaries:
 - [7b2c1a...] Check call_hierarchy ranges use 0-based UTF-16 exclusive ends.
 Indexed symbols:
-- CLASS ai.kompile.cli.main.chat.tools.LspTool @76 — public class LspTool implements CliTool
-- METHOD LspTool.execute @230 — public ToolResult execute(JsonNode params, ToolContext context)
+- CLASS com.example.billing.InvoiceChecker @76 — public class InvoiceChecker
+- METHOD InvoiceChecker.validate @230 — public ValidationResult validate(Invoice invoice)
 Related graph edges:
-- [index] LspTool -CALLS-> LspCheckRunner
-- [kgraph] McpStdioCommand -USES-> LspTool
+- [index] InvoiceChecker -CALLS-> TaxCalculator
+- [kgraph] CheckoutFlow -USES-> InvoiceChecker
 ```
 
 ---
 
-## How it works under the hood (`FileContextService`)
+## How bounded file context works
 
-- **Non-blocking WAL snapshot**: Opens `~/.kompile/code-index/<projectId>/index.db` read-only inside an explicit SQLite WAL transaction, reading the file's entity/relation graph and `indexGeneration` atomically. Because it uses WAL instead of a JVM write lock, `file_context` never stalls behind an active background indexing pass.
+- **Non-blocking snapshot**: Reads the project's committed symbol index in read-only mode so `file_context` never stalls behind an active background indexing pass.
 - **Generation-checked KGraph lookup**: Cross-checks the SQLite `indexGeneration` against the projected `.kompile/graph.kgraph` metadata so callers immediately see whether the KGraph slice is `FRESH` or stale.
 - **Hard bounding**: Enforces strict caps on notes (`12`/file, `4,000` chars/note, `2 MB` store limit), symbols (`24`), relations (`32`), graph nodes (`64`), graph edges (`96`), and final rendered characters (`max_chars`) — guaranteeing a single call can never blow up your prompt budget.
-- **Zero-config project resolution**: Auto-resolves the owning code project from your working directory (no `project_id` argument required) and marks the project recently used in `BackgroundIndexService`.
+- **Zero-config project resolution**: Auto-resolves the owning code project from your working directory (no `project_id` argument required) and marks the project recently active for background refreshes.
 
 ---
 
@@ -70,14 +70,14 @@ When the agent already intends to open a file, it can request `include_context=t
 
 ### When to use `file_note` vs persistent `memory`
 
-- **Use `file_note`** for **file-local invariants and traps**: *"Do not add a `synchronized` block here — called under `LspServerManager` lock"*, *"Must stay compatible with `native-image` reflection config"*, or *"Touch `PersonaBoundaryTest` when changing this pom"*. Any agent touching that file sees it automatically without having to remember to query memory.
+- **Use `file_note`** for **file-local invariants and traps**: *"Do not add a blocking lock here — called on the hot path"*, *"Keep serialization config in sync when renaming fields"*, or *"Run the boundary test suite after changing dependencies"*. Any agent touching that file sees it automatically without having to remember to query memory.
 - **Use `memory`** for **project-wide conventions, user preferences, cross-cutting architecture decisions, and session handoffs** that aren't tied to one file.
 
 ---
 
 ## Multi-agent file awareness (`file_activity`)
 
-When parallel subagents or peer sessions work in the same repository, **`file_activity`** (`FileWatcherService`) tracks who read and modified which files so agents notice concurrent changes before overwriting each other:
+When parallel subagents or peer sessions work in the same repository, **`file_activity`** tracks who read and modified which files so agents notice concurrent changes before overwriting each other:
 
 | Action | What It Does |
 |---|---|

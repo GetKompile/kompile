@@ -12,7 +12,7 @@ Instead, every capability ships as an independent **companion add-on** that you 
 |---|---|---|---|
 | **CLI & Web Harness** *(default)* | `install.sh` / `install.ps1` | `kompile` / `:8081` (`kompile chat --web`) | Interactive coding harness, [MCP](/mcp/) server, multi-project [Web Harness](../concepts/web-harness.md), embedded terminal, [LSP](../coding/lsp.md), [Enforcer](../concepts/enforcer.md), [Judge](../concepts/judge.md), [Subagents](../concepts/subagents.md), [Peers](../concepts/peers-and-sources.md) |
 | **Contextual Intelligence** | `kompile install contextual-intelligence` | `:8083` (`kompile web --app contextual-intelligence`) | 8-tab workspace for Graph Explorer, **`.kgraph` & Fuzzy Types (`/kgraph`)** with workspace-wide activation, **[Fact Sheets](../concepts/fact-sheets.md) & harness-backed source ingestion/connectors/fork/export**, GraphRAG QA (`/ask`), [Ontologies & OWL-RL](../concepts/ontologies-and-type-schemas.md), Extraction Controls, [Grounded Reasoning](../concepts/graphs-and-reasoning.md), Live SSE refresh, and `/api/interop` peer switching — **[Walkthrough](./contextual-intelligence-walkthrough.md)** |
-| **Coding Tools** | `kompile install coding-tools` | `:8084` (`kompile web --app coding-tools`) | Lightweight PR/diff browser and code-review UI over [Diff Index](../coding/diff-index.md), staged [Drafts](../coding/draft-workflow.md), conversation diffs, [Code Index](../coding/code-index.md), builds, scripts, and [Test Milestones](../coding/test-milestones.md) — participates in `/api/interop` ([App Interop Framework](../architecture/app-interop-framework.md)) |
+| **Coding Tools** | `kompile install coding-tools` | `:8084` (`kompile web --app coding-tools`) | Lightweight PR/diff browser and code-review UI over [Diff Index](../coding/diff-index.md), staged [Drafts](../coding/draft-workflow.md), conversation diffs, [Code Index](../coding/code-index.md), builds, scripts, and [Test Milestones](../coding/test-milestones.md) |
 | **Crawl Manager** | `kompile install crawl-manager` | `:8082` (`kompile web --app crawl-manager`) | Managed document & connector [Crawl Jobs](../concepts/crawl-jobs.md), ingestion/indexing UI, schedules, chunk/vector inspection, and live Graph-Matrix authority (`:8096`) — **[Walkthrough](./crawl-manager-walkthrough.md)** |
 | **Local Runtime** | `kompile install local-runtime` | Built-in local engine | Folder-local embeddings, hybrid search, document OCR, local `.kgraph` [Knowledge Graphs](../concepts/graphs-and-reasoning.md), and local open-weight models (`kompile local-models`) — **[Walkthrough](./local-runtime-walkthrough.md)** |
 | **Model Staging** | `kompile install model-staging` | `:8090` (`bin/kompile-model-staging`) | Standalone model download, format conversion (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), quantization, and [Model Staging](/model-staging/) UI/API — **[Walkthrough](./model-staging-walkthrough.md)** |
@@ -129,7 +129,7 @@ kompile install model-staging
 # Start on default port 8090
 bin/kompile-model-staging
 # Or verify staged models via HTTP
-curl http://localhost:8090/api/staging/models
+kompile-model-staging list
 ```
 
 See the full **[Model Staging Guide](/model-staging/)** for conversion pipelines, REST endpoints, and UI workflows.
@@ -199,4 +199,4 @@ If you or an AI agent invoke an optional tool (`graph_search`, `graph_extraction
 - **[Installation & Updates](./installation.md)** — full installer flags, release channels, offline mirrors, and manual downloads
 - **[The Web Harness](../concepts/web-harness.md)** — how the slim `:8081` Chat UI integrates with `:8083` and `:8082` and streams live MCP reasoning traces
 - **[Knowledge Graphs & Grounded Reasoning](../concepts/graphs-and-reasoning.md)** — folder-local `.kgraph` vs. Contextual Intelligence (`:8083`) vs. full server
-- **[App Persona Boundary](../architecture/app-persona-boundary.md)** — exact module and endpoint separation across `:8080`, `:8081`, `:8082`, and `:8083`
+- **[Kompile Companion Apps](/server/)** — how `:8080`, `:8081`, `:8082`, `:8083`, `:8084`, and `:8090` fit together

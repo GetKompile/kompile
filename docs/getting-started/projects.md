@@ -85,7 +85,7 @@ kompile project lifecycle --state=ACTIVE
 |---|---|---|
 | **Plain repo + `.kompile/`** | Everyday AI coding, persistent memory/chat/code-index, local RAG with `local-runtime`, or multi-project Web Harness | Zero boilerplate — just run `kompile chat` or `kompile chat --web` |
 | **`kompile project init`** | Organizing documents, crawl profiles, models, fact sheets, and optional `kompile-app` services inside a repository | `kompile.project.json` + standard `data/` directories |
-| **`kompile build app`** | Compiling a standalone, deployable Spring Boot RAG service (JAR or GraalVM native binary) with only the modules you select | Self-contained Maven project with launcher scripts — see **[Build Applications](/cli/build-app)** |
+| **`kompile project open .`** | Starting the full companion workspace (`:8080`, `:8081`, `:8082`, `:8083`, `:8090`) for a managed project | Multi-persona browser apps with shared indices — see **[Kompile Companion Apps](/server/)** |
 
 ---
 

@@ -10,7 +10,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Kompile',
   description:
-    'The peer-synced, local-first workbench for coding agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall across your machines, and mechanical guardrails.',
+    'The peer-synced, local-first harness for AI agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall across your machines, hybrid reasoning, inspectable reasoning traces, and mechanical guardrails.',
   base,
   cleanUrls: true,
   lastUpdated: true,
@@ -30,10 +30,10 @@ export default defineConfig({
       ? pageData.title.includes('Kompile') || pageData.title.includes('Krucible') || pageData.title.includes('Kronicle')
         ? pageData.title
         : `${pageData.title} | Kompile`
-      : 'Kompile | The Peer-Synced Workbench for Coding Agents'
+      : 'Kompile | The Peer-Synced Harness for AI Agents'
     const description =
       pageData.description ||
-      'The peer-synced, local-first workbench for coding agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails.'
+      'The peer-synced, local-first harness for AI agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, hybrid reasoning, reasoning traces, and mechanical guardrails.'
     return [
       ['link', { rel: 'canonical', href: canonical }],
       ['link', { rel: 'alternate', type: 'text/markdown', href: mdAlternate }],
@@ -79,7 +79,21 @@ export default defineConfig({
     'design/**',
     'mcp-token-metrics/**',
     'visualizations/**',
-    'architecture/!(README|app-interop-framework|app-persona-boundary|release-distribution-unification|distributed-crawl-cluster|distributed-crawl-hardening|kompile-local-sdk|kgraph-portability|cli-extensions|curated-spin-distributions).md',
+    // Library Development (separate site in docs-library/)
+    'sdk/**',
+    'architecture/**',
+    'development/**',
+    'krucible/developers.md',
+    'kronicle/developers.md',
+    'concepts/mobile-embeddable-harness.md',
+    'concepts/custom-harness-integration.md',
+    'getting-started/extension-walkthrough.md',
+    'cli/sdk.md',
+    'cli/build-app.md',
+    'local-models/runtime-architecture.md',
+    'local-models/dsp-compilation.md',
+    'mcp/server-architecture.md',
+    'server/rest-api.md',
     'public/**',
     'node_modules/**'
   ],
@@ -111,13 +125,13 @@ export default defineConfig({
           {
             '@type': 'SoftwareApplication',
             name: 'Kompile',
-            applicationCategory: 'DeveloperApplication',
+            applicationCategory: 'ProductivityApplication',
             operatingSystem: 'Linux, macOS, Windows',
             license: 'https://www.apache.org/licenses/LICENSE-2.0',
             url: siteUrl,
             downloadUrl: 'https://github.com/GetKompile/kompile/releases',
             description:
-              'Open-source, local-first workbench for coding agents. Unifies Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall across machines, and mechanical guardrails.',
+              'Open-source, local-first harness for AI agents. Unifies Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, hybrid reasoning, reasoning traces, and mechanical guardrails.',
             offers: {
               '@type': 'Offer',
               price: '0',
@@ -145,21 +159,30 @@ export default defineConfig({
       { text: 'Home', link: '/' },
       { text: 'Start Here', link: '/getting-started/' },
       { text: 'Quickstarts', link: '/getting-started/quickstarts' },
-      { text: 'Walkthroughs', link: '/getting-started/walkthroughs' },
       { text: 'Harness', link: '/concepts/harness' },
+      {
+        text: 'Reasoning',
+        items: [
+          { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
+          { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
+          { text: 'Knowledge Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
+          { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
+          { text: 'Graph & RAG Benchmarks (118 Suites)', link: '/concepts/graph-benchmarks' }
+        ]
+      },
       { text: 'Coding Tools', link: '/coding/' },
       { text: 'Krucible', link: '/krucible/' },
       { text: 'Kronicle', link: '/kronicle/' },
       {
         text: 'Reference',
         items: [
+          { text: 'Walkthroughs', link: '/getting-started/walkthroughs' },
           { text: 'CLI & Slash Commands', link: '/cli/' },
           { text: 'Interactive Workflows', link: '/cli/workflows' },
           { text: 'MCP Tools & Integration', link: '/mcp/' },
           { text: 'Configuration Reference', link: '/configuration/' },
-          { text: 'Local Models & Server', link: '/local-models/' },
+          { text: 'Local Models & Companion Apps', link: '/local-models/' },
           { text: 'Platform & Knowledge Concepts', link: '/concepts/' },
-          { text: 'Architecture & Development', link: '/architecture/' },
           { text: 'Changelog', link: '/changelog' }
         ]
       },
@@ -177,11 +200,11 @@ export default defineConfig({
           { text: '← Home', link: '/' },
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
+          { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
+          { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
           { text: 'Krucible (Messy Catalogs & Ops Data)', link: '/krucible/' },
-          { text: 'Krucible: For Developers & Integrators', link: '/krucible/developers' },
           { text: 'Kronicle (Personal Brain & Recording)', link: '/kronicle/' },
-          { text: 'Kronicle: For Developers & Integrators', link: '/kronicle/developers' },
           { text: 'Data Wrangling & Messy Catalogs', link: '/getting-started/data-wrangling-and-logistics' },
           { text: 'SKUs, Logistics & Type Hierarchies', link: '/getting-started/sku-catalog-type-hierarchies' },
           { text: 'Worked Examples & Test Cases', link: '/getting-started/worked-examples' },
@@ -226,8 +249,7 @@ export default defineConfig({
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
           { text: 'Hermes Agent Memory Layer', link: '/getting-started/hermes-memory-layer' },
           { text: 'Crawling PDFs & Knowledge Graphs', link: '/getting-started/pdf-crawl-graph-walkthrough' },
-          { text: 'Building a Kompile Spin', link: '/getting-started/spin-walkthrough' },
-          { text: 'Building & Managing Extensions', link: '/getting-started/extension-walkthrough' },
+          { text: 'Packaging a Kompile Spin', link: '/getting-started/spin-walkthrough' },
           {
             text: 'Companion Modules',
             collapsed: false,
@@ -255,10 +277,8 @@ export default defineConfig({
               { text: 'How the Chat REPL Works', link: '/concepts/chat-repl' },
               { text: 'Web Harness', link: '/concepts/web-harness' },
               { text: 'Channels (Messaging Surfaces)', link: '/concepts/channels' },
-              { text: 'ACP v1 (Server & Client)', link: '/concepts/acp' },
-              { text: 'Custom Harness & Vendor Integration', link: '/concepts/custom-harness-integration' },
-              { text: 'Installable Client Harnesses', link: '/concepts/installable-harnesses' },
-              { text: 'Embeddable Mobile Harness (C ABI)', link: '/concepts/mobile-embeddable-harness' }
+              { text: 'ACP v1 (Agent Client Protocol)', link: '/concepts/acp' },
+              { text: 'Installable Client Harnesses', link: '/concepts/installable-harnesses' }
             ]
           },
           {
@@ -286,17 +306,20 @@ export default defineConfig({
             ]
           },
           {
-            text: 'Memory, Context, Storage & Cost',
+            text: 'Memory, Context, Reasoning & Cost',
             collapsed: false,
             items: [
               { text: 'Persistent Memory', link: '/concepts/memory' },
               { text: 'Peer-Synced Recall & Local Search', link: '/concepts/memory-layer-for-other-harnesses' },
+              { text: 'Memory Benchmarks (LongMemEval, LoCoMo, BEAM)', link: '/concepts/memory-benchmarks' },
               { text: 'Context Compaction (/compact)', link: '/concepts/compaction' },
               { text: 'Disk Space & GC (/gc)', link: '/concepts/gc-and-storage' },
-              { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
-              { text: 'Graph & RAG Benchmarks (77 Suites)', link: '/concepts/graph-benchmarks' },
-              { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
+              { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
               { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
+              { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
+              { text: 'Graph & RAG Benchmarks (118 Suites)', link: '/concepts/graph-benchmarks' },
+              { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
+              { text: 'Ontology Governance & Interchange', link: '/concepts/ontology-governance-and-interchange' },
               { text: 'Agent Skill (SKILL.md)', link: '/concepts/agent-skill' },
               { text: 'Skills & Skill Manager', link: '/concepts/skill-manager' },
               { text: 'Cost & Quota Estimation', link: '/concepts/cost-estimation' }
@@ -360,13 +383,13 @@ export default defineConfig({
             text: 'Extensions, Spins & Peer Sync',
             collapsed: false,
             items: [
-              { text: 'Extensions & Plugins', link: '/cli/extensions' },
+              { text: 'Managing Extensions', link: '/cli/extensions' },
               { text: 'Spins', link: '/cli/spins' },
               { text: 'Peer Sync', link: '/cli-peer-sync' }
             ]
           },
           {
-            text: 'Data, Models & Platform Commands',
+            text: 'Data, Models & Workspace Commands',
             collapsed: true,
             items: [
               { text: 'Document Ingestion', link: '/cli/ingestion' },
@@ -375,10 +398,8 @@ export default defineConfig({
               { text: 'Knowledge Commands', link: '/cli/knowledge' },
               { text: 'Pipelines', link: '/cli/pipelines' },
               { text: 'App Commands', link: '/cli/app-commands' },
-              { text: 'Build Applications', link: '/cli/build-app' },
               { text: 'Sessions', link: '/cli/sessions' },
               { text: 'Component Management', link: '/cli/manage' },
-              { text: 'SDK Commands', link: '/cli/sdk' },
               { text: 'Cloud Commands', link: '/cli/cloud' }
             ]
           }
@@ -389,25 +410,21 @@ export default defineConfig({
         collapsed: true,
         items: [
           { text: 'MCP Integration', link: '/mcp/' },
-          { text: 'How the MCP Server Works', link: '/mcp/server-architecture' },
           { text: 'MCP Tool Reference', link: '/mcp/tools' },
           { text: 'Custom MCP Servers', link: '/mcp/custom-servers' },
           { text: 'Configuration Reference', link: '/configuration/' }
         ]
       },
       {
-        text: 'Local Models, Server & Staging',
+        text: 'Local Models, Apps & Staging',
         collapsed: true,
         items: [
           { text: 'Local Models & local-runtime', link: '/local-models/' },
-          { text: 'How the Local Runtime Works', link: '/local-models/runtime-architecture' },
-          { text: 'Compilation & Backends by OS', link: '/local-models/dsp-compilation' },
           { text: 'Embeddings, Serving & Pipelines', link: '/local-models/workloads' },
           { text: 'Import, Optimization, Fine-Tuning & Abliteration', link: '/local-models/model-engineering' },
           { text: 'Model Staging', link: '/model-staging/' },
-          { text: 'Kompile Server', link: '/server/' },
-          { text: 'Web UI', link: '/server/web-ui' },
-          { text: 'REST API', link: '/server/rest-api' }
+          { text: 'Kompile Companion Apps', link: '/server/' },
+          { text: 'Web UI', link: '/server/web-ui' }
         ]
       },
       {
@@ -415,11 +432,14 @@ export default defineConfig({
         collapsed: true,
         items: [
           { text: 'Platform Concepts Overview', link: '/concepts/' },
+          { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
+          { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
+          { text: 'Knowledge Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
+          { text: 'Knowledge Graphs: Extraction & Named Graphs', link: '/concepts/knowledge-graphs' },
+          { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
+          { text: 'Ontology Governance & Interchange', link: '/concepts/ontology-governance-and-interchange' },
           { text: 'Crawl Jobs', link: '/concepts/crawl-jobs' },
           { text: 'Ingestion Pipeline', link: '/concepts/ingestion-pipeline' },
-          { text: 'Knowledge Graphs', link: '/concepts/knowledge-graphs' },
-          { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
-          { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
           { text: 'Fact Sheets', link: '/concepts/fact-sheets' },
           { text: 'Portable Knowledge Bases', link: '/concepts/portable-knowledge-bases' },
           { text: 'Information Retrieval', link: '/concepts/information-retrieval' },
@@ -427,39 +447,6 @@ export default defineConfig({
           { text: 'Skills & Templates', link: '/concepts/skills-and-templates' },
           { text: 'Code Projects', link: '/concepts/code-projects' },
           { text: 'Guardrails & Evaluation', link: '/concepts/guardrails-and-evaluation' }
-        ]
-      },
-      {
-        text: 'Architecture & Development',
-        collapsed: true,
-        items: [
-          { text: 'Architecture Overview', link: '/architecture/' },
-          {
-            text: 'System Architecture',
-            collapsed: false,
-            items: [
-              { text: 'App Interop Framework', link: '/architecture/app-interop-framework' },
-              { text: 'App Persona Boundary', link: '/architecture/app-persona-boundary' },
-              { text: 'CLI Extension Composition', link: '/architecture/cli-extensions' },
-              { text: 'Release Distributions', link: '/architecture/release-distribution-unification' },
-              { text: 'Distributed Crawl Cluster', link: '/architecture/distributed-crawl-cluster' },
-              { text: 'Distributed Crawl Hardening', link: '/architecture/distributed-crawl-hardening' }
-            ]
-          },
-          {
-            text: 'Building & Contributing',
-            collapsed: false,
-            items: [
-              { text: 'Development Guide', link: '/development/' },
-              { text: 'Build Your Own Dist', link: '/development/build-your-own-dist' },
-              { text: 'kompile-cli', link: '/development/kompile-cli/' },
-              { text: 'kompile-app', link: '/development/kompile-app/' },
-              { text: 'kompile-pipelines', link: '/development/kompile-pipelines/' },
-              { text: 'Anserini', link: '/development/anserini/' },
-              { text: 'tokenizers-rust', link: '/development/tokenizers-rust/' },
-              { text: 'Model Importers', link: '/development/model-importers/' }
-            ]
-          }
         ]
       }
     ],
@@ -474,7 +461,7 @@ export default defineConfig({
     },
 
     footer: {
-      message: 'Released under the Apache-2.0 License. <a href="/kompile/changelog">Changelog</a> · <a href="/kompile/llms.txt">llms.txt</a> · <a href="/kompile/openapi.json">OpenAPI</a> · <a href="/kompile/.well-known/mcp.json">MCP</a>',
+      message: 'Released under the Apache-2.0 License. <a href="/kompile/changelog">Changelog</a> · <a href="/kompile/llms.txt">llms.txt</a> · <a href="/kompile/.well-known/mcp.json">MCP</a> · <a href="/kompile/SKILL.md">SKILL.md</a>',
       copyright: 'Copyright © 2025–2026 Kompile Inc.'
     }
   }

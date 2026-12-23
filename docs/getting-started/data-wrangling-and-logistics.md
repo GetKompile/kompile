@@ -1,7 +1,7 @@
 # Large-Scale Data Wrangling & High-Volume Catalogs
 
 > [!TIP]
-> **Looking for the analyst-friendly overview?** See **[Krucible](/krucible/)** — our local-first workbench for organizing large product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports with row-level citations (or **[Krucible for Developers](/krucible/developers)** for architecture and MCP tools).
+> **Looking for the analyst-friendly overview?** See **[Krucible](/krucible/)** — our local-first workbench for organizing large product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports with row-level citations.
 
 Answering complex operational questions over **tons of messy, heterogeneous data** is one of the hardest jobs in enterprise AI. That challenge shows up everywhere teams manage **high volumes of items, records, SKUs, or transactions** — across **e-commerce storefronts, multi-seller marketplaces, retail merchandising, logistics & supply chains, procurement, manufacturing bills of materials (BOMs), invoices & AP/AR ledgers, and payment or bank transaction streams**.
 
@@ -106,7 +106,7 @@ Because the trace is structured and persisted inside the `.kgraph`:
 > 1. **Keep `$0` header-preserving table chunking & deterministic table `.kgraph` ON** (`preserveHeadings`, `preserveTableHeaders`, `newlineAlignedOverlap`, `preserveRawTextForTables`, `deterministicTableGraphExtraction`) and use `graph_aggregate` for exact counts/sums — avoid pasting whole workbooks or 600 KB filings into prompts.
 > 2. **Turn on semantic `.kgraph` + agentic `graph_search` / `ask_graph_verify`** when questions join entities across separate files, span `100 KB+` binders, omit literal entity anchors (pair with hybrid `VECTOR_INDEXING`, keeping `optimizerFp16: false`), or require strict `SUPPORTED`/`REFUTED`/`UNKNOWN` gating.
 >
-> *Disclaimer: Baseline results reflect a `2026-12-17` snapshot on Claude Opus 5.5 (`--effort low`) over stratified `N = 4–20` public RAG slices and full-dataset memory suites; re-validate on a slice of your own data via `evals/run.sh` before locking production settings.* See **[Practical Recommendations: Choosing the Right Mode →](../concepts/graph-benchmarks.md#practical-recommendations)** and **[Krucible →](/krucible/)**.
+> *Disclaimer: Baseline results reflect a `2026-12-17` snapshot on Claude Opus 5.5 (low effort) over stratified `N = 4–20` public RAG slices and full-dataset memory suites; re-validate on a slice of your own data before locking production presets.* See **[Practical Recommendations: Choosing the Right Mode →](../concepts/graph-benchmarks.md#practical-recommendations)** and **[Krucible →](/krucible/)**.
 
 ## 5. Quick recipe: wrangle messy catalogs into a reasoned `.kgraph`
 

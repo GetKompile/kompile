@@ -11,7 +11,7 @@ You talk to the harness in plain English (or run a couple of short CLI commands)
 flowchart LR
     PDF["Your PDFs\n(Text, Scanned, Mixed)"] --> CHAT["You Ask in Kompile Chat\n(Terminal or Web Harness)"]
     CHAT --> ROUTE{"Where It Runs"}
-    ROUTE -->|"Local Mode\n(cli-harness + local-runtime)"| LOC["Project-Local Pipeline\nPDFBox+Tabula / VLM OCR\n<project>/data/crawls/\n<project>/.kompile/graph.kgraph"]
+    ROUTE -->|"Local Mode\n(cli-harness + local-runtime)"| LOC["Project-Local Pipeline\nText & Table Parser / VLM OCR\n<project>/data/crawls/\n<project>/.kompile/graph.kgraph"]
     ROUTE -->|"Remote Runtime\n(--url http://host:8080)"| REM["kompile-app Stack\nCrawl Manager (:8082)\nGraph Engine (:8094) / Staging (:8090)"]
     LOC --> ASK["Ask & Verify in Plain English\n• Hybrid passage + graph search\n• Claim verification & evidence\n• Multi-hop paths & portable .kgraph"]
     REM --> ASK
@@ -32,7 +32,7 @@ Kompile keeps the default install lightweight and adds local PDF parsing and `.k
 If you want to crawl PDFs and query `.kgraph` files **locally with no server**, overlay `local-runtime` once:
 
 ```bash
-kompile install local-runtime     # Auto-detects CPU/GPU backend and installs ~/.kompile/lib/kompile-local-runtime.jar
+kompile install local-runtime     # Auto-detects CPU/GPU hardware and installs local-runtime
 kompile doctor                    # Verify installation
 ```
 
@@ -43,9 +43,9 @@ kompile doctor                    # Verify installation
 
 | PDF Type | Detected As | Pipeline Selected | How Text & Tables Are Extracted |
 | --- | --- | --- | --- |
-| **Text-native PDF** | Extractable text, no full-page scan images | `standard-text` | **PDFBox + Tabula** (text + structured tables) |
+| **Text-native PDF** | Extractable text, no full-page scan images | `standard-text` | **Text & structured table extraction** |
 | **Scanned / image PDF** | Raster page images with `<50` chars/page | `vlm-ocr-pdf` *(or multimodal chat model)* | Local VLM (`smoldocling-256m`) or your configured multimodal chat model |
-| **Mixed PDF** | Some text pages, some scanned pages | `vlm-ocr-pdf` (`AUTO`) | Per-page split: VLM OCR on scanned pages, PDFBox+Tabula on text pages |
+| **Mixed PDF** | Some text pages, some scanned pages | `vlm-ocr-pdf` (`AUTO`) | Per-page split: VLM OCR on scanned pages, text & table extraction on text pages |
 
 ---
 
@@ -120,7 +120,7 @@ kompile crawl --url http://<server-host>:8080 --mode supervised
 kompile mcp-stdio --url http://<server-host>:8080
 ```
 
-*(By default `--url` auto-discovers the three server personas: admin `:8080`, crawl manager `:8082`, and graph engine `:8094`. You can override them explicitly with `--crawl-url` and `--graph-url`. Quick readiness check from any shell: `curl -sf http://<server-host>:8082/api/setup/status`.)*
+*(By default `--url` auto-discovers the companion apps: admin `:8080`, crawl manager `:8082`, and graph store `:8094`. You can override them explicitly with `--crawl-url` and `--graph-url`.)*
 
 ### 2. Preflight & launch the remote crawl in plain English
 

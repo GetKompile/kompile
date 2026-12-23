@@ -1,0 +1,15 @@
+{
+  "name": "kompile-library-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "stage": "node scripts/stage-library-docs.mjs",
+    "dev": "npm run stage && vitepress dev .",
+    "build": "npm run stage && vitepress build .",
+    "preview": "vitepress preview ."
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3",
+    "vue": "^3.5.13"
+  }
+}

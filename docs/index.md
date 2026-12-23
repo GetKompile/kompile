@@ -148,7 +148,7 @@ Start with the core CLI and Web Harness. Add the Coding Tools review app or loca
 - **vs. Parallel worktree wrappers & cloud factories (Superset, Conductor, Factory, Amp):** Goes past parallel tabs with multi-step Code Graph navigation, pre-tool Enforcer rules, file edit locks, staged Drafts, fail-closed LSP verification, Coding Tools (`:8084`), and local-first multi-machine peers with no mandatory cloud sandbox.
 - **vs. IT/SecOps MCP gateways (Obot, Mintive, Stacklok ToolHive):** Those sit at the network proxy layer for SSO, DLP, and SIEM logging. Kompile sits inside your agent's working loop and coding layer, and runs cleanly behind any enterprise gateway.
 
-**Next step:** **[Read the full comparison (Why Kompile) →](/concepts/why-kompile)** · **[Custom Harness & Vendor Integration →](/concepts/custom-harness-integration)**
+**Next step:** **[Read the full comparison (Why Kompile) →](/concepts/why-kompile)** · **[Explore Hybrid Reasoning →](/concepts/hybrid-reasoning)** · **[Reasoning Traces →](/concepts/reasoning-traces)**
 
 ---
 
@@ -193,10 +193,11 @@ Apache-2.0 open source, local on your disk, and compatible with the coding CLIs 
 | **Unify recall, search & peers across CLIs** | **[Peer-Synced Recall & Local Search](/concepts/memory-layer-for-other-harnesses)** · **[Peers & Sources](/concepts/peers-and-sources)** · **[2-Machine Peer Walkthrough](/getting-started/peer-walkthroughs)** |
 | **Review diffs, Drafts, Code Graph & LSP** | **[Coding Tools (:8084)](/coding/)** · **[Code Index & Code Graph](/coding/code-index)** · **[Draft Workflow](/coding/draft-workflow)** · **[LSP Checks](/coding/lsp)** |
 | **Connect your provider or existing CLI** | **[Quickstarts by Audience](/getting-started/quickstarts)** (Claude, Codex, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, Local Models) |
-| **Build on Kompile in your own harness or IDE** | **[Custom Harness & Vendor Integration](/concepts/custom-harness-integration)** · **[MCP Tools](/mcp/)** · **[ACP v1](/concepts/acp)** |
+| **Connect external agents via MCP or ACP** | **[MCP Tools & Integration](/mcp/)** · **[MCP Tool Reference](/mcp/tools)** · **[ACP v1](/concepts/acp)** |
+| **Verify claims with hybrid reasoning & traces** | **[Hybrid Reasoning](/concepts/hybrid-reasoning)** · **[Reasoning Traces](/concepts/reasoning-traces)** · **[Knowledge Graphs](/concepts/graphs-and-reasoning)** |
 | **Run multi-model coding fleets 24/7** | **[24/7 Software Factories](/getting-started/software-factories)** · **[Harness Overview](/concepts/harness)** |
-| **Organize messy catalogs, SKUs & ops data** | **[Krucible](/krucible/)** · **[Krucible for Developers](/krucible/developers)** |
-| **Record thoughts, voice & personal notes** | **[Kronicle](/kronicle/)** · **[Kronicle for Developers](/kronicle/developers)** |
+| **Organize messy catalogs, SKUs & ops data** | **[Krucible](/krucible/)** · **[Data Wrangling & Catalogs](/getting-started/data-wrangling-and-logistics)** |
+| **Record thoughts, voice & personal notes** | **[Kronicle](/kronicle/)** · **[Persistent Memory](/concepts/memory)** |
 | **Look up commands & configuration** | **[CLI & Slash Commands](/cli/)** · **[Configuration Reference](/configuration/)** · **[Local Models](/local-models/)** |
 
 </div>

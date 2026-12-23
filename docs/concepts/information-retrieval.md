@@ -4,19 +4,19 @@ Kompile surfaces information through multiple retrieval mechanisms that
 can be used independently or combined.
 
 > [!NOTE]
-> **Local RAG only requires `local-runtime` (Anserini), not `kompile-app`.**
-> Overlaying **`local-runtime`** (`kompile install local-runtime`) bundles `kompile-embedding-anserini` (`io.anserini:anserini` SameDiff dense encoders + Lucene), all 18+ document/source loaders, and `.kgraph` archive search directly into the CLI/MCP harness. Without any server process, `rag_search` and `knowledge_search` run **hybrid dense semantic + lexical retrieval** (`LocalProjectRagSearch` + `LocalEmbeddingRuntime`) with automatic `.kgraph` graph evidence attachment over `<project>/data/crawls/`, and `semantic_memory` automatically upgrades from TF-IDF to dense SameDiff embeddings.
+> **Local retrieval only requires `local-runtime`, no server needed.**
+> Installing **`local-runtime`** (`kompile install local-runtime`) adds local dense embeddings, lexical full-text indexing, 18+ document/source loaders, and `.kgraph` archive search directly to the CLI and MCP harness. Without any web server, `rag_search` and `knowledge_search` run **hybrid dense semantic + lexical retrieval** with automatic `.kgraph` graph evidence attachment over `<project>/data/crawls/`, and `semantic_memory` automatically upgrades from lexical TF-IDF to local dense embeddings.
 >
-> You only need **`kompile-app`** when you want server-side RAG middleware (query transformers, neural rerankers), shared multi-user vector/graph stores (`pgvector`, Chroma, Vespa, Neo4j), or HTTP/SSE endpoints across a team.
+> Use the full companion workspace when you want multi-user shared indices (`pgvector`, Chroma, Vespa, Neo4j), advanced query rewriting/reranking pipelines, or scheduled team crawls.
 
-## Local RAG (`local-runtime`) vs. Distributed RAG (`kompile-app`)
+## Local retrieval (`local-runtime`) vs. team workspace
 
-| Capability | CLI Harness + `local-runtime` (no server) | `kompile-app` (distributed / team server) |
+| Capability | CLI Harness + `local-runtime` (no server) | Full Companion Workspace |
 |---|---|---|
-| **Storage & scope** | Project-local `<project>/data/crawls/` + `.kgraph` archives | Shared Lucene/Anserini, `pgvector`, Chroma, Vespa, and Neo4j across users & hosts |
-| **Hybrid search** | Dense SameDiff embeddings (`kompile-embedding-anserini` / `anserini`) + lexical scoring + `.kgraph` evidence (`rag_search`, `knowledge_search`) | `HybridOptimizedRetriever` (dense + BM25) + cross-index fan-out + Graph RAG |
+| **Storage & scope** | Project-local `<project>/data/crawls/` + `.kgraph` archives | Shared built-in index, `pgvector`, Chroma, Vespa, and Neo4j across users |
+| **Hybrid search** | Local dense embeddings + lexical BM25 scoring + `.kgraph` evidence (`rag_search`, `knowledge_search`) | Hybrid dense + BM25 + cross-index fan-out + Graph RAG |
 | **Query transforms & rerankers** | Direct hybrid retrieval + automatic lexical fallback | `HyDE`, `multi-query`, `step-back`, `expansion`, `compression` + `RM3`/`BM25_PRF`/`Rocchio`/`CROSS_ENCODER` rerankers |
-| **Access surface** | `kompile chat`, `kompile chat --web`, `kompile mcp-stdio`, `kompile serve` | Multi-user web UI (`:8081`), REST API, SSE MCP, scheduled/clustered crawls (`:8082`) |
+| **Access surface** | `kompile chat`, `kompile chat --web`, `kompile mcp-stdio`, `kompile serve` | Multi-user browser workspaces (`:8081`, `:8082`, `:8083`) and SSE MCP |
 
 ## Retrieval mechanisms at a glance
 
@@ -35,17 +35,17 @@ can be used independently or combined.
 
 ## The RAG pipeline
 
-When you send a chat message, the `KompileRagOrchestratorImpl` runs:
+When you send a query, the retrieval pipeline runs:
 
-```
-Query -> Conversation History -> Query Processor -> Embed
+```text
+Query -> Conversation History -> Query Processing -> Embed
       -> Retrieve (Semantic + BM25) -> Merge + Dedup
       -> Build Context -> LLM Generation -> Update Memory
 ```
 
 ### Step 1: Query processing
 
-`DefaultQueryProcessor` handles the query before retrieval:
+Before retrieval, Kompile detects query intent and resolves pronouns from conversation history:
 
 **Intent detection** (regex-based):
 - FOLLOW_UP: references prior conversation
@@ -130,7 +130,7 @@ is disabled by default (`kompile.reranker.enabled=false`).
 | `ROCCHIO` | Rocchio relevance feedback (alpha/beta/gamma weighting) |
 | `AXIOM` | Axiomatic reranking |
 | `SCORE_TIES_ADJUSTER` | Break score ties using secondary signals |
-| `CROSS_ENCODER` | Neural cross-encoder reranking (SameDiff model) |
+| `CROSS_ENCODER` | Neural cross-encoder reranking (local model) |
 | `RRF` | Reciprocal Rank Fusion (merge multiple rankings) |
 | `NORMALIZE` | Score normalization |
 | `MMR` | Maximal Marginal Relevance (diversify results) |
@@ -147,9 +147,9 @@ kompile.reranker.originalQueryWeight=0.5
 
 ### Step 5: Freshness scoring
 
-`DocumentFreshnessScorer` adjusts retrieval scores based on document age:
+Freshness scoring adjusts retrieval scores based on document age:
 
-```
+```text
 adjusted = (1 - freshnessWeight) * rawScore + freshnessWeight * freshnessScore
 ```
 
@@ -158,55 +158,53 @@ much recency matters.
 
 ### Step 6: Context assembly
 
-`ContextBuilder` formats retrieved chunks into LLM context, respecting
-a token budget. Multi-vector documents (tables with both `full_table_content`
-and text summaries) are handled specially.
+Retrieved chunks are formatted into LLM context within a strict token budget. Multi-vector documents (tables with both full table content and text summaries) preserve table structure cleanly.
 
 ### Step 7: LLM generation
 
-The assembled context is sent to the configured LLM provider (OpenAI,
-Anthropic, Gemini, or local SameDiff) along with the conversation history
-and system prompt.
+The assembled context is sent to the configured LLM provider (OpenAI, Anthropic, Gemini, or local open-weight model) along with conversation history and system instructions.
 
 ## Dense vector search
 
-### Anserini/Lucene backend
+### Built-in local search index
 
-The primary vector store uses Apache Lucene via Anserini:
+Kompile's built-in local index combines full-text BM25 and dense vector similarity with optional HNSW approximate nearest-neighbor indexing:
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `indexPath` | auto | Path to the Lucene index |
-| `similarityFunction` | COSINE | COSINE, EUCLIDEAN, or DOT_PRODUCT |
+| `indexPath` | auto | Path to the local search index |
+| `similarityFunction` | COSINE | `COSINE`, `EUCLIDEAN`, or `DOT_PRODUCT` |
 | `maxDimensions` | 4096 | Maximum embedding dimensions |
-| `quantizeInt8` | false | Quantize to 8-bit integers |
-| HNSW `enabled` | false | Use HNSW index (vs flat search) |
+| `quantizeInt8` | false | Quantize stored vectors to 8-bit integers |
+| HNSW `enabled` | false | Use HNSW index (vs. exact flat search) |
 | HNSW `M` | 16 | HNSW max connections per node |
 | HNSW `efConstruction` | 100 | HNSW construction search width |
 | `memoryBufferSizeMb` | 512 | In-memory buffer size |
 | `batchCommitInterval` | 10 | Commit every N batches |
 | `maxDocumentsBeforeCommit` | 5000 | Force commit after N documents |
 
-### Other vector store backends
+### External search backends
 
-| Backend | Config value | Description |
-|---------|-------------|-------------|
-| Anserini | `anserini` | Default; Lucene-backed with HNSW option |
+| Backend | Config Value | Description |
+|---------|--------------|-------------|
+| Built-in local index | `anserini` | Default local full-text + vector index with HNSW option |
 | pgvector | `pgvector` | PostgreSQL pgvector extension |
 | Chroma | `chroma` | Chroma vector database |
 | Vespa | `vespa` | Vespa search engine |
 
-Set via `kompile.vectorstore.type` in JSON config.
+Set via `kompile.vectorstore.type` in workspace config.
 
 ### Embedding models
 
-Dense encoders (SameDiff, local):
+Local dense encoders (`local-runtime`):
 - BGE base-en-v1.5 (768 dimensions)
+- BGE-M3 (multilingual)
 - Arctic Embed L
+- E5-base-v2
 
 Sparse encoders:
 - CosDPR-distil
-- SPLADE++ (ed, sd)
+- SPLADE++
 
 Cross-encoder rerankers:
 - MS MARCO MiniLM L-6-v2
@@ -218,15 +216,10 @@ Cross-encoder rerankers:
 External embeddings:
 - OpenAI embeddings API
 - PostgresML
-- Sentence-transformers (Python subprocess)
 
 ## BM25 keyword search
 
-Lucene-based full-text search with BM25 scoring. Available as a standalone
-retrieval mode or combined with vector search in hybrid mode.
-
-The `AnseriniDocumentRetriever` provides keyword search. BM25 parameters
-(`k1=0.9`, `b=0.4`) are tunable.
+Full-text search with tunable BM25 scoring ($k_1 = 0.9$, $b = 0.4$). Available as a standalone retrieval mode or combined with dense vector search in hybrid mode.
 
 ## Graph RAG
 
@@ -256,12 +249,12 @@ Disabled by default (`enabled=false`). Config persisted to
 Based on Kompile's **118-suite live benchmark campaign** (`2026-12-17` baseline on Claude Opus 5.5 `--effort low`, `0` runtime errors), pick the lightest retrieval tier that matches your query pattern:
 
 - **Start with `$0` BM25 + header-preserving chunking** (`knowledge_search`, `preserveHeadings` / `preserveTableHeaders`) for routine Q&A, legal contracts, support manuals, and multilingual corpora (`48/48` Rank #1 across 18 languages / 11 scripts; beats full-document `oracle-docs` on `RAGBench` and `LegalBench MAUD` at `~2–5s` median latency).
-- **Add `$0` deterministic table `.kgraph` (`LocalTableGraphExtractor` + `graph_aggregate`)** for spreadsheets, financial filings, and CSV/ASCII tables so counts and rollups execute deterministically instead of prompting over raw Markdown.
-- **Escalate to hybrid dense vector + semantic `.kgraph` (`VECTOR_INDEXING` + `graph_search` / `kompile-kb-agent`)** when queries span multiple documents (`MuSiQue` / `2Wiki` / `RoG-CWQ`), exceed `100 KB` per document (`NarrativeQA` / `LongBench v2`), or omit literal entity anchors (`AdversarialQA` watchout, where pure BM25 drops to `Hits@4 0.615`). Keep `optimizerFp16: false` in `nd4j-environment-config.json` for local BGE embeddings.
+- **Add `$0` deterministic table `.kgraph` extraction + `graph_aggregate`** for spreadsheets, financial filings, and CSV/ASCII tables so counts and rollups execute deterministically instead of prompting over raw Markdown.
+- **Escalate to hybrid dense vector + semantic `.kgraph` (`graph_search`)** when queries span multiple documents (`MuSiQue` / `2Wiki` / `RoG-CWQ`), exceed `100 KB` per document (`NarrativeQA` / `LongBench v2`), or omit literal entity anchors (`AdversarialQA` watchout, where pure BM25 drops to `Hits@4 0.615`).
 - **Add symbolic verification (`ask_graph_verify`)** whenever missing evidence must produce an explicit `UNKNOWN` verdict rather than a guessed answer.
 
 > [!NOTE]
-> **Benchmark Disclaimer:** These recommendations come from a dated `2026-12-17` single-model baseline (Claude Opus 5.5 `--effort low` + Claude Haiku extractor) on stratified `N = 4–20` RAG slices and full-dataset memory suites (`LongMemEval-S`, `LoCoMo`). Always re-run `evals/run.sh` on your own model and corpus before locking production retrieval settings. See the full decision matrix and caveats in **[Practical Recommendations: Choosing the Right Mode →](./graph-benchmarks.md#practical-recommendations)**, **[Graphs & Grounded Reasoning →](./graphs-and-reasoning.md)**, **[Ingestion Pipeline →](./ingestion-pipeline.md)**, and **[Long-Term Memory Benchmarks →](./memory-benchmarks.md)**.
+> **Benchmark Disclaimer:** These recommendations come from a dated `2026-12-17` single-model baseline (Claude Opus 5.5 low effort + Claude Haiku extractor) on stratified `N = 4–20` RAG slices and full-dataset memory suites (`LongMemEval-S`, `LoCoMo`). Always evaluate on your own model and corpus before locking production retrieval settings. See the full decision matrix and caveats in **[Practical Recommendations: Choosing the Right Mode →](./graph-benchmarks.md#practical-recommendations)**, **[Hybrid Reasoning →](./hybrid-reasoning.md)**, **[Graphs & Grounded Reasoning →](./graphs-and-reasoning.md)**, **[Ingestion Pipeline →](./ingestion-pipeline.md)**, and **[Long-Term Memory Benchmarks →](./memory-benchmarks.md)**.
 
 ## Memory deduplication and compaction
 
@@ -338,28 +331,17 @@ previous sessions.
 
 **How it works:**
 
-1. Primary encoder: BGE base-en-v1.5 (768-dim dense) via SameDiff
+1. Primary encoder: BGE base-en-v1.5 (768-dim local dense embeddings)
 2. Fallback: TF-IDF bag-of-words cosine similarity
-3. Watches `~/.kompile/memory/` and `~/.claude/projects/` directories
+3. Watches `~/.kompile/memory/` and external CLI memory directories
 4. Refreshes index every 60 seconds
 5. Encoder loads asynchronously (non-blocking startup)
 
 ### Lexical-only memory for lightweight CLI/MCP hosts
 
-Dense memory encoding is enabled by default. To prevent `SemanticMemoryEngine`
-from starting its background SameDiff/BGE encoder loader, set
-`KOMPILE_MEMORY_DENSE_ENABLED=false` in the host environment (including an MCP
-client's server `env`), or pass the JVM system property
-`-Dkompile.memory.dense.enabled=false`. An explicitly set system property takes
-precedence over the environment variable. Only `false` (case-insensitive, with
-surrounding whitespace ignored) disables it; unset or other values keep it enabled.
-The setting is captured when the engine is constructed, so restart the host after
-changing it.
+Dense memory encoding is enabled when `local-runtime` is installed. To keep memory search strictly lexical and avoid starting the local dense encoder, set `KOMPILE_MEMORY_DENSE_ENABLED=false` in the host environment (including an MCP client's server `env`) and restart the session.
 
-Disabled mode reports `tfidf (dense disabled)` and retains the initial memory scan,
-60-second refresh, turn indexing, and TF-IDF queries without loading encoder
-classes, native libraries, or weights through this engine. This is independent of
-MCP tool profiles and `--no-daemon`; it does not disable other model runtimes,
+Disabled mode reports `tfidf (dense disabled)` and retains the initial memory scan, 60-second refresh, turn indexing, and TF-IDF queries with zero model weight load.
 crawl/RAG embeddings, or explicitly requested pipelines.
 
 **MCP tool: `semantic_memory`**
@@ -476,26 +458,21 @@ The CLI's `rag_search` MCP tool has two explicit execution modes:
   never contacts the model-staging server. Chunk vectors are cached beside `chunks.jsonl` and are
   invalidated by model-artifact and content fingerprints. If the encoder is not materialized,
   retrieval degrades to lexical matching and reports `retrievalMode=lexical-fallback`.
-- **Explicit remote (`--url`):** calls `POST /api/knowledge/search`, where
-  `UnifiedKnowledgeTool` fans out across the managed deployment's document retrievers and graph.
+- **Explicit remote (`--url`):** routes `knowledge_search` to the connected workspace, fanning out across its document indices and knowledge graph.
 
-Local parameters are `query`, optional `topic`, optional folder-local `knowledgeBase`, and `limit`
-(default 20, maximum 50). A local invocation never enumerates or merges sibling project folders.
+Local parameters are `query`, optional `topic`, optional folder-local `knowledgeBase`, and `limit` (default 20, maximum 50). A local invocation never enumerates or merges sibling project folders.
 
-## RAG tool for agents
+## MCP retrieval tools (`rag_search` & `knowledge_search`)
 
-The `RagToolImpl` Spring AI tool exposes RAG search to agents. Features:
+Agents query indexed documents through `rag_search` and `knowledge_search`:
 
-- Multi-vector support (tables have both `full_table_content` and text summary)
-- Truncation with `result_id` + `fetch_result` pattern for large results
-- Configurable `ragMaxDocs` and `ragMaxContentChars` via `McpOptimizationConfig`
+- Multi-vector table support (preserving both full table content and summaries)
+- Automatic out-of-band caching (`ref:ID` + `fetch_result`) so large search payloads never flood context
+- Configurable document and character caps
 
 ## Note embedding
 
-Fact sheet notes are embedded using the same `EmbeddingModel` as source
-documents. Embeddings are stored as comma-separated float strings on the
-`Note` entity. Embedding happens asynchronously with automatic retry for
-pending notes.
+Fact sheet notes are embedded using the same active embedding model as source documents and refreshed asynchronously in the background.
 
 ## Summary: choosing a retrieval strategy
 

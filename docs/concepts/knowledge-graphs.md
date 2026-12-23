@@ -151,7 +151,7 @@ kompile graph config preset-detail --id=technology
 kompile graph config apply-preset --id=technology
 ```
 
-Custom presets are JSON files with `nodeTypes` (supporting `parentType` inheritance and typed `properties`), `relationshipTypes`, and optional Cypher-style `patterns` (such as `(Person)-[:WORKS_FOR]->(Organization)`). Presets compose with the 14 baseline entity types in `SchemaHierarchyVocabulary`, are persisted inside `.kgraph` archives as `models/schema/canonical-graph-schema.json`, and bridge automatically to OWL-RL and MEBN via `GraphSchemaOntologyBridge`. See **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** for full details on schema bridging, `ontology.ttl` binding, and first-class fuzzy type memberships.
+Custom presets are JSON files with `nodeTypes` (supporting `parentType` inheritance and typed `properties`), `relationshipTypes`, and optional endpoint `patterns` (such as `(Person)-[:WORKS_FOR]->(Organization)`). Presets compose with Kompile's 14 baseline entity types, travel inside portable `.kgraph` archives, and compile automatically to OWL-RL and MEBN axioms. See **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** for full details.
 
 ### Multi-agent extraction
 
@@ -174,10 +174,10 @@ kompile graph extract \
 | `HIGHEST_CONFIDENCE` | For duplicate entities, keep the highest-confidence version |
 | `FIRST_WINS` | First agent's output takes priority |
 
-Agent types:
+Extraction agent modes:
 
-- **LLM extraction agent** (`LlmRelationExtractionAgent`): Uses an LLM to extract entities and relations
-- **Pattern extraction agent** (`PatternRelationExtractionAgent`): Uses regex/rule-based extraction
+- **LLM extraction**: Uses an LLM to extract typed entities and relationships from prose and tables
+- **Pattern extraction**: Uses deterministic pattern/rule matching for structured records
 
 Local extraction (no server needed):
 
@@ -185,8 +185,7 @@ Local extraction (no server needed):
 kompile graph extract --text="OpenAI released GPT-4 in March 2023" --local
 ```
 
-The CLI-side `CliGraphExtractor` uses paragraph-boundary chunking at 4000
-characters and auto-detects the best available LLM.
+Local extraction splits long inputs on paragraph boundaries (~4,000 characters) and uses your configured model automatically.
 
 ### Extraction builders
 
@@ -218,8 +217,7 @@ kompile graph builder cancel --job-id=<id>
 kompile graph builder storage-types
 ```
 
-Builder storage strategies: `JpaGraphStorage` (default database), or
-pluggable alternatives via `GraphStorageRegistry`.
+Extraction builders persist directly into the active project's portable `.kgraph` archive or connected workspace graph store.
 
 ### Extraction proposals
 
@@ -260,38 +258,29 @@ system provides two resolution engines:
 
 ### String-based resolution (default)
 
-Uses `EntityResolutionService`:
-
-1. **Normalize**: lowercase, strip corporate suffixes (Inc, Corp, Ltd, LLC), collapse whitespace
-2. **Similarity**: Levenshtein distance with threshold 0.85
+1. **Normalize**: lowercase, strip corporate suffixes (`Inc`, `Corp`, `Ltd`, `LLC`), collapse whitespace
+2. **Similarity**: Levenshtein distance with threshold `0.85`
 3. **Alias matching**: Check if one name is a known alias of another
-4. **Merge**: Combine duplicate entities, preserving the highest-confidence version
+4. **Merge**: Combine duplicate entities, preserving the highest-confidence attributes and fuzzy memberships
 5. **Remap relations**: Update all edges pointing to merged entities
 
 ### Probabilistic resolution (MEBN-based)
 
-Uses `ProbabilisticEntityResolution` for higher-accuracy deduplication:
+For higher-accuracy deduplication over ambiguous records, Kompile builds a Multi-Entity Bayesian Network (MEBN) combining three evidence signals:
 
-Instead of a hard Levenshtein threshold, this engine builds a Multi-Entity
-Bayesian Network (MEBN) with three evidence fragments:
-
-| MFrag | Observes | Measures |
-|-------|----------|----------|
+| Signal Fragment | Observes | Measures |
+|-----------------|----------|----------|
 | `NameSimilarity` | Entity names | String similarity |
-| `PropertyOverlap` | Entity properties/metadata | Shared attribute count |
-| `TypeCompatibility` | Entity types | Same type probability |
+| `PropertyOverlap` | Entity attributes/metadata | Shared attribute overlap |
+| `TypeCompatibility` | Entity types | Taxonomic compatibility |
 
-The three evidence variables feed into an `EntityIdentity` random variable.
-Variable Elimination computes `P(isSameEntity = TRUE | observed similarities)`.
-This gives a probability rather than a binary match, allowing for tunable
-precision/recall.
+Exact probabilistic inference computes $P(\text{isSameEntity} = \text{TRUE} \mid \text{observed evidence})$, yielding a calibrated merge probability rather than a brittle binary threshold.
 
-See the [Bayesian Networks](#bayesian-networks) section for the full
-probabilistic reasoning framework.
+See **[Hybrid Reasoning](./hybrid-reasoning.md)** for the full probabilistic and neuro-symbolic mathematical framework.
 
 ## Graph algorithms
 
-All algorithms are pure-Java implementations with no external dependencies:
+All core graph analytics run locally with zero external graph database required:
 
 ### Community detection (Louvain)
 
@@ -377,191 +366,49 @@ vector spaces, enabling link prediction and entity similarity:
 
 ### TransE
 
-TransE (Bordes et al., 2013): models relationships as translations in
-embedding space. For a triple (h, r, t): **h + r ≈ t**.
-
-Uses ND4J `INDArray` for efficient vectorized computation.
+TransE (Bordes et al., 2013) models relationships as vector translations in embedding space. For a triple $(h, r, t)$: **$\mathbf{h} + \mathbf{r} \approx \mathbf{t}$**.
 
 ### RotatE
 
-RotatE: models relationships as rotations in complex embedding space.
-For a triple (h, r, t): **h ∘ r ≈ t** (element-wise complex multiplication).
+RotatE models relationships as rotations in complex embedding space. For a triple $(h, r, t)$: **$\mathbf{h} \circ \mathbf{r} \approx \mathbf{t}$** (element-wise complex multiplication), capturing symmetric, antisymmetric, inversion, and composition relation patterns.
 
-### Training and usage
+### Training and querying via MCP
 
-Training uses negative sampling with configurable embedding dimensions.
-The `KGEmbeddingJobService` manages training jobs, and
-`KGEmbeddingStorageService` persists trained embeddings.
-
-`KGEmbeddingRetriever` uses trained embeddings for:
+Embeddings train automatically during crawl learning with negative sampling and configurable dimensionality. Agents query trained models via `graph_embeddings` and `graph_reasoning_query` (`SIMILAR` / `RANK`) for:
 - Entity similarity search
-- Link prediction (predict missing relationships)
-- Anomaly detection (triples with low plausibility scores)
+- Link prediction (predicting missing relationships)
+- Anomaly detection (flagging implausible triples)
 
-REST API: `/api/kg-embeddings/` endpoints for training, querying, and
-managing embedding models.
+## Bayesian networks & causal reasoning
 
-## Bayesian networks
+Kompile supports structural Bayesian inference, Multi-Entity Bayesian Networks (MEBN), and causal event attribution directly over the knowledge graph (see **[Hybrid Reasoning](./hybrid-reasoning.md)** for full equations and **[Reasoning Traces](./reasoning-traces.md)** for proof-tree inspection):
 
-The `kompile-event-attribution` module provides a full Bayesian network
-framework built on the knowledge graph:
+### Structural Bayesian networks (`graph_bayes`)
 
-### Core Bayesian network
+A directed acyclic graph (DAG) of random variables with conditional probability tables (including Noisy-OR parameterization for high-fan-in nodes) solved via exact Variable Elimination:
 
-A directed acyclic graph (DAG) of `BayesianNode`s with conditional
-probability tables (CPTs):
+- **Marginals**: posterior state probabilities given observed evidence
+- **MPE (Most Probable Explanation)**: joint variable assignment maximizing $P(X \mid E)$
+- **Sensitivity analysis**: identifying which upstream variables most influence a target conclusion
+- **What-if counterfactuals**: clamping variables to hypothetical states to observe downstream shifts
+- **Markov blanket analysis**: identifying the minimal set of parents, children, and co-parents that shield a node from the rest of the graph
 
-| Component | Description |
-|-----------|-------------|
-| `BayesianNetwork` | DAG structure with nodes, edges, topological ordering |
-| `BayesianNode` | Random variable with states and CPT |
-| `Factor` | Probability distribution over variable combinations |
-| `NoisyOrCpt` | Noisy-OR conditional probability table (efficient for many parents) |
-| `VariableElimination` | Exact inference algorithm |
+### Multi-Entity Bayesian Networks (`ask_graph_mebn`)
 
-The `BayesianNetworkBuilder` constructs networks from knowledge graph
-subgraphs, mapping entity types and relationships to probabilistic
-variables and dependencies.
+MEBN represents reusable probabilistic templates (MFrags) parameterized by entity types. At query time, Kompile instantiates a situation-specific Bayesian network around the target anchor entity, conditions on any supplied `evidence`, and computes calibrated posteriors.
 
-**Capabilities:**
+### Causal event attribution (`graph_reason`)
 
-```
-addNode(variable) -> addEdge(parent, child) -> topologicalOrder()
-                                            -> getMarkovBlanket(node)
-                                            -> getAllFactors()
-                                            -> getStatistics()
-```
+Traces temporal causal chains across graph edges to attribute downstream events to candidate root causes, returning ranked causal chains with supporting evidence and inspectable reasoning traces.
 
-Cycle detection prevents invalid DAG construction. `getMarkovBlanket(node)`
-returns the node's parents, children, and children's other parents -- the
-minimal set of nodes that makes the target node conditionally independent
-of all other nodes.
+## Graph change tracking & temporal snapshots
 
-### Variable Elimination inference
+Every node and edge change in a managed workspace is recorded as a versioned mutation event, enabling:
 
-Exact probabilistic inference by systematically eliminating hidden variables:
-
-1. Build factors from all CPTs
-2. For each hidden variable (not query, not evidence):
-   - Multiply all factors containing that variable
-   - Sum out the variable
-3. Multiply remaining factors
-4. Normalize to get posterior probabilities
-
-### Multi-Entity Bayesian Networks (MEBN)
-
-MEBN extends standard Bayesian networks to handle first-order logic with
-uncertainty. The `mebn/` package implements:
-
-| Class | Description |
-|-------|-------------|
-| `MTheory` | Collection of MFrags (the MEBN theory) |
-| `MFrag` | Template for a Bayesian network fragment with typed random variables |
-| `RandomVariable` | Parameterized variable (resident, input, or context) |
-| `EntityType` | Typed entity placeholder |
-| `SSBNGenerator` | Situation-Specific Bayesian Network generator |
-
-**MFrag templates built from the knowledge graph:**
-
-| Template | What it models |
-|----------|---------------|
-| `EntityRelevance` | How relevant an entity is to a query |
-| `CausalInfluence` | Causal chains between events |
-| `InformationFlow` | How information propagates through the graph |
-| `RiskPropagation` | How risks cascade through dependencies |
-
-`KgMTheoryBuilder` builds an MTheory from a live knowledge graph subgraph
-via BFS traversal (max depth 3, max 100 nodes). It maps entity types to
-MEBN entity types and relationships to probabilistic dependencies.
-
-**SSBN generation**: When a specific query arrives, the `SSBNGenerator`
-instantiates the MFrag templates for the relevant entities, creating a
-concrete Bayesian network that can be solved by Variable Elimination.
-
-### MEBN-based entity resolution
-
-`ProbabilisticEntityResolution` replaces hard string-matching thresholds
-with probabilistic inference:
-
-```
-MFrag: NameSimilarity     --\
-MFrag: PropertyOverlap    ----> P(isSameEntity = TRUE | evidence)
-MFrag: TypeCompatibility  --/
-```
-
-The `MebnProbabilisticScorer` computes per-pair probabilities, enabling
-soft entity matching that accounts for multiple evidence types
-simultaneously.
-
-### Causal reasoning and event attribution
-
-The event attribution framework builds on Bayesian networks:
-
-| Component | What it does |
-|-----------|-------------|
-| `CausalTraversal` | Traverse causal chains in the knowledge graph |
-| `InfluencePropagation` | Propagate influence scores through the graph |
-| `TemporalChainExtractor` | Extract temporal causal sequences |
-| `EventAttributionService` | Attribute events to causes using Bayesian inference |
-| `AttributionLlmService` | LLM-augmented causal reasoning |
-
-**Inference results:**
-
-| Result type | Description |
-|-------------|-------------|
-| `BayesianInferenceResult` | Posterior probabilities from Variable Elimination |
-| `MpeResult` | Most Probable Explanation -- the most likely assignment of all variables |
-| `CounterfactualResult` | What would have happened if a variable had a different value |
-| `PredictionResult` | Predicted future events based on current evidence |
-| `SensitivityResult` | How sensitive conclusions are to changes in evidence |
-
-**REST API:** `/api/bayesian-network/` and `/api/event-attribution/` endpoints.
-
-### Knowledge base and logic
-
-The MEBN package includes a logic layer:
-
-| Class | Description |
-|-------|-------------|
-| `KnowledgeBase` | Interface for querying facts |
-| `GraphKnowledgeBase` | Knowledge base backed by the knowledge graph |
-| `Constraints` | Constraint definitions for MEBN variables |
-| `LogicalConstraint` | Logical constraints (type checks, range checks) |
-
-## Graph change tracking
-
-The `kompile-graph-change-tracking` module records every mutation to the
-knowledge graph:
-
-### Mutation recording
-
-Every node creation, update, deletion, and every edge mutation is recorded
-as a `GraphMutationRecord`. The `GraphMutationRecordingListener` intercepts
-all graph operations.
-
-Event types: `NodeMutationEvent`, `EdgeMutationEvent`,
-`GraphChangesetCompletedEvent`, `GraphPipelineTriggeredEvent`.
-
-### Temporal queries
-
-`TemporalGraphQueryService` reconstructs the graph state at any point in
-time by replaying mutation records. This enables:
-
-- "What did the graph look like last Tuesday?"
-- Diff between two points in time
-- Audit trail for compliance
-
-### Real-time broadcast
-
-`GraphChangeWebSocketBroadcaster` pushes mutations to connected clients
-in real-time via WebSocket. The web UI uses this for live graph updates.
-
-### Update hooks and pipelines
-
-`GraphUpdateHook` (interface) lets you register custom callbacks that fire
-on graph mutations. `ConfigDrivenGraphUpdateHook` reads rules from config
-files. The `GraphUpdatePipelineConfigService` manages update pipeline
-definitions.
+- **Point-in-time queries** (`asOf` / `validAt` on `ask_graph_verify`): inspect what the graph asserted at an earlier date
+- **Temporal diffs & audit trails**: compare graph states across two timestamps for compliance
+- **Live browser updates**: real-time updates streamed into Contextual Intelligence (`:8083`)
+- **Automated post-update pipelines**: trigger rule evaluation or summaries when graph facts change
 
 ## Graph maintenance
 
@@ -723,22 +570,20 @@ Default `vectorWeight=0.5`.
 
 | Backend | Condition | Features |
 |---------|-----------|----------|
-| Matrix graph | Default (no external deps) | JPA-backed, PageRank, components, embedding similarity |
-| JPA graph | `kompile.knowledgegraph.type=jpa` | Hybrid scoring, full JPA queries |
-| Neo4j | When `Driver.class` present | Cypher vector search, native graph operations |
+| Built-in graph store | Default (no external deps) | Portable `.kgraph`, PageRank, communities, embedding similarity |
+| Neo4j | Optional external graph DB | Cypher queries and large shared team graphs |
 
-```bash
-# Graph-augmented search via API
-curl -X POST http://localhost:8080/api/graph-rag/search \
-  -H "Content-Type: application/json" \
-  -d '{
+Agents run Graph RAG directly via the `graph_search` MCP tool:
+
+```json
+{
+  "tool": "graph_search",
+  "arguments": {
     "query": "How does X relate to Y?",
-    "searchType": "LOCAL",
-    "k": 10,
-    "hopDepth": 2,
-    "includeCommunities": true,
-    "factSheetId": "fs-001"
-  }'
+    "search_type": "LOCAL",
+    "hop_depth": 2
+  }
+}
 ```
 
 ### Graph RAG result structure

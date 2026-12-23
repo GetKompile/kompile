@@ -10,7 +10,7 @@ If you want the operational playbooks first, start with **[24/7 Software Factori
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Surfaces & Clients                                                      │
 │   CLI TUI (kompile chat) · Web Harness (--web) · ACP v1 (Editors)       │
-│   Passthrough CLIs (Claude, Codex, agy, OpenCode) · Mobile C ABI        │
+│   Passthrough CLIs (Claude, Codex, agy, OpenCode) · ACP v1            │
 └───────────────────────────────────┬─────────────────────────────────────┘
                                     │
 ┌───────────────────────────────────▼─────────────────────────────────────┐
@@ -38,9 +38,8 @@ Where you interact with Kompile and how external CLIs or editors connect to it:
 | **[Web Harness](./web-harness.md)** | Multi-project browser workspace (`kompile chat --web`), bidirectional 3rd-party sessions, SSE controls, inline failed-turn diagnostics & live log viewer, `/logs` (local & mTLS peer logs), `/sources` (with Local & Peer Models controls), `/integrations`, `/channels`, `/insights`, `/storage`, and remote-ready embedded PTY terminal |
 | **[Channels (Messaging Surfaces)](./channels.md)** | Connect Telegram, Slack, Discord, WhatsApp, and Email directly to harness agents with allowlists, in-channel `/status`/`/use`/`/cd` commands, and opt-in `channel` MCP delivery |
 | **[ACP v1 (Server & Client)](./acp.md)** | Running Kompile as an Agent Client Protocol stdio server for Zed, JetBrains, Neovim, and Emacs |
-| **[Custom Harness & Vendor Integration](./custom-harness-integration.md)** | Embedding or controlling Kompile programmatically (MCP stdio/daemon/HTTP, OpenAI `/v1` local models, CLI `--json`, ACP v1, C ABI) from your own harness or IDE |
 | **[Installable Client Harnesses](./installable-harnesses.md)** | Installing and managing supported external agent CLIs directly from `/install` |
-| **[Embeddable Mobile Harness (C ABI)](./mobile-embeddable-harness.md)** | Embedding Kompile's harness inside mobile and native host apps over its C ABI |
+| **[Hybrid Reasoning](./hybrid-reasoning.md)** & **[Reasoning Traces](./reasoning-traces.md)** | Grounded neuro-symbolic verification, multi-paradigm inference, and walkable proof trees over MCP |
 
 ## 2. Guardrails & Supervision
 

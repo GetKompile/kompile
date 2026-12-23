@@ -234,9 +234,9 @@ See **[Building a Kompile Spin](./spin-walkthrough.md)** for signing keys and fl
 
 ### 6C. Ask an Agent to Build & Install a Physical JAR or Native Extension
 
-> **Prompt:** *"Read `docs/getting-started/extension-walkthrough.md`, scaffold a Maven `CliToolProvider` JAR extension called `jira-ext` with a `jira_issue` tool and `kompile jira` command, run `mvn package`, and install it with `kompile extension install`."*
+> **Prompt:** *"Check which built-in extensions are active with `kompile extension`, and add the GitHub MCP server at project scope via `kompile mcp add`."*
 
-Because Kompile's extension SPI (`kompile-cli-plugin-api`, `kompile-cli-tool-api`), drop-in JAR installer (`kompile extension install <file.jar>`), and native-image `"kind": "executable"` / `"kind": "jar"` packaging are all CLI-driven and statically validated, an agent can scaffold, compile, test, and install custom extensions end to end. See **[Building & Managing Extensions](./extension-walkthrough.md)**.
+Because Kompile's extension catalog (`kompile extension`) and MCP server registration (`kompile mcp add`) are CLI-driven and declarative, an agent can inspect active capability groups and wire third-party MCP servers cleanly without manual file edits. See **[Managing Extensions](../cli/extensions.md)** and **[Custom MCP Servers](../mcp/custom-servers.md)**.
 
 ### 6D. Sync Customizations Across Machines (`sources` & `peer`)
 
@@ -270,6 +270,6 @@ The agent uses `sources` (`discover` → `add` → `pull`/`push`) and `peer` (`i
 
 - **[Agent Skill (`SKILL.md`)](../concepts/agent-skill.md)** — Give any model Kompile's complete operating & self-configuration manual.
 - **[Building a Kompile Spin](./spin-walkthrough.md)** — Package your customized harness into a signed `.kspin` or self-extracting installer.
-- **[Building & Managing Extensions](./extension-walkthrough.md)** — Build physical SPI JARs, runnable JAR packages, and GraalVM native-image plugins.
+- **[Managing Extensions](../cli/extensions.md)** — Inspect built-in capability groups and install prebuilt extension packages.
 - **[Standard Daily Workflow](./daily-workflow.md)** — Day-to-day rhythm for growing skills, scripts, roles, and cost controls across sessions.
 - **[The Enforcer](../concepts/enforcer.md)**, **[The Judge](../concepts/judge.md)**, and **[Tool Hooks](../cli/hooks.md)** — Deep dives into Kompile's guardrail layers.

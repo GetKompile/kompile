@@ -48,32 +48,15 @@ Prompt templates are Jinja-style text templates with named variables. They provi
 
 ### Managing templates
 
-```bash
-# Via REST API
-# List templates
-curl http://localhost:8080/api/prompts
-
-# Create a template
-curl -X POST http://localhost:8080/api/prompts \
-  -H "Content-Type: application/json" \
-  -d '{"name": "code_review", "template": "Review this {{language}} code:\n{{code}}", "category": "development"}'
-
-# Render a template with variables
-curl -X POST http://localhost:8080/api/prompts/code_review/render \
-  -H "Content-Type: application/json" \
-  -d '{"language": "Java", "code": "public void foo() { ... }"}'
-
-# Duplicate a template
-curl -X POST http://localhost:8080/api/prompts/code_review/duplicate
-```
+Manage prompt templates from the browser UI (**Tools** → **Skills & Templates**) or via the `skill_manager` MCP tool in chat (`list_skills`, `create_skill`, `update_skill`, `delete_skill`).
 
 ### Pre-seeded templates
 
-Generated applications come with pre-seeded templates: `rag_query`, `code_review`, `extract_entities`, and others in `data/prompt-templates/`.
+New workspaces include pre-seeded templates such as `rag_query`, `code_review`, and `extract_entities` in `data/prompt-templates/`.
 
 ### Variable extraction
 
-Templates automatically detect `{{variable}}` placeholders. The render endpoint validates that all required variables are provided.
+Templates automatically detect `{{variable}}` placeholders and validate that all required variables are provided before rendering.
 
 ## When to use skills vs. templates
 

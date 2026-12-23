@@ -1,6 +1,6 @@
 # Walkthrough: Model Staging (`:8090`)
 
-**Model Staging** (`kompile-model-staging`) is Kompile's standalone model lifecycle service running on port **`:8090`**. It handles downloading weights from HuggingFace, converting formats (`ONNX`, `TensorFlow`, `Keras`, `GGUF`/`GGML`, `SafeTensors`) into SameDiff (`.sdz` / sharded `.sdnb`), optimizing/quantizing graphs, running PEFT fine-tuning/alignment/abliteration, serving an OpenAI-compatible `/v1/chat/completions` API, and hot-promoting models to running Kompile services.
+**Model Staging** (`kompile-model-staging`) is Kompile's standalone model lifecycle companion running on port **`:8090`**. It handles downloading weights from HuggingFace, converting formats (`ONNX`, `TensorFlow`, `Keras`, `GGUF`/`GGML`, `SafeTensors`) into portable `.sdz` packages, optimizing and quantizing models, running PEFT fine-tuning/alignment/abliteration, serving an OpenAI-compatible `/v1/chat/completions` endpoint, and hot-promoting models to active workspaces.
 
 Use it when you want a dedicated model-management server, web UI, and OpenAI-compatible inference endpoint — either standalone alongside `cli-harness` or paired with Crawl Manager (`:8082`) and `kompile-server` (`:8080`).
 
@@ -9,10 +9,10 @@ Use it when you want a dedicated model-management server, web UI, and OpenAI-com
 ## 1. What it does
 
 - **Managed staging lifecycle**: Tracks every model cleanly through `DOWNLOADING → CONVERTING → VALIDATING → READY → PROMOTING → COMPLETED` (with failed runs isolated in `.staging/failed/` with diagnostics).
-- **Format conversion & 23-pass optimization**: Converts `ONNX`, `TensorFlow`, `Keras`, `GGUF`/`GGML`, and `SafeTensors` models to SameDiff (`.sdz` / `.sdnb`), runs SameDiff's 23-pass `GraphOptimizer` (fusion, constant folding, rematerialization, `INT8`/`UINT8`/`FP16`/`BF16` quantization), and supports Triton GPU compilation.
+- **Format conversion & optimization**: Converts `ONNX`, `TensorFlow`, `Keras`, `GGUF`/`GGML`, and `SafeTensors` models into portable `.sdz` packages with graph optimization (fusion, constant folding, memory reduction) and `INT8`/`UINT8`/`FP16`/`BF16` quantization.
 - **OpenAI-compatible local inference**: Serves loaded models at `http://localhost:8090/v1/chat/completions` with streaming, speculative decoding, prompt templates, and cancellation.
-- **Training, PEFT, alignment & abliteration**: Supports full fine-tuning, 8 PEFT adapters (LoRA, QLoRA, AdaLoRA, DyLoRA, DoRA, IA³, Prompt/Prefix Tuning), Logit KD, RLHF/DPO/KTO/ORPO/PPO/GRPO, and training-free abliteration (`POST /api/abliteration/apply`).
-- **Angular UI, REST API & MCP tools**: Manage staged models from the browser at `http://localhost:8090`, over REST (`/api/staging/models`), or through 90+ `staging_*` SSE MCP tools.
+- **Training, PEFT, alignment & abliteration**: Supports full fine-tuning, 8 PEFT adapters (LoRA, QLoRA, AdaLoRA, DyLoRA, DoRA, IA³, Prompt/Prefix Tuning), knowledge distillation, RLHF/DPO/KTO/ORPO/PPO/GRPO alignment, and training-free weight abliteration.
+- **Web UI & MCP tools**: Manage staged models from the browser at `http://localhost:8090` or through `staging_*` MCP tools.
 
 ---
 
@@ -20,7 +20,7 @@ Use it when you want a dedicated model-management server, web UI, and OpenAI-com
 
 ```mermaid
 flowchart LR
-    HF["HuggingFace / Local Weights\n(ONNX, GGUF, TF, Keras, SafeTensors)"] --> STG["kompile-model-staging (:8090)\nAngular UI + REST API + OpenAI /v1"]
+    HF["HuggingFace / Local Weights\n(ONNX, GGUF, TF, Keras, SafeTensors)"] --> STG["Model Staging (:8090)\nWeb UI + MCP + OpenAI /v1"]
     STG -->|"23-pass GraphOptimizer\n& Quantization"| ART["Staged Artifacts\n(.sdz / .sdnb / .karch)"]
     STG -->|"TrainingSubprocessMain"| TRN["Isolated Training / PEFT\n& Abliteration Subprocess"]
     STG -.->|"optional HTTP hot-reload callback"| APP["kompile-server (:8080)\n& Crawl Manager (:8082)"]
@@ -55,7 +55,7 @@ kompile install model-staging
 
 # Or specify a custom default port, version, or local exec JAR:
 # kompile install model-staging --port 8090 --version 0.1.0-rc.3
-# kompile install model-staging --local /path/to/kompile-model-staging.jar
+# kompile install model-staging --local <path-to-bundle>
 ```
 
 ### Step 2: Start Model Staging on `:8090`
@@ -70,10 +70,10 @@ kompile manage start kompile-model-staging --port 8090
 Verify the service is live:
 
 ```bash
-curl -s http://localhost:8090/api/staging/models
+kompile-model-staging list
 ```
 
-Open **`http://localhost:8090`** in your browser to access the Model Staging Angular UI.
+Open **`http://localhost:8090`** in your browser to access the Model Staging web UI.
 
 ### Step 3: Download, convert, and list a model
 
@@ -84,7 +84,7 @@ kompile-model-staging download \
   --repo=BAAI/bge-base-en-v1.5 \
   --format=onnx
 
-# 2. Convert ONNX / TensorFlow / GGUF -> SameDiff (.sdz)
+# 2. Convert ONNX / TensorFlow / GGUF -> portable package (.sdz)
 kompile-model-staging convert \
   --input=model.onnx \
   --output=model.sdz
@@ -102,7 +102,7 @@ curl http://localhost:8090/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "qwen3-0.6b",
-    "messages": [{"role": "user", "content": "Summarize why SameDiff graph fusion improves inference speed."}]
+    "messages": [{"role": "user", "content": "Summarize why operator fusion and quantization improve local inference speed."}]
   }'
 ```
 

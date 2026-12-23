@@ -375,7 +375,7 @@ Kompile's federated runtime shines when **messy operational data and production 
 1. **Inspect the data conflict first (from the `.kgraph` workspace):**
    An agent runs `ask_graph_claim` / `ask_graph_explain` against the catalog `.kgraph` (locally or via a paired peer hosting the Contextual Intelligence companion on `:8083`) and confirms with exact citations that `HolidayBox-12` inherits `ColdChainEligible` (`degree=0.88`) from component `SKU-4410`, while the storefront feed only checked top-level bundle tags.
 2. **Trace the bug into the checkout repository (from the code workspace):**
-   In the same **[Web Harness](../concepts/web-harness.md)** (`kompile chat --web`), switch to the checkout service repo (side by side with the catalog workspace). Use `code_search` + `lsp` (`references`) to locate `ShippingEligibilityService` and verify that it reads bundle-level attributes without recursing into component SKUs.
+   In the same **[Web Harness](../concepts/web-harness.md)** (`kompile chat --web`), switch to the checkout service repo (side by side with the catalog workspace). Use `code_search` + `lsp` (`references`) to locate the shipping eligibility logic and verify that it reads bundle-level attributes without recursing into component SKUs.
 3. **Stage, test, and review the fix:**
    Stage the fix in `draft` so bundle eligibility checks all component SKUs and respects fuzzy cold-chain thresholds, run `lsp action=check` plus targeted unit tests (captured by `/test-milestones`), and inspect the diff in `/diffs`.
 4. **Publish the lesson across the entire team:**

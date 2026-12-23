@@ -42,9 +42,4 @@ and rejects symlinks/special files. Bundled and vendor definitions are never
 mutation targets; create an override instead. Package names must match their
 directory names for management by name.
 
-Checks:
-
-- `python3 build-scripts/test_skill_distribution.py`
-- Maven: `-pl :kompile-cli-main -Dtest=SkillRuntimeContractTest test`
-
-A new release/reinstall is needed to deliver changed packaging to another machine.
+Update your Kompile installation (`kompile update`) to pick up new or updated first-party skills on another machine.

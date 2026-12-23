@@ -42,7 +42,7 @@ An LLM extracts entities and relationships from each chunk. Entity resolution de
 
 ### Adaptive batching
 
-Embedding batch sizes adjust based on available ND4J memory pressure.
+Embedding batch sizes adjust automatically based on available memory headroom.
 
 ## Web UI
 

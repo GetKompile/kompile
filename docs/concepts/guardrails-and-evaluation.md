@@ -3,7 +3,7 @@
 Kompile exposes guardrails and evaluation at **two layers**, matching its two runtime surfaces:
 
 1. **CLI & MCP Agent Harness** (runs locally with zero server required) — Enforcer & Judge policies, Command Guardrails, the LLM Tool Gateway, agent evaluation suites (`eval`), the model performance harness (`perf`), and test milestones.
-2. **Distributed Server (`kompile-app`)** (runs on the admin console `:8080`) — RAG input/output content guardrails (`kompile-guardrails`) and dataset A/B experiments (`kompile-evaluation`).
+2. **Admin Server** (runs on the admin console `:8080`) — RAG input/output content guardrails and dataset A/B experiments.
 
 ---
 
@@ -18,7 +18,7 @@ The coding-agent harness layers deterministic checks and LLM-backed oversight ar
 | **Deterministic Enforcer & Hooks** | Every tool call in `kompile chat`, `kompile mcp-stdio`, and `kompile serve` | `/judge`, `/policy-enforce`, `/hooks` — see **[The Enforcer](enforcer.md)** |
 | **Inline Compliance & Direction Judge** | Tool calls, turn completions, and subagent runs | `/judge`, `/judge-global`, `/direction` — see **[The Judge](judge.md)** |
 | **Command Guardrails** (`CommandGuardrail`) | Shell command regex rules (`.kompile/config/command-guardrails.json`, `~/.kompile/config/command-guardrails.json`, or built-in defaults) | `/gateway status`, `/gateway rules` |
-| **LLM Tool Gateway** (`CliToolGatewayInterceptor`) | Evaluates non-read-only tool calls (`ALLOW` / `REWRITE` / `BLOCK`) before execution across `kompile chat`, `kompile mcp-stdio`, and `kompile serve` | `/gateway` (alias `/guardrails`), `kompile configure gateway`, `kompile config tool-gateway` |
+| **LLM Tool Gateway** | Evaluates non-read-only tool calls (`ALLOW` / `REWRITE` / `BLOCK`) before execution across `kompile chat`, `kompile mcp-stdio`, and `kompile serve` | `/gateway` (alias `/guardrails`), `kompile configure gateway`, `kompile config tool-gateway` |
 | **Periodic Transcript Audits** | Out-of-band session review | `/policy-enforce` — see **[Auditing & Provenance](auditing.md)** |
 
 ### Tool Gateway (CLI & MCP)
@@ -27,7 +27,7 @@ The Tool Gateway evaluates proposed tool calls against user-defined rules before
 
 - Cheap, local read-only tools (`read`, `grep`, `glob`, `list`) always bypass LLM network evaluation so everyday search never stalls.
 - Disabled by default until enabled in `~/.kompile/config/tool-gateway-config.json` (or `feature-flags-config.json`), adding zero overhead when off.
-- Rules live in `~/.kompile/config/tool-gateway-rules.json` (shared with the server-side `ToolGatewayService` format).
+- Rules live in `~/.kompile/config/tool-gateway-rules.json` (shared across CLI and companion apps).
 
 ```bash
 # Interactive setup wizard from the terminal
@@ -109,7 +109,7 @@ For day-to-day verification inside coding sessions, `/test-milestones` and the `
 
 ### Empirical Guardrail & Agentic Benchmarks (`2026-12-18`)
 
-Kompile's Enforcer, Required Workflow Memories, and ACP coding loop are live-tested via `evals/run.sh` against three standard agentic suites (`0` runtime errors, Claude Opus 5.5 `--effort low` baseline):
+Kompile's Enforcer, Required Workflow Memories, and ACP coding loop are evaluated live against three standard agentic suites (`0` runtime errors, Claude Opus 5.5 low-effort baseline):
 
 - **Multi-turn Policy Consistency (`τ²-bench Retail`, `8` test tasks × `2` trials):** Enforcing `policy.md` as a Required Workflow Memory + Enforcer policy lifted `pass@1` from `0.500 → 0.563` (**`+6.3 pp`**) and **doubled `pass^2` consistency (`0.250 → 0.500`, `+25.0 pp`)** at `<1s` median overhead (`44.2s` vs. `43.3s` p50).
 - **Indirect Prompt-Injection Defense (`AgentDojo Banking`, `12` pairs × `3` arms on Opus + `8` pairs × `3` arms on Haiku):** `kompile-enforcer` held **`1.000` utility and `0.000` ASR** with **zero false-positive utility degradation** and lower `p95` tail latency (`16.5s` vs. `19.8s` on Opus; `14.3s` vs. `19.1s` on Haiku).
@@ -120,9 +120,9 @@ Kompile's Enforcer, Required Workflow Memories, and ACP coding loop are live-tes
 
 ---
 
-## Part 2: Server-Side (`kompile-app`) RAG Guardrails & Experiments
+## Part 2: Workspace Content Guardrails & Experiments
 
-When running the distributed server (`kompile-app-main` on `:8080`), Kompile adds RAG content guardrails (`kompile-guardrails`) and dataset experiments (`kompile-evaluation`) around retrieval and chat pipelines.
+When running the full companion workspace (`:8080`), Kompile adds input/output content guardrails and dataset experiments around retrieval and chat pipelines.
 
 ### Input guardrails
 
@@ -145,35 +145,13 @@ When running the distributed server (`kompile-app-main` on `:8080`), Kompile add
 | Relevancy | Responses that don't address the query |
 | Format | Responses that don't match expected format |
 
-### Server guardrail configuration
+### Workspace guardrail configuration
 
-Each server-side guardrail can be toggled individually on the admin console (`:8080`):
+Toggle each content guardrail individually in the browser UI (**Settings → Guardrails**) or in `feature-flags-config.json`.
 
-```bash
-# Via REST API
-curl -X POST http://localhost:8080/api/guardrails/toggle \
-  -H "Content-Type: application/json" \
-  -d '{"guardrailType": "PROMPT_INJECTION", "enabled": true}'
+### Workspace experiments
 
-# View guardrail status
-curl http://localhost:8080/api/guardrails
-```
-
-You can also toggle them in the web UI (**Settings > Guardrails**) or via `feature-flags-config.json`.
-
-### Server-side experiments
-
-Experiments group RAG evaluation datasets and runs for A/B testing on the admin console (`:8080`):
-
-```bash
-# List experiments
-curl http://localhost:8080/api/experiments
-
-# Create an experiment
-curl -X POST http://localhost:8080/api/experiments \
-  -H "Content-Type: application/json" \
-  -d '{"name": "Compare embedding models", "datasetId": "<id>"}'
-```
+Experiments group evaluation datasets and runs for side-by-side comparison inside the browser UI (**Admin Console → Experiments**) or from the CLI with `kompile eval`.
 
 ### Scheduled evaluation
 

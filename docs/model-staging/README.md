@@ -1,93 +1,77 @@
 # Model Staging
 
-A model lifecycle service that handles the path from raw HuggingFace weights to production-ready deployment. Runs as a REST API on port **`:8090`** with its own Angular UI, or as a CLI tool. For lightweight CLI-first local model serving and the **`local-runtime`** companion overlay, see **[Local Models & `local-runtime`](/local-models/)**.
+Model Staging is an optional companion app (`:8090`) that manages the full local model lifecycle — downloading raw weights from HuggingFace, converting and optimizing models, fine-tuning or aligning them, and serving them locally with zero manual environment setup. For lightweight CLI-first local model serving, see **[Local Models & `local-runtime`](/local-models/)**.
 
 ## Install as a standalone companion
 
-You can install Model Staging directly on top of a slim `cli-harness` install without installing the full server stack:
+Install Model Staging directly onto an existing Kompile CLI install:
 
 ```bash
-kompile install model-staging      # downloads model-staging-<os>-<arch>
-bin/kompile-model-staging          # starts REST API + Angular UI on http://localhost:8090
+kompile install model-staging
+kompile web --app model-staging    # starts the Model Staging UI on http://localhost:8090
 ```
 
-See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md#model-staging-8090)** for options (`--port`, `--version`, `--url`, `--local`) and how it pairs with other companions.
+See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md#model-staging-8090)** for launch options and pairing with other companions.
 
-### Cross-app interop (`/api/interop`)
+### Companion app switching
 
-Model Staging (`:8090`) participates in the exact same **[Kompile App Interop Framework](../architecture/app-interop-framework.md)** as the Web Harness (`:8081`), Contextual Intelligence (`:8083`), Coding Tools (`:8084`), and Crawl Manager (`:8082`):
+Model Staging (`:8090`) integrates cleanly with Web Harness (`:8081`), Contextual Intelligence (`:8083`), Coding Tools (`:8084`), and Crawl Manager (`:8082`). The top navigation bar lets you inspect companion health and launch or jump straight to your other open Kompile workspaces with one click.
 
-- Registers in `InstanceRegistry` (`StagingInstanceRegistration`) and shares `service-endpoints.json` (`ServiceEndpointsConfigController`).
-- Exposes `GET /api/interop/topology`, `GET /api/interop/apps/{appId}/health`, and `POST /api/interop/apps/{appId}/launch` through **`StagingInteropController`** delegating directly to `AppInteropRegistry` (`KompileAppId.MODEL_STAGING`), while keeping `StagingRequestSecurityFilter` (`X-Kompile-Staging-Request` / LAN token) as the single security boundary.
-- Renders the shared peer-switcher bar (`app-interop-bar`) in the `:8090` Angular UI so users can jump to or 1-click launch Web Chat, Contextual Intelligence, or Coding Tools directly from Model Staging.
+## The staging lifecycle
 
-## The staging pipeline
+Models progress through tracked lifecycle states:
 
-Models pass through managed states:
-
-```
+```text
 DOWNLOADING -> CONVERTING -> VALIDATING -> READY -> PROMOTING -> COMPLETED
 ```
 
-Failed models land in `.staging/failed/` with diagnostics.
+If any stage fails, diagnostics are recorded in `.staging/failed/` so you can inspect the error without corrupting active models.
 
 ```bash
-# Download from HuggingFace
+# Download weights from HuggingFace
 kompile-model-staging download \
   --source=huggingface \
   --repo=BAAI/bge-base-en-v1.5 \
   --format=onnx
 
-# Convert: ONNX, TensorFlow, GGUF/GGML -> SameDiff (sharded .sdnb)
+# Convert ONNX, TensorFlow, or GGUF weights into a portable Kompile model package
 kompile-model-staging convert --input=model.onnx --output=model.sdz
 
 # List registered models
 kompile-model-staging list
 
-# Promote a staged model to production
+# Promote a validated model to active serving (hot-swaps with zero restart)
 kompile-model-staging promote <modelId>
 ```
 
-After promotion, the staging service sends an HTTP callback to the running kompile-server telling it to hot-swap the model in memory. No server restart needed.
+## Local OpenAI-compatible serving
 
-## Local LLM inference
+Load any staged model in the browser UI or CLI and connect any OpenAI-compatible chat client to `http://localhost:8090/v1`, supporting streaming output, speculative decoding, prompt templates, and cancellation.
 
-The staging service includes a full inference engine. Load a converted model and query it from any OpenAI client:
+## Fine-tuning, distillation, alignment & abliteration
 
-```bash
-curl http://localhost:8090/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model": "qwen3-0.6b", "messages": [{"role": "user", "content": "Hello"}]}'
-```
+All training and model-adaptation workflows can be launched and monitored from the Model Staging browser UI or via MCP tools, with live loss/metric streaming and dataset management:
 
-Supports streaming, speculative decoding, prompt templates, text processing pipelines, and generation cancellation.
-
-## Training, fine-tuning, alignment & abliteration
-
-All training and model-editing workflows are backed by `TrainingSubprocessMain` and `AbliterationService` with JSONL dataset management, SSE log/metric streaming, and deployable artifact manifests:
-
-- **Full fine-tuning & 8 PEFT methods**: LoRA, QLoRA (4-bit base / `ggml_qmatmul_lora`), AdaLoRA, DyLoRA, DoRA, IA³, Prompt Tuning, and Prefix Tuning, plus adapter weight merging.
-- **Knowledge distillation**: Logit Knowledge Distillation (`LOGIT_KD`) with temperature-scaled KL divergence.
+- **Full fine-tuning & parameter-efficient fine-tuning (PEFT)**: LoRA, 4-bit QLoRA, AdaLoRA, DyLoRA, DoRA, IA³, Prompt Tuning, and Prefix Tuning, plus adapter merging.
+- **Knowledge distillation**: Logit distillation with temperature-scaled KL divergence from a larger teacher to a compact student model.
 - **Post-training alignment**: RLHF, DPO, KTO, ORPO, PPO, and GRPO.
-- **Training-free abliteration (`POST /api/abliteration/apply`)**: Computes or accepts refusal directions (`RefusalDirectionFinder`) with optional Winsorization and orthogonalizes matching weights (`WeightOrthogonalizer`) directly in SameDiff without a training loop.
+- **Training-free abliteration**: Estimates refusal directions from contrast prompt pairs (with optional outlier clamping) and orthogonalizes target weight projections without running a full training loop.
 
-## Graph compiler & 23-pass optimizer
+## Graph optimization & quantization
 
-SameDiff's 23-pass `GraphOptimizer` (cleanup, constant folding, algebraic simplification, attention/RMSNorm/SwiGLU/horizontal-MatMul/linear fusion, rematerialization, and `INT8`/`UINT8`/`FP16`/`BF16` quantization) plus Triton GPU compilation, graph/quantization comparison benchmarks, and async compilation jobs.
+Built-in optimization passes simplify and fuse model operations (constant folding, algebraic simplification, attention and feed-forward fusion, memory rematerialization) alongside `INT8`, `UINT8`, `FP16`, and `BF16` quantization and side-by-side accuracy/latency comparison benchmarks.
 
-## 90+ MCP tools (SSE) & inline `model_runtime`
+## MCP tools for model management
 
-Model Staging exposes over **90 `staging_*` MCP tools** over SSE (`ModelStagingTool`) covering registry management, conversion, optimization, Triton compilation, training, PEFT, distillation, alignment, evaluation, LLM/VLM execution, and pipelines. For server-free folder-local import, conversion, and graph optimization directly inside `kompile chat`, use the inline `model_runtime` MCP tool.
+Model Staging exposes dedicated `staging_*` MCP tools covering registry management, conversion, optimization, training, PEFT, distillation, alignment, evaluation, and serving. For server-free project-local model import and conversion directly inside `kompile chat`, use the `model_runtime` MCP tool.
 
-See **[Model Import, Optimization, Fine-Tuning & Abliteration](../local-models/model-engineering.md)** for the complete pass catalog, PEFT/alignment/abliteration reference, and inline harness examples.
+See **[Import, Optimization, Fine-Tuning & Abliteration](../local-models/model-engineering.md)** for full workflows and harness examples.
 
-## Kompile Archives (.karch)
+## Portable Model Archives (`.karch`)
 
-Versioned bundles of pre-converted models for redistribution and offline installation. Each archive contains a manifest with checksums, compatibility ranges, and model metadata.
+Package pre-converted models into versioned, checksum-verified `.karch` bundles for offline redistribution or sharing across machines:
 
 ```bash
 kompile-model-staging archive export --output=models-v1.karch
 kompile-model-staging archive import --input=models-v1.karch
 ```
-
-Remote catalogs at GitHub Releases and kompile.ai are checked every 24 hours for updates.

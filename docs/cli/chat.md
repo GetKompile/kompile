@@ -375,16 +375,9 @@ The wizard offers Standard Chat, Passthrough, Resume Previous Conversation, and 
 3. **Direct model provider** — calls a cloud model API directly without a Kompile instance.
 4. **Kompile instance** — connects to a configured instance or starts the installed `kompile-chat` service for a local URL.
 
-The first option is the native Kompile path and uses the same low-overhead serving component as the higher-level application: `ServingSubprocessMain`. The CLI writes the standard `ServingSubprocessArgs` JSON and launches one of the installed forms:
+The first option is the native Kompile path: the CLI starts an isolated local serving worker on a private loopback port, preloads the selected model, handles structured messages and tool calls, and stops the worker cleanly when the chat session exits.
 
-```text
-<kompile-app-native> --subprocess=serving <args.json>
-<java> -jar <kompile-app-main-fat.jar> --subprocess=serving <args.json>
-```
-
-The child preloads the selected model and exposes Kompile's bounded LLM API only on a private loopback port. Standard Chat waits for `/api/llm/status`, uses `/api/llm/chat` for canonical structured messages, tool definitions, and tool calls, and stops the owned child when the REPL exits. This is not the full Kompile application instance.
-
-The CLI prefers the installed app-native executable and falls back to the installed `kompile-app-main` fat JAR plus Java. Set `KOMPILE_CHAT_SERVING_EXECUTABLE` or `KOMPILE_CHAT_SERVING_JAR` to override runtime discovery. Set `KOMPILE_CHAT_MODEL_PATH` or `KOMPILE_CHAT_TOKENIZER_PATH` to override model discovery. Supported cached models are discovered under `~/.kompile/models/chat` and the DL4J model cache; matching first-party tokenizer assets are resolved from `~/.kompile/models/tokenizers` and passed explicitly to the serving subprocess.
+Set `KOMPILE_CHAT_MODEL_PATH` or `KOMPILE_CHAT_TOKENIZER_PATH` to override automatic model discovery. Supported cached models are discovered under `~/.kompile/models/chat` and the local model cache, with matching tokenizers resolved from `~/.kompile/models/tokenizers`.
 
 The external-local option is deliberately separate. Choose Ollama to accept its default URL, or choose OpenAI-compatible to enter another endpoint such as one started by `kompile run ... --serve`.
 

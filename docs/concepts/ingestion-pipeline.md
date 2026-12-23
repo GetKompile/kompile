@@ -62,7 +62,7 @@ Each chunk is converted to a vector using the configured embedding model. Batch 
 
 ### 7. Vector indexing
 
-Embeddings are written to the vector store (Anserini Lucene HNSW, pgvector, Chroma, or Vespa) along with the chunk text and metadata. Supports COSINE, EUCLIDEAN, and DOT_PRODUCT similarity metrics.
+Embeddings are written to the configured search index (local built-in hybrid index, pgvector, Chroma, or Vespa) along with the chunk text and metadata. Supports COSINE, EUCLIDEAN, and DOT_PRODUCT similarity metrics.
 
 ## Subprocess architecture
 

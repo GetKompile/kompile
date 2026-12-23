@@ -26,7 +26,7 @@ Every child launch records its parent, live process log, and transcript under `.
 
 ## 2. Fail-Closed Vendor Containment (`SubagentContainment`)
 
-Blocking Kompile's own MCP delegation tools inside a child (`SubagentDelegationGuard`) is only half the problem: external vendor CLIs ship their own **native** sub-agent tools that never pass through Kompile's MCP server.
+Blocking Kompile's own MCP delegation tools inside a child is only half the problem: external vendor CLIs ship their own **native** sub-agent tools that never pass through Kompile's MCP server.
 
 Kompile enforces **fail-closed containment** across every supported vendor:
 

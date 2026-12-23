@@ -26,7 +26,7 @@ Kompile takes a deliberately opinionated stance: **separate hard invariants from
           │                                      │
           ▼                                      ▼
   1. Deterministic Enforcer              4. Turn-End Mandates
-     (Shell / Build / Script /              • MemoryResponseMandate
+     (Shell / Build / Script /              • Turn-End Memory Gate
       Lane / Draft / /tmp)                    (recall before answering)
      ├─ Violation ─▶ Hard Block             • DeflectionMonitor (opt-in)
      └─ Pass ──────────────────┐              (no receipt-less excuses)
@@ -54,4 +54,4 @@ Kompile takes a deliberately opinionated stance: **separate hard invariants from
 Every opinionated gate has an explicit escape hatch or configuration toggle — see **[Permission Model: Guardrails Instead of Prompt Fatigue](./permission-model.md)** for why Kompile pairs permissive defaults with deterministic guardrails instead of per-command approval prompts, and **[Why Kompile (vs. Harnesses & MCP Gateways)](./why-kompile.md)** for how this compares to other agent harnesses.
 
 > [!TIP]
-> **Benchmarks & evals coming soon:** Honest head-to-head evaluations against prompt-only and competing harnesses take time to build and verify across models and workloads. Published eval suites and benchmark numbers (token savings, smaller-model pass rates, guardrail catch rates, and messy-data accuracy) are in progress using Kompile's own `/eval` and `/perf` harness.
+> **Published graph & messy-data benchmarks — coding-harness benchmarks in progress:** Head-to-head results across **118 live graph, tabular, grounded-RAG, and memory suites** (`112` RAG/Graph/OfficeQA + `6` full-dataset memory suites, tested on Claude Opus 5.5) with full per-domain findings are now live in **[Graph & Grounded RAG Benchmarks →](./graph-benchmarks.md)**. Coding-harness evaluations (token savings, smaller-model pass rates, and guardrail catch rates) are in progress using Kompile's own `/eval` and `/perf` harness.

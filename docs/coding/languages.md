@@ -31,7 +31,7 @@ Kompile's offline `LocalCodeIndexer` supports two extraction depths:
 ### 2. Major language setups for LSP (root detection, build files, & gotchas)
 
 #### Java & JVM (Java, Kotlin, Scala, Groovy, Clojure)
-- **Java (`jdtls`)**: Needs **JDK 17+** and the Eclipse JDT LS `jdtls` launcher on `PATH`. Detects project root via `pom.xml`, `build.gradle`, `build.gradle.kts`, or `.git`. First startup indexes the project and can take up to 90s (`LspServerManager` keeps `jdtls` warm for **30 minutes** before idle reaping, vs 10 minutes for other servers).
+- **Java (`jdtls`)**: Needs **JDK 17+** and the Eclipse JDT LS `jdtls` launcher on `PATH`. Detects project root via `pom.xml`, `build.gradle`, `build.gradle.kts`, or `.git`. First startup indexes the project and can take up to 90s (Kompile keeps `jdtls` warm for **30 minutes** before idle reaping, vs 10 minutes for other servers).
 - **Kotlin (`kotlin-lsp` / `kotlin-language-server`)**: Prefers JetBrains `kotlin-lsp --stdio`, falls back to `kotlin-language-server`. Root markers: `settings.gradle.kts`, `settings.gradle`, `build.gradle.kts`, `pom.xml`, `.git`.
 - **Scala (`metals`)**: Install via Coursier (`cs install metals`). Root markers: `build.sbt`, `build.sc`, `build.mill`, `.git` (startup timeout 120s).
 - **Groovy / Clojure**: `groovy-language-server` (`build.gradle`) and `clojure-lsp` (`deps.edn`, `project.clj`, `shadow-cljs.edn`, `bb.edn`).

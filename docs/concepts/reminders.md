@@ -72,8 +72,7 @@ When deciding whether a turn is due for configured reminders, Kompile resolves t
 
 1. **Session stored interval** (`/reminder interval ...`)
 2. **Project stored interval** (`/reminder-global interval ...`)
-3. **JVM system property** `-Dkompile.chat.reminder.interval=<n>` *(note: `KOMPILE_CHAT_REMINDER_INTERVAL` is not used)*
-4. **Default:** `1` (every user message)
+3. **Default:** `1` (every user message)
 
 Run `/reminder interval` with no arguments to inspect the effective interval, which layer supplied it, and the stored values for both scopes.
 
@@ -83,7 +82,7 @@ Run `/reminder interval` with no arguments to inspect the effective interval, wh
 
 When a turn is eligible, Kompile attaches a single `<kompile_reminders>` block in a fixed priority order — **`[system]` → `[project]` → `[session]`**:
 
-```xml
+```text
 <kompile_reminders>
 The user configured these reminders. Apply them to this prompt:
 1. [project] Do not edit generated files under target/ or dist/.
@@ -95,7 +94,7 @@ Fix the OAuth token refresh race and add regression tests.
 
 Key runtime behaviors:
 
-- **Idempotent decoration:** `decorateUserTurn` ticks the session turn counter once per user prompt and skips any prompt that already contains `<kompile_reminders>`, so a dispatcher and its downstream runner never double-wrap the same turn.
+- **Idempotent decoration:** Each user prompt advances the turn counter once and skips any prompt that already carries `<kompile_reminders>`, so reminders are never injected twice on the same turn.
 - **Transport-aware placement:** reminders are prepended before the user message by default. For transports that expect the user's raw text first (such as ACP-backed agents like Antigravity/`agy` and certain direct-LLM prompt formats), Kompile automatically moves the `<kompile_reminders>` block to the end of the prompt.
 - **Exact transcripts, clean titles:** the decorated turn is recorded in the session transcript exactly as sent to the model so audits and replays reflect what the model saw, while session-title derivation and clean exports automatically strip the `<kompile_reminders>` block.
 

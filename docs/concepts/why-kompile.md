@@ -104,5 +104,5 @@ See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.m
 - **[Data Wrangling & Messy Catalogs](../getting-started/data-wrangling-and-logistics.md)** — See how Kompile tackles ambiguous types and multi-hop reasoning
 - **[24/7 Software Factories](../getting-started/software-factories.md)** — Governed multi-agent coding across machines and models
 - **[Why Kompile Is Opinionated](./opinionated-harness.md)** — Deep dive on mechanical guardrails vs. prompt-only supervision
-- **[Custom Harness & Vendor Integration](./custom-harness-integration.md)** — Embed or control Kompile's memory, local search, local models, and coding tools from your own custom harness or IDE
+- **[Hybrid Reasoning](./hybrid-reasoning.md)** & **[Reasoning Traces](./reasoning-traces.md)** — How Kompile pairs language models with symbolic, probabilistic, and evidential reasoning over MCP
 - **[Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md)** — Everything stored on disk, what syncs across peers, and what stays local

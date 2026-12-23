@@ -98,7 +98,7 @@ When you want an agent (or read-and-draft subagents) to prepare changes while wa
 
 > *"Stage this refactor as a Kompile `draft` first so I can inspect `draft action=show` and verify it before applying."*
 
-Every draft is stored as a JGit commit in `.kompile/drafts.git`, attributed to the exact session, agent, and model, and applied atomically only if files haven't drifted or been locked. See the dedicated **[Draft Workflow](../coding/draft-workflow.md)** guide.
+Every draft is stored as an isolated commit in `.kompile/drafts.git`, attributed to the exact session, agent, and model, and applied atomically only if files haven't drifted or been locked. See the dedicated **[Draft Workflow](../coding/draft-workflow.md)** guide.
 
 ---
 
@@ -167,7 +167,7 @@ With skills, roles, and cost-capped subagents in place, you can run structured m
 - [How a Kompile Session Works](./how-it-works.md) — What you see from auth/model or resume through a standard agent turn (memories, reminders, guarded tools, verification)
 - [Agent Skill (`SKILL.md`)](../concepts/agent-skill.md) — Public `SKILL.md` (`https://getkompile.github.io/kompile/SKILL.md`) teaching agents how to act in and configure Kompile when you ask
 - [Skills & Skill Manager](../concepts/skill-manager.md) — Creating, updating, packaging, and sharing reusable `/skills`
-- [Draft Workflow (`draft` & `draft_batch`)](../coding/draft-workflow.md) — Version-controlled JGit drafts, 3-way rebase, and atomic audited applies
+- [Draft Workflow (`draft` & `draft_batch`)](../coding/draft-workflow.md) — Version-controlled isolated drafts, 3-way rebase, and atomic audited applies
 - [Monitors & Reactive Wake-Ups](../concepts/monitors.md) — Process completion monitors, `process_notify`, edit-lock watchers, resource waiters, and `/process-monitors`
 - [Subagents & Orchestration](../concepts/subagents.md) & [Cost & Quota Estimation](../concepts/cost-estimation.md)
 - [The Enforcer](../concepts/enforcer.md) & [The Judge](../concepts/judge.md)

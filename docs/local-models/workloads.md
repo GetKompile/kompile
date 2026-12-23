@@ -1,86 +1,83 @@
-# How Kompile Uses the Local Runtime
+# Embeddings, Serving & Pipelines
 
-Kompile doesn't just use `local-runtime` for local chat — the same Eclipse DL4J / ND4J / SameDiff engine powers **dense embeddings, semantic memory, local LLM serving, OCR/VLM pipelines, knowledge graph learning, and LoRA/QLoRA fine-tuning**, all isolated into dedicated subprocesses so heavy ML workloads never destabilize the CLI or web UI.
-
----
-
-## Subprocess isolation: keeping the CLI & web UI fast
-
-Neither the main `kompile` CLI nor the web apps load native GPU/ND4J libraries directly into their main process. Instead, every ML workload runs in a **dedicated subprocess** (re-executing the running native binary with `--subprocess=<type>`, or launching the bundled runtime JAR) protected by `SubprocessMemoryWatchdog` and writing per-run rotated logs to `~/.kompile/logs/subprocesses/<id>.log`:
-
-| Subprocess (`--subprocess=`) | Entrypoint | Role |
-|---|---|---|
-| **`serving`** | `ServingSubprocessMain` | Local LLM inference behind a loopback API (`127.0.0.1`) for `kompile-local` chat and `kompile local-models start` |
-| **`embedding`** | `EmbeddingSubprocessMain` | Persistent dense embedding worker for document crawls and hybrid RAG |
-| **`pipeline-serving`** | `PipelineServingSubprocessMain` | Reusable stdio runtime for folder-local model pipelines (OCR, VLM, extraction, custom SameDiff graphs) |
-| **`graph-matrix`** (`:8094`) | `GraphMatrixSubprocessMain` | Isolated vector/graph store and probabilistic reasoning (`embeddingDisabled=true` so graph ops don't compete for embedding VRAM) |
-| **`learning`** | `LearningSubprocessMain` | Knowledge graph embedding (KGE) and probabilistic rule-weight learning during crawls |
-| **`ingest` / `vector-population` / `model-init`** | `IngestSubprocessMain` etc. | Document conversion/chunking, vector indexing, and model warm initialization |
-| **`training`** | `TrainingSubprocessMain` | LoRA / QLoRA fine-tuning, distillation, and alignment (via `kompile-model-staging`) |
-
-Every launcher resolves its ND4J backend through `SubprocessBackendResolver` — searching the shipped bundle first (`lib/backends/<backend>`, `lib`), so a distribution never mixes incompatible backend libraries.
+Kompile uses `local-runtime` for more than local chat — the same local model stack powers **dense embeddings, semantic memory, local LLM serving, OCR/vision pipelines, knowledge graph learning, and local fine-tuning**, all isolated into dedicated background workers so heavy workloads never stall the CLI or browser workspace.
 
 ---
 
-## 1. Dense embeddings & hybrid RAG
+## Worker isolation: keeping the CLI & browser UI responsive
 
-### Document crawls & search (`EmbeddingSubprocessMain`)
+Heavy model workloads never run directly inside the interactive CLI or web UI process. Each workload runs in an isolated background worker supervised by memory watchdogs, with per-run rotated logs under `~/.kompile/logs/subprocesses/`:
 
-When you crawl PDFs, Office docs, Slack, Confluence, or repositories, Kompile routes chunks to a persistent `EmbeddingSubprocessMain` worker over a priority queue:
-
-- **Built-in SameDiff encoders**: `bge-base-en-v1.5` (768-dim), BGE small/large, **BGE-M3** (multilingual, 8K context), **Arctic Embed L**, and **E5-base-v2** (`BgeSameDiffEncoder`, `ArcticEmbedSameDiffEncoder`, `GenericDenseSameDiffEncoder`).
-- **Cross-encoder rerankers**: MS MARCO MiniLM L-6 and L-12 rerank hybrid BM25 + dense candidate sets for higher precision.
-- **Persistent DSP warmup**: The first batch for a new native build compiles and caches the encoder's DSP plan (`~/.kompile/cache/dsp/dsp_plan_cache/`); every subsequent launch hits disk cache (`DSP disk cache HIT`) immediately.
-
-### Persistent agent memory (`SemanticMemoryEngine`)
-
-Kompile's `memory` tool watches `.kompile/memory/`, `~/.kompile/memory/`, and project auto-memory directories (re-scanning every 60 seconds) and ranks recalls using a two-tier strategy:
-
-- **With `local-runtime`**: Uses `bge-base-en-v1.5` (768-dim dense embeddings via `GenericDenseSameDiffEncoder`, cached under `~/.kompile/models/`) for semantic recall across sessions.
-- **Zero-surprise lazy startup**: By default, the ND4J/GPU dense encoder does **not** eagerly boot at CLI startup (`kompile.memory.dense.autostart=false`) — it starts only when explicitly requested or enabled (`KOMPILE_MEMORY_DENSE_AUTOSTART=true`).
-- **Automatic lightweight fallback**: On slim `cli-harness` installs — or when you set `KOMPILE_MEMORY_DENSE_ENABLED=false` (or `-Dkompile.memory.dense.enabled=false`) — `SemanticMemoryEngine` seamlessly uses lock-free **TF-IDF cosine similarity** with zero native library load.
+| Worker Role | What It Handles |
+|---|---|
+| **Local Chat Serving** | Local LLM inference behind a loopback endpoint (`127.0.0.1`) for `kompile-local` chat and `kompile local-models start` |
+| **Dense Embeddings** | Persistent embedding worker for document crawls and hybrid retrieval |
+| **Pipeline Serving** | Reusable local worker for multi-step document pipelines (OCR, vision-language extraction, classification) |
+| **Graph & Reasoning Store** | Isolated vector and knowledge-graph reasoning store so graph queries do not compete for embedding memory |
+| **Graph Learning** | Knowledge graph embedding (KGE) and probabilistic soft-logic rule weight learning during crawls |
+| **Ingest & Indexing** | Document parsing, chunking, and index population |
+| **Model Training** | Fine-tuning, distillation, alignment, and abliteration via Model Staging (`:8090`) |
 
 ---
 
-## 2. Local LLM execution (`ServingSubprocessMain`)
+## 1. Dense embeddings & hybrid retrieval
 
-When you chat with `--provider kompile-local` or start a daemon with `kompile local-models start`, Kompile launches `ServingSubprocessMain` (`KompileLocalServingBootstrap`):
+### Document crawls & search
 
-- **Supported formats**: Consumes **GGUF/GGML** models directly (via runtime-quantized `ggml_qmatmul`) as well as converted **SameDiff** (`.sdz` / `.sdnb` / `.fb`) and **ONNX** models.
-- **Shared VRAM lease pool (`LocalServingRuntimePool`)**: Chat turns, local subagents, and local crawls lease a shared runtime instead of spawning duplicate GPU processes. Defaults to **1 resident runtime** (`-Dkompile.model.pool.maxRuntimes=1`), a **120-second keep-warm idle window** (`-Dkompile.model.pool.idleMs=120000`), and **128 MB** of local prompt-prefix cache.
-- **Production decode features**: Autoregressive DSP replay with KV-cache growth, INT8 quantized KV decode, streaming responses, session continuation, and constrained JSON / tool-call decoding so local models can drive Kompile's MCP tools reliably.
+When you crawl PDFs, spreadsheets, Office docs, Slack, Confluence, or codebases, Kompile routes text chunks through a persistent embedding worker:
+
+- **Built-in dense encoders**: `bge-base-en-v1.5` (768-dim), BGE small/large, **BGE-M3** (multilingual, 8K context), **Arctic Embed L**, and **E5-base-v2**.
+- **Cross-encoder rerankers**: MS MARCO MiniLM L-6 and L-12 rerank hybrid lexical + dense candidate sets for higher precision.
+- **Persistent warmup cache**: First-run hardware optimizations are cached on disk (`~/.kompile/cache/`) so subsequent sessions start warm immediately.
+
+### Persistent agent memory
+
+Kompile's `memory` tool watches `.kompile/memory/`, `~/.kompile/memory/`, and external harness memory folders and ranks recalls in two tiers:
+
+- **With `local-runtime`**: Uses local dense embeddings (`bge-base-en-v1.5`) for semantic recall across sessions.
+- **Zero-surprise lazy startup**: Dense memory embeddings do **not** eagerly load at CLI startup unless explicitly requested or enabled via `KOMPILE_MEMORY_DENSE_AUTOSTART=true`.
+- **Automatic lightweight fallback**: Without `local-runtime` (or with `KOMPILE_MEMORY_DENSE_ENABLED=false`), semantic recall seamlessly uses fast local lexical/TF-IDF scoring with zero heavy model load.
 
 ---
 
-## 3. Folder-local pipelines, OCR & VLMs (`model_runtime` & `PipelineServingSubprocessMain`)
+## 2. Local LLM serving
 
-Agents can acquire, convert, optimize, and execute local models inside any project folder — **without starting a Kompile web server** — using the **`model_runtime`** MCP tool and **`PipelineServingSubprocessMain`**:
+When you chat with `--provider kompile-local` or start a server with `kompile local-models start`:
+
+- **Supported formats**: Consumes **GGUF** models directly alongside converted portable model packages (`.sdz`) and **ONNX** models.
+- **Shared memory lease pool**: Chat turns, subagents, and crawls share one resident model instance rather than spawning duplicate GPU processes, with an idle keep-warm window and prompt-prefix caching.
+- **Structured tool calling**: Supports streaming output, long-context KV caching, session continuation, and constrained JSON / tool-call decoding so local models reliably drive Kompile's MCP tools.
+
+---
+
+## 3. Folder-local pipelines, OCR & vision models (`model_runtime`)
+
+Agents can acquire, convert, optimize, and run local models directly inside a project folder — **without starting any web server** — using the **`model_runtime`** and **`pipeline`** MCP tools:
 
 | `model_runtime` Action | What It Does |
 |---|---|
 | `status` | Inspects the project's local model inventory under `<project>/data/models` |
-| `bootstrap` / `import` | Acquires models from a configured remote source or binds an existing `localPath` in place |
-| `convert` | Converts local **ONNX**, **TensorFlow/Keras**, **GGUF/GGML**, or **SafeTensors** files into SameDiff artifacts (configurable `weightDtype`: `fp32`, `fp16`, `bf16`, `fp8`, `fp8_e5m2`, `int8`, `int4`) |
-| `optimize` | Runs SameDiff's provider-neutral `GraphOptimizer` with profiles (`FULL`, `BASIC`, `TRANSFORMER`, `GPU`, `NONE`) or explicit `selectedPasses` |
+| `bootstrap` / `import` | Acquires models from a configured source or registers an existing local model path |
+| `convert` | Converts local **ONNX**, **TensorFlow/Keras**, **GGUF**, or **SafeTensors** weights into a portable local package with configurable precision (`fp32`, `fp16`, `bf16`, `fp8`, `int8`, `int4`) |
+| `optimize` | Applies graph optimization presets (`FULL`, `BASIC`, `TRANSFORMER`, `GPU`, `NONE`) or explicit pass selections |
 
-Once provisioned, unified pipelines (such as **Florence-2** OCR / vision-language extraction, document classifiers, or custom SameDiff models) execute inside reusable `PipelineServingSubprocessMain` stdio workers.
+Once provisioned, multi-step pipelines (such as **Florence-2** OCR and vision-language extraction or document classifiers) execute automatically through reusable local workers.
 
 ---
 
-## 4. Knowledge graph learning & model training
+## 4. Knowledge graph learning & model adaptation
 
-Because `local-runtime` is backed by SameDiff's full training engine rather than an inference-only wrapper, Kompile also runs learning workloads locally:
+Kompile runs both graph learning and model adaptation locally:
 
-- **Knowledge Graph Embedding (KGE) & rule learning (`LearningSubprocessMain`)**: Runs automatically as part of document crawl pipelines to train link-prediction embeddings and probabilistic rule weights over your extracted fact sheets.
-- **Fine-tuning, alignment, distillation & abliteration (`TrainingSubprocessMain` & `AbliterationService` via `kompile-model-staging`)**: Supports full SameDiff fine-tuning, **8 PEFT methods** (LoRA, QLoRA via `ggml_qmatmul_lora`, AdaLoRA, DyLoRA, DoRA, IA³, Prompt Tuning, Prefix Tuning), Logit Knowledge Distillation (`LOGIT_KD`), **6 alignment algorithms** (RLHF, DPO, KTO, ORPO, PPO, GRPO), and **training-free weight abliteration**. Promoted models hot-swap directly into the running server without a restart.
+- **Knowledge Graph Embedding (KGE) & rule learning**: Trains link-prediction embeddings (TransE / RotatE) and soft-logic rule weights automatically during document crawl learning.
+- **Fine-tuning, alignment, distillation & abliteration (via Model Staging `:8090`)**: Supports full fine-tuning, **8 PEFT methods** (LoRA, 4-bit QLoRA, AdaLoRA, DyLoRA, DoRA, IA³, Prompt Tuning, Prefix Tuning), Logit Knowledge Distillation, **6 alignment algorithms** (RLHF, DPO, KTO, ORPO, PPO, GRPO), and **training-free weight abliteration**. Promoted models hot-swap cleanly into active serving.
 
-See **[Model Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** for the full inline `model_runtime` MCP guide, all 23 `GraphOptimizer` passes, PEFT/alignment/abliteration options, and `staging_*` MCP tools.
+See **[Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** for full `model_runtime` and `staging_*` MCP tool workflows.
 
 ---
 
 ## Next steps
 
-- **[Local Models & `local-runtime` Overview](/local-models/)** — installing `local-runtime`, `kompile local-models`, and `kompile-peer` GPU sharing
-- **[How the Local Runtime Works](./runtime-architecture.md)** — platform spins, DSP phases, unified compiler engines, and persistent disk caches
-- **[Model Staging](/model-staging/)** — full conversion, training, and `:8090` REST serving workflows
-- **[Pipelines CLI](../cli/pipelines.md)** — building and running unified ML pipelines
+- **[Local Models & `local-runtime` Overview](/local-models/)** — installing `local-runtime`, `kompile local-models`, and peer GPU sharing
+- **[Model Staging](/model-staging/)** — conversion, fine-tuning, and `:8090` companion serving
+- **[Pipelines CLI](../cli/pipelines.md)** — building and running local pipelines
