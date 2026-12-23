@@ -199,7 +199,7 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
         List<Path> binaries = new ArrayList<>();
         addDistributionCandidates(binaries, executableName, "bin", installDir);
         for (Path candidate : binaries) {
-            if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
+            if (Files.isRegularFile(candidate) && Files.isExecutable(candidate) && isNativeBinary(candidate)) {
                 return new LauncherArtifact(candidate, true);
             }
         }
@@ -364,6 +364,49 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
     private static boolean isPosixHost() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         return !os.contains("win");
+    }
+
+    /**
+     * Distinguish a real compiled native image (ELF, Mach-O, PE) from a JVM shell/batch launcher
+     * script under {@code bin/}. Passing HotSpot-less {@code -Xmx} / {@code -D} flags directly to
+     * a {@code #!/usr/bin/env bash} wrapper forwards them after {@code -jar} into {@code main()}.
+     */
+    static boolean isNativeBinary(Path candidate) {
+        if (candidate == null || !Files.isRegularFile(candidate)) {
+            return false;
+        }
+        try (var in = Files.newInputStream(candidate)) {
+            byte[] magic = in.readNBytes(4);
+            if (magic.length < 2) {
+                return false;
+            }
+            // Reject shebang scripts immediately (#!)
+            if (magic[0] == '#' && magic[1] == '!') {
+                return false;
+            }
+            // PE / Windows executable ("MZ")
+            if (magic[0] == 'M' && magic[1] == 'Z') {
+                return true;
+            }
+            if (magic.length < 4) {
+                return false;
+            }
+            // ELF ("\x7fELF")
+            if (magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
+                return true;
+            }
+            // Mach-O 32/64-bit & universal fat binaries
+            int b0 = magic[0] & 0xff;
+            int b1 = magic[1] & 0xff;
+            int b2 = magic[2] & 0xff;
+            int b3 = magic[3] & 0xff;
+            boolean machO = (b0 == 0xfe && b1 == 0xed && b2 == 0xfa && (b3 == 0xce || b3 == 0xcf))
+                    || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa && b2 == 0xed && b3 == 0xfe)
+                    || (b0 == 0xca && b1 == 0xfe && b2 == 0xba && b3 == 0xbe);
+            return machO;
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     private static String firstNonBlank(String... values) {

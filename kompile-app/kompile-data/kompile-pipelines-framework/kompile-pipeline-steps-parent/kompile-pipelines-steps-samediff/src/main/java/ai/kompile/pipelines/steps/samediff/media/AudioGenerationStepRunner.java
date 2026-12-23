@@ -290,6 +290,9 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
             audioGenerator = builder.build();
         } else if (this.zonos3Backend) {
             this.resolvedBackend = "zonos3_tts";
+            if ("default".equalsIgnoreCase(this.defaultVoice)) {
+                this.defaultVoice = "";
+            }
             Path effectiveZonosDir = zonos3Dir != null ? zonos3Dir : baseDir;
             if (effectiveZonosDir == null || !Files.isDirectory(effectiveZonosDir)) {
                 throw new IOException("zonos3_tts backend requires a ZONOS3 model directory at: " + rawPath);

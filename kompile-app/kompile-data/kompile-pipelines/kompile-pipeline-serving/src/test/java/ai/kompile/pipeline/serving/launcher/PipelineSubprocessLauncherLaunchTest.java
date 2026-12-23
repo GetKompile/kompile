@@ -280,6 +280,30 @@ class PipelineSubprocessLauncherLaunchTest {
                 resolved.classpath());
     }
 
+    @Test
+    void ignoresShellWrapperInBinAndUsesInstalledLocalRuntimeJar() throws Exception {
+        Path install = Files.createDirectories(dir.resolve("install-wrapper"));
+        Path bin = Files.createDirectories(install.resolve("bin"));
+        Path lib = Files.createDirectories(install.resolve("lib"));
+        Path wrapper = bin.resolve("kompile-pipeline-serving");
+        Files.writeString(wrapper, "#!/usr/bin/env bash\nexec java -jar \"$INSTALL_DIR/lib/kompile-pipeline-serving.jar\" \"$@\"\n");
+        Files.setPosixFilePermissions(wrapper, PosixFilePermissions.fromString("rwxr-xr-x"));
+
+        Path cliJar = lib.resolve("kompile-cli.jar");
+        Path runtimeJar = lib.resolve("kompile-local-runtime.jar");
+        Files.writeString(cliJar, "cli-jar");
+        Files.writeString(runtimeJar, "local-runtime-jar");
+
+        PipelineSubprocessLauncher launcher = new PipelineSubprocessLauncher();
+        PipelineSubprocessLauncher.LauncherArtifact resolved = launcher.resolveLauncher(
+                "", false, dir, install.toString());
+
+        assertEquals(runtimeJar.toAbsolutePath().normalize(), resolved.path());
+        assertFalse(resolved.nativeExecutable(),
+                "Shell wrapper in bin/ must never be treated as a GraalVM native binary");
+        assertTrue(resolved.classpathMode());
+    }
+
     private Path executable(String body) throws IOException {
         Path script = dir.resolve("kompile-pipeline-serving");
         Files.writeString(script, "#!/bin/sh\n" + body + "\n");
