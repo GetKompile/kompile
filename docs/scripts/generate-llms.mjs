@@ -16,7 +16,7 @@ const curatedSections = [
   {
     heading: 'Start Here & Ecosystem',
     pages: [
-      { file: 'index.md', url: '/', title: 'Kompile Home', summary: 'Peer-synced, local-first harness for AI agents (Claude Code, Codex, OpenCode, Hermes, local models).' },
+      { file: 'index.md', url: '/', title: 'Kompile Home', summary: 'Standardize how you operate AI agent fleets at scale across grounded knowledge work & research, data collection, coding, and local model execution.' },
       { file: 'getting-started/README.md', url: '/getting-started/', title: 'Quick Start', summary: 'Two-folder mental model (~/.kompile and <project>/.kompile), install, onboard, and first session in under 5 minutes.' },
       { file: 'getting-started/quickstarts.md', url: '/getting-started/quickstarts', title: 'Quickstarts by Audience', summary: 'Setup guides for Codex, Claude Code, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, and Local Models.' },
       { file: 'getting-started/companion-modules.md', url: '/getting-started/companion-modules', title: 'Modular Companion Apps', summary: 'Install local-runtime, Coding Tools (:8084), Contextual Intelligence (:8083), Crawl Manager (:8082), and Model Staging (:8090).' },
@@ -61,7 +61,7 @@ fs.mkdirSync(publicDir, { recursive: true })
 const llmsLines = [
   '# Kompile',
   '',
-  '> Open-source (Apache-2.0), local-first harness for AI agents with peer-synced recall, hybrid reasoning, inspectable reasoning traces, and mechanical guardrails. Connects to Claude Code, Codex, OpenCode, Hermes, Cursor, and local models via CLI, Web Harness (:8081), MCP, and ACP v1.',
+  '> Open-source (Apache-2.0), local-first harness to standardize operating AI agent fleets at scale across grounded knowledge work & research (knowledge graphs, ontologies, hybrid reasoning, reasoning traces), data collection & ingestion, coding & software delivery, and local model execution.',
   '',
   '## Machine-Readable Exports & Agent Files',
   '',

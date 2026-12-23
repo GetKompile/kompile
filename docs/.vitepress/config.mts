@@ -10,7 +10,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Kompile',
   description:
-    'The peer-synced, local-first harness for AI agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall across your machines, hybrid reasoning, inspectable reasoning traces, and mechanical guardrails.',
+    'Standardize how you operate AI agent fleets at scale. One local-first harness for grounded knowledge work & research (graphs, ontologies, hybrid reasoning), data collection, coding, and local model execution.',
   base,
   cleanUrls: true,
   lastUpdated: true,
@@ -30,10 +30,10 @@ export default defineConfig({
       ? pageData.title.includes('Kompile') || pageData.title.includes('Krucible') || pageData.title.includes('Kronicle')
         ? pageData.title
         : `${pageData.title} | Kompile`
-      : 'Kompile | The Peer-Synced Harness for AI Agents'
+      : 'Kompile | Standardize How You Operate AI Agent Fleets at Scale'
     const description =
       pageData.description ||
-      'The peer-synced, local-first harness for AI agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, hybrid reasoning, reasoning traces, and mechanical guardrails.'
+      'One local-first harness to govern and run frontier and local agents across grounded knowledge work & research, data collection, coding, and local model execution.'
     return [
       ['link', { rel: 'canonical', href: canonical }],
       ['link', { rel: 'alternate', type: 'text/markdown', href: mdAlternate }],
