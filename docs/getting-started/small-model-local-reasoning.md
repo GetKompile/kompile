@@ -1,16 +1,35 @@
-# End-to-End Overview: Small Local Model → Knowledge Graph → Hybrid Reasoning & Decision Support
+# End-to-End Overview: Small Local Models, Orchestration, Knowledge Graphs & Hybrid Reasoning
 
-You do not need a huge cloud model — or a complex server setup — to get dependable, auditable answers over messy documents, spreadsheets, PDFs, and operational policies.
+You do not have to choose between burning frontier quota on every document or settling for a standalone small model that guesses when files get messy.
 
-Kompile lets you run a **small open-weight model directly on your own machine** through **`local-runtime`**, turn your files into a **portable knowledge graph (`.kgraph`)**, and delegate verification, math, and conflict checking to **hybrid reasoning engines** — so every answer is grounded in your real files and backed by an inspectable **reasoning trace**.
+Kompile's harness is built to be **flexible about which model does which job**. With **`local-runtime`** installed on your machine, you can either:
+
+- **Use a frontier model as an orchestrator** that plans, previews, and supervises the crawl while your **small local model** does the heavy local extraction and day-to-day graph-backed queries, **or**
+- **Run fully local end-to-end**, letting a capable small local model drive the crawl, build the **portable knowledge graph (`.kgraph`)**, and run **hybrid reasoning** directly with zero cloud calls.
+
+Either way, every answer is grounded in your real files and backed by an inspectable **reasoning trace**.
 
 ```mermaid
 flowchart LR
-    S1["1. Small Local Model\n(Kompile + local-runtime)"] --> S2["2. Crawl Your Files\n(PDFs, Spreadsheets, Notes)\n→ Local Index + .kgraph"]
+    ORCH["Choose Your Driver\n• Frontier Orchestrator → Small Local Model (Recommended)\n• Or Small Local Model End-to-End"] --> S2["2. Crawl Your Files\n(PDFs, Spreadsheets, Notes)\n→ Local Index + .kgraph"]
     S2 --> S3["3. Structured Lookup & Math\n(Multi-Hop Links + Exact\nTable Aggregation)"]
     S3 --> S4["4. Hybrid Reasoning\n(Logic · Ontologies · Fuzzy Types\nProbability · Conflict Resolution)"]
     S4 --> S5["5. Decision Support\n(Verdicts · Reasoning Traces\nGap Analysis · Visual Workbench)"]
 ```
+
+---
+
+## Two Ways to Run This Workflow (Harness Flexibility)
+
+Because Kompile separates the **conversation/orchestration layer** from the **local crawl, graph, and reasoning engines**, you can mix and match models freely — and even switch models mid-session without losing your chat history or `.kgraph`:
+
+| Approach | How It Works | When to Pick It |
+|---|---|---|
+| **Frontier Orchestrator + Small Local Model *(Recommended)*** | Use a frontier model in your main session to inspect your folder, preview extraction, supervise the crawl, refine types/rules, and synthesize high-level decisions — while delegating bulk local extraction, embeddings, or routine crawl/query work to your small local model via `local-runtime` (or subagents configured with `/subagent-config`). | Best when your files are especially messy, you want strong judgment supervising the crawl and schema design, or your small local model occasionally struggles with multi-step tool orchestration. |
+| **Small Local Model End-to-End** | Run your entire Kompile session on a small local model through `local-runtime` — letting it preview the folder, run the crawl, build `.kgraph`, query the graph, and walk reasoning traces directly. | Best when you want 100% offline/private execution and your local model reliably handles structured tool calls. |
+
+> [!TIP]
+> **You are never locked into one choice:** Start with a frontier orchestrator to build, inspect, and verify your `.kgraph` cleanly, then switch to your small local model right inside the same session (using `/model` in chat or the model picker in the browser workspace) for fast, low-cost daily decision support over that finished graph.
 
 ---
 
@@ -23,12 +42,12 @@ On its own, a small local model runs into four predictable limits on real-world 
 - **Counting and arithmetic drift:** Language models regularly miscount filtered table rows or drop signs when reading raw text tables.
 - **Guessing when facts are missing or conflicting:** When a document is silent or two sources disagree, a standalone model tends to produce a confident guess instead of saying what is unknown or contested.
 
-Kompile fixes this by separating **what the small model does** from **what Kompile's local data and reasoning engines do**:
+Kompile fixes this by separating **orchestration and language synthesis** from **Kompile's local data and reasoning engines**:
 
 | Job | Handled By | What Changes for You |
 |---|---|---|
-| Understanding your question, coordinating steps, and writing a clear answer | **Your small local model** (running inside Kompile via `local-runtime`) | Stays inside a compact, focused context instead of juggling raw file dumps |
-| Reading PDFs, scanned pages, spreadsheets, CSVs, and notes | **Local Crawl Pipeline** | Tables are converted into structured rows deterministically with zero LLM guesswork |
+| Planning the crawl, supervising quality, and coordinating steps | **Frontier orchestrator** *(recommended)* **or your small local model** | Flexible control: use frontier judgment where it counts, or keep everything 100% local |
+| Reading PDFs, scanned pages, spreadsheets, CSVs, and notes | **Local Crawl Pipeline** (`local-runtime`) | Tables are converted into structured rows deterministically with zero LLM guesswork; prose extraction can run on your small local model |
 | Finding relevant passages and walking multi-file connections | **Local Search + `.kgraph` Traversal** | Pulls only the exact clauses, rows, and bridging entities that matter |
 | Counting rows, summing columns, and computing filtered rollups | **Deterministic Table Aggregation** | Exact numbers calculated over structured table rows instead of mental math |
 | Checking rules, weighing uncertainty, resolving contradictions, and running what-if math | **Hybrid Reasoning Engines** | Calibrated **`SUPPORTED` / `REFUTED` / `UNKNOWN`** verdicts with walkable proof trees |
@@ -89,10 +108,15 @@ You never draw a knowledge graph by hand. You point Kompile at a folder of your 
 
 ### How Kompile builds the graph from mixed files
 
-Inside `kompile chat` (or `kompile chat --web`), you simply ask in plain English to preview or crawl a folder of files — or you add files inside a **Fact Sheet** in the browser (see Section 4). Behind the scenes, Kompile automatically chooses the right path for each file type:
+Inside `kompile chat` (or `kompile chat --web`), you simply ask in plain English to preview or crawl a folder of files — or you add files inside a **Fact Sheet** in the browser (see Section 4).
+
+- **With a frontier orchestrator (recommended):** Your frontier model inspects the folder, runs a dry-run preview to check how PDFs and tables will be routed, launches the crawl using your small local model for local extraction (or delegates crawl subtasks to a local worker configured via `/subagent-config`), and verifies the resulting graph quality before you rely on it.
+- **With a small local model directly:** Depending on the local model you choose, you can ask it directly in chat to preview and run the crawl end-to-end with no frontier model involved at all.
+
+Behind the scenes, Kompile automatically chooses the right path for each file type:
 
 1. **Dry-run preview first:** Before writing anything to disk, you can ask Kompile for a preview crawl to verify how your documents and tables will be parsed.
-2. **Spreadsheets and tables (deterministic, zero LLM calls):** CSV, Excel, Markdown, and structured tables are projected directly into typed table and row entities in seconds. No small-model tokens are spent reading raw cells, and row counts stay exact.
+2. **Spreadsheets and tables (deterministic, zero LLM calls):** CSV, Excel, Markdown, and structured tables are projected directly into typed table and row entities in seconds. No model tokens are spent reading raw cells, and row counts stay exact.
 3. **Digital and scanned PDFs (automatic routing):** Pages with selectable text go through text and table extraction; scanned image pages automatically route through local vision OCR.
 4. **Unstructured prose and policies:** Your local model extracts typed entities, relationships, and source citations guided by your type schema or ontology, while local embeddings index the text for hybrid search.
 
@@ -187,9 +211,11 @@ If your team's primary focus is operational decision support over messy catalogs
 - **[Reasoning Traces & Explainability](/concepts/reasoning-traces)** — proof trees, step kinds, PSL forces, rebuttals, gap analysis, and provenance
 - **[Graph & Grounded RAG Benchmarks (118 Suites)](/concepts/graph-benchmarks)** — measured accuracy gains across 11 domains and guidance on choosing the right retrieval/graph mode
 
-### Decision Support Workbenches & Worked Examples
+### Decision Support Workbenches, Orchestration & Worked Examples
 - **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** — hands-on browser walkthrough from messy files to a verified multi-hop reasoning trace
 - **[Krucible (Messy Catalogs & Ops Decision Support)](/krucible/)** — dedicated plain-English analyst harness built on this local-runtime + graph + reasoning stack
+- **[Hands-On Guide to Subagents](./subagent-walkthrough.md)** · **[Subagents](/concepts/subagents)** — pairing a frontier orchestrator with economical or local worker models via `/subagent-config`
+- **[Import, Resume & Vendor Switching](/concepts/import-and-resume)** — switching models mid-session (`/model`) without losing conversation context or your `.kgraph`
 - **[Large-Scale Data Wrangling & Catalogs](./data-wrangling-and-logistics.md)** — handling high-volume catalogs, spreadsheets, PDFs, and invoices with type sorting and traces
 - **[Worked Examples & Test Cases](./worked-examples.md)** — end-to-end catalog and invoice reconciliation scenarios
 - **[The Enforcer](/concepts/enforcer)** — mechanical guardrails that keep smaller models aligned with your project rules
