@@ -6,6 +6,7 @@ Once Kompile is installed and you have run your first session ([Quick Start](/ge
 
 | If you want to… | Start with | Time | What you will build or configure |
 |---|---|---|---|
+| **See the complete local pipeline: small model + `local-runtime` → `.kgraph` → hybrid reasoning & decision support** | **[Small Local Model + Knowledge Graph Decision Support](./small-model-local-reasoning.md)** | ~10 min | End-to-end offline workflow connecting a small local model to document/table crawling, `.kgraph` construction, hybrid reasoning, proof traces, and Contextual Intelligence (`:8083`) |
 | **Walk through concrete end-to-end examples & test cases (Large SKUs & Invoices)** | **[Worked Examples & Test Cases](./worked-examples.md)** | ~10 min | 1,870-SKU catalog test case, 2,400-row invoice & transaction reconciliation test case, 24/7 software factory run, and cross-system incident fix |
 | **Run a 24/7 team software factory with diverse agents & built-in code review** | **[24/7 Software Factories](./software-factories.md)** | ~10 min | Mixed agent fleets across machines, Enforcer/edit locks/resource lanes, staged Drafts, Diff Index, fail-closed LSP, and quorum reviews |
 | **Wrangle messy data & high-volume catalogs (e-commerce, logistics, SKUs) with type sorting and traces** | **[Data Wrangling & Messy Catalogs](./data-wrangling-and-logistics.md)** | ~10 min | Multi-system ingestion, schema/ontology/fuzzy-type reconciliation, multi-hop graph reasoning, and inspectable reasoning traces with references |
@@ -28,7 +29,7 @@ Every optional Kompile companion overlays onto a slim `cli-harness` install (`ko
 
 | Module | Walkthrough | What It Does | Core Requirements |
 |---|---|---|---|
-| **Contextual Intelligence (`:8083`)** | **[Contextual Intelligence Overview & Walkthroughs](./contextual-intelligence-walkthrough.md)** | 8-tab workspace: Graph Explorer, `.kgraph` & Fuzzy Types (`/kgraph` + activation), Fact Sheets with 5-mode source ingestion/connectors & `.kgraph` attach/fork/export, GraphRAG QA (`/ask`), OWL-RL ontologies, extraction controls, PSL/MEBN/FOL reasoning, live SSE refresh, and `/api/interop` peer switching | Kompile CLI + `local-runtime` (for local compute); optional `:8082` Crawl Manager |
+| **Contextual Intelligence (`:8083`)** | **[Contextual Intelligence Overview & Walkthroughs](./contextual-intelligence-walkthrough.md)** | 8-tab workspace: Graph Explorer, `.kgraph` & Fuzzy Types (`/kgraph` + activation), Fact Sheets with 5-mode source ingestion/connectors & `.kgraph` attach/fork/export, GraphRAG QA (`/ask`), OWL-RL ontologies, extraction controls, PSL/MEBN/FOL reasoning, live refresh, and peer switching | Kompile CLI + `local-runtime` (for local compute); optional `:8082` Crawl Manager |
 | **Crawl Manager (`:8082`)** | **[Crawl Manager Walkthrough](./crawl-manager-walkthrough.md)** | Managed document/connector crawl pool, schedules, chunk/vector browser, and shared `:8096` graph-matrix authority | Kompile CLI + disk/memory for indexed docs; optional LLM credentials or Model Staging (`:8090`) |
 | **Local Runtime (`local-runtime`)** | **[Local Runtime Walkthrough](./local-runtime-walkthrough.md)** | Folder-local dense embeddings, hybrid RAG, 18+ document loaders, `.kgraph` reasoning, and local open-weight models (no server) | Kompile CLI + disk/memory for local models (auto-configured for your machine) |
 | **Model Staging (`:8090`)** | **[Model Staging Walkthrough](./model-staging-walkthrough.md)** | HuggingFace downloads, format conversion (`ONNX`/`TF`/`GGUF`/`SafeTensors` → `.sdz`), optimization, PEFT/abliteration, OpenAI `/v1` serving | Kompile CLI + disk/memory for model weights; optional `HF_TOKEN` & `:8080` callback |
@@ -43,7 +44,7 @@ If you are setting up Kompile for a team or a long-lived codebase, work through 
 2. Customize With an Agent     → lock in enforcer, judge, and subagent budgets
 3. Hands-On Subagents          → delegate research, parallel edits, and quorum reviews safely
 4. Peers & Remote Storage      → sync memory, transcripts, and artifacts across hosts
-5. Extensions & Plugins        → add repo-specific tools, hooks, or Java SPI JARs
+5. Extensions & Plugins        → add repo-specific tools, hooks, or prebuilt extensions
 6. Kompile Spins               → bundle your setup into a shareable installable persona
 ```
 

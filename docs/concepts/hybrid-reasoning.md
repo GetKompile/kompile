@@ -210,6 +210,7 @@ You do not need to author formal logic programs or probabilistic models manually
 
 ## Related pages
 
+- **[Small Local Model → Knowledge Graph → Hybrid Reasoning Overview](../getting-started/small-model-local-reasoning.md)** — complete end-to-end guide pairing a small local model via `local-runtime` with crawling, `.kgraph`, hybrid reasoning, and decision support
 - **[Reasoning Traces & Explainability](./reasoning-traces.md)** — unified proof trees, 11 step roles, PSL rule forces, gap analysis, and W3C PROV lineage
 - **[Knowledge Graphs & Grounded Reasoning](./graphs-and-reasoning.md)** — five-step golden path, portable `.kgraph` bundles, deployment tiers, and benchmark highlights
 - **[Ontologies, Type Schemas & Fuzzy Types](./ontologies-and-type-schemas.md)** — type schemas, OWL-RL axioms, crisp vs. fuzzy memberships, and conformance

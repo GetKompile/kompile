@@ -163,6 +163,7 @@ export default defineConfig({
       {
         text: 'Reasoning',
         items: [
+          { text: 'Small Model + Graph Decision Support', link: '/getting-started/small-model-local-reasoning' },
           { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
           { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
           { text: 'Knowledge Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
@@ -200,6 +201,7 @@ export default defineConfig({
           { text: '← Home', link: '/' },
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
+          { text: 'Small Model + Graph Decision Support', link: '/getting-started/small-model-local-reasoning' },
           { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
           { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
@@ -240,6 +242,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Walkthroughs Overview', link: '/getting-started/walkthroughs' },
+          { text: 'Small Model + Graph Decision Support', link: '/getting-started/small-model-local-reasoning' },
           { text: 'Starting & Remote Sign-In', link: '/getting-started/agent-walkthroughs' },
           { text: 'Customizing the Harness With an Agent', link: '/getting-started/customize-harness-with-agent' },
           { text: 'Hands-On Guide to Subagents', link: '/getting-started/subagent-walkthrough' },

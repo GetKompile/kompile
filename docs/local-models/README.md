@@ -9,6 +9,7 @@ By default, Kompile installs as a lightweight CLI and browser harness. When you 
 | Order | Page | What It Covers |
 |---|---|---|
 | **1** | **Local Models & `local-runtime`** *(this page)* | Installing `local-runtime`, automatic hardware detection, `kompile local-models`, and local chat |
+| **1B** | **[Complete Picture: Small Model + Knowledge Graph Decision Support](/getting-started/small-model-local-reasoning)** | End-to-end overview connecting a small local model to crawling, `.kgraph`, hybrid reasoning, proof traces, and Contextual Intelligence (`:8083`) |
 | **2** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile runs local embeddings, semantic memory, local chat serving, OCR/vision pipelines, and worker isolation |
 | **3** | **[Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** | Inline `model_runtime` MCP workflows, model optimization, quantization, PEFT fine-tuning, distillation, alignment, and abliteration |
 | **4** | **[Model Staging](/model-staging/)** | Dedicated companion app (`:8090`) with browser UI, portable `.karch` archives, and `staging_*` MCP tools |

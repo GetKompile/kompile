@@ -37,6 +37,7 @@ const curatedSections = [
   {
     heading: 'Hybrid Reasoning, Reasoning Traces, Graphs & Spins (Krucible · Kronicle)',
     pages: [
+      { file: 'getting-started/small-model-local-reasoning.md', url: '/getting-started/small-model-local-reasoning', title: 'End-to-End: Small Local Model + Knowledge Graph + Hybrid Reasoning', summary: 'Complete local pipeline pairing a small open-weight model via local-runtime with document/table crawling, .kgraph construction, hybrid reasoning, proof traces, and decision support.' },
       { file: 'concepts/hybrid-reasoning.md', url: '/concepts/hybrid-reasoning', title: 'Hybrid Reasoning', summary: 'Neuro-symbolic verification loop uniting deductive logic, OWL-RL ontologies, fuzzy types, PSL/HL-MRF, MEBN/Bayes, Subjective Logic fusion, QBAF dialectical adjudication, and quantitative models via MCP tools.' },
       { file: 'concepts/reasoning-traces.md', url: '/concepts/reasoning-traces', title: 'Reasoning Traces & Explainability', summary: 'Unified proof-tree model, 11 step kinds, PSL rule forces, QBAF rebuttals, deterministic gap analysis, W3C PROV lineage, and MCP inspection tools.' },
       { file: 'concepts/graphs-and-reasoning.md', url: '/concepts/graphs-and-reasoning', title: 'Knowledge Graphs & Grounded Reasoning', summary: 'Portable .kgraph containers, five-step golden path, ontologies & fuzzy types, deployment tiers, and 118-suite benchmark highlights.' },

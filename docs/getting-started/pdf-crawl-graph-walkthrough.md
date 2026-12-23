@@ -25,7 +25,7 @@ Kompile keeps the default install lightweight and adds local PDF parsing and `.k
 
 | Installed Tier | Local Offline PDF Crawling & `.kgraph` | Remote Server (`kompile chat --url` / `kompile crawl --url`) | Remote MCP Stdio (`kompile mcp-stdio --url`) |
 | --- | --- | --- | --- |
-| **Slim `cli-harness` only** *(default `install.sh`)* | Install `local-runtime` first (`kompile install local-runtime`) | **Works out of the box** over pure-JDK HTTP & MCP SSE | **Works out of the box** (30 remote crawl, RAG & graph tools; local-only `graph_psl`, `graph_reasoning_query`, `model_runtime`, `pipeline` need `local-runtime`) |
+| **Slim `cli-harness` only** *(default `install.sh`)* | Install `local-runtime` first (`kompile install local-runtime`) | **Works out of the box** over HTTP & MCP SSE | **Works out of the box** (30 remote crawl, RAG & graph tools; local-only `graph_psl`, `graph_reasoning_query`, `model_runtime`, `pipeline` need `local-runtime`) |
 | **`cli-harness` + `local-runtime`** | **All 33 crawl, RAG, pipeline & graph tools active out of the box** | **Works out of the box** | **Works out of the box** |
 | **Full platform (`full` / GPU variants)** | **All 33 crawl, RAG, pipeline & graph tools active out of the box** | **Works out of the box** | **Works out of the box** |
 
@@ -107,7 +107,7 @@ Use remote runtime mode when you want a shared team knowledge base, Neo4j/pgvect
 
 ### 1. Connect the harness to your remote server
 
-Even a **bare slim `cli-harness`** (without `local-runtime`) connects directly over pure-JDK HTTP:
+Even a **bare slim `cli-harness`** (without `local-runtime`) connects directly to a remote runtime over HTTP:
 
 ```bash
 # Option A — Interactive terminal chat against the remote runtime
