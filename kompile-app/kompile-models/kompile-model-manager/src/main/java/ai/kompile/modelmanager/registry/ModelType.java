@@ -36,6 +36,8 @@ public enum ModelType {
     LLM_GGML("llm_ggml"),
     /** Text-to-speech model that materializes a completed audio file. */
     AUDIO_SYNTHESIS("audio_synthesis"),
+    /** Speech-to-text / audio transcription model (Whisper, Parakeet, CTC, Moonshine, ZONOS3). */
+    AUDIO_TRANSCRIPTION("audio_transcription"),
     /** Text/conditioned image generation model (single-shot or diffusion/flow). */
     IMAGE_GENERATION("image_generation"),
     /** Text/conditioned video generation model (single-shot or spatio-temporal diffusion/flow). */
@@ -91,6 +93,8 @@ public enum ModelType {
                 return "cross-encoders";
             case AUDIO_SYNTHESIS:
                 return "audio-synthesis";
+            case AUDIO_TRANSCRIPTION:
+                return "audio-transcription";
             case IMAGE_GENERATION:
                 return "image-generation";
             case VIDEO_GENERATION:

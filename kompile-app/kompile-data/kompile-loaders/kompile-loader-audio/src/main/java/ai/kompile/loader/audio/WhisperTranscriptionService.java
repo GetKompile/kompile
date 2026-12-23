@@ -16,6 +16,10 @@
 
 package ai.kompile.loader.audio;
 
+import org.eclipse.deeplearning4j.audio.transcription.SpeechTranscriberLoader;
+import org.eclipse.deeplearning4j.audio.transcription.StreamingSpeechTranscriber;
+import org.eclipse.deeplearning4j.audio.transcription.TranscriptionRequest;
+import org.eclipse.deeplearning4j.audio.transcription.TranscriptionResult;
 import org.eclipse.deeplearning4j.audio.whisper.WhisperConfig;
 import org.eclipse.deeplearning4j.audio.whisper.WhisperDecoderResult;
 import org.eclipse.deeplearning4j.audio.whisper.WhisperModel;
@@ -28,6 +32,7 @@ import org.slf4j.LoggerFactory;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 
 /**
  * Wraps samediff-audio's {@link WhisperModel} to provide audio transcription
@@ -45,9 +50,26 @@ public class WhisperTranscriptionService implements Closeable {
     private static final Logger log = LoggerFactory.getLogger(WhisperTranscriptionService.class);
 
     private WhisperModel model;
+    private StreamingSpeechTranscriber transcriber;
 
     private WhisperTranscriptionService(WhisperModel model) {
         this.model = model;
+        this.transcriber = model;
+    }
+
+    private WhisperTranscriptionService(StreamingSpeechTranscriber transcriber) {
+        this.model = (transcriber instanceof WhisperModel wm) ? wm : null;
+        this.transcriber = transcriber;
+    }
+
+    /**
+     * Load any supported local STT model (Whisper ONNX/GGML, Parakeet TDT/RNN-T,
+     * Conformer/Wav2Vec2/HuBERT CTC, Moonshine, ZONOS3) from a file or directory.
+     */
+    public static WhisperTranscriptionService fromLocalFile(Path modelPath) throws IOException {
+        log.info("Loading local STT model from {}", modelPath);
+        StreamingSpeechTranscriber loaded = SpeechTranscriberLoader.load(modelPath);
+        return new WhisperTranscriptionService(loaded);
     }
 
     /**
@@ -94,6 +116,32 @@ public class WhisperTranscriptionService implements Closeable {
     }
 
     /**
+     * Transcribe an audio file via the unified {@link StreamingSpeechTranscriber} SPI
+     * (handles >30s chunking, Whisper, Parakeet TDT, Conformer/Wav2Vec2 CTC, Moonshine).
+     */
+    public TranscriptionResult transcribe(Path audioFile) throws IOException {
+        return transcribe(audioFile, null);
+    }
+
+    public TranscriptionResult transcribe(Path audioFile, String language) throws IOException {
+        if (transcriber == null) {
+            throw new IllegalStateException("Transcription service is closed");
+        }
+        try {
+            TranscriptionRequest request = TranscriptionRequest.builder()
+                    .audioFile(audioFile)
+                    .language(language)
+                    .timestamps(true)
+                    .build();
+            return transcriber.transcribe(request);
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Transcription failed for " + audioFile, e);
+        }
+    }
+
+    /**
      * Transcribe an audio file with timestamped segments.
      *
      * @param audioFile the audio file to transcribe (WAV, MP3, FLAC, etc.)
@@ -104,9 +152,28 @@ public class WhisperTranscriptionService implements Closeable {
         if (!audioFile.exists()) {
             throw new IOException("Audio file not found: " + audioFile);
         }
-        String lang = language != null ? language : "en";
-        log.debug("Transcribing {} (language={})", audioFile.getName(), lang);
-        return model.transcribe(audioFile, lang, "transcribe", true);
+        if (model != null) {
+            String lang = language != null ? language : "en";
+            log.debug("Transcribing {} (language={})", audioFile.getName(), lang);
+            return model.transcribe(audioFile, lang, "transcribe", true);
+        }
+        TranscriptionResult res = transcribe(audioFile.toPath(), language);
+        java.util.List<WhisperDecoderResult.Segment> segs = new java.util.ArrayList<>();
+        if (res.getSegments() != null) {
+            for (var s : res.getSegments()) {
+                segs.add(WhisperDecoderResult.Segment.builder()
+                        .start(s.getStartSeconds())
+                        .end(s.getEndSeconds())
+                        .text(s.getText())
+                        .tokens(s.getTokens())
+                        .build());
+            }
+        }
+        return WhisperDecoderResult.builder()
+                .text(res.getText())
+                .language(res.getLanguage())
+                .segments(segs)
+                .build();
     }
 
     /**
@@ -120,14 +187,22 @@ public class WhisperTranscriptionService implements Closeable {
      * Check if the model is loaded and ready.
      */
     public boolean isReady() {
-        return model != null && model.getEncoder() != null;
+        return transcriber != null && (model == null || model.getEncoder() != null);
     }
 
     @Override
     public void close() throws IOException {
-        if (model != null) {
-            model.close();
-            model = null;
+        if (transcriber != null) {
+            try {
+                transcriber.close();
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException("Error closing transcriber", e);
+            } finally {
+                transcriber = null;
+                model = null;
+            }
         }
     }
 }

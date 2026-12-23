@@ -39,6 +39,7 @@ public class AudioSynthesisConfig {
     public static final String SAMEDIFF_WAVEFORM_BACKEND = "samediff_waveform";
     public static final String KOKORO_TTS_BACKEND = "kokoro_tts";
     public static final String PIPER_TTS_BACKEND = "piper_tts";
+    public static final String ZONOS3_TTS_BACKEND = "zonos3";
     public static final String HUGGING_FACE_TOKENIZER = "hugging_face";
     public static final String UTF8_BYTES_TOKENIZER = "utf8_bytes";
     public static final String PHONEMIZER_PASSTHROUGH = "passthrough";
