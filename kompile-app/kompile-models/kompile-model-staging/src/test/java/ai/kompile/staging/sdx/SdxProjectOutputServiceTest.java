@@ -27,6 +27,7 @@ import org.nd4j.dsp.model.SdxNnapiDevicePolicy;
 import org.nd4j.dsp.model.SdxSourceIdentity;
 import org.nd4j.dsp.model.SdxTargetProfile;
 import org.nd4j.dsp.model.SdxTensorG3NnapiCompiler;
+import org.nd4j.dsp.model.SdxVulkanDevicePolicy;
 import org.nd4j.ggml.GGMLModelExport;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.factory.Nd4j;
@@ -520,7 +521,7 @@ class SdxProjectOutputServiceTest {
                 .modelType(ModelType.LLM_GGML)
                 .format("sdz")
                 .outputFormat("kproject")
-                .targetProfile("android-arm64-vulkan")
+                .targetProfile("android-arm64-hexagon-htp")
                 .quantizationProfile("none")
                 .build();
 
@@ -530,7 +531,66 @@ class SdxProjectOutputServiceTest {
 
         assertTrue(failure.getMessage().contains("No SDX target compiler is configured"));
         assertFalse(Files.exists(workspace.resolve(
-                "outputs/unconfigured-android-arm64-vulkan.kproject")));
+                "outputs/unconfigured-android-arm64-hexagon-htp.kproject")));
+    }
+
+    @Test
+    void stagesUnquantizedAndroidVulkanProjectWithBuiltInDeviceCompilationPolicy()
+            throws Exception {
+        Path projectRoot = createSourceProject();
+        Path workspace = temp.resolve("vulkan-staging");
+        Files.createDirectories(workspace);
+        Path sourceSdz = workspace.resolve("vulkan-model.sdz");
+        writeSdz(sourceSdz);
+        writeCompleteTextAssets(workspace);
+
+        SdxStagingProperties properties = new SdxStagingProperties();
+        properties.setCacheDir(temp.resolve("vulkan-sdx-cache"));
+        SdxProjectOutputService service = new SdxProjectOutputService(
+                temp.resolve("models"), projectRoot, properties, null);
+        DownloadRequest request = DownloadRequest.builder()
+                .source("huggingface")
+                .repository("Qwen/Qwen2.5-0.5B-Instruct")
+                .revision("main")
+                .modelId("vulkan-fp16")
+                .modelType(ModelType.LLM_GGML)
+                .format("sdz")
+                .outputFormat("kproject")
+                .targetProfile("android-arm64-vulkan")
+                .quantizationProfile("none")
+                .build();
+
+        Path archive = service.createProject(workspace, sourceSdz, request);
+        Path imported = temp.resolve("vulkan-imported-project");
+        new ProjectArchiveService().importProject(archive, imported);
+        Path targetSdz = imported.resolve(
+                "data/models/android-arm64-vulkan/model.sdz");
+        SdxCompiledModel resolved = new SdxModelCache(
+                temp.resolve("vulkan-runtime-cache")).resolve(
+                        targetSdz,
+                        SdxTargetProfile.ANDROID_ARM64_VULKAN);
+
+        SdxVulkanDevicePolicy policy = SdxVulkanDevicePolicy.load(
+                resolved.runtimeModelPath()
+                        .resolve("artifacts/vulkan/spirv")
+                        .resolve(SdxVulkanDevicePolicy.FILE_NAME));
+        assertEquals(SdxVulkanDevicePolicy.POLICY_ABI, policy.policyAbi());
+        assertEquals("android-arm64-vulkan", policy.target());
+        assertEquals("Android_Vulkan_1_1", policy.targetSoc());
+        assertEquals(resolved.sourceIdentity().sha256(), policy.sourceSha256());
+        assertEquals(SdxVulkanDevicePolicy.COMPILATION_LOCATION, policy.compilationLocation());
+        assertFalse(policy.allowCpuFallback());
+        assertTrue(policy.persistentCache());
+        assertFalse(resolved.quantizationConfigPath().isPresent());
+        resolved.requireTextModelAssets();
+
+        KompileProjectManifest manifest = new KompileProjectStore().load(imported);
+        assertEquals(
+                "sdx-vulkan-device-policy",
+                manifest.getModels().get(0).getMetadata().get("sdxCompilerId"));
+        assertEquals(
+                "none",
+                manifest.getModels().get(0).getMetadata().get("quantization"));
     }
 
     @Test
