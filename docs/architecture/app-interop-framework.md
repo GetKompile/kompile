@@ -195,4 +195,4 @@ To build a new companion application that plugs cleanly into the Kompile harness
 - **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** — End-user guide for installing and running companions alongside `cli-harness`
 - **[Web Harness Deep Dive](../concepts/web-harness.md)** — How the browser UI streams from the CLI harness
 - **[Model Staging Guide](/model-staging/)** — Model Staging (`:8090`) lifecycle, serving, and security boundary
-- **[Development Guide](/development/)** — Building Kompile modules and distributions from source
+- **[Underneath the Hood: How the Engine Works](/under-the-hood/)** — Local runtime, DSP compilation, MCP server architecture, and distributed crawl infrastructure

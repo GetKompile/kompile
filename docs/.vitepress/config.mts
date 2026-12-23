@@ -79,9 +79,9 @@ export default defineConfig({
     'design/**',
     'mcp-token-metrics/**',
     'visualizations/**',
+    'architecture/!(README|app-interop-framework|app-persona-boundary|release-distribution-unification|distributed-crawl-cluster|distributed-crawl-hardening|kgraph-portability|cli-extensions|curated-spin-distributions).md',
     // Library Development (separate site in docs-library/)
     'sdk/**',
-    'architecture/**',
     'development/**',
     'krucible/developers.md',
     'kronicle/developers.md',
@@ -90,9 +90,6 @@ export default defineConfig({
     'getting-started/extension-walkthrough.md',
     'cli/sdk.md',
     'cli/build-app.md',
-    'local-models/runtime-architecture.md',
-    'local-models/dsp-compilation.md',
-    'mcp/server-architecture.md',
     'server/rest-api.md',
     'public/**',
     'node_modules/**'
@@ -131,7 +128,7 @@ export default defineConfig({
             url: siteUrl,
             downloadUrl: 'https://github.com/GetKompile/kompile/releases',
             description:
-              'Open-source, local-first harness for AI agents. Unifies Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, hybrid reasoning, reasoning traces, and mechanical guardrails.',
+              'Standardize how you operate AI agent fleets at scale. One local-first harness for grounded knowledge work & research (graphs, ontologies, hybrid reasoning), data collection, coding, and local model execution.',
             offers: {
               '@type': 'Offer',
               price: '0',
@@ -184,6 +181,7 @@ export default defineConfig({
           { text: 'Configuration Reference', link: '/configuration/' },
           { text: 'Local Models & Companion Apps', link: '/local-models/' },
           { text: 'Platform & Knowledge Concepts', link: '/concepts/' },
+          { text: 'Underneath the Hood: How the Engine Works', link: '/under-the-hood/' },
           { text: 'Changelog', link: '/changelog' }
         ]
       },
@@ -450,6 +448,37 @@ export default defineConfig({
           { text: 'Skills & Templates', link: '/concepts/skills-and-templates' },
           { text: 'Code Projects', link: '/concepts/code-projects' },
           { text: 'Guardrails & Evaluation', link: '/concepts/guardrails-and-evaluation' }
+        ]
+      },
+      {
+        text: 'Underneath the Hood: How the Engine Works',
+        collapsed: true,
+        items: [
+          { text: 'Engine Overview', link: '/under-the-hood/' },
+          {
+            text: 'Runtime, Compiler & MCP Engine',
+            collapsed: false,
+            items: [
+              { text: 'How the Local Runtime Works', link: '/local-models/runtime-architecture' },
+              { text: 'Compilation & Backends by OS (DSP)', link: '/local-models/dsp-compilation' },
+              { text: 'How the MCP Server Works', link: '/mcp/server-architecture' }
+            ]
+          },
+          {
+            text: 'System & Distributed Infrastructure',
+            collapsed: false,
+            items: [
+              { text: 'System Architecture Overview', link: '/architecture/' },
+              { text: 'App Interop Framework', link: '/architecture/app-interop-framework' },
+              { text: 'App Persona Boundary', link: '/architecture/app-persona-boundary' },
+              { text: 'CLI Extension Composition', link: '/architecture/cli-extensions' },
+              { text: 'Distributed Crawl Cluster', link: '/architecture/distributed-crawl-cluster' },
+              { text: 'Distributed Crawl Hardening', link: '/architecture/distributed-crawl-hardening' },
+              { text: 'KGraph Portability Contract', link: '/architecture/kgraph-portability' },
+              { text: 'Release Distributions', link: '/architecture/release-distribution-unification' },
+              { text: 'Curated Spin Distributions', link: '/architecture/curated-spin-distributions' }
+            ]
+          }
         ]
       }
     ],

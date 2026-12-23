@@ -46,7 +46,8 @@ const curatedSections = [
       { file: 'getting-started/data-wrangling-and-logistics.md', url: '/getting-started/data-wrangling-and-logistics', title: 'Large-Scale Data Wrangling & Catalogs', summary: 'Organizing high-volume SKUs, parts, supplier spreadsheets, PDFs, invoices, and ERP exports.' },
       { file: 'krucible/index.md', url: '/krucible/', title: 'Krucible (Messy Catalogs & Ops Data)', summary: 'Plain-English analyst workbench for product catalogs, parts/SKUs, Excel, PDFs, and 11 read-only ERPs.' },
       { file: 'kronicle/index.md', url: '/kronicle/', title: 'Kronicle (Personal Brain & Knowledge Recorder)', summary: 'Local-first voice memos, notes, clippings, and emergent personal graphs.' },
-      { file: 'local-models/README.md', url: '/local-models/', title: 'Local Models & local-runtime', summary: 'Zero-server local embeddings, OCR/VLM, and open-weight model serving.' }
+      { file: 'local-models/README.md', url: '/local-models/', title: 'Local Models & local-runtime', summary: 'Zero-server local embeddings, OCR/VLM, and open-weight model serving.' },
+      { file: 'under-the-hood/README.md', url: '/under-the-hood/', title: 'Underneath the Hood: How the Engine Works', summary: 'Underlying infrastructure: local runtime architecture, DSP compilation & backends, MCP server architecture, app persona boundaries, distributed crawls, and .kgraph portability.' }
     ]
   }
 ]
