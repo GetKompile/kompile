@@ -533,6 +533,49 @@ class DirectLlmClientKompileServingTest {
         }
     }
 
+    @Test
+    void stripsGemma4ChannelThoughtAndToolCallMarkersDuringIncrementalStreaming() {
+        // 1. Empty Gemma-4 thought channel followed by answer prose (the exact stray-tag bug)
+        String emptyThought = "<|channel>thought\n<channel|>Test received — harness and memory recall are working.";
+        StringBuilder thinking1 = new StringBuilder();
+        StringBuilder content1 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink1 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking1::append, content1::append, () -> false);
+        for (int i = 0; i < emptyThought.length(); i++) {
+            sink1.accept(emptyThought.substring(i, i + 1));
+        }
+        sink1.flushTail();
+        assertEquals("", thinking1.toString());
+        assertFalse(sink1.emittedThinking());
+        assertEquals("Test received — harness and memory recall are working.", content1.toString());
+
+        // 2. Non-empty Gemma-4 thought channel routed to thinkingOut, answer to contentOut
+        String withThought = "<|channel>thought\nChecking status first.\n<channel|>All systems nominal.";
+        StringBuilder thinking2 = new StringBuilder();
+        StringBuilder content2 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink2 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking2::append, content2::append, () -> false);
+        for (int i = 0; i < withThought.length(); i++) {
+            sink2.accept(withThought.substring(i, i + 1));
+        }
+        sink2.flushTail();
+        assertEquals("Checking status first.\n", thinking2.toString());
+        assertEquals("All systems nominal.", content2.toString());
+
+        // 3. Gemma-4 native <|tool_call> block suppressed from visible content
+        String toolTurn = "<|channel>thought\nNeed memory.<channel|><|tool_call>call:memory{action:<|\"|>recall<|\"|>}<tool_call|>";
+        StringBuilder thinking3 = new StringBuilder();
+        StringBuilder content3 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink3 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking3::append, content3::append, () -> false);
+        for (int i = 0; i < toolTurn.length(); i++) {
+            sink3.accept(toolTurn.substring(i, i + 1));
+        }
+        sink3.flushTail();
+        assertEquals("Need memory.", thinking3.toString());
+        assertEquals("", content3.toString());
+    }
+
     private int countRole(JsonNode request, String role) {
         int count = 0;
         for (JsonNode message : request.path("request").path("messages")) {

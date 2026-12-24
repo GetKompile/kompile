@@ -5679,7 +5679,10 @@ public class DirectLlmClient implements AutoCloseable {
                     boolean hasRecipientFraming = rawText.contains("<|message|>")
                             || rawText.contains("<|eom|>")
                             || rawText.contains("<|eot|>")
-                            || rawText.contains("<|start|>");
+                            || rawText.contains("<|start|>")
+                            || rawText.contains("<|channel>")
+                            || rawText.contains("<channel|>")
+                            || rawText.contains("<|tool_call>");
                     boolean useCleanedContent = rescued || rawText.isBlank()
                             || !reasoning.isEmpty() || !result.toolCalls.isEmpty()
                             || hasRecipientFraming;
@@ -5924,13 +5927,15 @@ public class DirectLlmClient implements AutoCloseable {
     static final class LocalIncrementalStreamSink {
         private static final String THINK_OPEN = "<think>";
         private static final String THINK_CLOSE = "</think>";
+        private static final String GEMMA_THOUGHT_OPEN = "<|channel>thought";
+        private static final String GEMMA_CHANNEL_CLOSE = "<channel|>";
         private static final String MUSE_START = "<|start|>";
         private static final String MUSE_MESSAGE = "<|message|>";
         private static final String MUSE_EOM = "<|eom|>";
         private static final String MUSE_EOT = "<|eot|>";
         private static final String ATEM_START = "<atem:function_calls>";
         private static final List<String> TOOL_MARKERS = List.of(
-                "<tool_call>", "<|tool_call_start|>", "<|call:", ATEM_START);
+                "<tool_call>", "<|tool_call>", "<|tool_call_start|>", "<|call:", ATEM_START);
         private static final List<String> MUSE_BODY_BOUNDARIES = List.of(
                 MUSE_EOM, MUSE_EOT, MUSE_START);
         private static final Pattern MUSE_HEADER = Pattern.compile(
@@ -5953,6 +5958,8 @@ public class DirectLlmClient implements AutoCloseable {
         private final StringBuilder pending = new StringBuilder();
         private boolean atStreamStart = true;
         private boolean inThink = false;
+        private String activeThinkClose = THINK_CLOSE;
+        private boolean stripLeadingThinkNewline = false;
         private boolean suppressToolText = false;
         private boolean emittedThinking = false;
         private boolean emittedContent = false;
@@ -6017,14 +6024,31 @@ public class DirectLlmClient implements AutoCloseable {
                     atStreamStart = false;
                 }
                 if (inThink) {
-                    int closeIdx = buf.indexOf(THINK_CLOSE);
+                    if (stripLeadingThinkNewline) {
+                        if (buf.startsWith("\r\n")) {
+                            pending.delete(0, 2);
+                            stripLeadingThinkNewline = false;
+                            continue;
+                        }
+                        if (buf.startsWith("\n")) {
+                            pending.delete(0, 1);
+                            stripLeadingThinkNewline = false;
+                            continue;
+                        }
+                        if (buf.equals("\r") && !flushAll) {
+                            break;
+                        }
+                        stripLeadingThinkNewline = false;
+                    }
+                    int closeIdx = buf.indexOf(activeThinkClose);
                     if (closeIdx >= 0) {
                         emitThinking(buf.substring(0, closeIdx));
-                        pending.delete(0, closeIdx + THINK_CLOSE.length());
+                        pending.delete(0, closeIdx + activeThinkClose.length());
                         inThink = false;
+                        activeThinkClose = THINK_CLOSE;
                         continue;
                     }
-                    int keep = flushAll ? 0 : partialSuffixOverlap(buf, THINK_CLOSE);
+                    int keep = flushAll ? 0 : partialSuffixOverlap(buf, activeThinkClose);
                     int emitLen = buf.length() - keep;
                     if (emitLen > 0) {
                         emitThinking(buf.substring(0, emitLen));
@@ -6033,11 +6057,34 @@ public class DirectLlmClient implements AutoCloseable {
                     break;
                 } else {
                     int thinkIdx = buf.indexOf(THINK_OPEN);
+                    int gemmaIdx = buf.indexOf(GEMMA_THOUGHT_OPEN);
+                    int openIdx;
+                    String openTag;
+                    String closeTag;
+                    boolean stripNewline;
+                    if (thinkIdx >= 0 && (gemmaIdx < 0 || thinkIdx <= gemmaIdx)) {
+                        openIdx = thinkIdx;
+                        openTag = THINK_OPEN;
+                        closeTag = THINK_CLOSE;
+                        stripNewline = false;
+                    } else if (gemmaIdx >= 0) {
+                        openIdx = gemmaIdx;
+                        openTag = GEMMA_THOUGHT_OPEN;
+                        closeTag = GEMMA_CHANNEL_CLOSE;
+                        stripNewline = true;
+                    } else {
+                        openIdx = -1;
+                        openTag = null;
+                        closeTag = THINK_CLOSE;
+                        stripNewline = false;
+                    }
                     int toolIdx = earliestMarker(buf, TOOL_MARKERS);
-                    if (thinkIdx >= 0 && (toolIdx < 0 || thinkIdx < toolIdx)) {
-                        emitContent(buf.substring(0, thinkIdx));
-                        pending.delete(0, thinkIdx + THINK_OPEN.length());
+                    if (openIdx >= 0 && (toolIdx < 0 || openIdx < toolIdx)) {
+                        emitContent(buf.substring(0, openIdx));
+                        pending.delete(0, openIdx + openTag.length());
                         inThink = true;
+                        activeThinkClose = closeTag;
+                        stripLeadingThinkNewline = stripNewline;
                         continue;
                     }
                     if (toolIdx >= 0) {
@@ -6308,7 +6355,9 @@ public class DirectLlmClient implements AutoCloseable {
         }
 
         private static int maxPartialOverlap(String buf) {
-            int keep = partialSuffixOverlap(buf, THINK_OPEN);
+            int keep = Math.max(
+                    partialSuffixOverlap(buf, THINK_OPEN),
+                    partialSuffixOverlap(buf, GEMMA_THOUGHT_OPEN));
             return Math.max(keep, maxPartialOverlap(buf, TOOL_MARKERS));
         }
 
