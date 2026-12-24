@@ -16,6 +16,7 @@
 
 package ai.kompile.modelmanager;
 
+import ai.kompile.cli.common.models.Dl4jFlatCacheSupport;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.modelmanager.xet.XetCasClient;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;

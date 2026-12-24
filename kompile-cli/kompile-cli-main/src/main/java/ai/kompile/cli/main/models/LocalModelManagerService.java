@@ -289,9 +289,9 @@ public final class LocalModelManagerService {
         }
 
         // 1a. DL4J flat HuggingFace cache (~/.cache/dl4j-llm-models/<org>-<repo>-<sha>-*)
-        for (ai.kompile.modelmanager.Dl4jFlatCacheSupport.FlatBundle bundle :
-                ai.kompile.modelmanager.Dl4jFlatCacheSupport.discoverFlatBundles(
-                        ai.kompile.modelmanager.Dl4jFlatCacheSupport.defaultCacheDir())) {
+        for (ai.kompile.cli.common.models.Dl4jFlatCacheSupport.FlatBundle bundle :
+                ai.kompile.cli.common.models.Dl4jFlatCacheSupport.discoverFlatBundles(
+                        ai.kompile.cli.common.models.Dl4jFlatCacheSupport.defaultCacheDir())) {
             String key = bundle.repoId().toLowerCase(Locale.ROOT);
             byIdLower.computeIfAbsent(key, k -> {
                 ObjectNode node = createModelNode(bundle.repoId(), "dl4j-cache", bundle.cacheDir());

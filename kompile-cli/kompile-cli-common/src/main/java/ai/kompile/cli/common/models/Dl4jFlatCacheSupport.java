@@ -7,7 +7,7 @@
  *
  *     http://www.apache.org/licenses/LICENSE-2.0
  */
-package ai.kompile.modelmanager;
+package ai.kompile.cli.common.models;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -35,10 +35,8 @@ import java.util.stream.Stream;
  * {@code LLMModelDownloader} under {@code ~/.cache/dl4j-llm-models/}, where every file is named
  * {@code <org>-<repo>-<40-hex-commit-sha>-<original-filename>}.
  *
- * <p>Materializing a pipeline model directory from a matching complete flat bundle uses zero-copy
- * symbolic links pointing directly to the cached weight shards and config/tokenizer files, avoiding
- * multi-gigabyte re-downloads or disk duplication while keeping standard HuggingFace directory
- * layouts intact for converters and serving.</p>
+ * <p>Lives in {@code kompile-cli-common} so both standalone {@code cli-harness} and
+ * {@code kompile-local-runtime} share one implementation without optional-classpath coupling.</p>
  */
 public final class Dl4jFlatCacheSupport {
 
@@ -185,7 +183,6 @@ public final class Dl4jFlatCacheSupport {
                 }
                 Path link = targetModelDir.resolve(origName);
                 if (Files.exists(link) || Files.isSymbolicLink(link)) {
-                    // Replace dangling links; keep existing valid files/links untouched.
                     if (!Files.exists(link) && Files.isSymbolicLink(link)) {
                         Files.deleteIfExists(link);
                     } else {

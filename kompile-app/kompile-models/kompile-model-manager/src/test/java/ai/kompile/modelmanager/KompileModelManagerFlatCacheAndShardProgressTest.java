@@ -9,6 +9,7 @@
  */
 package ai.kompile.modelmanager;
 
+import ai.kompile.cli.common.models.Dl4jFlatCacheSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
