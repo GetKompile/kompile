@@ -288,6 +288,19 @@ public final class LocalModelManagerService {
             }
         }
 
+        // 1a. DL4J flat HuggingFace cache (~/.cache/dl4j-llm-models/<org>-<repo>-<sha>-*)
+        for (ai.kompile.modelmanager.Dl4jFlatCacheSupport.FlatBundle bundle :
+                ai.kompile.modelmanager.Dl4jFlatCacheSupport.discoverFlatBundles(
+                        ai.kompile.modelmanager.Dl4jFlatCacheSupport.defaultCacheDir())) {
+            String key = bundle.repoId().toLowerCase(Locale.ROOT);
+            byIdLower.computeIfAbsent(key, k -> {
+                ObjectNode node = createModelNode(bundle.repoId(), "dl4j-cache", bundle.cacheDir());
+                node.put("sizeBytes", bundle.totalBytes());
+                node.put("removable", false);
+                return node;
+            });
+        }
+
         // 1b. User local model catalog (~/.kompile/models/<id> with training-artifact.json / catalog.json)
         Set<Path> catalogDirs = new LinkedHashSet<>();
         for (LocalModelCatalog.Entry entry : LocalModelCatalog.list(normHome)) {

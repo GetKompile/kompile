@@ -3396,6 +3396,7 @@ public class AgenticChatLoop {
     /** Only per-turn/per-attempt/per-batch data; live host controls stay on the owner. */
     private static class TurnState {
         final StringBuilder fullResponse = new StringBuilder();
+        int fullResponseLengthBeforeIteration;
         int iteration;
         int inlineEnforcerCorrections;
         // Model requests this turn made: one per iteration, or as many as the provider
@@ -3904,6 +3905,7 @@ public class AgenticChatLoop {
             }
 
             // Accumulate text output
+            fullResponseLengthBeforeIteration = fullResponse.length();
             if (!result.text.isEmpty()) {
                 fullResponse.append(result.text);
                 conversationLedger.append(
@@ -4166,6 +4168,7 @@ public class AgenticChatLoop {
                 }
                 // The agent answers again after its memory call; the held answer is not shown.
                 responseHold.discard();
+                fullResponse.setLength(fullResponseLengthBeforeIteration);
                 memoryMandateCorrections++;
                 emitLine(renderer.yellow("[memory] no memory call this turn — holding the response (correction "
                         + memoryMandateCorrections + "/" + settings.maxCorrections() + ")"));

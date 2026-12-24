@@ -779,6 +779,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     }
 
     /**
+     * Live chunked-prefill progress snapshot while a chunked prefill is executing, or
+     * {@code null} when idle or decoding.
+     */
+    public GenerationPipeline.PrefillProgress getActivePrefillProgress() {
+        LoadedModel current = this.loaded;
+        return current == null ? null : current.backend.activePrefillProgress();
+    }
+
+    /**
      * Thinking/reasoning controls declared by the loaded model's chat template, or
      * {@link LocalModelMetadata.ThinkingControls#NONE} when none are declared.
      * Surfaces in {@code /api/llm/status} so chat harnesses and OpenAI facades can reconcile
@@ -2874,6 +2883,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return null;
         }
 
+        /** Live chunked-prefill progress snapshot, or null when not prefilling. */
+        default GenerationPipeline.PrefillProgress activePrefillProgress() {
+            return null;
+        }
+
         /** Live DSP execution phase of the active decode/prefill plan, or null if unavailable. */
         default String dspPlanPhase() {
             return null;
@@ -2955,6 +2969,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         @Override
         public GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope() {
             return pipeline == null ? null : pipeline.getRuntimeEnvelope();
+        }
+
+        @Override
+        public GenerationPipeline.PrefillProgress activePrefillProgress() {
+            return pipeline == null ? null : pipeline.getActivePrefillProgress();
         }
 
         @Override

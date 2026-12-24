@@ -41,6 +41,10 @@ describe('CLI-style chat activity indicator', () => {
     }).label).toBe('Compiling plan');
     expect(chatActivity({
       streaming: true,
+      runStatus: { phase: 'prefilling', message: 'Prefilling prompt (3/8 chunks · 38%)' }
+    }).label).toBe('Prefilling prompt (3/8 chunks · 38%)');
+    expect(chatActivity({
+      streaming: true,
       runStatus: { phase: 'generating', message: 'Generating response...' }
     }).label).toBe('Generating');
     expect(chatActivity({

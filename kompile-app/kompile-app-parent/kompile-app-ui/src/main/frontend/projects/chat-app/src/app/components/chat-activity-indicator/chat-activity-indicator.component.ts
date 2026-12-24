@@ -27,6 +27,7 @@ export function runStatusShortLabel(status: HarnessRunStatus | null | undefined)
     case 'starting_server': return 'Starting local server';
     case 'loading_model': return 'Loading model';
     case 'compiling': return 'Compiling plan';
+    case 'prefilling': return status.message || 'Prefilling prompt';
     case 'evaluating': return 'Processing prompt';
     case 'generating': return 'Generating';
     default: return status.message;

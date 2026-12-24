@@ -1555,6 +1555,10 @@ public class KompileModelManager {
         String requestedQuant = (preferredQuant != null && !preferredQuant.isBlank()) ? preferredQuant.trim() : null;
         Path modelDir = getPipelineModelDirectory(huggingFaceRepoId);
         Files.createDirectories(modelDir);
+        if (!hasCachedWeightFile(modelDir)) {
+            Dl4jFlatCacheSupport.tryMaterializeSymlinkDirectory(
+                    huggingFaceRepoId, Dl4jFlatCacheSupport.defaultCacheDir(), modelDir);
+        }
 
         emitProgress(structuredProgress, new DownloadProgress(
                 "resolving", null, 0L, -1L, 0L, -1L, 0, 0,
@@ -2560,6 +2564,9 @@ public class KompileModelManager {
             }
         } else {
             int fileWorkers = Math.min(DEFAULT_CONCURRENT_SHARDS, toFetch.size());
+            final long baseBytes = priorBytes + shardBytes;
+            ConcurrentShardProgressAggregator shardProgress = new ConcurrentShardProgressAggregator(
+                    baseBytes, batchTotalBytes, structuredProgress);
             AtomicLong sharedShardBytes = new AtomicLong(shardBytes);
             ExecutorService shardPool = Executors.newFixedThreadPool(fileWorkers, r -> {
                 Thread t = new Thread(r, "kompile-hf-shard-dl");
@@ -2570,14 +2577,16 @@ public class KompileModelManager {
                 List<Future<?>> futures = new ArrayList<>(toFetch.size());
                 for (PendingShard item : toFetch) {
                     futures.add(shardPool.submit(() -> {
+                        Consumer<DownloadProgress> shardCallback = shardProgress.forShard(item.name());
                         long written = downloadSingleFile(
                                 baseUrl + "/" + item.name(), item.destination(), httpClient, hfToken, progressConsumer,
-                                item.knownSize(), priorBytes + sharedShardBytes.get(), batchTotalBytes,
-                                item.index(), totalShards, structuredProgress, true, CONCURRENT_SHARD_CONNECTIONS);
+                                item.knownSize(), 0L, batchTotalBytes,
+                                item.index(), totalShards, shardCallback, true, CONCURRENT_SHARD_CONNECTIONS);
                         if (written < 0L || !Files.isRegularFile(item.destination())) {
                             throw new IOException("Failed to download SafeTensors shard " + item.index()
                                     + " of " + totalShards + ": " + item.name());
                         }
+                        shardProgress.recordCompleted(item.name(), written);
                         sharedShardBytes.addAndGet(written);
                         return null;
                     }));
@@ -4140,6 +4149,77 @@ public class KompileModelManager {
     }
 
     /**
+     * Thread-safe progress aggregator for concurrent multi-shard downloads: tracks the high-water
+     * byte count of each shard independently and reports the monotonically non-decreasing sum
+     * across all active and completed shards so concurrent workers never overwrite each other's
+     * progress backwards.
+     */
+    static final class ConcurrentShardProgressAggregator {
+        private final long baseBytes;
+        private final long batchTotalBytes;
+        private final Consumer<DownloadProgress> delegate;
+        private final ConcurrentHashMap<String, Long> perShardBytes = new ConcurrentHashMap<>();
+        private final AtomicLong highWaterBytes;
+
+        ConcurrentShardProgressAggregator(
+                long baseBytes, long batchTotalBytes, Consumer<DownloadProgress> delegate) {
+            this.baseBytes = Math.max(0L, baseBytes);
+            this.batchTotalBytes = batchTotalBytes;
+            this.delegate = delegate;
+            this.highWaterBytes = new AtomicLong(this.baseBytes);
+        }
+
+        Consumer<DownloadProgress> forShard(String shardName) {
+            if (delegate == null) {
+                return null;
+            }
+            return progress -> {
+                if (progress == null) {
+                    return;
+                }
+                String key = (progress.fileName() != null && !progress.fileName().isBlank())
+                        ? progress.fileName() : shardName;
+                long fileBytes = Math.max(0L, progress.fileBytesDownloaded());
+                if (key != null && !key.isBlank()) {
+                    perShardBytes.merge(key, fileBytes, Math::max);
+                }
+                long aggregate = currentAggregateBytes();
+                long reported = highWaterBytes.accumulateAndGet(aggregate, Math::max);
+                long effectiveTotal = batchTotalBytes > 0L
+                        ? Math.max(batchTotalBytes, reported)
+                        : progress.totalBytes();
+                emitProgress(delegate, new DownloadProgress(
+                        progress.phase(),
+                        progress.fileName(),
+                        progress.fileBytesDownloaded(),
+                        progress.fileTotalBytes(),
+                        reported,
+                        effectiveTotal,
+                        progress.fileIndex(),
+                        progress.totalFiles(),
+                        progress.message()));
+            };
+        }
+
+        void recordCompleted(String shardName, long bytesWritten) {
+            if (shardName != null && !shardName.isBlank() && bytesWritten > 0L) {
+                perShardBytes.merge(shardName, bytesWritten, Math::max);
+                highWaterBytes.accumulateAndGet(currentAggregateBytes(), Math::max);
+            }
+        }
+
+        private long currentAggregateBytes() {
+            long sum = baseBytes;
+            for (Long v : perShardBytes.values()) {
+                if (v != null && v > 0L) {
+                    sum += v;
+                }
+            }
+            return sum;
+        }
+    }
+
+    /**
      * Check if a pipeline model is cached locally.
      *
      * @param huggingFaceRepoId The HuggingFace repository ID
@@ -4147,6 +4227,19 @@ public class KompileModelManager {
      */
     public boolean isPipelineModelCached(String huggingFaceRepoId) {
         Path modelDir = getPipelineModelDirectory(huggingFaceRepoId);
+        if (isPipelineModelDirectoryPopulated(modelDir)) {
+            return true;
+        }
+        // Reuse DL4J's flat ~/.cache/dl4j-llm-models/<org>-<repo>-<sha>-* cache via zero-copy
+        // symlinks so already-downloaded safetensors/GGUF models are never re-downloaded.
+        if (Dl4jFlatCacheSupport.tryMaterializeSymlinkDirectory(
+                huggingFaceRepoId, Dl4jFlatCacheSupport.defaultCacheDir(), modelDir)) {
+            return isPipelineModelDirectoryPopulated(modelDir);
+        }
+        return false;
+    }
+
+    private boolean isPipelineModelDirectoryPopulated(Path modelDir) {
         if (!Files.exists(modelDir) || !Files.isDirectory(modelDir)) {
             return false;
         }

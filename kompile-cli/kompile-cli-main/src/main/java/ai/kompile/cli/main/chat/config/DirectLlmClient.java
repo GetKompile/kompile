@@ -6355,6 +6355,29 @@ public class DirectLlmClient implements AutoCloseable {
                             modelName, "DSP: " + dspPhase + " (first generation warmup)", elapsedMs);
                     return;
                 }
+                if (status.path("prefillActive").asBoolean(false)) {
+                    int chunkIdx = status.path("prefillChunkIndex").asInt(0);
+                    int totalChunks = status.path("prefillTotalChunks").asInt(0);
+                    int processedTokens = status.path("prefillProcessedTokens").asInt(0);
+                    int totalTokens = status.path("prefillTotalTokens").asInt(0);
+                    int reusedTokens = status.path("prefillReusedTokens").asInt(0);
+                    String prefillSummary = status.path("prefillSummary").asText("").trim();
+                    if (prefillSummary.isBlank()) {
+                        int pct = totalTokens > 0
+                                ? Math.min(100, (int) Math.round((100.0 * processedTokens) / totalTokens))
+                                : 0;
+                        prefillSummary = totalChunks > 0
+                                ? String.format("Prefilling prompt (%d/%d chunks · %d%%)", chunkIdx, totalChunks, pct)
+                                : "Prefilling prompt...";
+                    }
+                    String detail = totalTokens > 0
+                            ? (reusedTokens > 0
+                                    ? String.format("%,d/%,d tokens (%,d cached)", processedTokens, totalTokens, reusedTokens)
+                                    : String.format("%,d/%,d tokens", processedTokens, totalTokens))
+                            : null;
+                    emitStatus("prefilling", prefillSummary, modelName, detail, elapsedMs);
+                    return;
+                }
                 String detail = dspPhase.isBlank() ? null : "Inference (" + dspPhase + ")";
                 emitStatus("generating", "Generating response with " + modelName + "...",
                         modelName, detail, elapsedMs);

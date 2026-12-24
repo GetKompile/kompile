@@ -393,7 +393,36 @@ public class LlmModelController {
             // and Triton compile counters describe THIS generation, not the last load.
             languageModel.pollDspPhaseNow();
         }
-        response.put("dspPlanPhase", languageModel.getDspPlanPhase());
+        String dspPlanPhase = languageModel.getDspPlanPhase();
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipeline.PrefillProgress prefill =
+                languageModel.getActivePrefillProgress();
+        if (prefill != null && prefill.getTotalChunks() > 0) {
+            int totalTokens = Math.max(1, prefill.getTotalTokens());
+            int processedTokens = Math.max(0, Math.min(prefill.getProcessedTokens(), totalTokens));
+            int pct = Math.min(100, (int) Math.round((100.0 * processedTokens) / totalTokens));
+            long prefillElapsedMs = Math.max(0L, System.currentTimeMillis() - prefill.getStartedAtMs());
+            response.put("prefillActive", true);
+            response.put("prefillChunkIndex", prefill.getChunkIndex());
+            response.put("prefillTotalChunks", prefill.getTotalChunks());
+            response.put("prefillProcessedTokens", processedTokens);
+            response.put("prefillTotalTokens", prefill.getTotalTokens());
+            response.put("prefillReusedTokens", prefill.getReusedPrefixTokens());
+            response.put("prefillElapsedMs", prefillElapsedMs);
+            String prefillSummary = String.format(
+                    "Prefilling prompt (%d/%d chunks · %d%% · %,d/%,d tok)",
+                    prefill.getChunkIndex(), prefill.getTotalChunks(), pct,
+                    processedTokens, prefill.getTotalTokens());
+            response.put("prefillSummary", prefillSummary);
+            if (dspPlanPhase == null || dspPlanPhase.isBlank()
+                    || dspPlanPhase.toUpperCase(java.util.Locale.ROOT).contains("REPLAY")
+                    || dspPlanPhase.toUpperCase(java.util.Locale.ROOT).contains("READY")
+                    || dspPlanPhase.toUpperCase(java.util.Locale.ROOT).contains("STEADY")) {
+                dspPlanPhase = prefillSummary;
+            }
+        } else {
+            response.put("prefillActive", false);
+        }
+        response.put("dspPlanPhase", dspPlanPhase);
         response.put("dspFrozenCount", languageModel.getDspFrozenCount());
         response.put("dspPlanReport", languageModel.getDspPlanReport());
         response.put("dspCompilationStats", languageModel.getDspCompilationStats());
