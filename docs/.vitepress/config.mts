@@ -85,7 +85,6 @@ export default defineConfig({
     'development/**',
     'krucible/developers.md',
     'kronicle/developers.md',
-    'concepts/mobile-embeddable-harness.md',
     'concepts/custom-harness-integration.md',
     'getting-started/extension-walkthrough.md',
     'cli/sdk.md',
@@ -461,7 +460,8 @@ export default defineConfig({
             items: [
               { text: 'How the Local Runtime Works', link: '/local-models/runtime-architecture' },
               { text: 'Compilation & Backends by OS (DSP)', link: '/local-models/dsp-compilation' },
-              { text: 'How the MCP Server Works', link: '/mcp/server-architecture' }
+              { text: 'How the MCP Server Works', link: '/mcp/server-architecture' },
+              { text: 'Embeddable AOT Mobile Harness (Android & iOS)', link: '/concepts/mobile-embeddable-harness' }
             ]
           },
           {

@@ -5,7 +5,7 @@ This section is for readers who want to inspect **Kompile's underlying infrastru
 > [!NOTE]
 > **Looking to use Kompile as an end user?** You do not need anything in this section to run agent fleets, crawl documents, or use hybrid reasoning — start with **[Quick Start](/getting-started/)** or **[Small Models + Graph Decision Support](/getting-started/small-model-local-reasoning)** instead.
 >
-> **Looking to embed Kompile as a library/SDK or build from source?** SDKs, REST APIs, C ABI embedding, and source-build contributor guides live separately in the **Library Development** documentation (`docs-library/`).
+> **Looking to embed Kompile as a multi-language SDK or build from source?** Multi-language SDKs, REST APIs, extension authoring, and source-build contributor guides live separately in the **Library Development** documentation (`docs-library/`).
 
 ---
 
@@ -16,6 +16,7 @@ This section is for readers who want to inspect **Kompile's underlying infrastru
 | **[How the Local Runtime Works](/local-models/runtime-architecture)** | Why Kompile ships a unified compiler-first runtime (`local-runtime`), supported OS/hardware targets, and how local inference, embeddings, OCR, and training share one engine |
 | **[Compilation & Backends by OS (DSP)](/local-models/dsp-compilation)** | How DynamicShapePlan (DSP) graph compilation, kernel lowering, memory planning, and disk plan caching map across Linux, macOS, Windows, Android, and cloud hardware |
 | **[How the MCP Server Works](/mcp/server-architecture)** | Stdio, shared daemon, and HTTP/SSE transports, dynamic tool activation, schema compaction, out-of-band `ref:ID` caching, and guardrail middleware inside every tool call |
+| **[Embeddable AOT Mobile Harness (Android & iOS)](/concepts/mobile-embeddable-harness)** | Embedding Kompile's ahead-of-time compiled native harness (`libkompile_harness_android.so` and `kompile-harness-ios-arm64.xcframework`) inside your own native apps via the 14-function `kmh_*` C ABI and poll-based `hostTools` bridge |
 
 ---
 

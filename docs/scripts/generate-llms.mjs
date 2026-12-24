@@ -47,7 +47,8 @@ const curatedSections = [
       { file: 'krucible/index.md', url: '/krucible/', title: 'Krucible (Messy Catalogs & Ops Data)', summary: 'Plain-English analyst workbench for product catalogs, parts/SKUs, Excel, PDFs, and 11 read-only ERPs.' },
       { file: 'kronicle/index.md', url: '/kronicle/', title: 'Kronicle (Personal Brain & Knowledge Recorder)', summary: 'Local-first voice memos, notes, clippings, and emergent personal graphs.' },
       { file: 'local-models/README.md', url: '/local-models/', title: 'Local Models & local-runtime', summary: 'Zero-server local embeddings, OCR/VLM, and open-weight model serving.' },
-      { file: 'under-the-hood/README.md', url: '/under-the-hood/', title: 'Underneath the Hood: How the Engine Works', summary: 'Underlying infrastructure: local runtime architecture, DSP compilation & backends, MCP server architecture, app persona boundaries, distributed crawls, and .kgraph portability.' }
+      { file: 'under-the-hood/README.md', url: '/under-the-hood/', title: 'Underneath the Hood: How the Engine Works', summary: 'Underlying infrastructure: local runtime architecture, DSP compilation & backends, MCP server architecture, embeddable AOT mobile harness, app persona boundaries, distributed crawls, and .kgraph portability.' },
+      { file: 'concepts/mobile-embeddable-harness.md', url: '/concepts/mobile-embeddable-harness', title: 'Embeddable AOT Mobile Harness (Android & iOS)', summary: 'Embed Kompile ahead-of-time compiled native harness (Android .so and iOS XCFramework) in your own apps via the 14-function kmh_* C ABI and poll-based hostTools bridge.' }
     ]
   }
 ]
