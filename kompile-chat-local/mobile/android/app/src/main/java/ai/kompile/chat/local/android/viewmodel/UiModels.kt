@@ -3,6 +3,7 @@ package ai.kompile.chat.local.android.viewmodel
 import ai.kompile.chat.local.android.acquisition.HuggingFaceGgmlAcquisition
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnostic
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticPolicy
+import ai.kompile.chat.local.android.diagnostics.InferenceStageKind
 import ai.kompile.chat.local.android.prefs.HuggingFaceImportCheckpoint
 import ai.kompile.chat.local.android.prefs.HuggingFaceImportCheckpointStage
 import ai.kompile.chat.local.android.staging.ModelStagingHandoff
@@ -55,6 +56,14 @@ data class StreamingUiState(
     val generatedChunks: Int = 0,
     val nativeActivity: String? = null,
     val nativeActivityDetail: String? = null,
+    val stageKind: InferenceStageKind = InferenceStageKind.STARTING,
+    val promptTokens: Int? = null,
+    val prefillCompletedTokens: Int? = null,
+    val compiledShaders: Int = 0,
+    val cachedShaders: Int = 0,
+    val dspCompileElapsedMs: Long = 0L,
+    val prefillElapsedMs: Long = 0L,
+    val runtimeMemorySummary: String? = null,
 )
 
 /** Explicit local-model lifecycle state; expected first-run setup is not an error. */

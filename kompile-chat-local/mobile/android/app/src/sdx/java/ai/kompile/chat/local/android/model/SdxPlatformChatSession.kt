@@ -6,6 +6,7 @@ import ai.kompile.chat.local.ChatException
 import ai.kompile.chat.local.GenOptions
 import ai.kompile.chat.local.android.BuildConfig
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
+import ai.kompile.chat.local.android.diagnostics.DspLivePhaseFile
 import ai.kompile.chat.local.android.diagnostics.NativeOperationCheckpoint
 import ai.kompile.chat.local.android.diagnostics.NativeOperationTransaction
 import ai.kompile.chat.local.android.diagnostics.SmokeDecodeTraceLog
@@ -206,6 +207,13 @@ internal object SdxPlatformRuntimeOwner {
                 allowDirectory = false
             )
 
+            val livePhaseFile = DspLivePhaseFile.prepare(applicationContext)
+            DspLivePhaseFile.writeStage(
+                target = livePhaseFile,
+                phase = "model_load",
+                detail = "Loading ${source.name} on $routeName",
+                source = "app",
+            )
             checkpointLoad(trace, loadTransaction, NativeOperationCheckpoint.LOAD_MODEL_BUNDLE)
             val loadHeartbeat = trace.startHeartbeat(
                 loadTransaction.snapshot().attemptId,
@@ -231,6 +239,7 @@ internal object SdxPlatformRuntimeOwner {
                 )
             } finally {
                 loadHeartbeat.close()
+                DspLivePhaseFile.writeStage(livePhaseFile, phase = "idle", source = "app")
             } ?: throw ChatException(
                 "SDX could not load the canonical compiled bundle: " +
                     lastError(abi, runtimeHandle)
@@ -244,6 +253,7 @@ internal object SdxPlatformRuntimeOwner {
                 routeName = routeName,
                 modelId = "$modelIdPrefix:${source.name}",
                 trace = trace,
+                livePhaseFile = livePhaseFile,
             )
             loadTransaction.complete()
             return session
@@ -377,7 +387,8 @@ internal object SdxPlatformRuntimeOwner {
         private val model: SdxNativeHandle,
         override val routeName: String,
         override val modelId: String,
-        private val trace: SmokeDecodeTraceLog
+        private val trace: SmokeDecodeTraceLog,
+        private val livePhaseFile: File,
     ) : SdxOwnedPlatformChatSession {
         private val cancelRequested = AtomicBoolean(false)
 
@@ -391,6 +402,12 @@ internal object SdxPlatformRuntimeOwner {
             val attemptId = operation.snapshot().attemptId
             val canonicalRequestJson = JSONObject(requestJson).toString()
 
+            DspLivePhaseFile.writeStage(
+                target = livePhaseFile,
+                phase = "render_prompt",
+                detail = "Rendering chat template",
+                source = "app",
+            )
             operation.checkpoint(NativeOperationCheckpoint.RENDER_CHAT_TEMPLATE)
             trace.record(
                 "render_prompt_enter",
@@ -421,6 +438,14 @@ internal object SdxPlatformRuntimeOwner {
                 tokenCount.status,
                 "SDX could not count rendered prompt tokens"
             )
+            DspLivePhaseFile.writeStage(
+                target = livePhaseFile,
+                phase = "prefill",
+                detail = "Running prefill or first-turn DSP compilation on $routeName",
+                source = "app",
+                promptTokens = tokenCount.count,
+                maxTokens = opts.maxTokens(),
+            )
             trace.record(
                 "render_prompt_return",
                 attemptId,
@@ -444,6 +469,17 @@ internal object SdxPlatformRuntimeOwner {
                         if (text.isNotEmpty()) {
                             val count = chunkCount.incrementAndGet()
                             val chars = chunkChars.addAndGet(text.length.toLong())
+                            if (count == 1 || count % 8 == 0) {
+                                DspLivePhaseFile.writeStage(
+                                    target = livePhaseFile,
+                                    phase = "decode",
+                                    detail = "Streaming tokens on $routeName",
+                                    source = "app",
+                                    promptTokens = tokenCount.count,
+                                    emittedTokens = count,
+                                    maxTokens = opts.maxTokens(),
+                                )
+                            }
                             onChunk?.accept(text)
                             if (count == 1 || count % 16 == 0) {
                                 val chunkFields = mutableMapOf<String, Any?>(
@@ -499,6 +535,7 @@ internal object SdxPlatformRuntimeOwner {
                 throw failure
             } finally {
                 heartbeat.close()
+                DspLivePhaseFile.writeStage(livePhaseFile, phase = "idle", source = "app")
             }
             trace.record(
                 "native_generate_return",

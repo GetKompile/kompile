@@ -391,47 +391,33 @@ struct ChatView: View {
             : (localGenerationStartedAt ?? Date())
         let isLocalTurn = isGenerating && !harnessVm.isStreamingTurn
 
-        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
-            let elapsedSeconds = max(0, Int(context.date.timeIntervalSince(startedAt)))
-            let elapsedText = Self.formatElapsed(seconds: elapsedSeconds)
-            let title: String = {
-                if !isLocalTurn {
-                    return "\(harnessVm.activeTurnPhase) · \(elapsedText)"
-                }
-                if elapsedSeconds < 3 {
-                    return "Processing prompt… · \(elapsedText)"
-                }
-                return "Processing prompt & warming accelerator… · \(elapsedText)"
-            }()
-            let detail: String? = {
-                if isLocalTurn && elapsedSeconds >= 8 {
-                    return "Compiling or warming Metal/SDX segments — first turn takes longer than later turns"
-                }
-                return nil
-            }()
-
-            HStack {
-                HStack(alignment: .center, spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                        if let detail {
-                            Text(detail)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+        return Group {
+            if isLocalTurn {
+                LocalLivePhaseCard(
+                    sdxService: inferenceRouter.sdxService,
+                    fallbackStartedAt: startedAt
+                )
+            } else {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    let elapsedSeconds = max(0, Int(context.date.timeIntervalSince(startedAt)))
+                    let elapsedText = Self.formatElapsed(seconds: elapsedSeconds)
+                    HStack {
+                        HStack(alignment: .center, spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("\(harnessVm.activeTurnPhase) · \(elapsedText)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        Spacer(minLength: 40)
                     }
+                    .padding(.horizontal, 16)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                Spacer(minLength: 40)
             }
-            .padding(.horizontal, 16)
         }
     }
 
@@ -674,6 +660,165 @@ struct ChatView: View {
             graphService: graphReasoningService,
             maxToolRounds: appSettings.maxToolRounds
         )
+    }
+}
+
+private struct LocalLivePhaseCard: View {
+    @ObservedObject var sdxService: SdxLlmService
+    let fallbackStartedAt: Date
+
+    var body: some View {
+        let state = sdxService.liveState
+        let startedAt = state?.startedAt ?? fallbackStartedAt
+
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let now = context.date
+            let elapsedSeconds = max(0, Int(now.timeIntervalSince(startedAt)))
+            let elapsedText = Self.formatElapsed(seconds: elapsedSeconds)
+            let stage = state?.stage ?? .prefill
+            let title = Self.buildTitle(state: state, elapsedSeconds: elapsedSeconds, elapsedText: elapsedText, now: now)
+            let detail = Self.buildDetail(state: state, elapsedSeconds: elapsedSeconds)
+            let metrics = Self.buildMetrics(state: state)
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let text = state?.streamingText, !text.isEmpty {
+                    HStack {
+                        Text(text)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Color(.secondarySystemBackground))
+                            .foregroundStyle(Color.primary)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .textSelection(.enabled)
+                        Spacer(minLength: 40)
+                    }
+                }
+
+                HStack {
+                    HStack(alignment: .center, spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(stage.badge)
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Self.badgeBackground(for: stage))
+                                    .foregroundStyle(Self.badgeForeground(for: stage))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                                Text(title)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                            }
+                            if let detail {
+                                Text(detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let metrics {
+                                Text(metrics)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    Spacer(minLength: 32)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private static func badgeBackground(for stage: LocalInferenceStage) -> Color {
+        switch stage {
+        case .dspCompile, .planWarmup: return Color.orange.opacity(0.2)
+        case .prefill: return Color.blue.opacity(0.18)
+        case .decode: return Color.green.opacity(0.2)
+        default: return Color.secondary.opacity(0.18)
+        }
+    }
+
+    private static func badgeForeground(for stage: LocalInferenceStage) -> Color {
+        switch stage {
+        case .dspCompile, .planWarmup: return .orange
+        case .prefill: return .blue
+        case .decode: return .green
+        default: return .secondary
+        }
+    }
+
+    private static func buildTitle(
+        state: LocalInferenceLiveState?,
+        elapsedSeconds: Int,
+        elapsedText: String,
+        now: Date
+    ) -> String {
+        guard let state else {
+            return elapsedSeconds < 3
+                ? "Preparing prompt… · \(elapsedText)"
+                : "Prefill / Metal warmup… · \(elapsedText)"
+        }
+        if state.stage == .decode && !state.streamingText.isEmpty {
+            let chars = state.streamingText.count
+            var ratePart = ""
+            if let first = state.firstTokenAt, state.generatedChunks > 1 {
+                let decodeSec = max(0.1, now.timeIntervalSince(first))
+                let rate = Double(state.generatedChunks) / decodeSec
+                ratePart = String(format: " · %.1f tok/s", rate)
+            }
+            return "\(state.generatedChunks) tok (\(chars) chars)\(ratePart) · \(elapsedText)"
+        }
+        return "\(state.title) · \(elapsedText)"
+    }
+
+    private static func buildDetail(
+        state: LocalInferenceLiveState?,
+        elapsedSeconds: Int
+    ) -> String? {
+        if let state {
+            if state.stage == .decode && !state.streamingText.isEmpty {
+                return nil
+            }
+            if let detail = state.detail, !detail.isEmpty {
+                return detail
+            }
+        }
+        if elapsedSeconds >= 8 {
+            return "Compiling Metal/SDX shaders or evaluating prefill — first turn compiles once and caches"
+        }
+        return nil
+    }
+
+    private static func buildMetrics(state: LocalInferenceLiveState?) -> String? {
+        guard let state else { return nil }
+        var parts: [String] = []
+        if state.dspCompileElapsedMs >= 1_000 {
+            let shaderInfo = state.compiledShaders > 0 ? " (\(state.compiledShaders))" : ""
+            parts.append("DSP \(formatElapsed(seconds: Int(state.dspCompileElapsedMs / 1_000)))\(shaderInfo)")
+        } else if state.compiledShaders > 0 || state.cachedShaders > 0 {
+            parts.append("Shaders \(state.compiledShaders) new/\(state.cachedShaders) cached")
+        }
+        if state.prefillElapsedMs >= 1_000 {
+            let tokInfo = state.promptTokens.map { " \($0)t" } ?? ""
+            parts.append("Prefill \(formatElapsed(seconds: Int(state.prefillElapsedMs / 1_000)))\(tokInfo)")
+        } else if let promptTokens = state.promptTokens, let first = state.firstTokenAt {
+            let ttft = max(0, Int(first.timeIntervalSince(state.startedAt)))
+            parts.append("TTFT \(formatElapsed(seconds: ttft)) (\(promptTokens)t)")
+        }
+        if let mem = state.memorySummary, !mem.isEmpty {
+            parts.append(mem)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func formatElapsed(seconds: Int) -> String {
+        if seconds < 60 { return "\(seconds)s" }
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }
 

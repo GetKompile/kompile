@@ -24,15 +24,18 @@ import ai.kompile.chat.local.android.acquisition.HuggingFaceGgmlAcquisition
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsExportPolicy
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
 import ai.kompile.chat.local.android.diagnostics.DspLiveActivityReader
+import ai.kompile.chat.local.android.diagnostics.DspLivePhaseFile
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnostic
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticPolicy
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticSeverity
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticStore
+import ai.kompile.chat.local.android.diagnostics.InferenceStageKind
 import ai.kompile.chat.local.android.diagnostics.NativeOperationCheckpoint
 import ai.kompile.chat.local.android.diagnostics.NativeOperationDiagnosticPolicy
 import ai.kompile.chat.local.android.diagnostics.NativeOperationKind
 import ai.kompile.chat.local.android.diagnostics.NativeOperationRecoveryTarget
 import ai.kompile.chat.local.android.diagnostics.RecoveredNativeOperation
+import ai.kompile.chat.local.android.diagnostics.RuntimeMemoryReader
 import ai.kompile.chat.local.android.diagnostics.SmokeDecodeTraceLog
 import ai.kompile.chat.local.android.graph.AndroidNativeGraphBackend
 import ai.kompile.chat.local.android.staging.ModelStagingHandoff
@@ -711,6 +714,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val turnStartedAtMs = System.currentTimeMillis()
                 withContext(Dispatchers.IO) {
                     DspDiagnosticsTraceLog(context).resetForChat()
+                    DspLivePhaseFile.reset(context)
                 }
                 val generationId = ChatGenerationForegroundService.start(context) {
                     localModel?.cancel()
@@ -725,26 +729,74 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     File(context.applicationContext.filesDir, DspDiagnosticsExportPolicy.DIRECTORY),
                     DspDiagnosticsExportPolicy.ACTIVE_FILE
                 )
+                val livePhaseFile = DspLivePhaseFile.file(context)
                 val dspCacheRoot = SdxStorageLayout.dspCacheRoot(context)
                 activityWatcher = launch(Dispatchers.IO) {
+                    var lastTickMs = turnStartedAtMs
+                    var tickCount = 0
+                    var lastMemSummary: String? = null
                     while (isActive) {
-                        val activity = DspLiveActivityReader.inspect(
-                            diagnosticsFile = diagnosticsFile,
-                            dspCacheRoot = dspCacheRoot,
-                            turnStartedAtMs = turnStartedAtMs,
-                        )
+                        val nowMs = System.currentTimeMillis()
+                        val deltaMs = (nowMs - lastTickMs).coerceIn(0L, 5_000L)
+                        lastTickMs = nowMs
+                        if (tickCount % 3 == 0) {
+                            lastMemSummary = RuntimeMemoryReader.sampleSummary(context)
+                        }
+                        tickCount++
+
                         val current = _streaming.value
-                        if (current != null && current.content.isBlank()) {
-                            if (current.nativeActivity != activity?.title ||
-                                current.nativeActivityDetail != activity?.detail
-                            ) {
-                                mutateStreaming {
-                                    it.copy(
-                                        nativeActivity = activity?.title,
-                                        nativeActivityDetail = activity?.detail,
+                        if (current != null) {
+                            val activity = if (current.content.isBlank()) {
+                                DspLiveActivityReader.inspect(
+                                    diagnosticsFile = diagnosticsFile,
+                                    dspCacheRoot = dspCacheRoot,
+                                    turnStartedAtMs = turnStartedAtMs,
+                                    livePhaseFile = livePhaseFile,
+                                )
+                            } else {
+                                null
+                            }
+                            val nextStage = when {
+                                current.content.isNotBlank() -> InferenceStageKind.DECODE
+                                activity != null -> activity.stage
+                                else -> current.stageKind
+                            }
+                            val addCompileMs = if (current.content.isBlank() &&
+                                (nextStage == InferenceStageKind.DSP_COMPILE ||
+                                    nextStage == InferenceStageKind.PLAN_WARMUP)
+                            ) deltaMs else 0L
+                            val addPrefillMs = if (current.content.isBlank() &&
+                                nextStage == InferenceStageKind.PREFILL
+                            ) deltaMs else 0L
+
+                            val changed = current.nativeActivity != (activity?.title ?: current.nativeActivity.takeIf { current.content.isBlank() }) ||
+                                current.nativeActivityDetail != (activity?.detail ?: current.nativeActivityDetail.takeIf { current.content.isBlank() }) ||
+                                current.stageKind != nextStage ||
+                                current.runtimeMemorySummary != lastMemSummary ||
+                                (activity?.promptTokens != null && current.promptTokens != activity.promptTokens) ||
+                                (activity?.prefillCompletedTokens != null && current.prefillCompletedTokens != activity.prefillCompletedTokens) ||
+                                (activity != null && activity.compiledShaders > current.compiledShaders) ||
+                                (activity != null && activity.cachedShaders > current.cachedShaders) ||
+                                addCompileMs > 0L ||
+                                addPrefillMs > 0L
+
+                            if (changed) {
+                                mutateStreaming { prev ->
+                                    val isDecoding = prev.content.isNotBlank()
+                                    prev.copy(
+                                        nativeActivity = if (isDecoding) null else activity?.title,
+                                        nativeActivityDetail = if (isDecoding) null else activity?.detail,
+                                        stageKind = if (isDecoding) InferenceStageKind.DECODE else (activity?.stage ?: prev.stageKind),
+                                        promptTokens = activity?.promptTokens ?: prev.promptTokens,
+                                        prefillCompletedTokens = activity?.prefillCompletedTokens ?: prev.prefillCompletedTokens,
+                                        compiledShaders = maxOf(prev.compiledShaders, activity?.compiledShaders ?: 0),
+                                        cachedShaders = maxOf(prev.cachedShaders, activity?.cachedShaders ?: 0),
+                                        dspCompileElapsedMs = prev.dspCompileElapsedMs + addCompileMs,
+                                        prefillElapsedMs = prev.prefillElapsedMs + addPrefillMs,
+                                        runtimeMemorySummary = lastMemSummary ?: prev.runtimeMemorySummary,
                                     )
                                 }
-                                if (activity != null) {
+                                if (activity != null && current.content.isBlank()) {
                                     ChatGenerationForegroundService.publish(
                                         generationId,
                                         phase = activity.title,
@@ -760,7 +812,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val listener = object : ChatStreamListener {
                     override fun onStatus(status: String) {
                         ChatGenerationForegroundService.publish(generationId, phase = status)
-                        mutateStreaming { it.copy(phase = status) }
+                        mutateStreaming {
+                            val stage = when (status) {
+                                "loading_model" -> InferenceStageKind.MODEL_LOAD
+                                "running_tool" -> InferenceStageKind.TOOL
+                                "synthesizing" -> InferenceStageKind.FINALIZING
+                                else -> it.stageKind
+                            }
+                            it.copy(phase = status, stageKind = stage)
+                        }
                     }
 
                     override fun onText(text: String) {
@@ -776,6 +836,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     content = content,
                                     firstTokenAtMs = it.firstTokenAtMs ?: now,
                                     generatedChunks = it.generatedChunks + 1,
+                                    stageKind = if (content.isNotBlank() || reasoning.isNotBlank()) InferenceStageKind.DECODE else it.stageKind,
                                     nativeActivity = if (content.isNotBlank()) null else it.nativeActivity,
                                     nativeActivityDetail = if (content.isNotBlank()) null else it.nativeActivityDetail,
                                 )

@@ -97,6 +97,7 @@ import ai.kompile.chat.local.android.diagnostics.ImportDiagnostic
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
 import ai.kompile.chat.local.android.diagnostics.ExecutionDiagnosticsTraceLog
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticPolicy
+import ai.kompile.chat.local.android.diagnostics.InferenceStageKind
 import ai.kompile.chat.local.android.diagnostics.SmokeDecodeTraceLog
 import ai.kompile.chat.local.android.harness.HarnessConfigUi
 import ai.kompile.chat.local.android.prefs.AppPreferences
@@ -1516,8 +1517,10 @@ private fun StreamingAssistantRow(live: StreamingUiState) {
     val elapsedSec = ((nowMs - live.startedAtMs).coerceAtLeast(0L) / 1_000L).toInt()
     val elapsedText = formatElapsedDuration(elapsedSec)
     val runningTool = live.toolActivities.lastOrNull { it.status == "running" }
-    val statusTitle = liveStreamTitle(live, runningTool, elapsedSec, elapsedText)
-    val statusDetail = liveStreamDetail(live, runningTool, elapsedSec)
+    val activeStage = resolveVisibleStage(live, runningTool)
+    val statusTitle = liveStreamTitle(live, runningTool, activeStage, nowMs, elapsedSec, elapsedText)
+    val statusDetail = liveStreamDetail(live, runningTool, activeStage, elapsedSec)
+    val metricsLine = liveStreamMetricsLine(live)
     val isActive = live.phase != "complete" && live.phase != "failed"
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1567,21 +1570,31 @@ private fun StreamingAssistantRow(live: StreamingUiState) {
             }
             if (isActive) {
                 Spacer(Modifier.height(4.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(12.dp),
-                        strokeWidth = 1.75.dp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = statusTitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Column(modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.75.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        StageBadgeChip(activeStage)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = statusTitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!metricsLine.isNullOrBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = metricsLine,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                            modifier = Modifier.padding(start = 18.dp)
+                        )
+                    }
                 }
             }
         } else {
@@ -1603,17 +1616,29 @@ private fun StreamingAssistantRow(live: StreamingUiState) {
                     )
                     Spacer(Modifier.width(10.dp))
                     Column {
-                        Text(
-                            text = statusTitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StageBadgeChip(activeStage)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = statusTitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                         if (!statusDetail.isNullOrBlank()) {
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = statusDetail,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (!metricsLine.isNullOrBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = metricsLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)
                             )
                         }
                     }
@@ -1628,18 +1653,74 @@ private fun StreamingAssistantRow(live: StreamingUiState) {
     }
 }
 
+@Composable
+private fun StageBadgeChip(stage: InferenceStageKind) {
+    val containerColor = when (stage) {
+        InferenceStageKind.DSP_COMPILE, InferenceStageKind.PLAN_WARMUP ->
+            MaterialTheme.colorScheme.tertiaryContainer
+        InferenceStageKind.PREFILL ->
+            MaterialTheme.colorScheme.secondaryContainer
+        InferenceStageKind.DECODE ->
+            MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val contentColor = when (stage) {
+        InferenceStageKind.DSP_COMPILE, InferenceStageKind.PLAN_WARMUP ->
+            MaterialTheme.colorScheme.onTertiaryContainer
+        InferenceStageKind.PREFILL ->
+            MaterialTheme.colorScheme.onSecondaryContainer
+        InferenceStageKind.DECODE ->
+            MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
+    ) {
+        Text(
+            text = stage.badge,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+private fun resolveVisibleStage(
+    live: StreamingUiState,
+    runningTool: ToolActivityUi?,
+): InferenceStageKind = when {
+    runningTool != null -> InferenceStageKind.TOOL
+    live.content.isNotBlank() || live.reasoning.isNotBlank() -> InferenceStageKind.DECODE
+    live.stageKind != InferenceStageKind.STARTING -> live.stageKind
+    live.phase == "loading_model" -> InferenceStageKind.MODEL_LOAD
+    live.phase == "running_tool" -> InferenceStageKind.TOOL
+    live.phase == "synthesizing" -> InferenceStageKind.FINALIZING
+    else -> InferenceStageKind.PREFILL
+}
+
 private fun liveStreamTitle(
     live: StreamingUiState,
     runningTool: ToolActivityUi?,
+    activeStage: InferenceStageKind,
+    nowMs: Long,
     elapsedSec: Int,
     elapsedText: String,
 ): String {
     if (runningTool != null) {
-        return "Running tool: ${runningTool.tool} · $elapsedText"
+        return "${runningTool.tool} · $elapsedText"
     }
     if (live.content.isNotBlank()) {
         val chars = live.content.length
-        return "Decoding response · $chars chars · $elapsedText"
+        val firstTok = live.firstTokenAtMs
+        val ratePart = if (firstTok != null && live.generatedChunks > 1) {
+            val decodeSec = ((nowMs - firstTok).coerceAtLeast(100L)) / 1000.0
+            val rate = live.generatedChunks / decodeSec
+            String.format(java.util.Locale.US, " · %.1f tok/s", rate)
+        } else {
+            ""
+        }
+        return "${live.generatedChunks} tok ($chars chars)$ratePart · $elapsedText"
     }
     if (!live.nativeActivity.isNullOrBlank()) {
         return "${live.nativeActivity} · $elapsedText"
@@ -1647,10 +1728,17 @@ private fun liveStreamTitle(
     if (live.reasoning.isNotBlank()) {
         return "Thinking… · ${live.reasoning.length} chars · $elapsedText"
     }
-    val base = when (live.phase) {
-        "loading_model" -> "Loading & compiling model…"
-        "starting", "tools_disabled" ->
-            if (elapsedSec < 3) "Processing prompt…" else "Processing prompt & warming accelerator…"
+    val base = when {
+        activeStage == InferenceStageKind.MODEL_LOAD || live.phase == "loading_model" ->
+            "Loading model & runtime…"
+        activeStage == InferenceStageKind.DSP_COMPILE ->
+            "Compiling DSP / shaders…"
+        activeStage == InferenceStageKind.PLAN_WARMUP ->
+            "Warming up decode plan…"
+        live.phase == "starting" || live.phase == "tools_disabled" ->
+            if (live.promptTokens != null) "Prefill (${live.promptTokens} tokens)…"
+            else if (elapsedSec < 3) "Preparing prompt…"
+            else "Prefill / accelerator warmup…"
         else -> streamPhaseLabel(live.phase)
     }
     return "$base · $elapsedText"
@@ -1659,18 +1747,43 @@ private fun liveStreamTitle(
 private fun liveStreamDetail(
     live: StreamingUiState,
     runningTool: ToolActivityUi?,
+    activeStage: InferenceStageKind,
     elapsedSec: Int,
 ): String? {
     if (runningTool != null || live.content.isNotBlank()) return null
     if (!live.nativeActivityDetail.isNullOrBlank()) return live.nativeActivityDetail
     if (live.reasoning.isNotBlank()) return "Model is reasoning before writing the final answer"
-    if (live.phase == "loading_model") {
-        return "Initializing native runtime and accelerator plan"
+    if (activeStage == InferenceStageKind.MODEL_LOAD || live.phase == "loading_model") {
+        return "Initializing native runtime and device buffers"
     }
     if (elapsedSec >= 8 && (live.phase == "starting" || live.phase == "tools_disabled")) {
-        return "Compiling or warming accelerator segments — first turn takes longer than later turns"
+        return "Compiling shaders or evaluating prompt prefill — first turn compiles once and caches"
     }
     return null
+}
+
+private fun liveStreamMetricsLine(live: StreamingUiState): String? {
+    val parts = ArrayList<String>(4)
+    if (live.dspCompileElapsedMs >= 1_000L) {
+        val shaderInfo = if (live.compiledShaders > 0) " (${live.compiledShaders})" else ""
+        parts.add("DSP ${formatElapsedDuration((live.dspCompileElapsedMs / 1_000L).toInt())}$shaderInfo")
+    } else if (live.compiledShaders > 0 || live.cachedShaders > 0) {
+        parts.add("Shaders ${live.compiledShaders} new/${live.cachedShaders} cached")
+    }
+    if (live.prefillElapsedMs >= 1_000L) {
+        val tokInfo = live.promptTokens?.let { " ${it}t" } ?: ""
+        parts.add("Prefill ${formatElapsedDuration((live.prefillElapsedMs / 1_000L).toInt())}$tokInfo")
+    } else if (live.promptTokens != null && live.content.isNotBlank()) {
+        val firstTok = live.firstTokenAtMs
+        if (firstTok != null) {
+            val ttftSec = ((firstTok - live.startedAtMs).coerceAtLeast(0L) / 1_000L).toInt()
+            parts.add("TTFT ${formatElapsedDuration(ttftSec)} (${live.promptTokens}t)")
+        }
+    }
+    if (!live.runtimeMemorySummary.isNullOrBlank()) {
+        parts.add(live.runtimeMemorySummary)
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
 }
 
 private fun formatElapsedDuration(totalSeconds: Int): String {

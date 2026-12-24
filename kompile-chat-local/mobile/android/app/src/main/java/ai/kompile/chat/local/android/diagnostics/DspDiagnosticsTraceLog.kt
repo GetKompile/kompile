@@ -1,6 +1,8 @@
 package ai.kompile.chat.local.android.diagnostics
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.Process
 import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
@@ -9,6 +11,7 @@ import java.io.OutputStream
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.StandardOpenOption
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -304,34 +307,285 @@ internal object DspDiagnosticsExportPolicy {
     }
 }
 
+enum class InferenceStageKind(val badge: String) {
+    STARTING("STARTING"),
+    MODEL_LOAD("MODEL LOAD"),
+    DSP_COMPILE("DSP COMPILE"),
+    PLAN_WARMUP("PLAN WARMUP"),
+    PREFILL("PREFILL"),
+    DECODE("DECODING"),
+    TOOL("TOOL"),
+    FINALIZING("FINALIZING"),
+}
+
 internal data class DspLiveActivity(
     val title: String,
     val detail: String? = null,
+    val stage: InferenceStageKind = InferenceStageKind.STARTING,
+    val promptTokens: Int? = null,
+    val prefillCompletedTokens: Int? = null,
+    val compiledShaders: Int = 0,
+    val cachedShaders: Int = 0,
+    val emittedTokens: Int = 0,
+    val isAppSideEstimate: Boolean = false,
 )
 
 /**
- * Lightweight, bounded-read inspector that translates native DSP/NNAPI/SDX trace milestones
- * (and DSP compilation cache writes when diagnostics are off) into user-readable live phases.
+ * Always-on, low-overhead (~200-byte) phase marker written by both the SDX runtime process and
+ * libnd4j (`ND4J_SDX_LIVE_PHASE_FILE`) even when verbose DSP diagnostics are OFF.
+ */
+internal object DspLivePhaseFile {
+    const val FILE_NAME = "live-phase.json"
+
+    fun file(context: Context): File = File(
+        File(context.applicationContext.filesDir, DspDiagnosticsExportPolicy.DIRECTORY),
+        FILE_NAME
+    )
+
+    fun prepare(context: Context): File {
+        val target = file(context)
+        target.parentFile?.mkdirs()
+        return target
+    }
+
+    fun reset(context: Context) {
+        runCatching {
+            val target = file(context)
+            if (target.exists()) target.delete()
+        }
+    }
+
+    fun writeStage(
+        target: File,
+        phase: String,
+        detail: String? = null,
+        source: String = "app",
+        promptTokens: Int = 0,
+        prefillDone: Int = 0,
+        compiled: Int = 0,
+        cached: Int = 0,
+        pass: Int = 0,
+        totalPasses: Int = 0,
+        emittedTokens: Int = 0,
+        maxTokens: Int = 0,
+    ) {
+        runCatching {
+            target.parentFile?.mkdirs()
+            val payload = buildString(192) {
+                append("{\"phase\":\"")
+                append(escapeJson(phase))
+                append("\",\"source\":\"")
+                append(escapeJson(source))
+                append("\"")
+                if (!detail.isNullOrBlank()) {
+                    append(",\"detail\":\"")
+                    append(escapeJson(detail))
+                    append("\"")
+                }
+                if (promptTokens > 0) append(",\"prompt_tokens\":").append(promptTokens)
+                if (prefillDone > 0) append(",\"prefill_done\":").append(prefillDone)
+                if (compiled > 0) append(",\"compiled\":").append(compiled)
+                if (cached > 0) append(",\"cached\":").append(cached)
+                if (pass > 0) append(",\"pass\":").append(pass)
+                if (totalPasses > 0) append(",\"total_passes\":").append(totalPasses)
+                if (emittedTokens > 0) append(",\"emitted_tokens\":").append(emittedTokens)
+                if (maxTokens > 0) append(",\"max_tokens\":").append(maxTokens)
+                append(",\"ts_ms\":").append(System.currentTimeMillis())
+                append('}')
+            }
+            val tmp = File(target.parentFile, "$FILE_NAME.tmp.${Process.myPid()}")
+            tmp.writeText(payload, StandardCharsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(payload, StandardCharsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun escapeJson(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code >= 0x20) append(ch)
+            }
+        }
+    }
+}
+
+/**
+ * Lightweight, bounded-read inspector that translates always-on live phase markers, native
+ * DSP/Vulkan/Metal/NNAPI trace milestones, and DSP compilation cache writes into clear live stages.
  */
 internal object DspLiveActivityReader {
     private const val TAIL_BYTES = 12 * 1024L
+    private const val ACTIVE_CACHE_WINDOW_MS = 6_000L
     private val SEGMENT_REGEX = Regex("""seg\[(\d+-\d+)\]""")
     private val CONVERGENCE_REGEX = Regex("""pass=(\d+/\d+)""")
     private val PREFILL_TOKENS_REGEX = Regex("""prompt_tokens=(\d+)""")
+    private val VULKAN_OP_REGEX = Regex("""for op '([^']+)'""")
+    private val JSON_STRING_FIELD = Regex(""""([a-z_]+)"\s*:\s*"((?:[^"\\]|\\.)*)"""")
+    private val JSON_INT_FIELD = Regex(""""([a-z_]+)"\s*:\s*(-?\d+)""")
 
     fun inspect(
         diagnosticsFile: File,
         dspCacheRoot: File?,
         turnStartedAtMs: Long,
+        livePhaseFile: File? = null,
     ): DspLiveActivity? {
-        parseDiagnosticsTail(diagnosticsFile, turnStartedAtMs)?.let { return it }
-        if (dspCacheRoot != null && hasRecentCacheWrite(dspCacheRoot, turnStartedAtMs)) {
-            return DspLiveActivity(
-                title = "Compiling accelerator plan…",
-                detail = "Writing device compilation cache (reused on future turns)",
+        val nowMs = System.currentTimeMillis()
+        val livePhase = livePhaseFile?.let { parseLivePhaseFile(it, turnStartedAtMs) }
+        if (livePhase != null && !livePhase.isAppSideEstimate) {
+            return livePhase
+        }
+
+        parseDiagnosticsTail(diagnosticsFile, turnStartedAtMs)?.let { diagActivity ->
+            return if (diagActivity.promptTokens == null && livePhase?.promptTokens != null) {
+                diagActivity.copy(promptTokens = livePhase.promptTokens)
+            } else {
+                diagActivity
+            }
+        }
+
+        val cacheActivity = dspCacheRoot?.let {
+            inspectRecentCacheActivity(
+                root = it,
+                turnStartedAtMs = turnStartedAtMs,
+                activeWindowSinceMs = if (livePhase != null) nowMs - ACTIVE_CACHE_WINDOW_MS else turnStartedAtMs,
+                promptTokens = livePhase?.promptTokens,
             )
         }
-        return null
+        if (cacheActivity != null) {
+            return cacheActivity
+        }
+
+        return livePhase
+    }
+
+    internal fun parseLivePhaseFile(
+        livePhaseFile: File,
+        turnStartedAtMs: Long,
+    ): DspLiveActivity? {
+        if (!livePhaseFile.isFile || livePhaseFile.length() <= 0L) return null
+        if (livePhaseFile.lastModified() < turnStartedAtMs - 1_500L) return null
+        val text = runCatching { readTailUtf8(livePhaseFile, 2048L) }.getOrNull()
+            ?.trim()
+            ?.takeIf(String::isNotBlank)
+            ?: return null
+        return parseLivePhaseJson(text)
+    }
+
+    internal fun parseLivePhaseJson(json: String): DspLiveActivity? {
+        val strings = HashMap<String, String>()
+        JSON_STRING_FIELD.findAll(json).forEach { match ->
+            strings[match.groupValues[1]] = match.groupValues[2]
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        }
+        val ints = HashMap<String, Int>()
+        JSON_INT_FIELD.findAll(json).forEach { match ->
+            match.groupValues[2].toIntOrNull()?.let { ints[match.groupValues[1]] = it }
+        }
+        val phase = strings["phase"]?.lowercase(Locale.US) ?: return null
+        if (phase == "idle" || phase == "complete") return null
+        val source = strings["source"]?.lowercase(Locale.US) ?: "native"
+        val isAppEstimate = source == "app"
+        val detail = strings["detail"]?.takeIf(String::isNotBlank)
+        val promptTokens = ints["prompt_tokens"]?.takeIf { it > 0 }
+        val prefillDone = ints["prefill_done"]?.takeIf { it >= 0 }
+        val compiled = ints["compiled"]?.coerceAtLeast(0) ?: 0
+        val cached = ints["cached"]?.coerceAtLeast(0) ?: 0
+        val pass = ints["pass"]?.coerceAtLeast(0) ?: 0
+        val totalPasses = ints["total_passes"]?.coerceAtLeast(0) ?: 0
+        val emitted = ints["emitted_tokens"]?.coerceAtLeast(0) ?: 0
+
+        return when (phase) {
+            "model_load", "loading_model" -> DspLiveActivity(
+                title = "Loading model weights & runtime…",
+                detail = detail ?: "Opening canonical SDZ and initializing device buffers",
+                stage = InferenceStageKind.MODEL_LOAD,
+                isAppSideEstimate = isAppEstimate,
+            )
+
+            "render_prompt" -> {
+                val tokText = promptTokens?.let { " ($it tokens)" } ?: ""
+                DspLiveActivity(
+                    title = "Preparing prompt$tokText…",
+                    detail = detail ?: "Rendering chat template and tokenizing input",
+                    stage = InferenceStageKind.PREFILL,
+                    promptTokens = promptTokens,
+                    isAppSideEstimate = isAppEstimate,
+                )
+            }
+
+            "dsp_compile", "compile", "shader_compile" -> {
+                val counts = buildList {
+                    if (compiled > 0) add("$compiled compiled")
+                    if (cached > 0) add("$cached cached")
+                }.joinToString(", ")
+                val suffix = if (counts.isNotEmpty()) " ($counts)" else ""
+                DspLiveActivity(
+                    title = "Compiling DSP / shaders$suffix…",
+                    detail = detail ?: "Lowering MLIR kernels and building device pipelines",
+                    stage = InferenceStageKind.DSP_COMPILE,
+                    promptTokens = promptTokens,
+                    compiledShaders = compiled,
+                    cachedShaders = cached,
+                    isAppSideEstimate = isAppEstimate,
+                )
+            }
+
+            "plan_warmup", "warmup", "convergence" -> {
+                val passText = if (pass > 0 && totalPasses > 0) " (pass $pass/$totalPasses)" else ""
+                DspLiveActivity(
+                    title = "Warming up decode plan$passText…",
+                    detail = detail ?: "Freezing shapes and capturing accelerator replay graph",
+                    stage = InferenceStageKind.PLAN_WARMUP,
+                    promptTokens = promptTokens,
+                    compiledShaders = compiled,
+                    cachedShaders = cached,
+                    isAppSideEstimate = isAppEstimate,
+                )
+            }
+
+            "prefill" -> {
+                val progressText = when {
+                    prefillDone != null && prefillDone > 0 && promptTokens != null ->
+                        " ($prefillDone/$promptTokens tokens)"
+                    promptTokens != null -> " ($promptTokens tokens)"
+                    else -> ""
+                }
+                DspLiveActivity(
+                    title = "Prefill$progressText…",
+                    detail = detail ?: "Evaluating prompt tokens before first output token",
+                    stage = InferenceStageKind.PREFILL,
+                    promptTokens = promptTokens,
+                    prefillCompletedTokens = prefillDone,
+                    compiledShaders = compiled,
+                    cachedShaders = cached,
+                    isAppSideEstimate = isAppEstimate,
+                )
+            }
+
+            "decode", "native_decode", "decoding" -> {
+                val tokText = if (emitted > 0) " ($emitted tokens)" else ""
+                DspLiveActivity(
+                    title = "Decoding response$tokText…",
+                    detail = detail ?: "Generating tokens on accelerator",
+                    stage = InferenceStageKind.DECODE,
+                    promptTokens = promptTokens,
+                    compiledShaders = compiled,
+                    cachedShaders = cached,
+                    emittedTokens = emitted,
+                    isAppSideEstimate = isAppEstimate,
+                )
+            }
+
+            else -> null
+        }
     }
 
     internal fun parseDiagnosticsTail(
@@ -352,7 +606,14 @@ internal object DspLiveActivityReader {
         val compiledCount = lines.count {
             it.contains("NNAPI_DEVICE_COMPILATION_COMMITTED") ||
                 it.contains("NNAPI_PHASE compilation_finish_done") ||
-                it.contains("platformPrecompileSegments: seg[") && it.contains("compiled by")
+                it.contains("VulkanPipelineCache: MLIR") ||
+                it.contains("VulkanGraphBackend: seg[") ||
+                (it.contains("platformPrecompileSegments: seg[") && it.contains("compiled by"))
+        }
+        val cachedCount = lines.count {
+            it.contains("VulkanPipelineCache: cache HIT") ||
+                it.contains("VulkanSpirvDiskCache: disk HIT") ||
+                it.contains("NNAPI_PHASE compile_segment_hit")
         }
         for (index in lines.lastIndex downTo 0) {
             val line = lines[index]
@@ -361,14 +622,36 @@ internal object DspLiveActivityReader {
                     return DspLiveActivity(
                         title = "Decoding response…",
                         detail = "Running on-device accelerator plan",
+                        stage = InferenceStageKind.DECODE,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
                     )
 
                 line.contains("SDX_PHASE_BEGIN phase=prefill") -> {
-                    val tokens = PREFILL_TOKENS_REGEX.find(line)?.groupValues?.get(1)
+                    val tokens = PREFILL_TOKENS_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()
                     val tokenText = if (tokens != null) " ($tokens tokens)" else ""
                     return DspLiveActivity(
                         title = "Processing prompt$tokenText…",
                         detail = "Running prefill pass before first token",
+                        stage = InferenceStageKind.PREFILL,
+                        promptTokens = tokens,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
+                    )
+                }
+
+                line.contains("VulkanPipelineCache: cache MISS") ||
+                    line.contains("VulkanPipelineCache: MLIR") ||
+                    line.contains("VulkanGraphBackend: seg[") -> {
+                    val op = VULKAN_OP_REGEX.find(line)?.groupValues?.get(1)
+                    val opText = if (op != null) " ($op)" else ""
+                    val countText = if (compiledCount > 0) " · $compiledCount compiled" else ""
+                    return DspLiveActivity(
+                        title = "Compiling Vulkan shaders$opText…",
+                        detail = "Lowering MLIR → SPIR-V & Vulkan pipelines$countText",
+                        stage = InferenceStageKind.DSP_COMPILE,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
                     )
                 }
 
@@ -382,6 +665,9 @@ internal object DspLiveActivityReader {
                     return DspLiveActivity(
                         title = "Compiling Edge TPU segment$segText…",
                         detail = "Building native NNAPI accelerator artifact$progress",
+                        stage = InferenceStageKind.DSP_COMPILE,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
                     )
                 }
 
@@ -391,6 +677,9 @@ internal object DspLiveActivityReader {
                     return DspLiveActivity(
                         title = "Restoring cached Edge TPU segment$segText…",
                         detail = "Reusing compiled accelerator artifact",
+                        stage = InferenceStageKind.DSP_COMPILE,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
                     )
                 }
 
@@ -400,6 +689,9 @@ internal object DspLiveActivityReader {
                     return DspLiveActivity(
                         title = "Warming up decode plan$passText…",
                         detail = "Stabilizing shapes and accelerator buffers",
+                        stage = InferenceStageKind.PLAN_WARMUP,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
                     )
                 }
 
@@ -409,6 +701,9 @@ internal object DspLiveActivityReader {
                     return DspLiveActivity(
                         title = "Compiling accelerator kernels…",
                         detail = "Building device shaders and graph segments",
+                        stage = InferenceStageKind.DSP_COMPILE,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
                     )
 
                 line.contains("NNAPI_PHASE start_compute_begin") ||
@@ -416,22 +711,80 @@ internal object DspLiveActivityReader {
                     return DspLiveActivity(
                         title = "Running Edge TPU execution…",
                         detail = "Computing neural layers on accelerator",
+                        stage = InferenceStageKind.PREFILL,
+                        compiledShaders = compiledCount,
+                        cachedShaders = cachedCount,
                     )
             }
         }
         return null
     }
 
-    private fun hasRecentCacheWrite(root: File, sinceMs: Long, depth: Int = 0): Boolean {
-        if (depth > 4 || !root.exists()) return false
-        if (root.isFile) return root.lastModified() >= sinceMs
-        val children = root.listFiles() ?: return false
-        for (child in children) {
-            if (child.lastModified() >= sinceMs) return true
-            if (child.isDirectory && hasRecentCacheWrite(child, sinceMs, depth + 1)) return true
-        }
-        return false
+    /**
+     * Checks cache directory mtimes first (O(1) when warm) and only counts freshly written
+     * shader/pipeline artifacts when a cache directory actually changed during this turn.
+     */
+    private fun inspectRecentCacheActivity(
+        root: File,
+        turnStartedAtMs: Long,
+        activeWindowSinceMs: Long,
+        promptTokens: Int?,
+    ): DspLiveActivity? {
+        if (!root.exists()) return null
+        val stats = CacheWriteStats()
+        scanModifiedCacheDirs(root, turnStartedAtMs, activeWindowSinceMs, 0, stats)
+        if (!stats.hasActiveWrite) return null
+        val count = stats.freshArtifacts
+        val countLabel = if (count > 0) " ($count artifacts)" else ""
+        return DspLiveActivity(
+            title = if (count > 0) "Compiling accelerator plan$countLabel…" else "Compiling accelerator plan…",
+            detail = "Writing device shader & pipeline cache (reused on future turns)",
+            stage = InferenceStageKind.DSP_COMPILE,
+            promptTokens = promptTokens,
+            compiledShaders = count,
+        )
     }
+
+    private class CacheWriteStats {
+        var hasActiveWrite: Boolean = false
+        var freshArtifacts: Int = 0
+    }
+
+    private fun scanModifiedCacheDirs(
+        dir: File,
+        turnStartedAtMs: Long,
+        activeWindowSinceMs: Long,
+        depth: Int,
+        stats: CacheWriteStats,
+    ) {
+        if (depth > 3 || !dir.exists()) return
+        if (dir.isFile) {
+            val mtime = dir.lastModified()
+            if (mtime >= activeWindowSinceMs) stats.hasActiveWrite = true
+            if (mtime >= turnStartedAtMs && isShaderOrPipelineArtifact(dir.name)) {
+                stats.freshArtifacts++
+            }
+            return
+        }
+        val children = dir.listFiles() ?: return
+        val dirModifiedRecently = dir.lastModified() >= turnStartedAtMs - 1_000L
+        for (child in children) {
+            if (child.isDirectory) {
+                scanModifiedCacheDirs(child, turnStartedAtMs, activeWindowSinceMs, depth + 1, stats)
+            } else if (dirModifiedRecently) {
+                val mtime = child.lastModified()
+                if (mtime >= activeWindowSinceMs) {
+                    stats.hasActiveWrite = true
+                }
+                if (mtime >= turnStartedAtMs && isShaderOrPipelineArtifact(child.name)) {
+                    stats.freshArtifacts++
+                }
+            }
+        }
+    }
+
+    private fun isShaderOrPipelineArtifact(name: String): Boolean =
+        name.endsWith(".spv") || name.endsWith(".vkpc") || name.endsWith(".bin")
 
     private fun readTailUtf8(file: File, maxBytes: Long): String {
         FileInputStream(file).use { input ->
@@ -448,6 +801,50 @@ internal object DspLiveActivityReader {
                 offset += read
             }
             return String(buffer, 0, offset, StandardCharsets.UTF_8)
+        }
+    }
+}
+
+/**
+ * Reads live PSS / Vulkan graphics / swap memory for the app's `:sdx_model_runtime` process
+ * (falling back to the current process) via Android's unprivileged `ActivityManager` API.
+ */
+internal object RuntimeMemoryReader {
+    fun sampleSummary(context: Context): String? = runCatching {
+        val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            ?: return@runCatching null
+        val targetPid = am.runningAppProcesses
+            ?.firstOrNull { it.processName.endsWith(":sdx_model_runtime") }
+            ?.pid
+            ?: Process.myPid()
+        val info = am.getProcessMemoryInfo(intArrayOf(targetPid)).firstOrNull()
+            ?: return@runCatching null
+        val totalPssKb = info.totalPss.coerceAtLeast(0)
+        if (totalPssKb <= 0) return@runCatching null
+        val stats = runCatching { info.memoryStats }.getOrNull().orEmpty()
+        val graphicsKb = stats["summary.graphics"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val swapKb = stats["summary.total-swap"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        formatMemorySummary(totalPssKb, graphicsKb, swapKb)
+    }.getOrNull()
+
+    internal fun formatMemorySummary(totalPssKb: Int, graphicsKb: Int, swapKb: Int): String {
+        val parts = ArrayList<String>(3)
+        if (graphicsKb >= 16 * 1024) {
+            parts.add("GPU ${formatKb(graphicsKb)}")
+        }
+        if (swapKb >= 16 * 1024) {
+            parts.add("Swap ${formatKb(swapKb)}")
+        }
+        val base = "Mem ${formatKb(totalPssKb)}"
+        return if (parts.isEmpty()) base else "$base (${parts.joinToString(" · ")})"
+    }
+
+    private fun formatKb(kb: Int): String {
+        val mb = kb / 1024.0
+        return if (mb >= 1024.0) {
+            String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        } else {
+            String.format(Locale.US, "%.0f MB", mb)
         }
     }
 }

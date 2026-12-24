@@ -1,8 +1,50 @@
 import Foundation
 import Combine
+import Darwin
 #if canImport(SdxLlm)
 import SdxLlm
 #endif
+
+enum LocalInferenceStage: String, Equatable {
+    case starting
+    case modelLoad
+    case dspCompile
+    case planWarmup
+    case prefill
+    case decode
+    case tool
+    case finalizing
+
+    var badge: String {
+        switch self {
+        case .starting: return "STARTING"
+        case .modelLoad: return "MODEL LOAD"
+        case .dspCompile: return "DSP COMPILE"
+        case .planWarmup: return "PLAN WARMUP"
+        case .prefill: return "PREFILL"
+        case .decode: return "DECODING"
+        case .tool: return "TOOL"
+        case .finalizing: return "FINALIZING"
+        }
+    }
+}
+
+struct LocalInferenceLiveState: Equatable {
+    var stage: LocalInferenceStage = .starting
+    var title: String = "Preparing prompt…"
+    var detail: String? = nil
+    var promptTokens: Int? = nil
+    var prefillCompletedTokens: Int? = nil
+    var compiledShaders: Int = 0
+    var cachedShaders: Int = 0
+    var generatedChunks: Int = 0
+    var streamingText: String = ""
+    var startedAt: Date = Date()
+    var firstTokenAt: Date? = nil
+    var dspCompileElapsedMs: Int64 = 0
+    var prefillElapsedMs: Int64 = 0
+    var memorySummary: String? = nil
+}
 
 /// Swift wrapper for the SDX AOT C ABI v2. The same runtime now owns canonical SDZ
 /// resolution, tokenizer-aware chat rendering, model loading, and generation.
@@ -11,6 +53,7 @@ final class SdxLlmService: ObservableObject {
     @Published var isModelLoaded = false
     @Published var loadError: String?
     @Published private(set) var abiVersion: Int32 = 0
+    @Published var liveState: LocalInferenceLiveState? = nil
 
     #if canImport(SdxLlm)
     // Graal isolate handles are OS-thread-affine. A serial DispatchQueue is not enough:
@@ -18,6 +61,7 @@ final class SdxLlmService: ObservableObject {
     private let inferenceThread = SdxAffineExecutor(name: "ai.kompile.chat.local.sdx")
     private var runtime: OpaquePointer?
     private var modelHandle: OpaquePointer?
+    private var livePhaseFileURL: URL?
     #endif
 
     init() {
@@ -130,6 +174,26 @@ final class SdxLlmService: ObservableObject {
                 if let existing = self.modelHandle {
                     sdxLlmUnloadModel(rt, existing)
                     self.modelHandle = nil
+                }
+
+                let loadStartedAt = Date()
+                DispatchQueue.main.async {
+                    self.liveState = LocalInferenceLiveState(
+                        stage: .modelLoad,
+                        title: "Loading model weights & runtime…",
+                        detail: "Opening canonical SDZ and initializing Metal buffers",
+                        startedAt: loadStartedAt,
+                        memorySummary: Self.currentPhysicalMemorySummary()
+                    )
+                }
+                let loadPoller = self.startLivePhasePoller(turnStartedAt: loadStartedAt)
+                defer {
+                    loadPoller?.cancel()
+                    DispatchQueue.main.async {
+                        if self.liveState?.stage == .modelLoad {
+                            self.liveState = nil
+                        }
+                    }
                 }
 
                 let handle: OpaquePointer?
@@ -271,6 +335,7 @@ final class SdxLlmService: ObservableObject {
             throw SdxServiceError.operation("Could not encode structured chat request.")
         }
 
+        let turnStartedAt = Date()
         return try await withCheckedThrowingContinuation { continuation in
             inferenceThread.async { [weak self] in
                 guard let self,
@@ -281,16 +346,110 @@ final class SdxLlmService: ObservableObject {
                     )
                     return
                 }
-                var out: UnsafeMutablePointer<CChar>?
-                let status = sdxLlmGenerateChat(
+
+                self.resetLivePhaseFile()
+                DispatchQueue.main.async {
+                    self.liveState = LocalInferenceLiveState(
+                        stage: .prefill,
+                        title: "Preparing prompt…",
+                        detail: "Rendering chat template",
+                        startedAt: turnStartedAt,
+                        memorySummary: Self.currentPhysicalMemorySummary()
+                    )
+                }
+                let poller = self.startLivePhasePoller(turnStartedAt: turnStartedAt)
+                defer {
+                    poller?.cancel()
+                    SdxStreamingBridge.clear()
+                    DispatchQueue.main.async {
+                        self.liveState = nil
+                    }
+                }
+
+                // 1. Render chat template via tokenizer-owned protocol.
+                var promptPtr: UnsafeMutablePointer<CChar>?
+                let renderStatus = sdxLlmRenderChatPrompt(rt, model, requestJson, 1, &promptPtr)
+                guard renderStatus == SDX_LLM_STATUS_OK, let renderedPtr = promptPtr else {
+                    if let p = promptPtr { sdxLlmFree(rt, p) }
+                    continuation.resume(
+                        throwing: SdxServiceError.operation(self.lastError(rt: rt))
+                    )
+                    return
+                }
+                let renderedPrompt = String(cString: renderedPtr)
+                sdxLlmFree(rt, renderedPtr)
+
+                // 2. Count exact prompt tokens for live prefill display.
+                var idsPtr: UnsafeMutablePointer<Int32>?
+                var tokenCount: Int32 = 0
+                let tokStatus = sdxLlmTokenize(rt, model, renderedPrompt, 0, &idsPtr, &tokenCount)
+                if let ids = idsPtr { sdxLlmFree(rt, ids) }
+                let promptTokens: Int? = (tokStatus == SDX_LLM_STATUS_OK && tokenCount > 0) ? Int(tokenCount) : nil
+                DispatchQueue.main.async {
+                    var next = self.liveState ?? LocalInferenceLiveState(startedAt: turnStartedAt)
+                    next.stage = .prefill
+                    next.promptTokens = promptTokens
+                    next.title = promptTokens.map { "Prefill (\($0) tokens)…" } ?? "Prefill…"
+                    next.detail = "Compiling Metal/SDX shaders (if cold) or evaluating prompt"
+                    self.liveState = next
+                }
+
+                // 3. Stream generation chunks live so iOS differentiates DSP compile, prefill, and decode.
+                let mergedOptionsJson = Self.mergeRenderedChatPromptMode(into: options.toOptionsJson())
+                SdxStreamingBridge.install { [weak self] chunk in
+                    guard let self, !chunk.isEmpty else { return }
+                    let now = Date()
+                    DispatchQueue.main.async {
+                        var next = self.liveState ?? LocalInferenceLiveState(startedAt: turnStartedAt)
+                        next.stage = .decode
+                        next.title = "Decoding response…"
+                        next.detail = nil
+                        if next.firstTokenAt == nil {
+                            next.firstTokenAt = now
+                        }
+                        next.generatedChunks += 1
+                        next.streamingText.append(chunk)
+                        self.liveState = next
+                    }
+                }
+
+                var rawOut: UnsafeMutablePointer<CChar>?
+                let genStatus = sdxLlmGenerateStreaming(
+                    rt,
+                    model,
+                    renderedPrompt,
+                    mergedOptionsJson,
+                    SdxStreamingBridge.cOnChunk,
+                    SdxStreamingBridge.cShouldCancel,
+                    &rawOut
+                )
+                guard genStatus == SDX_LLM_STATUS_OK, let rawPointer = rawOut else {
+                    if let rawPointer = rawOut { sdxLlmFree(rt, rawPointer) }
+                    continuation.resume(
+                        throwing: SdxServiceError.operation(self.lastError(rt: rt))
+                    )
+                    return
+                }
+                let rawText = String(cString: rawPointer)
+                sdxLlmFree(rt, rawPointer)
+
+                // 4. Parse structured chat response (tool calls / reasoning / content).
+                DispatchQueue.main.async {
+                    var next = self.liveState ?? LocalInferenceLiveState(startedAt: turnStartedAt)
+                    next.stage = .finalizing
+                    next.title = "Finalizing reply…"
+                    self.liveState = next
+                }
+                var parsedOut: UnsafeMutablePointer<CChar>?
+                let parseStatus = sdxLlmParseChatResult(
                     rt,
                     model,
                     requestJson,
-                    options.toOptionsJson(),
-                    &out
+                    rawText,
+                    &parsedOut
                 )
-                guard status == SDX_LLM_STATUS_OK, let pointer = out else {
-                    if let pointer = out { sdxLlmFree(rt, pointer) }
+                guard parseStatus == SDX_LLM_STATUS_OK, let pointer = parsedOut else {
+                    if let pointer = parsedOut { sdxLlmFree(rt, pointer) }
                     continuation.resume(
                         throwing: SdxServiceError.operation(self.lastError(rt: rt))
                     )
@@ -395,6 +554,10 @@ final class SdxLlmService: ObservableObject {
         #if canImport(SdxLlm)
         inferenceThread.async { [weak self] in
             guard let self else { return }
+            if let phaseURL = try? self.prepareLivePhaseFileURL() {
+                self.livePhaseFileURL = phaseURL
+                setenv("ND4J_SDX_LIVE_PHASE_FILE", phaseURL.path, 1)
+            }
             guard let rt = sdxLlmCreateRuntime() else {
                 DispatchQueue.main.async {
                     self.isAvailable = false
@@ -423,6 +586,12 @@ final class SdxLlmService: ObservableObject {
         #endif
     }
 
+    func cancelActiveGeneration() {
+        #if canImport(SdxLlm)
+        SdxStreamingBridge.requestCancel()
+        #endif
+    }
+
     private func destroyRuntime() {
         #if canImport(SdxLlm)
         inferenceThread.sync { [weak self] in
@@ -433,7 +602,201 @@ final class SdxLlmService: ObservableObject {
         #endif
     }
 
+    static func currentPhysicalMemorySummary() -> String? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard result == KERN_SUCCESS, info.phys_footprint > 0 else { return nil }
+        let mb = Double(info.phys_footprint) / (1024.0 * 1024.0)
+        if mb >= 1024.0 {
+            return String(format: "Mem %.2f GB", mb / 1024.0)
+        }
+        return String(format: "Mem %.0f MB", mb)
+    }
+
     #if canImport(SdxLlm)
+    private func prepareLivePhaseFileURL() throws -> URL {
+        let caches = try FileManager.default.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dir = caches.appendingPathComponent("SDXDiagnostics", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("live-phase.json")
+    }
+
+    private func resetLivePhaseFile() {
+        guard let url = livePhaseFileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func mergeRenderedChatPromptMode(into optionsJson: String) -> String {
+        guard let data = optionsJson.data(using: .utf8),
+              var dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return "{\"promptMode\":\"rendered_chat\"}"
+        }
+        dict["promptMode"] = "rendered_chat"
+        guard let encoded = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: encoded, encoding: .utf8) else {
+            return optionsJson
+        }
+        return str
+    }
+
+    private func startLivePhasePoller(turnStartedAt: Date) -> DispatchSourceTimer? {
+        let queue = DispatchQueue(label: "ai.kompile.chat.local.sdx.phase-poll", qos: .utility)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        var lastTick = Date()
+        var tickCount = 0
+        var lastMem: String? = Self.currentPhysicalMemorySummary()
+        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(750))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            let deltaMs = Int64(max(0.0, min(5.0, now.timeIntervalSince(lastTick))) * 1000.0)
+            lastTick = now
+            if tickCount % 3 == 0 {
+                lastMem = Self.currentPhysicalMemorySummary()
+            }
+            tickCount += 1
+            let parsed = self.readLivePhaseFile(since: turnStartedAt)
+            DispatchQueue.main.async {
+                guard var current = self.liveState else { return }
+                if let mem = lastMem {
+                    current.memorySummary = mem
+                }
+                if current.streamingText.isEmpty, let parsed {
+                    current.stage = parsed.stage
+                    current.title = parsed.title
+                    current.detail = parsed.detail
+                    if let pt = parsed.promptTokens { current.promptTokens = pt }
+                    if let pd = parsed.prefillCompletedTokens { current.prefillCompletedTokens = pd }
+                    current.compiledShaders = max(current.compiledShaders, parsed.compiledShaders)
+                    current.cachedShaders = max(current.cachedShaders, parsed.cachedShaders)
+                }
+                if current.streamingText.isEmpty {
+                    switch current.stage {
+                    case .dspCompile, .planWarmup:
+                        current.dspCompileElapsedMs += deltaMs
+                    case .prefill:
+                        current.prefillElapsedMs += deltaMs
+                    default:
+                        break
+                    }
+                }
+                self.liveState = current
+            }
+        }
+        timer.resume()
+        return timer
+    }
+
+    private struct ParsedNativePhase {
+        let stage: LocalInferenceStage
+        let title: String
+        let detail: String?
+        let promptTokens: Int?
+        let prefillCompletedTokens: Int?
+        let compiledShaders: Int
+        let cachedShaders: Int
+    }
+
+    private func readLivePhaseFile(since turnStartedAt: Date) -> ParsedNativePhase? {
+        guard let url = livePhaseFileURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date,
+              mtime >= turnStartedAt.addingTimeInterval(-1.5),
+              let data = try? Data(contentsOf: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let phase = (obj["phase"] as? String)?.lowercased() else {
+            return nil
+        }
+        if phase == "idle" || phase == "complete" { return nil }
+        let detail = (obj["detail"] as? String)?.isEmpty == false ? (obj["detail"] as? String) : nil
+        let promptTokens = (obj["prompt_tokens"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+        let prefillDone = (obj["prefill_done"] as? Int).flatMap { $0 >= 0 ? $0 : nil }
+        let compiled = max(0, obj["compiled"] as? Int ?? 0)
+        let cached = max(0, obj["cached"] as? Int ?? 0)
+        let pass = max(0, obj["pass"] as? Int ?? 0)
+        let totalPasses = max(0, obj["total_passes"] as? Int ?? 0)
+
+        switch phase {
+        case "model_load", "loading_model":
+            return ParsedNativePhase(
+                stage: .modelLoad,
+                title: "Loading model weights & runtime…",
+                detail: detail ?? "Opening canonical SDZ and initializing Metal buffers",
+                promptTokens: nil,
+                prefillCompletedTokens: nil,
+                compiledShaders: 0,
+                cachedShaders: 0
+            )
+        case "dsp_compile", "compile", "shader_compile":
+            var counts: [String] = []
+            if compiled > 0 { counts.append("\(compiled) compiled") }
+            if cached > 0 { counts.append("\(cached) cached") }
+            let suffix = counts.isEmpty ? "" : " (\(counts.joined(separator: ", ")))"
+            return ParsedNativePhase(
+                stage: .dspCompile,
+                title: "Compiling DSP / shaders\(suffix)…",
+                detail: detail ?? "Building Metal / SDX device pipelines",
+                promptTokens: promptTokens,
+                prefillCompletedTokens: nil,
+                compiledShaders: compiled,
+                cachedShaders: cached
+            )
+        case "plan_warmup", "warmup", "convergence":
+            let passText = (pass > 0 && totalPasses > 0) ? " (pass \(pass)/\(totalPasses))" : ""
+            return ParsedNativePhase(
+                stage: .planWarmup,
+                title: "Warming up decode plan\(passText)…",
+                detail: detail ?? "Freezing shapes and capturing Metal replay graph",
+                promptTokens: promptTokens,
+                prefillCompletedTokens: nil,
+                compiledShaders: compiled,
+                cachedShaders: cached
+            )
+        case "prefill":
+            let progress: String
+            if let done = prefillDone, done > 0, let total = promptTokens {
+                progress = " (\(done)/\(total) tokens)"
+            } else if let total = promptTokens {
+                progress = " (\(total) tokens)"
+            } else {
+                progress = ""
+            }
+            return ParsedNativePhase(
+                stage: .prefill,
+                title: "Prefill\(progress)…",
+                detail: detail ?? "Evaluating prompt tokens before first output token",
+                promptTokens: promptTokens,
+                prefillCompletedTokens: prefillDone,
+                compiledShaders: compiled,
+                cachedShaders: cached
+            )
+        case "decode", "native_decode", "decoding":
+            let emitted = max(0, obj["emitted_tokens"] as? Int ?? 0)
+            let suffix = emitted > 0 ? " (\(emitted) tokens)" : ""
+            return ParsedNativePhase(
+                stage: .decode,
+                title: "Decoding response\(suffix)…",
+                detail: detail ?? "Generating tokens on Metal",
+                promptTokens: promptTokens,
+                prefillCompletedTokens: prefillDone,
+                compiledShaders: compiled,
+                cachedShaders: cached
+            )
+        default:
+            return nil
+        }
+    }
+
     private func deviceCompilationCacheDirectory() throws -> URL {
         let caches = try FileManager.default.url(
             for: .cachesDirectory,
@@ -478,6 +841,50 @@ final class SdxLlmService: ObservableObject {
     }
     #endif
 }
+
+#if canImport(SdxLlm)
+private enum SdxStreamingBridge {
+    private static let lock = NSLock()
+    private static var chunkHandler: ((String) -> Void)?
+    private static var cancelRequested = false
+
+    static func install(onChunk: @escaping (String) -> Void) {
+        lock.lock()
+        chunkHandler = onChunk
+        cancelRequested = false
+        lock.unlock()
+    }
+
+    static func requestCancel() {
+        lock.lock()
+        cancelRequested = true
+        lock.unlock()
+    }
+
+    static func clear() {
+        lock.lock()
+        chunkHandler = nil
+        cancelRequested = false
+        lock.unlock()
+    }
+
+    static let cOnChunk: @convention(c) (UnsafePointer<CChar>?) -> Void = { ptr in
+        guard let ptr else { return }
+        let chunk = String(cString: ptr)
+        lock.lock()
+        let handler = chunkHandler
+        lock.unlock()
+        handler?(chunk)
+    }
+
+    static let cShouldCancel: @convention(c) () -> Int32 = {
+        lock.lock()
+        let cancelled = cancelRequested
+        lock.unlock()
+        return cancelled ? 1 : 0
+    }
+}
+#endif
 
 /// Minimal single-thread executor for Graal isolate C APIs. It intentionally drains work on
 /// one long-lived Foundation Thread instead of relying on a merely serial GCD queue.

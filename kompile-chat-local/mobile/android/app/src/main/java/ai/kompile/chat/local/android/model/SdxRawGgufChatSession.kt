@@ -5,6 +5,7 @@ import android.system.Os
 import ai.kompile.chat.local.ChatException
 import ai.kompile.chat.local.android.BuildConfig
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
+import ai.kompile.chat.local.android.diagnostics.DspLivePhaseFile
 import ai.kompile.chat.local.android.diagnostics.NativeOperationCheckpoint
 import ai.kompile.chat.local.android.diagnostics.NativeOperationTransaction
 import org.json.JSONObject
@@ -60,6 +61,8 @@ internal object SdxAndroidLlmLibrary {
             Os.unsetenv("ND4J_DSP_NATIVE_DUMP_OUTPUTS")
             Os.unsetenv("ND4J_DSP_DIAG_EXEC_LIMIT")
         }
+        val livePhaseFile = DspLivePhaseFile.prepare(context)
+        Os.setenv("ND4J_SDX_LIVE_PHASE_FILE", livePhaseFile.absolutePath, true)
         if (effectiveDiagnosticMode.capturesDspTrace) {
             val diagnosticFile = DspDiagnosticsTraceLog(context).prepareCapture()
             Os.setenv("ND4J_DSP_DIAGNOSTICS_FILE", diagnosticFile.absolutePath, true)
