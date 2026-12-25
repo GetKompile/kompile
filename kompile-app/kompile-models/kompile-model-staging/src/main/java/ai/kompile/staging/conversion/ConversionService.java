@@ -540,9 +540,14 @@ public class ConversionService {
             ND4JInferenceWeightDataType resolved =
                     ND4JInferenceWeightDataType.fromString(weightDtype);
             ConversionOptions base = ConversionOptions.forInference(resolved);
+            org.nd4j.linalg.api.buffer.DataType targetDtype = base.getTargetDataType();
+            if (base.isRuntimeQuantizedMatmul()
+                    && !"fp16".equalsIgnoreCase(System.getProperty("kompile.gguf.workingDtype", "bf16"))) {
+                targetDtype = org.nd4j.linalg.api.buffer.DataType.BFLOAT16;
+            }
             options = ConversionOptions.builder()
                     .quantizationMode(base.getQuantizationMode())
-                    .targetDataType(base.getTargetDataType())
+                    .targetDataType(targetDtype)
                     .preserveTokenizerInfo(true)
                     .useMemoryMapping(true)
                     .pagedKvAttention(pagedKvAttention)

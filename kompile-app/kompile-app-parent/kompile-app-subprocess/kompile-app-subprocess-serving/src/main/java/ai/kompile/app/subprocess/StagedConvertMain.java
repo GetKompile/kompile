@@ -549,8 +549,12 @@ public final class StagedConvertMain {
             if ("gguf".equals(format)) {
                 // Runtime-quantized matmul: keeps packed tensors packed AND emits the
                 // __q__ companion the architecture builders need to emit ggml_qmatmul;
-                // non-quantized linears fall back to dense automatically.
-                builder.dataType("int4");
+                // non-quantized linears fall back to dense automatically. Use BF16
+                // working dtype (same ±3.4e38 range as FP32, zero FP16 overflow risk)
+                // so QuantizedLinear keeps activations in BF16 across all architectures
+                // instead of leaking Layer-0 HALF outputs to FP32.
+                builder.dataType("int4")
+                        .workingDataType(System.getProperty("kompile.gguf.workingDtype", "bf16"));
             } else if ("safetensors".equals(format)) {
                 builder.dataType(detectSafeTensorsAutoDtype(input));
             } else {
@@ -558,6 +562,10 @@ public final class StagedConvertMain {
             }
         } else {
             builder.dataType(weightDtype);
+            if ("gguf".equals(format)
+                    && ("int4".equalsIgnoreCase(weightDtype) || "int8".equalsIgnoreCase(weightDtype))) {
+                builder.workingDataType(System.getProperty("kompile.gguf.workingDtype", "bf16"));
+            }
         }
         return builder.build();
     }
