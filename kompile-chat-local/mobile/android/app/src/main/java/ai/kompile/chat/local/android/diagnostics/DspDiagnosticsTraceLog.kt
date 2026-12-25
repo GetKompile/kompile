@@ -806,10 +806,14 @@ internal object DspLiveActivityReader {
 }
 
 /**
- * Reads live PSS / Vulkan graphics / swap memory for the app's `:sdx_model_runtime` process
- * (falling back to the current process) via Android's unprivileged `ActivityManager` API.
+ * Reads live memory footprint for the app's `:sdx_model_runtime` process (falling back to the
+ * current process). Android 14+ omits Vulkan `GL mtrack` from unprivileged
+ * `ActivityManager.getProcessMemoryInfo()`, whereas same-UID `/proc/<pid>/status` `VmRSS`
+ * captures the full mapped RSS including Vulkan UMA allocations.
  */
 internal object RuntimeMemoryReader {
+    private val PROC_KB_REGEX = Regex("""^(VmRSS|VmSwap):\s+(\d+)\s+kB""")
+
     fun sampleSummary(context: Context): String? = runCatching {
         val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             ?: return@runCatching null
@@ -817,15 +821,39 @@ internal object RuntimeMemoryReader {
             ?.firstOrNull { it.processName.endsWith(":sdx_model_runtime") }
             ?.pid
             ?: Process.myPid()
-        val info = am.getProcessMemoryInfo(intArrayOf(targetPid)).firstOrNull()
-            ?: return@runCatching null
-        val totalPssKb = info.totalPss.coerceAtLeast(0)
-        if (totalPssKb <= 0) return@runCatching null
-        val stats = runCatching { info.memoryStats }.getOrNull().orEmpty()
+
+        val (procRssKb, procSwapKb) = readProcStatusKb(targetPid)
+        val info = runCatching { am.getProcessMemoryInfo(intArrayOf(targetPid)).firstOrNull() }.getOrNull()
+        val pssKb = info?.totalPss?.coerceAtLeast(0) ?: 0
+        val stats = runCatching { info?.memoryStats }.getOrNull().orEmpty()
         val graphicsKb = stats["summary.graphics"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-        val swapKb = stats["summary.total-swap"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-        formatMemorySummary(totalPssKb, graphicsKb, swapKb)
+        val infoSwapKb = stats["summary.total-swap"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+
+        val totalKb = maxOf(procRssKb, pssKb)
+        val swapKb = maxOf(procSwapKb, infoSwapKb)
+        if (totalKb <= 0) return@runCatching null
+        formatMemorySummary(totalKb, graphicsKb, swapKb)
     }.getOrNull()
+
+    internal fun parseProcStatusKb(text: String): Pair<Int, Int> {
+        var rssKb = 0
+        var swapKb = 0
+        for (rawLine in text.lineSequence()) {
+            val match = PROC_KB_REGEX.find(rawLine.trim()) ?: continue
+            val kb = match.groupValues[2].toIntOrNull()?.coerceAtLeast(0) ?: continue
+            when (match.groupValues[1]) {
+                "VmRSS" -> rssKb = kb
+                "VmSwap" -> swapKb = kb
+            }
+        }
+        return rssKb to swapKb
+    }
+
+    private fun readProcStatusKb(pid: Int): Pair<Int, Int> = runCatching {
+        val statusFile = File("/proc/$pid/status")
+        if (!statusFile.isFile || !statusFile.canRead()) return@runCatching 0 to 0
+        parseProcStatusKb(statusFile.readText(StandardCharsets.UTF_8))
+    }.getOrDefault(0 to 0)
 
     internal fun formatMemorySummary(totalPssKb: Int, graphicsKb: Int, swapKb: Int): String {
         val parts = ArrayList<String>(3)

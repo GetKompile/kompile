@@ -138,5 +138,19 @@ class DspLiveActivityReaderTest {
                 swapKb = 0,
             )
         )
+        val (rssKb, swapKb) = RuntimeMemoryReader.parseProcStatusKb(
+            """
+            Name:   sdx_model_runtime
+            VmRSS:   2128052 kB
+            RssFile: 1873428 kB
+            VmSwap:   380412 kB
+            """.trimIndent()
+        )
+        assertEquals(2_128_052, rssKb)
+        assertEquals(380_412, swapKb)
+        assertEquals(
+            "Mem 2.03 GB (Swap 371 MB)",
+            RuntimeMemoryReader.formatMemorySummary(rssKb, 0, swapKb)
+        )
     }
 }
