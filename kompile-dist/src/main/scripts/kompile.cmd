@@ -29,8 +29,12 @@ set "TMPDIR=%KOMPILE_TMP_DIR%"
 set "TMP=%KOMPILE_TMP_DIR%"
 set "TEMP=%KOMPILE_TMP_DIR%"
 
+set "HAS_EMBEDDED_LOCAL_RUNTIME=false"
+for %%F in ("%CLI_JAR%") do (
+    if %%~zF GEQ 419430400 set "HAS_EMBEDDED_LOCAL_RUNTIME=true"
+)
 set "LOCAL_RUNTIME_JAR="
-if "%IS_REMOTE_ONLY_JAR%"=="false" if "%KOMPILE_CLI_REMOTE_ONLY%"=="" (
+if "%IS_REMOTE_ONLY_JAR%"=="false" if "%HAS_EMBEDDED_LOCAL_RUNTIME%"=="false" if "%KOMPILE_CLI_REMOTE_ONLY%"=="" (
     if exist "%DIST_HOME%\lib\kompile-local-runtime.jar" (
         set "LOCAL_RUNTIME_JAR=%DIST_HOME%\lib\kompile-local-runtime.jar"
     ) else if exist "%KOMPILE_HOME_DIR%\lib\kompile-local-runtime.jar" (
@@ -82,25 +86,30 @@ if "%JAVA_BIN%"=="" if exist "%USERPROFILE%\.jbang\currentjdk\bin\java.exe" set 
 if "%JAVA_BIN%"=="" if exist "%USERPROFILE%\.jbang\cache\jdks\21\bin\java.exe" set "JAVA_BIN=%USERPROFILE%\.jbang\cache\jdks\21\bin\java.exe"
 if "%JAVA_BIN%"=="" if exist "%KOMPILE_HOME_DIR%\runtime\jbang\currentjdk\bin\java.exe" set "JAVA_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\currentjdk\bin\java.exe"
 if "%JAVA_BIN%"=="" if exist "%KOMPILE_HOME_DIR%\runtime\jbang\cache\jdks\21\bin\java.exe" set "JAVA_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\cache\jdks\21\bin\java.exe"
-if "%JAVA_BIN%"=="" if not "%KOMPILE_NO_AUTO_JAVA%"=="1" (
-    set "JBANG_BIN="
-    where jbang >nul 2>nul
-    if !errorlevel! equ 0 set "JBANG_BIN=jbang"
-    if "!JBANG_BIN!"=="" if exist "%USERPROFILE%\.jbang\bin\jbang.cmd" set "JBANG_BIN=%USERPROFILE%\.jbang\bin\jbang.cmd"
-    if "!JBANG_BIN!"=="" if exist "%KOMPILE_HOME_DIR%\runtime\jbang\bin\jbang.cmd" set "JBANG_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\bin\jbang.cmd"
-    if not "!JBANG_BIN!"=="" (
-        echo No Java runtime found - installing Java 21 via JBang... 1>&2
-        call "!JBANG_BIN!" jdk install 21 1>&2
-        for /f "usebackq delims=" %%J in (`call "!JBANG_BIN!" jdk home 21 2^>nul`) do (
-            if exist "%%J\bin\java.exe" set "JAVA_BIN=%%J\bin\java.exe"
-        )
-    ) else (
-        echo No Java runtime found - bootstrapping Java 21 via JBang into %KOMPILE_HOME_DIR%\runtime\jbang... 1>&2
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:JBANG_DIR='%KOMPILE_HOME_DIR%\runtime\jbang'; $env:JBANG_DEFAULT_JAVA_VERSION='21'; iex \"& { $(iwr -useb https://ps.jbang.dev) } jdk install 21\"" 1>&2
-        if exist "%KOMPILE_HOME_DIR%\runtime\jbang\cache\jdks\21\bin\java.exe" set "JAVA_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\cache\jdks\21\bin\java.exe"
-        if "!JAVA_BIN!"=="" if exist "%KOMPILE_HOME_DIR%\runtime\jbang\currentjdk\bin\java.exe" set "JAVA_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\currentjdk\bin\java.exe"
-    )
+if not "%JAVA_BIN%"=="" goto :java_ready
+if "%KOMPILE_NO_AUTO_JAVA%"=="1" goto :java_ready
+
+set "JBANG_BIN="
+where jbang >nul 2>nul
+if %errorlevel% equ 0 set "JBANG_BIN=jbang"
+if "%JBANG_BIN%"=="" if exist "%USERPROFILE%\.jbang\bin\jbang.cmd" set "JBANG_BIN=%USERPROFILE%\.jbang\bin\jbang.cmd"
+if "%JBANG_BIN%"=="" if exist "%KOMPILE_HOME_DIR%\runtime\jbang\bin\jbang.cmd" set "JBANG_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\bin\jbang.cmd"
+if "%JBANG_BIN%"=="" goto :jbang_bootstrap
+
+echo No Java runtime found - installing Java 21 via JBang... 1>&2
+call "%JBANG_BIN%" jdk install 21 1>&2
+for /f "usebackq delims=" %%J in (`call "%JBANG_BIN%" jdk home 21 2^>nul`) do (
+    if exist "%%J\bin\java.exe" set "JAVA_BIN=%%J\bin\java.exe"
 )
+goto :java_ready
+
+:jbang_bootstrap
+echo No Java runtime found - bootstrapping Java 21 via JBang into %KOMPILE_HOME_DIR%\runtime\jbang... 1>&2
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:JBANG_DIR='%KOMPILE_HOME_DIR%\runtime\jbang'; $env:JBANG_DEFAULT_JAVA_VERSION='21'; & ([scriptblock]::Create((irm https://ps.jbang.dev))) jdk install 21" 1>&2
+if exist "%KOMPILE_HOME_DIR%\runtime\jbang\cache\jdks\21\bin\java.exe" set "JAVA_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\cache\jdks\21\bin\java.exe"
+if "%JAVA_BIN%"=="" if exist "%KOMPILE_HOME_DIR%\runtime\jbang\currentjdk\bin\java.exe" set "JAVA_BIN=%KOMPILE_HOME_DIR%\runtime\jbang\currentjdk\bin\java.exe"
+
+:java_ready
 if "%JAVA_BIN%"=="" (
     echo error: no Java runtime found and automatic JBang JDK bootstrap failed. Install Java 17+, set JAVA_HOME, or install JBang. 1>&2
     exit /b 1

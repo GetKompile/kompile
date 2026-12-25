@@ -85,4 +85,23 @@ for token in 'lib\extensions' 'extensions\jars' 'KOMPILE_NO_EXTENSION_JARS' 'EXT
 done
 echo "PASS Case 6"
 
+echo "=== Case 7: Windows .cmd wrappers avoid backslash-escaped quotes and unbalanced cmd.exe blocks ==="
+for cmd_file in "${KOMPILE_CMD}" "${REPO_ROOT}/kompile-dist/src/main/scripts/kompile-chat.cmd"; do
+    cmd_text="$(<"${cmd_file}")"
+    case "${cmd_text}" in
+        *'\"'*)
+            echo "FAIL Case 7: ${cmd_file} contains '\\\"' which cmd.exe parses as closing quote (breaks if (...) blocks with '} was unexpected at this time.')" >&2
+            exit 1
+            ;;
+    esac
+    case "${cmd_text}" in
+        *':jbang_bootstrap'*'& ([scriptblock]::Create((irm https://ps.jbang.dev)))'*) ;;
+        *)
+            echo "FAIL Case 7: ${cmd_file} missing safe flat :jbang_bootstrap PowerShell invocation" >&2
+            exit 1
+            ;;
+    esac
+done
+echo "PASS Case 7"
+
 echo "ALL EXTENSION JAR LAUNCHER TESTS PASSED"
