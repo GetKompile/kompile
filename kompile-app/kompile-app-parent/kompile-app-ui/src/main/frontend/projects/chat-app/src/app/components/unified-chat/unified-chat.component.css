@@ -3130,6 +3130,62 @@
   padding: 0;
 }
 
+.tool-call-screenshots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 0 6px 1.2em;
+}
+
+.tool-call-screenshot-item {
+  margin: 0;
+  max-width: 420px;
+}
+
+.tool-call-screenshot-frame {
+  position: relative;
+  display: inline-block;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-surface-elevated);
+}
+
+.tool-call-screenshot-img {
+  display: block;
+  max-width: 100%;
+  max-height: 260px;
+  height: auto;
+}
+
+.tool-call-crosshair {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+  border: 2px solid #ef4444;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85);
+  pointer-events: none;
+}
+
+.tool-call-crosshair::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  background: #ef4444;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.tool-call-screenshot-caption {
+  margin-top: 3px;
+  font-size: 0.78rem;
+}
+
 :host ::ng-deep .tool-call-diff .diff-meta {
   color: var(--cli-cyan);
 }

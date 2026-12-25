@@ -146,6 +146,31 @@ data class HarnessPeerChatTranscriptUi(
     val turns: List<HarnessPeerChatTurnUi> = emptyList(),
 )
 
+data class HarnessPeerComputerResultUi(
+    val ok: Boolean,
+    val peer: String,
+    val hostname: String = "",
+    val action: String = "status",
+    val backend: String = "",
+    val available: Boolean = false,
+    val sandboxed: Boolean = false,
+    val screenWidth: Int = 0,
+    val screenHeight: Int = 0,
+    val detail: String = "",
+    val output: String = "",
+    val error: String = "",
+    val imageMimeType: String = "",
+    val imageDataUrl: String = "",
+    val imageWidth: Int = 0,
+    val imageHeight: Int = 0,
+) {
+    val imageBase64: String
+        get() {
+            val comma = imageDataUrl.indexOf(',')
+            return if (comma >= 0) imageDataUrl.substring(comma + 1) else imageDataUrl
+        }
+}
+
 data class HarnessSourceUi(
     val name: String,
     val type: String,
@@ -395,6 +420,30 @@ object HarnessJsonParser {
             count = intVal(root, "count", chats.size),
             chats = chats,
             peerErrors = stringList(root["peerErrors"]),
+        )
+    }
+
+    fun parsePeerComputer(rawJson: String, peerFallback: String = ""): HarnessPeerComputerResultUi {
+        val root = parseObject(rawJson)
+        val ok = bool(root, "ok", false)
+        val img = obj(root, "image")
+        return HarnessPeerComputerResultUi(
+            ok = ok,
+            peer = str(root, "peer", peerFallback).ifBlank { peerFallback },
+            hostname = str(root, "hostname"),
+            action = str(root, "action", "status"),
+            backend = str(root, "backend"),
+            available = bool(root, "available", false),
+            sandboxed = bool(root, "sandboxed", false),
+            screenWidth = intVal(root, "screenWidth", 0),
+            screenHeight = intVal(root, "screenHeight", 0),
+            detail = str(root, "detail"),
+            output = str(root, "output"),
+            error = str(root, "error", if (ok) "" else str(root, "detail")),
+            imageMimeType = str(img, "mimeType"),
+            imageDataUrl = str(img, "dataUrl"),
+            imageWidth = intVal(img, "width", 0),
+            imageHeight = intVal(img, "height", 0),
         )
     }
 

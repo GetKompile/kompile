@@ -59,6 +59,15 @@ public class DynamicToolManager {
     private static final Set<String> CORE_TOOLS =
             Collections.unmodifiableSet(new LinkedHashSet<>(CORE_TOOL_ORDER));
 
+    /** Group name aliases so models requesting intuitive names resolve to canonical groups. */
+    private static final Map<String, String> GROUP_ALIASES = Map.ofEntries(
+            Map.entry("gui", "computer"),
+            Map.entry("desktop", "computer"),
+            Map.entry("screen", "computer"),
+            Map.entry("mouse", "computer"),
+            Map.entry("phone", "computer"),
+            Map.entry("mobile", "computer"));
+
     /** Tool group definitions: group name → set of tool IDs. */
     private static final Map<String, ToolGroup> GROUPS = new LinkedHashMap<>();
 
@@ -81,6 +90,10 @@ public class DynamicToolManager {
         GROUPS.put("web", new ToolGroup("web",
                 "Web search, page retrieval, and interactive browsing",
                 Set.of("webfetch", "websearch", "browser")));
+
+        GROUPS.put("computer", new ToolGroup("computer",
+                "Desktop mouse/keyboard/screen automation (computer), mobile phone GUI control (phone), and interactive browser (browser)",
+                Set.of("computer", "phone", "browser")));
 
         GROUPS.put("integrations", new ToolGroup("integrations",
                 "External integration status/setup, provider login, channel delivery, harness detection/install, onboarding, unified harness sources (peers + blob stores), encrypted CLI peer sync, federated search, and agent messaging",
@@ -249,6 +262,14 @@ public class DynamicToolManager {
         return active;
     }
 
+    /** Resolve a canonical group name from a caller-supplied group or alias. */
+    public static String resolveGroupName(String groupName) {
+        if (groupName == null) return "";
+        String normalized = groupName.trim().toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty()) return "";
+        return GROUP_ALIASES.getOrDefault(normalized, normalized);
+    }
+
     /**
      * Activate a tool group, making its tools visible in subsequent tools/list calls.
      *
@@ -256,14 +277,15 @@ public class DynamicToolManager {
      * @return list of tool IDs that were added, or empty if group unknown
      */
     public List<String> activateGroup(String groupName) {
-        if ("other".equals(groupName)) {
-            activatedGroups.add(groupName);
+        String canonical = resolveGroupName(groupName);
+        if ("other".equals(canonical)) {
+            activatedGroups.add(canonical);
             return new ArrayList<>(ungroupedToolIds());
         }
-        ToolGroup group = GROUPS.get(groupName);
+        ToolGroup group = GROUPS.get(canonical);
         if (group == null) return List.of();
 
-        activatedGroups.add(groupName);
+        activatedGroups.add(canonical);
         List<String> added = new ArrayList<>();
         for (String toolId : group.toolIds.stream().sorted().toList()) {
             if (allTools.containsKey(toolId)) {
@@ -271,6 +293,22 @@ public class DynamicToolManager {
             }
         }
         return added;
+    }
+
+    /** Canonical group names containing {@code toolId} (or {@code ["other"]} if registered but ungrouped). */
+    public List<String> findGroupsForTool(String toolId) {
+        if (toolId == null || toolId.isBlank()) return List.of();
+        if (CORE_TOOLS.contains(toolId)) return List.of();
+        List<String> matches = new ArrayList<>();
+        for (Map.Entry<String, ToolGroup> entry : GROUPS.entrySet()) {
+            if (entry.getValue().toolIds.contains(toolId)) {
+                matches.add(entry.getKey());
+            }
+        }
+        if (matches.isEmpty() && allTools.containsKey(toolId)) {
+            matches.add("other");
+        }
+        return matches;
     }
 
     /**
@@ -316,11 +354,12 @@ public class DynamicToolManager {
     public record ActivationResult(ActivationStatus status, String groupName, List<String> added) {}
 
     public boolean isGroupKnown(String groupName) {
-        return "other".equals(groupName) || GROUPS.containsKey(groupName);
+        String canonical = resolveGroupName(groupName);
+        return "other".equals(canonical) || GROUPS.containsKey(canonical);
     }
 
     public boolean isGroupActive(String groupName) {
-        return activatedGroups.contains(groupName);
+        return activatedGroups.contains(resolveGroupName(groupName));
     }
 
     /**
@@ -332,18 +371,19 @@ public class DynamicToolManager {
      * ActivationStatus#ALREADY_ACTIVE} instead of a false "Activated N tools" progress report.
      */
     public ActivationResult activateGroupWithStatus(String groupName) {
-        if (!isGroupKnown(groupName)) {
+        String canonical = resolveGroupName(groupName);
+        if (!isGroupKnown(canonical)) {
             return new ActivationResult(ActivationStatus.UNKNOWN, groupName, List.of());
         }
-        boolean wasActive = activatedGroups.contains(groupName);
-        List<String> added = activateGroup(groupName);
+        boolean wasActive = activatedGroups.contains(canonical);
+        List<String> added = activateGroup(canonical);
         if (wasActive || !dynamicMode) {
-            return new ActivationResult(ActivationStatus.ALREADY_ACTIVE, groupName, List.of());
+            return new ActivationResult(ActivationStatus.ALREADY_ACTIVE, canonical, List.of());
         }
         if (added.isEmpty()) {
-            return new ActivationResult(ActivationStatus.NO_TOOLS_IN_SESSION, groupName, List.of());
+            return new ActivationResult(ActivationStatus.NO_TOOLS_IN_SESSION, canonical, List.of());
         }
-        return new ActivationResult(ActivationStatus.ACTIVATED, groupName, added);
+        return new ActivationResult(ActivationStatus.ACTIVATED, canonical, added);
     }
 
     /**

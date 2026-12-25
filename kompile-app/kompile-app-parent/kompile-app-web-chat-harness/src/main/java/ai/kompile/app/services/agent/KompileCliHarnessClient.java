@@ -102,6 +102,8 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private static final int MAX_FOLDER_FILES = 100;
     private static final int MAX_FOLDER_CONTEXT_CHARS = 64 * 1024;
     private static final int MAX_TOOL_DETAIL_BYTES = 64 * 1024;
+    /** Higher bound when a completed tool detail carries inline base64 screenshots (text sections remain <= 64 KiB). */
+    private static final int MAX_TOOL_DETAIL_WITH_IMAGES_BYTES = 4 * 1024 * 1024;
 
     private final ObjectMapper mapper;
     private final LauncherResolver launcherResolver;
@@ -1532,14 +1534,14 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 tool.put("input", bounded(event.path("input").asText(""), 16_384));
                 tool.put("status", "started");
                 JsonNode detail = event.get("detail");
-                if (detail != null && detail.isObject() && mapper.writeValueAsBytes(detail).length <= MAX_TOOL_DETAIL_BYTES)
+                if (isWithinDetailLimit(detail))
                     tool.put("detail", detail);
                 run.sink.send("tool_use", tool);
                 yield false;
             }
             case "tool_output" -> {
                 JsonNode detail = event.get("detail");
-                if (detail != null && detail.isObject() && mapper.writeValueAsBytes(detail).length <= MAX_TOOL_DETAIL_BYTES) {
+                if (isWithinDetailLimit(detail)) {
                     Map<String, Object> tool = new LinkedHashMap<>();
                     tool.put("callId", event.path("call_id").asText(""));
                     tool.put("toolName", event.path("name").asText(""));
@@ -1558,7 +1560,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 tool.put("status", "completed");
                 // The terminal's completion row and language-tagged body; the CLI bounds its sections.
                 JsonNode detail = event.get("detail");
-                if (detail != null && detail.isObject() && mapper.writeValueAsBytes(detail).length <= MAX_TOOL_DETAIL_BYTES)
+                if (isWithinDetailLimit(detail))
                     tool.put("detail", detail);
                 run.sink.send("tool_result", tool);
                 yield false;
@@ -2340,6 +2342,19 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             if (!lines[i].isBlank()) return bounded(lines[i].strip(), 500);
         }
         return "";
+    }
+
+    boolean isWithinDetailLimit(JsonNode detail) throws IOException {
+        if (detail == null || !detail.isObject()) return false;
+        int fullBytes = mapper.writeValueAsBytes(detail).length;
+        if (fullBytes <= MAX_TOOL_DETAIL_BYTES) return true;
+        JsonNode images = detail.get("images");
+        if (images != null && images.isArray() && !images.isEmpty() && fullBytes <= MAX_TOOL_DETAIL_WITH_IMAGES_BYTES) {
+            ObjectNode withoutImages = ((ObjectNode) detail).deepCopy();
+            withoutImages.remove("images");
+            return mapper.writeValueAsBytes(withoutImages).length <= MAX_TOOL_DETAIL_BYTES;
+        }
+        return false;
     }
 
     private static String bounded(String value, int max) {

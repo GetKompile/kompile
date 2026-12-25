@@ -85,6 +85,7 @@ import { MarkdownRendererComponent } from '@shared/components/markdown-renderer/
 import { ProjectStorePanelComponent } from './components/project-store-panel/project-store-panel.component';
 import { ReasoningTrailComponent } from '@shared/components/reasoning-trail/reasoning-trail.component';
 import { SessionInsightsDrawerComponent } from './components/session-insights-drawer/session-insights-drawer.component';
+import { RemoteComputerPanelComponent } from './components/remote-computer-panel/remote-computer-panel.component';
 import { SourceCitationComponent } from '@shared/components/source-citation/source-citation.component';
 import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-call-chart.component';
 import { ChatModelSelectorComponent } from './components/chat-model-selector/chat-model-selector.component';
@@ -166,6 +167,7 @@ import { StickyBottomScrollDirective } from './components/unified-chat/sticky-bo
     ProjectStorePanelComponent,
     ReasoningTrailComponent,
     SessionInsightsDrawerComponent,
+    RemoteComputerPanelComponent,
     SourceCitationComponent,
     ToolCallChartComponent,
     ChatModelSelectorComponent,

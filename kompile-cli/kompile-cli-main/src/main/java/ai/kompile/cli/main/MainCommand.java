@@ -111,6 +111,8 @@ import java.util.concurrent.Callable;
                 ManageComponents.class,
                 LocalModelsCommand.class,
                 AudioCommand.class,
+                ComputerCommand.class,
+                PhoneCommand.class,
                 SdkMain.class,
                 PipelineMain.class,
                 // Chat and agent commands

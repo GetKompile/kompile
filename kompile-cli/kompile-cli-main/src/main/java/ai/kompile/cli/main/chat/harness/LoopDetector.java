@@ -4,17 +4,25 @@
  */
 package ai.kompile.cli.main.chat.harness;
 
+import ai.kompile.cli.main.chat.tools.ToolResult;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.TextNode;
 
+import javax.imageio.ImageIO;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.TreeMap;
 
 /**
@@ -46,10 +54,24 @@ public final class LoopDetector {
     private final List<Observation> history = new ArrayList<>();
     private String pendingWarning;
     private String stopNotice;
+    private static final int VISUAL_DHASH_TOLERANCE_BITS = 4;
+    private Long lastScreenshotDHash;
+    private int unchangedScreenStreak;
 
     /** Observe the actual result, before truncation or harness notices are added. */
     public synchronized Verdict afterToolResult(String toolName, JsonNode arguments, String output, boolean error) {
-        String name = toolName == null ? "unknown" : toolName.replaceFirst("^mcp__[^_]+__", "");
+        return afterToolResult(toolName, arguments, output, error, List.of());
+    }
+
+    /**
+     * Observe a tool result with optional inline screenshots. In addition to exact cycle
+     * detection, tracks a 64-bit perceptual difference hash (dHash) across GUI screenshots
+     * so repeated actions that leave the screen visually unchanged trigger an early steer
+     * at {@link #WARN_AT} and stop at {@link #STOP_AT}.
+     */
+    public synchronized Verdict afterToolResult(String toolName, JsonNode arguments, String output,
+                                                boolean error, List<ToolResult.ImageContent> images) {
+        String name = normalizeToolName(toolName);
         // Do not strip ids/timestamps or collapse whitespace inside string values:
         // those may be meaningful inputs, not disposable provider call metadata.
         // Native MCP results can already contain a per-invocation receipt. Its
@@ -68,7 +90,99 @@ public final class LoopDetector {
         boolean polling = ("process".equals(name) && List.of("status", "output", "stream", "list")
                 .contains(action)) || ("edit_coordinator".equals(name)
                 && List.of("wait_for_activity", "watch_activity").contains(action));
-        return observe(new Observation(fingerprint, polling), "tool execution");
+        Verdict cycleVerdict = observe(new Observation(fingerprint, polling), "tool execution");
+        if (cycleVerdict.action() != Action.PROCEED) {
+            return cycleVerdict;
+        }
+        return observeScreenshotStall(images);
+    }
+
+    /** Compute a 64-bit perceptual difference hash (9x8 grayscale horizontal gradient). */
+    public static OptionalLong computeDHash(byte[] imageBytes) {
+        if (imageBytes == null || imageBytes.length == 0) return OptionalLong.empty();
+        try {
+            BufferedImage src = ImageIO.read(new ByteArrayInputStream(imageBytes));
+            if (src == null) return OptionalLong.empty();
+            return OptionalLong.of(computeDHash(src));
+        } catch (Exception ignored) {
+            return OptionalLong.empty();
+        }
+    }
+
+    /** Compute a 64-bit perceptual difference hash for a {@link BufferedImage}. */
+    public static long computeDHash(BufferedImage src) {
+        BufferedImage small = new BufferedImage(9, 8, BufferedImage.TYPE_BYTE_GRAY);
+        Graphics2D g = small.createGraphics();
+        try {
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.drawImage(src, 0, 0, 9, 8, null);
+        } finally {
+            g.dispose();
+        }
+        long bits = 0L;
+        int bit = 0;
+        for (int y = 0; y < 8; y++) {
+            for (int x = 0; x < 8; x++) {
+                int left = small.getRaster().getSample(x, y, 0);
+                int right = small.getRaster().getSample(x + 1, y, 0);
+                if (left > right) {
+                    bits |= (1L << bit);
+                }
+                bit++;
+            }
+        }
+        return bits;
+    }
+
+    public static int hammingDistance(long hashA, long hashB) {
+        return Long.bitCount(hashA ^ hashB);
+    }
+
+    private Verdict observeScreenshotStall(List<ToolResult.ImageContent> images) {
+        if (images == null || images.isEmpty()) return Verdict.PROCEED;
+        ToolResult.ImageContent last = images.get(images.size() - 1);
+        if (last == null || last.base64Data() == null || last.base64Data().isBlank()) return Verdict.PROCEED;
+        OptionalLong currentOpt;
+        try {
+            currentOpt = computeDHash(Base64.getDecoder().decode(last.base64Data().strip()));
+        } catch (IllegalArgumentException ignored) {
+            return Verdict.PROCEED;
+        }
+        if (currentOpt.isEmpty()) return Verdict.PROCEED;
+        long current = currentOpt.getAsLong();
+        if (lastScreenshotDHash != null && hammingDistance(lastScreenshotDHash, current) <= VISUAL_DHASH_TOLERANCE_BITS) {
+            unchangedScreenStreak++;
+        } else {
+            unchangedScreenStreak = 0;
+        }
+        lastScreenshotDHash = current;
+        if (unchangedScreenStreak >= STOP_AT) {
+            stopNotice = "Loop guard stopped the turn: the screen remained visually unchanged across "
+                    + unchangedScreenStreak + " consecutive GUI screenshots. Change strategy before retrying.";
+            pendingWarning = null;
+            return new Verdict(Action.TERMINATE, stopNotice);
+        }
+        if (unchangedScreenStreak == WARN_AT) {
+            pendingWarning = "[Loop guard] Screen remained visually unchanged across " + unchangedScreenStreak
+                    + " consecutive GUI screenshots (perceptual dHash delta <= " + VISUAL_DHASH_TOLERANCE_BITS
+                    + " bits). Try a different UI element, zoom in, use keyboard shortcuts, or switch to a11y snapshot/bash.";
+            return new Verdict(Action.WARN, pendingWarning);
+        }
+        return Verdict.PROCEED;
+    }
+
+    /** Strip Claude ({@code mcp__<server>__}), agy ({@code mcp_kompile_}), and OpenCode ({@code kompile_}) prefixes. */
+    static String normalizeToolName(String toolName) {
+        if (toolName == null || toolName.isBlank()) return "unknown";
+        String name = toolName.trim();
+        if (name.startsWith("mcp__")) {
+            name = name.replaceFirst("^mcp__[^_]+__", "");
+        } else if (name.startsWith("mcp_kompile_")) {
+            name = name.substring("mcp_kompile_".length());
+        } else if (name.startsWith("kompile_")) {
+            name = name.substring("kompile_".length());
+        }
+        return name;
     }
 
     /** Native provider tools report complete arguments as JSON or plain text. */
@@ -104,6 +218,8 @@ public final class LoopDetector {
         history.clear();
         pendingWarning = null;
         stopNotice = null;
+        lastScreenshotDHash = null;
+        unchangedScreenStreak = 0;
     }
 
     private Verdict observe(Observation observation, String kind) {

@@ -1094,8 +1094,13 @@ export class LocalAgentChatService extends BaseService {
   private thinkingBuffer = '';
 
   /** <thinking> block renderer prefix; empty when no reasoning has streamed. */
-  private renderThinkingPrefix(): string {
+  private renderThinkingPrefix(closed = false, hasBody?: boolean): string {
     if (this.thinkingBuffer.length === 0) return '';
+    if (closed) {
+      return hasBody
+        ? '<thinking>' + this.thinkingBuffer + '</thinking>\n\n'
+        : '<thinking>' + this.thinkingBuffer + '</thinking>';
+    }
     // While thinking is the only content the block is still open (renderer
     // shows a live cursor); once answer text or a tool call follows, close it.
     return this.getCurrentContent().length === 0 && !this.currentStreamingMessage?.toolUses?.length
@@ -1549,8 +1554,9 @@ export class LocalAgentChatService extends BaseService {
                 // A turn boundary is not the end of background work or the SSE connection.
                 if (this.liveTurnId > 0) {
                   if (parsed.turnId === this.liveTurnId && this.currentStreamingMessage) {
+                    const body = parsed.text || '';
                     this.currentStreamingMessage.content =
-                      this.renderThinkingPrefix() + (parsed.text || '');
+                      this.renderThinkingPrefix(true, body.length > 0) + body;
                     this.currentStreamingMessage.streaming = false;
                     this.currentStreamingMessage.latencyMs = Date.now() - this.streamStartTime;
                     this.lastLiveMessage = this.currentStreamingMessage;
@@ -1810,16 +1816,15 @@ export class LocalAgentChatService extends BaseService {
       this.currentStreamingMessage.latencyMs = Date.now() - this.streamStartTime;
 
       if (this.liveTurnTexts.length) {
-        this.currentStreamingMessage.content = this.renderThinkingPrefix()
-          + this.liveTurnTexts.join('\n\n');
+        const body = this.liveTurnTexts.join('\n\n');
+        this.currentStreamingMessage.content = this.renderThinkingPrefix(true, body.length > 0) + body;
       } else if (data.content) {
         // The run's result text carries no reasoning: keep the streamed block above it, closed.
-        this.currentStreamingMessage.content = (this.thinkingBuffer
-          ? '<thinking>' + this.thinkingBuffer + '</thinking>\n\n' : '') + data.content;
+        this.currentStreamingMessage.content = this.renderThinkingPrefix(true, true) + data.content;
       } else if (this.thinkingBuffer.length > 0) {
         // Thinking streamed but no answer text (e.g. turn ended during reasoning):
-        // keep the reasoning visible instead of dropping it.
-        this.currentStreamingMessage.content = this.renderThinkingPrefix();
+        // keep the reasoning visible and closed instead of dropping it.
+        this.currentStreamingMessage.content = this.renderThinkingPrefix(true, false);
       }
       if (data.rawResponse) {
         this.currentStreamingMessage.rawResponse = data.rawResponse;

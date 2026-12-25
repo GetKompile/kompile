@@ -4452,7 +4452,7 @@ public class AgenticChatLoop {
                         toolResult = new ToolResult(
                                 toolResult.getTitle(),
                                 rewriteNotice + "\n" + toolResult.getOutput(),
-                                toolResult.getMetadata(), toolResult.isError());
+                                toolResult.getMetadata(), toolResult.isError(), toolResult.getImages());
                     }
 
                     workflowController.afterTool(call.name, call.arguments, toolResult);
@@ -4460,7 +4460,7 @@ public class AgenticChatLoop {
                     // Keep the full result readable in insights even when the model receives a shortened payload.
                     ToolResult rawToolResult = toolResult;
                     loopDetector.afterToolResult(call.name, call.arguments,
-                            rawToolResult.getOutput(), rawToolResult.isError());
+                            rawToolResult.getOutput(), rawToolResult.isError(), rawToolResult.getImages());
                     attempt.loopObserved = true;
                     awaitingProductApproval |= Boolean.TRUE.equals(rawToolResult.getMetadata().get("productApprovalRequired"));
                     // Truncate large outputs
@@ -4469,7 +4469,8 @@ public class AgenticChatLoop {
                             : truncator.truncate(toolResult.getOutput(), call.name);
                     if (!Objects.equals(truncResult.getOutput(), toolResult.getOutput())) {
                         toolResult = new ToolResult(toolResult.getTitle(),
-                                truncResult.getOutput(), toolResult.getMetadata(), toolResult.isError());
+                                truncResult.getOutput(), toolResult.getMetadata(), toolResult.isError(),
+                                toolResult.getImages());
                     }
 
                     // Truncation rebuilds a plain ToolResult, which would drop the private typed MCP
@@ -4517,7 +4518,8 @@ public class AgenticChatLoop {
                     }
 
                     toolResults.add(new ToolCallResult(call.id, call.name,
-                            toolResult.getOutput(), toolResult.isError()));
+                            toolResult.getOutput(), toolResult.isError(),
+                            toImageAttachments(toolResult.getImages())));
 
                     // Record metrics
                     if (sessionMetrics != null) {
@@ -6237,10 +6239,25 @@ public class AgenticChatLoop {
         // Convert tool results to DirectLlmClient format
         List<ToolCallResultInput> directToolResults = null;
         if (toolResults != null && !toolResults.isEmpty()) {
+            boolean visionExplicitlyDisabled = Boolean.FALSE.equals(imageInputSupport().orElse(null));
             directToolResults = new ArrayList<>();
             for (ToolCallResult tr : toolResults) {
+                List<AttachmentInput> trAttachments = tr.attachments;
+                String trOutput = tr.output;
+                if (visionExplicitlyDisabled && trAttachments != null && !trAttachments.isEmpty()) {
+                    StringBuilder omitted = new StringBuilder(trOutput == null ? "" : trOutput);
+                    for (AttachmentInput att : trAttachments) {
+                        if (att != null && att.isImage()) {
+                            if (!omitted.isEmpty()) omitted.append('\n');
+                            omitted.append("[Image omitted: active model does not support vision; path=")
+                                    .append(att.path() == null ? "inline" : att.path()).append(']');
+                        }
+                    }
+                    trOutput = omitted.toString();
+                    trAttachments = List.of();
+                }
                 directToolResults.add(new ToolCallResultInput(
-                        tr.callId, tr.toolName, tr.output, tr.isError));
+                        tr.callId, tr.toolName, trOutput, tr.isError, trAttachments));
             }
         }
 
@@ -7386,17 +7403,36 @@ public class AgenticChatLoop {
         JsonNode arguments;
     }
 
+    private static List<AttachmentInput> toImageAttachments(List<ToolResult.ImageContent> images) {
+        if (images == null || images.isEmpty()) return List.of();
+        List<AttachmentInput> out = new ArrayList<>(images.size());
+        for (ToolResult.ImageContent img : images) {
+            if (img == null || img.base64Data() == null || img.base64Data().isBlank()) continue;
+            String mime = img.mimeType() != null && !img.mimeType().isBlank() ? img.mimeType() : "image/png";
+            String path = img.path() != null && !img.path().isBlank() ? img.path() : "tool-screenshot";
+            out.add(new AttachmentInput(path, mime, true, img.base64Data(), null));
+        }
+        return out.isEmpty() ? List.of() : List.copyOf(out);
+    }
+
     static class ToolCallResult {
         String callId;
         String toolName;
         String output;
         boolean isError;
+        List<AttachmentInput> attachments;
 
         ToolCallResult(String callId, String toolName, String output, boolean isError) {
+            this(callId, toolName, output, isError, List.of());
+        }
+
+        ToolCallResult(String callId, String toolName, String output, boolean isError,
+                       List<AttachmentInput> attachments) {
             this.callId = callId;
             this.toolName = toolName;
             this.output = output;
             this.isError = isError;
+            this.attachments = attachments != null && !attachments.isEmpty() ? List.copyOf(attachments) : List.of();
         }
     }
 }

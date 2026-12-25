@@ -101,6 +101,15 @@ struct PeersView: View {
                 PeerChatTranscriptSheet()
                     .environmentObject(harnessVm)
             }
+            .sheet(isPresented: Binding(
+                get: { harnessVm.remoteComputerPeer != nil },
+                set: { presented in
+                    if !presented { harnessVm.closeRemoteComputer() }
+                }
+            )) {
+                PeerRemoteComputerSheet()
+                    .environmentObject(harnessVm)
+            }
         }
     }
 
@@ -131,6 +140,10 @@ struct PeersView: View {
                             harnessVm.peerChatsScopeAll = false
                             selectedTab = 1
                             Task { await harnessVm.refreshPeerChats(peerName: peer.name, query: chatSearchQuery) }
+                        }
+                        Button("Screen") {
+                            harnessVm.selectedPeerName = peer.name
+                            Task { await harnessVm.openRemoteComputer(peerName: peer.name) }
                         }
                         Button("Test") { Task { await harnessVm.testPeer(name: peer.name) } }
                         Button("Inspect") { Task { await harnessVm.refreshPeerDetails(peerName: peer.name) } }
@@ -515,6 +528,168 @@ private struct PeerChatTurnRow: View {
                 : (isSystem ? Color.orange.opacity(0.10) : Color.secondary.opacity(0.12))
         )
         .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct PeerRemoteComputerSheet: View {
+    @EnvironmentObject var harnessVm: HarnessViewModel
+    @State private var controlEnabled: Bool = false
+    @State private var typeText: String = ""
+
+    private var peerName: String { harnessVm.remoteComputerPeer ?? harnessVm.selectedPeerName }
+
+    private var decodedImage: UIImage? {
+        guard let b64 = harnessVm.remoteComputer?.imageBase64, !b64.isEmpty,
+              let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+            return nil
+        }
+        return UIImage(data: data)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let err = harnessVm.remoteComputerError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.10))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    if let resp = harnessVm.remoteComputer {
+                        HStack {
+                            Text(resp.backend.isEmpty ? "Remote Host" : resp.backend)
+                                .font(.caption.bold())
+                            if resp.screenWidth > 0 && resp.screenHeight > 0 {
+                                Text("\(resp.screenWidth)×\(resp.screenHeight)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if resp.sandboxed {
+                                Text("SANDBOX")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.2))
+                                    .foregroundStyle(.green)
+                                    .clipShape(Capsule())
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    Toggle("Tap-to-Click Control", isOn: $controlEnabled)
+                        .font(.subheadline)
+
+                    Group {
+                        if let uiImage = decodedImage {
+                            GeometryReader { geo in
+                                Image(uiImage: uiImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: geo.size.width, height: geo.size.height)
+                                    .contentShape(Rectangle())
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onEnded { value in
+                                                guard controlEnabled, geo.size.width > 0, geo.size.height > 0 else { return }
+                                                let nx = Int(max(0, min(1000, (value.location.x / geo.size.width) * 1000)))
+                                                let ny = Int(max(0, min(1000, (value.location.y / geo.size.height) * 1000)))
+                                                Task {
+                                                    await harnessVm.sendRemoteComputerAction(
+                                                        peerName: peerName,
+                                                        subAction: "click",
+                                                        extra: ["x": nx, "y": ny, "coord_mode": "normalized-1000"]
+                                                    )
+                                                }
+                                            }
+                                    )
+                            }
+                            .frame(height: 280)
+                        } else {
+                            VStack(spacing: 8) {
+                                if harnessVm.remoteComputerLoading {
+                                    ProgressView()
+                                }
+                                Text(harnessVm.remoteComputerLoading ? "Capturing remote screen…" : "Tap Refresh to capture \(peerName).")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 200)
+                        }
+                    }
+                    .background(Color.secondary.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                    if controlEnabled {
+                        HStack {
+                            TextField("Type text on \(peerName)…", text: $typeText)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Type") {
+                                let text = typeText
+                                typeText = ""
+                                Task {
+                                    await harnessVm.sendRemoteComputerAction(
+                                        peerName: peerName,
+                                        subAction: "type",
+                                        extra: ["text": text]
+                                    )
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(typeText.isEmpty || harnessVm.remoteComputerLoading)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                Button("Enter") {
+                                    Task { await harnessVm.sendRemoteComputerAction(peerName: peerName, subAction: "key", extra: ["key": "Return"]) }
+                                }
+                                Button("Tab") {
+                                    Task { await harnessVm.sendRemoteComputerAction(peerName: peerName, subAction: "key", extra: ["key": "Tab"]) }
+                                }
+                                Button("Esc") {
+                                    Task { await harnessVm.sendRemoteComputerAction(peerName: peerName, subAction: "key", extra: ["key": "Escape"]) }
+                                }
+                                Button("Backspace") {
+                                    Task { await harnessVm.sendRemoteComputerAction(peerName: peerName, subAction: "key", extra: ["key": "BackSpace"]) }
+                                }
+                                Button("Scroll Up") {
+                                    Task { await harnessVm.sendRemoteComputerAction(peerName: peerName, subAction: "scroll", extra: ["delta_y": -3]) }
+                                }
+                                Button("Scroll Down") {
+                                    Task { await harnessVm.sendRemoteComputerAction(peerName: peerName, subAction: "scroll", extra: ["delta_y": 3]) }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption)
+                            .disabled(harnessVm.remoteComputerLoading)
+                        }
+                    }
+                }
+                .padding(14)
+            }
+            .navigationTitle("Remote Screen — \(peerName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { harnessVm.closeRemoteComputer() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await harnessVm.refreshRemoteComputerScreenshot(peerName: peerName) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(harnessVm.remoteComputerLoading)
+                }
+            }
+        }
     }
 }
 

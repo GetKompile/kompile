@@ -980,6 +980,30 @@ describe('LocalAgentChatService harness transport', () => {
     expect(session.messages[1].content).toBe('<thinking>Checking the build.</thinking>\n\nIt passes.');
   });
 
+  it('closes thinking block on turn_complete even when answer arrives only in turn_complete or is empty', async () => {
+    const session = service.createSession('thinking-turn-complete');
+    const { emit, finish } = openRun(session, 'explain');
+    emit('start', { processId: 'harness-thinking-tc' });
+    emit('turn_started', { turnId: 1, source: 'initial', text: 'explain' });
+    emit('thinking', 'Working through the local model plan.');
+    await settle();
+    emit('turn_complete', { turnId: 1, text: 'Final local answer.' });
+    await settle();
+    expect(session.messages[1].content).toBe('<thinking>Working through the local model plan.</thinking>\n\nFinal local answer.');
+    await finish('Final local answer.');
+    expect(session.messages[1].content).toBe('<thinking>Working through the local model plan.</thinking>\n\nFinal local answer.');
+  });
+
+  it('closes thinking block on complete when a turn ends with reasoning only', async () => {
+    const session = service.createSession('thinking-only');
+    const { emit, finish } = openRun(session, 'reason');
+    emit('start', { processId: 'harness-thinking-only' });
+    emit('thinking', 'Partial local reasoning.');
+    await settle();
+    await finish('');
+    expect(session.messages[1].content).toBe('<thinking>Partial local reasoning.</thinking>');
+  });
+
   describe('workflow teams', () => {
     const team = { name: 'review', version: 2, lead: 'lead',
       participants: [

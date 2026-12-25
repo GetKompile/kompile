@@ -262,6 +262,35 @@ public class ToolContext implements ToolInvocationContext {
 
     public void setToolSurface(DynamicToolManager toolSurface) { this.toolSurface = toolSurface; }
 
+    private volatile ComputerUseRecorder computerUseRecorder;
+    private volatile String activeProvider;
+    private volatile String activeModel;
+
+    /**
+     * Standardized computer-use trajectory recorder for this execution context.
+     * Falls back to {@link ComputerReplayStore#sharedRecorder()} unless explicitly overridden
+     * or disabled via {@code KOMPILE_COMPUTER_USE_RECORDING=off}.
+     */
+    public ComputerUseRecorder getComputerUseRecorder() {
+        ComputerUseRecorder configured = this.computerUseRecorder;
+        if (configured != null) {
+            return configured;
+        }
+        return ComputerReplayStore.sharedRecorder();
+    }
+
+    public void setComputerUseRecorder(ComputerUseRecorder recorder) {
+        this.computerUseRecorder = recorder;
+    }
+
+    public String getActiveProvider() { return activeProvider; }
+    public String getActiveModel() { return activeModel; }
+
+    public void setActiveModelMetadata(String provider, String model) {
+        this.activeProvider = provider;
+        this.activeModel = model;
+    }
+
     public boolean isAborted() {
         BooleanSupplier additional = additionalAbortCheck;
         return aborted.get() || (additional != null && additional.getAsBoolean());

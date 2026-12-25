@@ -192,6 +192,8 @@ public class DirectLlmClient implements AutoCloseable {
     private final Set<ProviderCompactionCapabilities.TokenCounting> unavailableTokenCounters =
             new LinkedHashSet<>();
     private final Set<String> unavailableNativeCompactionRoutes = new LinkedHashSet<>();
+    /** Responses routes (e.g. Codex OAuth / proxies) that rejected array-shaped function_call_output. */
+    private final Set<String> stringOnlyResponsesToolOutputRoutes = new LinkedHashSet<>();
     private static final String ANTHROPIC_COMPACTION_BETA = "compact-2026-09-04";
     private static final String ANTHROPIC_CONTEXT_BETA = "context-management-2025-06-27";
     /** Continuation passes after a mid-answer connection close (1 initial + 3 resumes). */
@@ -3071,6 +3073,21 @@ public class DirectLlmClient implements AutoCloseable {
                     }
                     conversationHistory.add(msg);
                 }
+                case KOMPILE_SERVING_ENVELOPE -> {
+                    // Match live streamKompileServing() history shape so buildKompileServingMessages()
+                    // emits native structured toolCalls instead of "[Tool call ...]" prose.
+                    ObjectNode msg = objectMapper.createObjectNode();
+                    msg.put("role", "assistant");
+                    msg.put("content", "");
+                    ArrayNode toolCalls = msg.putArray("tool_calls");
+                    for (ReplayedToolCallInput replayed : calls) {
+                        ObjectNode call = toolCalls.addObject();
+                        call.put("id", replayed.callId());
+                        call.put("name", replayed.toolName());
+                        call.set("arguments", parseArgumentsOrEmpty(replayed.argumentsJson()));
+                    }
+                    conversationHistory.add(msg);
+                }
                 case TEXT -> {
                     for (ReplayedToolCallInput replayed : calls) {
                         addToHistory("assistant", "[Tool call " + replayed.toolName() + " "
@@ -3099,7 +3116,7 @@ public class DirectLlmClient implements AutoCloseable {
         synchronized (historyLock) {
             protectToolResultErrors(results);
             switch (routeHistoryFormat(modelOverride)) {
-                case OPENAI_CHAT_ENVELOPE -> {
+                case OPENAI_CHAT_ENVELOPE, KOMPILE_SERVING_ENVELOPE -> {
                     for (ToolCallResultInput replayed : results) {
                         ObjectNode msg = objectMapper.createObjectNode();
                         msg.put("role", "tool");
@@ -3145,7 +3162,7 @@ public class DirectLlmClient implements AutoCloseable {
         }
     }
 
-    enum RouteHistoryFormat { OPENAI_CHAT_ENVELOPE, RESPONSES_ENVELOPE, ANTHROPIC_ENVELOPE, TEXT }
+    enum RouteHistoryFormat { OPENAI_CHAT_ENVELOPE, RESPONSES_ENVELOPE, ANTHROPIC_ENVELOPE, KOMPILE_SERVING_ENVELOPE, TEXT }
 
     private RouteHistoryFormat routeHistoryFormat(String modelOverride) {
         try {
@@ -3153,6 +3170,7 @@ public class DirectLlmClient implements AutoCloseable {
                 case OPENAI_CHAT, CODE_ASSIST -> RouteHistoryFormat.OPENAI_CHAT_ENVELOPE;
                 case OPENAI_RESPONSES -> RouteHistoryFormat.RESPONSES_ENVELOPE;
                 case ANTHROPIC_MESSAGES -> RouteHistoryFormat.ANTHROPIC_ENVELOPE;
+                case KOMPILE_LOCAL, KOMPILE_PEER -> RouteHistoryFormat.KOMPILE_SERVING_ENVELOPE;
                 default -> RouteHistoryFormat.TEXT;
             };
         } catch (Exception ignored) {
@@ -3553,11 +3571,14 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     private boolean usesOpenAiResponses(String model) {
-        // Astra and Sol function calling require Responses. Keep the same protocol
-        // on tool-free turns too, so replay and subsequent tool results agree.
+        // Astra, Sol, Codex API models, and OpenAI native computer-use models require Responses.
+        // Keep the same protocol on tool-free turns too, so replay and subsequent tool results agree.
         // Do not infer protocol support for third-party OpenAI-compatible APIs.
         return "openai".equals(config.getProvider()) && model != null
-                && (isOpenAiAstraModel(model) || isOpenAiSolModel(model));
+                && (isOpenAiAstraModel(model)
+                        || isOpenAiSolModel(model)
+                        || usesNativeOpenAiComputerTool(model, false)
+                        || model.toLowerCase(Locale.ROOT).contains("-codex"));
     }
 
     /** gpt-6-astra and its dated/suffixed snapshots. */
@@ -4105,16 +4126,22 @@ public class DirectLlmClient implements AutoCloseable {
         ResponsesStreamState state = new ResponsesStreamState();
 
         try {
+            String nativeRouteKey = "responses:" + effectiveModel;
+            boolean stringOnlyToolOutput = stringOnlyResponsesToolOutputRoutes.contains(nativeRouteKey);
+            String imageDetail = responsesImageDetail(effectiveModel, codex);
             ResponsesHistoryLinks historyLinks = sanitizeResponsesHistory(toolResults);
             List<ObjectNode> stagedToolResultItems =
-                    prepareResponsesToolResultItems(toolResults, historyLinks);
+                    prepareResponsesToolResultItems(toolResults, historyLinks, stringOnlyToolOutput, imageDetail);
             ArrayNode input = buildResponsesInput(
-                    userMessage, systemPrompt, stagedToolResultItems, codex, attachments);
+                    userMessage, systemPrompt, stagedToolResultItems, codex, attachments, imageDetail);
             ObjectNode request = objectMapper.createObjectNode();
             request.put("model", effectiveModel);
             request.set("input", input);
             request.put("stream", true);
             request.put("store", false);
+            if (usesLegacyOpenAiComputerUsePreview(effectiveModel)) {
+                request.put("truncation", "auto");
+            }
             if (!codex && utilityMaxOutputTokens > 0) {
                 request.put("max_output_tokens", wireMaxTokens(utilityMaxOutputTokens,
                         contextWindowTokens, estimateRequestInputTokens(input, toolDefs)));
@@ -4122,7 +4149,6 @@ public class DirectLlmClient implements AutoCloseable {
             applyReasoningEffort(request, true);
             applyFastMode(request, effectiveModel);
             applyOpenAiPromptCacheControls(request, effectiveModel);
-            String nativeRouteKey = "responses:" + effectiveModel;
             boolean nativeCompaction = compactionCapabilities(effectiveModel).nativeCompaction()
                     == ProviderCompactionCapabilities.NativeCompaction.OPENAI_RESPONSES
                     && nativeCompactionTriggerTokens > 0
@@ -4149,7 +4175,7 @@ public class DirectLlmClient implements AutoCloseable {
             recordWirePerformance(request);
 
             if (toolDefs != null && !toolDefs.isEmpty()) {
-                request.set("tools", convertToolDefsToResponses(toolDefs, codex));
+                request.set("tools", convertToolDefsToResponses(toolDefs, codex, effectiveModel));
             }
 
             OAuthProviderFlow.RequestAuth auth = retryAuth != null ? retryAuth : config.resolveRequestAuth();
@@ -4180,6 +4206,15 @@ public class DirectLlmClient implements AutoCloseable {
                         || response.statusCode() == 404 || response.statusCode() == 422)
                         && !isContextOverflowFailure(response.statusCode(), body)) {
                     unavailableNativeCompactionRoutes.add(nativeRouteKey);
+                    return streamOpenAiResponses(
+                            userMessage, systemPrompt, toolDefs, toolResults,
+                            effectiveModel, codex, attachments, auth);
+                }
+                if (!stringOnlyToolOutput
+                        && hasMultimodalFunctionToolOutput(toolResults, historyLinks)
+                        && (response.statusCode() == 400 || response.statusCode() == 422)
+                        && !isContextOverflowFailure(response.statusCode(), body)) {
+                    stringOnlyResponsesToolOutputRoutes.add(nativeRouteKey);
                     return streamOpenAiResponses(
                             userMessage, systemPrompt, toolDefs, toolResults,
                             effectiveModel, codex, attachments, auth);
@@ -4294,13 +4329,176 @@ public class DirectLlmClient implements AutoCloseable {
     /** The owning loop supplies an archive only while its current agent can use read. */
     public void setToolResultArchive(ToolResultStore archive) { this.toolResultArchive = archive; }
 
+    /** Default cap on inline tool-result screenshots kept in a single request. */
+    public static final int DEFAULT_MAX_TOOL_IMAGES = 4;
+    static final String TOOL_IMAGE_CARRIER_PREFIX = "[Tool screenshot";
+
     /** Count, estimate, compact and stream the same nonmutating evidence projection. */
     private ArrayNode projectRequestHistory(ArrayNode messages) {
         ArrayNode projected = MemoryContextProjection.project(messages);
         ToolResultStore archive = Boolean.parseBoolean(System.getProperty("kompile.chat.retireToolEvidence", "true"))
                 ? toolResultArchive : null;
-        return Boolean.parseBoolean(System.getProperty("kompile.chat.deduplicateToolEvidence", "true"))
+        ArrayNode deduplicated = Boolean.parseBoolean(System.getProperty("kompile.chat.deduplicateToolEvidence", "true"))
                 ? toolEvidenceProjection.project(projected, archive) : projected;
+        return pruneToolImages(deduplicated, resolveMaxToolImages());
+    }
+
+    static int resolveMaxToolImages() {
+        String raw = System.getProperty("kompile.chat.maxToolImages");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_MAX_TOOL_IMAGES");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(raw.strip());
+                if (parsed >= 0) return parsed;
+            } catch (NumberFormatException ignored) {
+                // fall through to default
+            }
+        }
+        return DEFAULT_MAX_TOOL_IMAGES;
+    }
+
+    /**
+     * Non-mutating rolling window over tool-originated inline screenshots across all
+     * provider wire shapes (Anthropic {@code tool_result}, OpenAI Responses
+     * {@code function_call_output}, OpenAI Chat Completions synthetic screenshot carrier,
+     * and Pi-AI {@code toolResult}). Keeps the newest {@code keepLast} tool images intact
+     * and replaces older ones with compact text stubs so multi-step GUI trajectories stay
+     * bounded without touching canonical history or user-attached images.
+     */
+    static ArrayNode pruneToolImages(ArrayNode messages, int keepLast) {
+        if (messages == null || messages.isEmpty()) return messages;
+        int totalToolImages = countToolImages(messages);
+        int toDrop = totalToolImages - Math.max(0, keepLast);
+        if (toDrop <= 0) return messages;
+
+        ArrayNode copy = messages.deepCopy();
+        int[] remainingToDrop = new int[]{toDrop};
+        for (JsonNode msgNode : copy) {
+            if (remainingToDrop[0] <= 0) break;
+            if (!msgNode.isObject()) continue;
+            ObjectNode msg = (ObjectNode) msgNode;
+            String type = msg.path("type").asText("");
+            String role = msg.path("role").asText("");
+
+            // 1. OpenAI Responses: {"type":"function_call_output","output":[...]}
+            if ("function_call_output".equals(type) && msg.path("output").isArray()) {
+                pruneImageBlocksInArray((ArrayNode) msg.get("output"), "input_image", "input_text", remainingToDrop);
+                continue;
+            }
+            // 1b. OpenAI Responses native computer_call_output: {"type":"computer_call_output","output":{"type":"computer_screenshot","image_url":...}}
+            if ("computer_call_output".equals(type)
+                    && msg.path("output").isObject()
+                    && "computer_screenshot".equals(msg.path("output").path("type").asText(""))) {
+                ObjectNode outObj = (ObjectNode) msg.get("output");
+                if (outObj.hasNonNull("image_url") && !outObj.path("image_url").asText("").isBlank()) {
+                    outObj.put("type", "input_text");
+                    outObj.remove("image_url");
+                    outObj.put("text", "[Earlier tool screenshot omitted to stay within image budget]");
+                    remainingToDrop[0]--;
+                }
+                continue;
+            }
+            // 2. Pi-AI: {"role":"toolResult","content":[...]}
+            if ("toolResult".equals(role) && msg.path("content").isArray()) {
+                pruneImageBlocksInArray((ArrayNode) msg.get("content"), "image", "text", remainingToDrop);
+                continue;
+            }
+            // 3. Anthropic: {"role":"user","content":[{"type":"tool_result","content":[...]}]}
+            // 4. OpenAI Chat Completions / Responses fallback synthetic carrier
+            if ("user".equals(role) && msg.path("content").isArray()) {
+                ArrayNode content = (ArrayNode) msg.get("content");
+                for (JsonNode block : content) {
+                    if (remainingToDrop[0] <= 0) break;
+                    if (block.isObject() && "tool_result".equals(block.path("type").asText(""))
+                            && block.path("content").isArray()) {
+                        pruneImageBlocksInArray((ArrayNode) block.get("content"), "image", "text", remainingToDrop);
+                    }
+                }
+                if (remainingToDrop[0] > 0 && isOpenAiToolImageCarrier(content)) {
+                    pruneImageBlocksInArray(content, "image_url", "text", remainingToDrop);
+                }
+                if (remainingToDrop[0] > 0 && isResponsesToolImageCarrier(content)) {
+                    pruneImageBlocksInArray(content, "input_image", "input_text", remainingToDrop);
+                }
+            }
+        }
+        return copy;
+    }
+
+    private static int countToolImages(ArrayNode messages) {
+        int count = 0;
+        for (JsonNode msgNode : messages) {
+            if (!msgNode.isObject()) continue;
+            String type = msgNode.path("type").asText("");
+            String role = msgNode.path("role").asText("");
+            if ("function_call_output".equals(type) && msgNode.path("output").isArray()) {
+                count += countBlocksOfType(msgNode.get("output"), "input_image");
+            } else if ("computer_call_output".equals(type)
+                    && msgNode.path("output").isObject()
+                    && "computer_screenshot".equals(msgNode.path("output").path("type").asText(""))
+                    && !msgNode.path("output").path("image_url").asText("").isBlank()) {
+                count++;
+            } else if ("toolResult".equals(role) && msgNode.path("content").isArray()) {
+                count += countBlocksOfType(msgNode.get("content"), "image");
+            } else if ("user".equals(role) && msgNode.path("content").isArray()) {
+                JsonNode content = msgNode.get("content");
+                for (JsonNode block : content) {
+                    if (block.isObject() && "tool_result".equals(block.path("type").asText(""))
+                            && block.path("content").isArray()) {
+                        count += countBlocksOfType(block.get("content"), "image");
+                    }
+                }
+                if (isOpenAiToolImageCarrier(content)) {
+                    count += countBlocksOfType(content, "image_url");
+                }
+                if (isResponsesToolImageCarrier(content)) {
+                    count += countBlocksOfType(content, "input_image");
+                }
+            }
+        }
+        return count;
+    }
+
+    private static int countBlocksOfType(JsonNode array, String blockType) {
+        int count = 0;
+        for (JsonNode block : array) {
+            if (block.isObject() && blockType.equals(block.path("type").asText(""))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void pruneImageBlocksInArray(ArrayNode blocks, String imageBlockType,
+                                                String replacementTextType, int[] remainingToDrop) {
+        for (int i = 0; i < blocks.size() && remainingToDrop[0] > 0; i++) {
+            JsonNode block = blocks.get(i);
+            if (block.isObject() && imageBlockType.equals(block.path("type").asText(""))) {
+                ObjectNode stub = blocks.objectNode();
+                stub.put("type", replacementTextType);
+                stub.put("text", "[Earlier tool screenshot omitted to stay within image budget]");
+                blocks.set(i, stub);
+                remainingToDrop[0]--;
+            }
+        }
+    }
+
+    private static boolean isOpenAiToolImageCarrier(JsonNode content) {
+        if (content == null || !content.isArray() || content.isEmpty()) return false;
+        JsonNode first = content.get(0);
+        return first.isObject()
+                && "text".equals(first.path("type").asText(""))
+                && first.path("text").asText("").startsWith(TOOL_IMAGE_CARRIER_PREFIX);
+    }
+
+    private static boolean isResponsesToolImageCarrier(JsonNode content) {
+        if (content == null || !content.isArray() || content.isEmpty()) return false;
+        JsonNode first = content.get(0);
+        return first.isObject()
+                && "input_text".equals(first.path("type").asText(""))
+                && first.path("text").asText("").startsWith(TOOL_IMAGE_CARRIER_PREFIX);
     }
 
     private ArrayNode buildResponsesInput(
@@ -4309,7 +4507,7 @@ public class DirectLlmClient implements AutoCloseable {
             List<ObjectNode> stagedToolResultItems,
             boolean codex) {
         return buildResponsesInput(
-                userMessage, systemPrompt, stagedToolResultItems, codex, List.of());
+                userMessage, systemPrompt, stagedToolResultItems, codex, List.of(), null);
     }
 
     private ArrayNode buildResponsesInput(
@@ -4318,6 +4516,17 @@ public class DirectLlmClient implements AutoCloseable {
             List<ObjectNode> stagedToolResultItems,
             boolean codex,
             List<AttachmentInput> attachments) {
+        return buildResponsesInput(
+                userMessage, systemPrompt, stagedToolResultItems, codex, attachments, null);
+    }
+
+    private ArrayNode buildResponsesInput(
+            String userMessage,
+            String systemPrompt,
+            List<ObjectNode> stagedToolResultItems,
+            boolean codex,
+            List<AttachmentInput> attachments,
+            String imageDetail) {
         ArrayNode input = objectMapper.createArrayNode();
         if (!codex && systemPrompt != null && !systemPrompt.isBlank()) {
             ObjectNode system = objectMapper.createObjectNode();
@@ -4330,15 +4539,15 @@ public class DirectLlmClient implements AutoCloseable {
             stagedToolResultItems.forEach(input::add);
         }
         if (userMessage != null || !attachments.isEmpty()) {
-            input.add(createResponsesUserMessage(userMessage, attachments));
+            input.add(createResponsesUserMessage(userMessage, attachments, imageDetail));
         }
         return projectRequestHistory(input);
     }
 
     /**
      * Remove malformed/duplicate Responses linkage left by an interrupted older
-     * client. Function outputs are valid only when the matching function call is
-     * present earlier in the same retained request history. A function call with
+     * client. Function/computer outputs are valid only when the matching call is
+     * present earlier in the same retained request history. A call with
      * neither a retained output nor a currently pending executor result is also
      * incomplete and must not be sent on the next request.
      */
@@ -4355,16 +4564,31 @@ public class DirectLlmClient implements AutoCloseable {
         }
 
         Set<String> calls = new LinkedHashSet<>();
+        Set<String> computerCalls = new LinkedHashSet<>();
+        Map<String, List<ObjectNode>> computerSafetyChecks = new LinkedHashMap<>();
         Set<String> outputs = new LinkedHashSet<>();
         List<ObjectNode> sanitized = new ArrayList<>(conversationHistory.size());
         for (ObjectNode item : conversationHistory) {
             String type = item.path("type").asText("");
-            if ("function_call".equals(type)) {
+            if ("function_call".equals(type) || "computer_call".equals(type)) {
                 String callId = item.path("call_id").asText("");
                 if (callId.isBlank() || !calls.add(callId)) {
                     continue;
                 }
-            } else if ("function_call_output".equals(type)) {
+                if ("computer_call".equals(type)) {
+                    computerCalls.add(callId);
+                    JsonNode checks = item.path("pending_safety_checks");
+                    if (checks.isArray() && !checks.isEmpty()) {
+                        List<ObjectNode> list = new ArrayList<>();
+                        for (JsonNode c : checks) {
+                            if (c.isObject()) list.add((ObjectNode) c.deepCopy());
+                        }
+                        if (!list.isEmpty()) {
+                            computerSafetyChecks.put(callId, list);
+                        }
+                    }
+                }
+            } else if ("function_call_output".equals(type) || "computer_call_output".equals(type)) {
                 String callId = item.path("call_id").asText("");
                 if (callId.isBlank() || !calls.contains(callId) || !outputs.add(callId)) {
                     continue;
@@ -4375,13 +4599,18 @@ public class DirectLlmClient implements AutoCloseable {
 
         List<ObjectNode> complete = new ArrayList<>(sanitized.size());
         Set<String> retainedCalls = new LinkedHashSet<>();
+        Set<String> retainedComputerCalls = new LinkedHashSet<>();
         for (ObjectNode item : sanitized) {
-            if ("function_call".equals(item.path("type").asText(""))) {
+            String type = item.path("type").asText("");
+            if ("function_call".equals(type) || "computer_call".equals(type)) {
                 String callId = item.path("call_id").asText("");
                 if (!outputs.contains(callId) && !pendingCalls.contains(callId)) {
                     continue;
                 }
                 retainedCalls.add(callId);
+                if ("computer_call".equals(type)) {
+                    retainedComputerCalls.add(callId);
+                }
             }
             complete.add(item);
         }
@@ -4390,7 +4619,7 @@ public class DirectLlmClient implements AutoCloseable {
             conversationHistory.clear();
             conversationHistory.addAll(complete);
         }
-        return new ResponsesHistoryLinks(retainedCalls, outputs);
+        return new ResponsesHistoryLinks(retainedCalls, outputs, retainedComputerCalls, computerSafetyChecks);
     }
 
     /**
@@ -4399,25 +4628,55 @@ public class DirectLlmClient implements AutoCloseable {
      * the useful result as ordinary user context instead of emitting an orphaned
      * function_call_output that OpenAI rejects with HTTP 400.
      */
-    private List<ObjectNode> prepareResponsesToolResultItems(
+    List<ObjectNode> prepareResponsesToolResultItems(
             List<ToolCallResultInput> toolResults,
             ResponsesHistoryLinks historyLinks) {
+        return prepareResponsesToolResultItems(toolResults, historyLinks, false, null);
+    }
+
+    List<ObjectNode> prepareResponsesToolResultItems(
+            List<ToolCallResultInput> toolResults,
+            ResponsesHistoryLinks historyLinks,
+            boolean stringOnlyToolOutput,
+            String imageDetail) {
         if (toolResults == null || toolResults.isEmpty()) {
             return List.of();
         }
         protectToolResultErrors(toolResults);
         Set<String> submittedOutputs = new LinkedHashSet<>(historyLinks.outputs());
         List<ObjectNode> staged = new ArrayList<>();
+        List<AttachmentInput> fallbackCarrierImages = new ArrayList<>();
+        List<String> fallbackCarrierLabels = new ArrayList<>();
         for (ToolCallResultInput toolResult : toolResults) {
             String callId = toolResult.callId == null ? "" : toolResult.callId.trim();
             if (!callId.isBlank() && historyLinks.calls().contains(callId)) {
                 if (!submittedOutputs.add(callId)) {
                     continue;
                 }
+                if (historyLinks.computerCalls().contains(callId)) {
+                    staged.add(buildNativeComputerCallOutput(toolResult, callId, historyLinks));
+                    continue;
+                }
                 ObjectNode output = objectMapper.createObjectNode();
                 output.put("type", "function_call_output");
                 output.put("call_id", callId);
-                output.put("output", toolResult.output == null ? "" : toolResult.output);
+                if (toolResult.hasImageAttachments() && !stringOnlyToolOutput) {
+                    output.set("output", buildResponsesContentArray(
+                            toolResult.output == null ? "" : toolResult.output,
+                            toolResult.attachments,
+                            imageDetail));
+                } else {
+                    output.put("output", toolResult.output == null ? "" : toolResult.output);
+                    if (toolResult.hasImageAttachments()) {
+                        String label = (toolResult.name == null || toolResult.name.isBlank()) ? "tool" : toolResult.name;
+                        for (AttachmentInput att : toolResult.attachments) {
+                            if (att != null && att.isImage() && !isBlank(att.base64Data())) {
+                                fallbackCarrierImages.add(att);
+                                fallbackCarrierLabels.add(label);
+                            }
+                        }
+                    }
+                }
                 staged.add(output);
                 continue;
             }
@@ -4433,31 +4692,169 @@ public class DirectLlmClient implements AutoCloseable {
             if (toolResult.output != null && !toolResult.output.isBlank()) {
                 recovered.append('\n').append(toolResult.output);
             }
-            staged.add(createResponsesUserMessage(recovered.toString()));
+            staged.add(createResponsesUserMessage(recovered.toString(), toolResult.attachments, imageDetail));
+        }
+        if (!fallbackCarrierImages.isEmpty()) {
+            staged.add(createResponsesToolImageCarrier(fallbackCarrierImages, fallbackCarrierLabels, imageDetail));
         }
         return staged;
     }
 
-    private record ResponsesHistoryLinks(Set<String> calls, Set<String> outputs) {}
+    private ObjectNode buildNativeComputerCallOutput(
+            ToolCallResultInput toolResult,
+            String callId,
+            ResponsesHistoryLinks historyLinks) {
+        ObjectNode out = objectMapper.createObjectNode();
+        out.put("type", "computer_call_output");
+        out.put("call_id", callId);
+        List<ObjectNode> safetyChecks = historyLinks.computerSafetyChecks().get(callId);
+        if (safetyChecks != null && !safetyChecks.isEmpty()) {
+            ArrayNode acks = out.putArray("acknowledged_safety_checks");
+            for (ObjectNode check : safetyChecks) {
+                acks.add(check.deepCopy());
+            }
+        }
+        AttachmentInput lastImage = null;
+        if (toolResult.attachments != null) {
+            for (int i = toolResult.attachments.size() - 1; i >= 0; i--) {
+                AttachmentInput att = toolResult.attachments.get(i);
+                if (att != null && att.isImage() && !isBlank(att.base64Data())) {
+                    lastImage = att;
+                    break;
+                }
+            }
+        }
+        if (lastImage != null) {
+            ObjectNode screenshot = out.putObject("output");
+            screenshot.put("type", "computer_screenshot");
+            screenshot.put("image_url", dataUrl(lastImage));
+        } else {
+            ObjectNode fallback = out.putObject("output");
+            fallback.put("type", "input_text");
+            fallback.put("text", toolResult.output == null ? "" : toolResult.output);
+        }
+        return out;
+    }
+
+    private ObjectNode createResponsesToolImageCarrier(
+            List<AttachmentInput> images, List<String> labels, String imageDetail) {
+        ObjectNode userMsg = objectMapper.createObjectNode();
+        userMsg.put("role", "user");
+        ArrayNode content = objectMapper.createArrayNode();
+        content.addObject().put("type", "input_text")
+                .put("text", TOOL_IMAGE_CARRIER_PREFIX + " from " + String.join(", ", labels) + "]");
+        String effectiveDetail = (imageDetail == null || imageDetail.isBlank()) ? "high" : imageDetail;
+        for (AttachmentInput att : images) {
+            ObjectNode imageBlock = content.addObject();
+            imageBlock.put("type", "input_image");
+            imageBlock.put("image_url", dataUrl(att));
+            imageBlock.put("detail", effectiveDetail);
+        }
+        userMsg.set("content", content);
+        return userMsg;
+    }
+
+    private static boolean hasMultimodalFunctionToolOutput(
+            List<ToolCallResultInput> toolResults, ResponsesHistoryLinks historyLinks) {
+        if (toolResults == null || toolResults.isEmpty()) return false;
+        for (ToolCallResultInput tr : toolResults) {
+            if (tr == null || !tr.hasImageAttachments()) continue;
+            String callId = tr.callId == null ? "" : tr.callId.trim();
+            if (!callId.isBlank()
+                    && historyLinks.calls().contains(callId)
+                    && !historyLinks.computerCalls().contains(callId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    record ResponsesHistoryLinks(
+            Set<String> calls,
+            Set<String> outputs,
+            Set<String> computerCalls,
+            Map<String, List<ObjectNode>> computerSafetyChecks) {
+        ResponsesHistoryLinks(Set<String> calls, Set<String> outputs) {
+            this(calls, outputs, Set.of(), Map.of());
+        }
+    }
 
     private ObjectNode createResponsesUserMessage(String text) {
-        return createResponsesUserMessage(text, List.of());
+        return createResponsesUserMessage(text, List.of(), null);
     }
 
     private ObjectNode createResponsesUserMessage(
             String text, List<AttachmentInput> attachments) {
+        return createResponsesUserMessage(text, attachments, null);
+    }
+
+    private ObjectNode createResponsesUserMessage(
+            String text, List<AttachmentInput> attachments, String imageDetail) {
         ObjectNode message = objectMapper.createObjectNode();
         message.put("role", "user");
-        message.set("content", buildResponsesContentArray(text, attachments));
+        message.set("content", buildResponsesContentArray(text, attachments, imageDetail));
         return message;
     }
 
+    static boolean usesLegacyOpenAiComputerUsePreview(String model) {
+        return model != null && model.toLowerCase(Locale.ROOT).contains("computer-use-preview");
+    }
+
+    static boolean usesNativeOpenAiComputerTool(String model, boolean codex) {
+        if (usesLegacyOpenAiComputerUsePreview(model)) {
+            return true;
+        }
+        if (model != null && model.toLowerCase(Locale.ROOT).contains("computer-use")) {
+            return true;
+        }
+        String optIn = System.getProperty("kompile.openai.nativeComputerTool",
+                System.getenv("KOMPILE_OPENAI_NATIVE_COMPUTER_TOOL"));
+        return "true".equalsIgnoreCase(optIn) && !codex;
+    }
+
+    static String responsesImageDetail(String model, boolean codex) {
+        String envOverride = System.getProperty("kompile.openai.imageDetail",
+                System.getenv("KOMPILE_OPENAI_IMAGE_DETAIL"));
+        if (envOverride != null && !envOverride.isBlank()) {
+            return envOverride.trim().toLowerCase(Locale.ROOT);
+        }
+        // GPT-5.4+ on the direct OpenAI Responses API supports "original" full-res vision grounding;
+        // Codex OAuth and earlier models uniformly accept "high".
+        if (!codex && model != null) {
+            String m = model.toLowerCase(Locale.ROOT);
+            if (m.contains("gpt-5.4") || m.contains("gpt-5.5") || m.contains("gpt-5.6")) {
+                return "original";
+            }
+        }
+        return "high";
+    }
+
     private ArrayNode convertToolDefsToResponses(ArrayNode toolDefs, boolean codex) {
+        return convertToolDefsToResponses(toolDefs, codex, config.getModel());
+    }
+
+    ArrayNode convertToolDefsToResponses(ArrayNode toolDefs, boolean codex, String effectiveModel) {
+        boolean nativeComputer = usesNativeOpenAiComputerTool(effectiveModel, codex);
+        boolean legacyPreview = usesLegacyOpenAiComputerUsePreview(effectiveModel);
         ArrayNode tools = objectMapper.createArrayNode();
         for (JsonNode tool : toolDefs) {
+            String toolName = tool.path("name").asText();
+            if (nativeComputer && "computer".equals(toolName)) {
+                ObjectNode computerTool = objectMapper.createObjectNode();
+                if (legacyPreview) {
+                    computerTool.put("type", "computer_use_preview");
+                    computerTool.put("display_width", 1280);
+                    computerTool.put("display_height", 800);
+                    computerTool.put("environment", "linux");
+                } else {
+                    computerTool.put("type", "computer");
+                }
+                tools.add(computerTool);
+                continue;
+            }
             ObjectNode responseTool = objectMapper.createObjectNode();
             responseTool.put("type", "function");
-            responseTool.put("name", tool.path("name").asText());
+            responseTool.put("name", toolName);
             responseTool.put("description", tool.path("description").asText());
             JsonNode parameters = tool.path("inputSchema");
             if (parameters == null || parameters.isMissingNode()) {
@@ -4672,7 +5069,28 @@ public class DirectLlmClient implements AutoCloseable {
             int outputIndex,
             JsonNode item,
             boolean finalItem) {
-        if (!"function_call".equals(item.path("type").asText())) {
+        String itemType = item.path("type").asText("");
+        if ("computer_call".equals(itemType)) {
+            ResponsesToolCallAccumulator accumulator =
+                    state.toolCalls.computeIfAbsent(
+                            outputIndex, ignored -> new ResponsesToolCallAccumulator());
+            accumulator.isComputerCall = true;
+            accumulator.name = "computer";
+            String value = item.path("id").asText(null);
+            if (value != null) accumulator.itemId = value;
+            value = item.path("call_id").asText(null);
+            if (value != null) accumulator.callId = value;
+            if (item.isObject()) {
+                accumulator.rawComputerCallItem = ((ObjectNode) item).deepCopy();
+            }
+            ObjectNode translated = translateOpenAiComputerCallArgs(item);
+            if (translated != null && (finalItem || accumulator.arguments.isEmpty())) {
+                accumulator.arguments.setLength(0);
+                accumulator.arguments.append(translated.toString());
+            }
+            return;
+        }
+        if (!"function_call".equals(itemType)) {
             return;
         }
         ResponsesToolCallAccumulator accumulator =
@@ -4689,6 +5107,132 @@ public class DirectLlmClient implements AutoCloseable {
             accumulator.arguments.setLength(0);
             accumulator.arguments.append(value);
         }
+    }
+
+    /**
+     * Translate an OpenAI Responses {@code computer_call} item (either legacy single
+     * {@code action} or GPT-5.4 batched {@code actions[]}) into Kompile's unified
+     * {@code computer} tool argument schema.
+     */
+    ObjectNode translateOpenAiComputerCallArgs(JsonNode item) {
+        if (item == null || !item.isObject()) return null;
+        JsonNode actions = item.path("actions");
+        if (actions.isArray() && !actions.isEmpty()) {
+            if (actions.size() == 1) {
+                return translateSingleOpenAiComputerAction(actions.get(0));
+            }
+            ObjectNode batch = objectMapper.createObjectNode();
+            batch.put("action", "batch");
+            ArrayNode translated = batch.putArray("actions");
+            for (JsonNode act : actions) {
+                ObjectNode mapped = translateSingleOpenAiComputerAction(act);
+                if (mapped != null) translated.add(mapped);
+            }
+            return batch;
+        }
+        JsonNode single = item.path("action");
+        if (single.isObject()) {
+            return translateSingleOpenAiComputerAction(single);
+        }
+        return objectMapper.createObjectNode().put("action", "screenshot");
+    }
+
+    private ObjectNode translateSingleOpenAiComputerAction(JsonNode act) {
+        if (act == null || !act.isObject()) return null;
+        String type = act.path("type").asText("").trim().toLowerCase(Locale.ROOT);
+        ObjectNode out = objectMapper.createObjectNode();
+        switch (type) {
+            case "click" -> {
+                String btn = act.path("button").asText("left").trim().toLowerCase(Locale.ROOT);
+                out.put("action", "right".equals(btn) ? "right_click" : "click");
+                if (act.has("x")) out.put("x", act.path("x").asDouble());
+                if (act.has("y")) out.put("y", act.path("y").asDouble());
+            }
+            case "double_click" -> {
+                out.put("action", "double_click");
+                if (act.has("x")) out.put("x", act.path("x").asDouble());
+                if (act.has("y")) out.put("y", act.path("y").asDouble());
+            }
+            case "move" -> {
+                out.put("action", "move");
+                if (act.has("x")) out.put("x", act.path("x").asDouble());
+                if (act.has("y")) out.put("y", act.path("y").asDouble());
+            }
+            case "drag" -> {
+                out.put("action", "drag");
+                JsonNode path = act.path("path");
+                if (path.isArray() && path.size() >= 2) {
+                    JsonNode start = path.get(0);
+                    JsonNode end = path.get(path.size() - 1);
+                    out.put("x", start.path("x").asDouble());
+                    out.put("y", start.path("y").asDouble());
+                    out.put("end_x", end.path("x").asDouble());
+                    out.put("end_y", end.path("y").asDouble());
+                } else {
+                    if (act.has("x")) out.put("x", act.path("x").asDouble());
+                    if (act.has("y")) out.put("y", act.path("y").asDouble());
+                    if (act.has("end_x")) out.put("end_x", act.path("end_x").asDouble());
+                    if (act.has("end_y")) out.put("end_y", act.path("end_y").asDouble());
+                }
+            }
+            case "type" -> {
+                out.put("action", "type");
+                out.put("text", act.path("text").asText(""));
+            }
+            case "keypress" -> {
+                out.put("action", "key");
+                JsonNode keys = act.path("keys");
+                if (keys.isArray() && !keys.isEmpty()) {
+                    List<String> parts = new ArrayList<>();
+                    for (JsonNode k : keys) {
+                        parts.add(normalizeOpenAiKeyName(k.asText("")));
+                    }
+                    out.put("key", String.join("+", parts));
+                } else {
+                    out.put("key", normalizeOpenAiKeyName(act.path("key").asText("Enter")));
+                }
+            }
+            case "scroll" -> {
+                out.put("action", "scroll");
+                if (act.has("x")) out.put("x", act.path("x").asDouble());
+                if (act.has("y")) out.put("y", act.path("y").asDouble());
+                out.put("delta_x", act.path("scroll_x").asInt(0));
+                out.put("delta_y", act.path("scroll_y").asInt(0));
+            }
+            case "wait" -> {
+                out.put("action", "wait");
+                out.put("ms", act.path("ms").asInt(1000));
+            }
+            case "screenshot", "" -> out.put("action", "screenshot");
+            default -> {
+                out.put("action", type);
+                var fields = act.fields();
+                while (fields.hasNext()) {
+                    var e = fields.next();
+                    if (!"type".equals(e.getKey())) {
+                        out.set(e.getKey(), e.getValue().deepCopy());
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String normalizeOpenAiKeyName(String raw) {
+        if (raw == null) return "";
+        String k = raw.trim();
+        return switch (k.toUpperCase(Locale.ROOT)) {
+            case "CTRL", "CONTROL" -> "Ctrl";
+            case "ALT", "OPTION" -> "Alt";
+            case "SHIFT" -> "Shift";
+            case "CMD", "META", "SUPER", "COMMAND" -> "Cmd";
+            case "ENTER", "RETURN" -> "Return";
+            case "ESC", "ESCAPE" -> "Escape";
+            case "TAB" -> "Tab";
+            case "BACKSPACE", "BS" -> "BackSpace";
+            case "SPACE" -> "space";
+            default -> k.length() == 1 ? k.toLowerCase(Locale.ROOT) : k;
+        };
     }
 
     private String responsesMessageText(JsonNode item) {
@@ -4805,6 +5349,17 @@ public class DirectLlmClient implements AutoCloseable {
         }
         for (ResponsesToolCallAccumulator accumulator : state.toolCalls.values()) {
             if (accumulator.name == null || accumulator.name.isBlank()) {
+                continue;
+            }
+            if (accumulator.isComputerCall && accumulator.rawComputerCallItem != null) {
+                ObjectNode item = accumulator.rawComputerCallItem.deepCopy();
+                if (!item.hasNonNull("id") || item.path("id").asText("").isBlank()) {
+                    item.put("id", accumulator.itemId);
+                }
+                if (!item.hasNonNull("call_id") || item.path("call_id").asText("").isBlank()) {
+                    item.put("call_id", accumulator.callId);
+                }
+                conversationHistory.add(item);
                 continue;
             }
             ObjectNode item = objectMapper.createObjectNode();
@@ -5111,7 +5666,7 @@ public class DirectLlmClient implements AutoCloseable {
         return true;
     }
 
-    private ArrayNode buildPiMessages(
+    ArrayNode buildPiMessages(
             String userMessage,
             List<AttachmentInput> attachments,
             List<ToolCallResultInput> toolResults) {
@@ -5128,6 +5683,7 @@ public class DirectLlmClient implements AutoCloseable {
                 text.put("type", "text");
                 text.put("text", toolResult.output == null ? "" : toolResult.output);
                 content.add(text);
+                appendPiToolImageBlocks(content, toolResult.attachments);
                 message.set("content", content);
                 message.put("isError", toolResult.isError);
                 message.put("timestamp", System.currentTimeMillis());
@@ -5150,9 +5706,22 @@ public class DirectLlmClient implements AutoCloseable {
             ArrayNode content = message.putArray("content");
             content.addObject().put("type", "text")
                     .put("text", toolResult.output == null ? "" : toolResult.output);
+            appendPiToolImageBlocks(content, toolResult.attachments);
             message.put("isError", toolResult.isError);
             message.put("timestamp", System.currentTimeMillis());
             conversationHistory.add(message);
+        }
+    }
+
+    private static void appendPiToolImageBlocks(ArrayNode content, List<AttachmentInput> attachments) {
+        if (attachments == null || attachments.isEmpty()) return;
+        for (AttachmentInput attachment : attachments) {
+            if (attachment != null && attachment.isImage()
+                    && attachment.base64Data() != null && !attachment.base64Data().isBlank()) {
+                content.addObject().put("type", "image")
+                        .put("data", attachment.base64Data())
+                        .put("mimeType", attachment.mimeType());
+            }
         }
     }
 
@@ -5934,8 +6503,12 @@ public class DirectLlmClient implements AutoCloseable {
         private static final String MUSE_EOM = "<|eom|>";
         private static final String MUSE_EOT = "<|eot|>";
         private static final String ATEM_START = "<atem:function_calls>";
+        private static final String TEXT_TOOL_CALL_MARKER = "[Tool call ";
         private static final List<String> TOOL_MARKERS = List.of(
-                "<tool_call>", "<|tool_call>", "<|tool_call_start|>", "<|call:", ATEM_START);
+                "<tool_call>", "<|tool_call>", "<|tool_call_start|>", "<|call:", ATEM_START,
+                TEXT_TOOL_CALL_MARKER);
+        private static final List<String> MUSE_PROSE_TOOL_MARKERS = List.of(
+                ATEM_START, TEXT_TOOL_CALL_MARKER);
         private static final List<String> MUSE_BODY_BOUNDARIES = List.of(
                 MUSE_EOM, MUSE_EOT, MUSE_START);
         private static final Pattern MUSE_HEADER = Pattern.compile(
@@ -6179,10 +6752,13 @@ public class DirectLlmClient implements AutoCloseable {
             }
 
             int boundary = earliestMarker(buf, MUSE_BODY_BOUNDARIES);
-            int atemIdx = museState == MuseState.PROSE ? buf.indexOf(ATEM_START) : -1;
-            if (atemIdx >= 0 && (boundary < 0 || atemIdx < boundary)) {
-                emitMuseProse(buf.substring(0, atemIdx));
-                pending.delete(0, atemIdx + ATEM_START.length());
+            int proseToolIdx = museState == MuseState.PROSE
+                    ? earliestMarker(buf, MUSE_PROSE_TOOL_MARKERS) : -1;
+            if (proseToolIdx >= 0 && (boundary < 0 || proseToolIdx < boundary)) {
+                emitMuseProse(buf.substring(0, proseToolIdx));
+                int markerLen = buf.startsWith(ATEM_START, proseToolIdx)
+                        ? ATEM_START.length() : TEXT_TOOL_CALL_MARKER.length();
+                pending.delete(0, proseToolIdx + markerLen);
                 museState = MuseState.TOOL;
                 return true;
             }
@@ -6207,7 +6783,7 @@ public class DirectLlmClient implements AutoCloseable {
 
             int keep = flushAll ? 0 : maxPartialOverlap(buf, MUSE_BODY_BOUNDARIES);
             if (!flushAll && museState == MuseState.PROSE) {
-                keep = Math.max(keep, partialSuffixOverlap(buf, ATEM_START));
+                keep = Math.max(keep, maxPartialOverlap(buf, MUSE_PROSE_TOOL_MARKERS));
             }
             int emitLen = buf.length() - keep;
             if (emitLen > 0) {
@@ -6457,7 +7033,7 @@ public class DirectLlmClient implements AutoCloseable {
      * the current turn's images always do, and earlier ones fill the rest of the
      * per-request image limit newest first, the oldest becoming a text marker.
      */
-    private ArrayNode buildKompileServingMessages(
+    ArrayNode buildKompileServingMessages(
             String userMessage,
             String systemPrompt,
             List<ToolCallResultInput> toolResults,
@@ -6469,12 +7045,22 @@ public class DirectLlmClient implements AutoCloseable {
             system.put("content", systemPrompt);
         }
         ArrayNode turnImages = kompileServingImages(attachments);
+        int turnToolImages = 0;
+        if (toolResults != null) {
+            for (ToolCallResultInput tr : toolResults) {
+                if (tr != null && tr.hasImageAttachments()) {
+                    for (AttachmentInput att : tr.attachments) {
+                        if (att != null && att.isImage()) turnToolImages++;
+                    }
+                }
+            }
+        }
         int historyImages = 0;
         for (ObjectNode historyMessage : conversationHistory) {
             historyImages += historyMessage.path("images").size();
         }
         int omit = Math.max(0, historyImages - Math.max(0,
-                StructuredChatLanguageModel.MAX_INLINE_IMAGES_PER_REQUEST - turnImages.size()));
+                StructuredChatLanguageModel.MAX_INLINE_IMAGES_PER_REQUEST - turnImages.size() - turnToolImages));
         for (ObjectNode historyMessage : conversationHistory) {
             ObjectNode message = messages.addObject();
             message.put("role", historyMessage.path("role").asText("user"));
@@ -6514,6 +7100,10 @@ public class DirectLlmClient implements AutoCloseable {
                 }
                 if (toolResult.name != null && !toolResult.name.isBlank()) {
                     message.put("name", toolResult.name);
+                }
+                if (toolResult.hasImageAttachments()) {
+                    ArrayNode imgs = kompileServingImages(toolResult.attachments);
+                    if (!imgs.isEmpty()) message.set("images", imgs);
                 }
             }
         }
@@ -6577,6 +7167,18 @@ public class DirectLlmClient implements AutoCloseable {
             history.put("content", toolResult.output == null ? "" : toolResult.output);
             if (toolResult.callId != null) history.put("tool_call_id", toolResult.callId);
             if (toolResult.name != null) history.put("name", toolResult.name);
+            if (toolResult.hasImageAttachments()) {
+                ArrayNode images = history.putArray("images");
+                for (AttachmentInput attachment : toolResult.attachments) {
+                    if (attachment != null && attachment.isImage()) {
+                        images.addObject()
+                                .put("mimeType", attachment.mimeType())
+                                .put("base64Data", attachment.base64Data())
+                                .put("path", attachment.path() == null ? "tool-screenshot" : attachment.path());
+                    }
+                }
+                if (images.isEmpty()) history.remove("images");
+            }
             conversationHistory.add(history);
         }
     }
@@ -7001,7 +7603,7 @@ public class DirectLlmClient implements AutoCloseable {
         return buildOpenAiMessages(userMessage, systemPrompt, toolResults, List.of());
     }
 
-    private ArrayNode buildOpenAiMessages(String userMessage, String systemPrompt,
+    ArrayNode buildOpenAiMessages(String userMessage, String systemPrompt,
                                            List<ToolCallResultInput> toolResults,
                                            List<AttachmentInput> attachments) {
         protectToolResultErrors(toolResults);
@@ -7022,12 +7624,26 @@ public class DirectLlmClient implements AutoCloseable {
 
         // Tool results from previous tool calls
         if (toolResults != null && !toolResults.isEmpty()) {
+            List<AttachmentInput> carrierImages = new ArrayList<>();
+            List<String> carrierLabels = new ArrayList<>();
             for (ToolCallResultInput tr : toolResults) {
                 ObjectNode toolMsg = objectMapper.createObjectNode();
                 toolMsg.put("role", "tool");
                 toolMsg.put("tool_call_id", tr.callId);
                 toolMsg.put("content", tr.output);
                 messages.add(toolMsg);
+                if (tr.hasImageAttachments()) {
+                    for (AttachmentInput att : tr.attachments) {
+                        if (att != null && att.isImage()) {
+                            carrierImages.add(att);
+                            carrierLabels.add((tr.name != null && !tr.name.isBlank() ? tr.name : "tool")
+                                    + " (" + (att.path() != null ? att.path() : "inline") + ")");
+                        }
+                    }
+                }
+            }
+            if (!carrierImages.isEmpty()) {
+                messages.add(createOpenAiToolImageCarrier(carrierImages, carrierLabels));
             }
         }
 
@@ -7073,6 +7689,8 @@ public class DirectLlmClient implements AutoCloseable {
 
     private void appendOpenAiToolResultHistory(List<ToolCallResultInput> toolResults) {
         if (toolResults == null) return;
+        List<AttachmentInput> carrierImages = new ArrayList<>();
+        List<String> carrierLabels = new ArrayList<>();
         for (ToolCallResultInput toolResult : toolResults) {
             ObjectNode history = objectMapper.createObjectNode();
             history.put("role", "tool");
@@ -7080,7 +7698,40 @@ public class DirectLlmClient implements AutoCloseable {
             if (toolResult.callId != null) history.put("tool_call_id", toolResult.callId);
             if (toolResult.name != null) history.put("name", toolResult.name);
             conversationHistory.add(history);
+            if (toolResult.hasImageAttachments()) {
+                for (AttachmentInput att : toolResult.attachments) {
+                    if (att != null && att.isImage()) {
+                        carrierImages.add(att);
+                        carrierLabels.add((toolResult.name != null && !toolResult.name.isBlank() ? toolResult.name : "tool")
+                                + " (" + (att.path() != null ? att.path() : "inline") + ")");
+                    }
+                }
+            }
         }
+        if (!carrierImages.isEmpty()) {
+            conversationHistory.add(createOpenAiToolImageCarrier(carrierImages, carrierLabels));
+        }
+    }
+
+    /**
+     * OpenAI Chat Completions requires {@code role="tool"} content to be text; carry tool
+     * screenshots in an immediately following user message with {@code image_url} blocks.
+     */
+    private ObjectNode createOpenAiToolImageCarrier(List<AttachmentInput> images, List<String> labels) {
+        ObjectNode userMsg = objectMapper.createObjectNode();
+        userMsg.put("role", "user");
+        ArrayNode content = objectMapper.createArrayNode();
+        content.addObject().put("type", "text")
+                .put("text", TOOL_IMAGE_CARRIER_PREFIX + " from " + String.join(", ", labels) + "]");
+        for (AttachmentInput att : images) {
+            ObjectNode imageBlock = content.addObject();
+            imageBlock.put("type", "image_url");
+            ObjectNode imageUrl = imageBlock.putObject("image_url");
+            imageUrl.put("url", dataUrl(att));
+            imageUrl.put("detail", "high");
+        }
+        userMsg.set("content", content);
+        return userMsg;
     }
 
     private ArrayNode convertToolDefsToOpenAi(ArrayNode toolDefs) {
@@ -7744,7 +8395,7 @@ public class DirectLlmClient implements AutoCloseable {
         return buildAnthropicMessages(userMessage, toolResults, List.of());
     }
 
-    private ArrayNode buildAnthropicMessages(
+    ArrayNode buildAnthropicMessages(
             String userMessage, List<ToolCallResultInput> toolResults,
             List<AttachmentInput> attachments) {
         ArrayNode messages = objectMapper.createArrayNode();
@@ -7770,9 +8421,11 @@ public class DirectLlmClient implements AutoCloseable {
         }
 
         // Native clear_tool_uses may remove the inline original independently of
-        // our duplicate receipt. Keep full evidence whenever native edits are armed.
+        // our duplicate receipt. Keep full evidence whenever native edits are armed,
+        // while still capping rolling inline tool screenshots.
         return nativeCompactionTriggerTokens > 0
-                ? MemoryContextProjection.project(messages) : projectRequestHistory(messages);
+                ? pruneToolImages(MemoryContextProjection.project(messages), resolveMaxToolImages())
+                : projectRequestHistory(messages);
     }
 
     /**
@@ -8055,7 +8708,12 @@ public class DirectLlmClient implements AutoCloseable {
             ObjectNode block = objectMapper.createObjectNode();
             block.put("type", "tool_result");
             block.put("tool_use_id", toolResult.callId);
-            block.put("content", toolResult.output);
+            if (toolResult.hasImageAttachments()) {
+                block.set("content", buildAnthropicContentArray(
+                        toolResult.output == null ? "" : toolResult.output, toolResult.attachments));
+            } else {
+                block.put("content", toolResult.output);
+            }
             if (toolResult.isError) block.put("is_error", true);
             content.add(block);
         }
@@ -8384,6 +9042,7 @@ public class DirectLlmClient implements AutoCloseable {
                     imageBlock.put("type", "image_url");
                     ObjectNode imageUrl = objectMapper.createObjectNode();
                     imageUrl.put("url", "data:" + att.mimeType() + ";base64," + att.base64Data());
+                    imageUrl.put("detail", "high");
                     imageBlock.set("image_url", imageUrl);
                     content.add(imageBlock);
                 } else {
@@ -8406,13 +9065,22 @@ public class DirectLlmClient implements AutoCloseable {
     /** OpenAI Responses uses input_text/input_image rather than Chat Completions blocks. */
     private ArrayNode buildResponsesContentArray(
             String text, List<AttachmentInput> attachments) {
+        return buildResponsesContentArray(text, attachments, null);
+    }
+
+    private ArrayNode buildResponsesContentArray(
+            String text, List<AttachmentInput> attachments, String imageDetail) {
         ArrayNode content = objectMapper.createArrayNode();
+        String effectiveDetail = (imageDetail == null || imageDetail.isBlank())
+                ? responsesImageDetail(config.getModel(), config.isOpenAiCodexFormat())
+                : imageDetail;
         if (attachments != null) {
             for (AttachmentInput attachment : attachments) {
                 if (attachment.isImage()) {
                     ObjectNode image = content.addObject();
                     image.put("type", "input_image");
                     image.put("image_url", dataUrl(attachment));
+                    image.put("detail", effectiveDetail);
                 } else {
                     ObjectNode file = content.addObject();
                     file.put("type", "input_text");
@@ -9287,6 +9955,8 @@ public class DirectLlmClient implements AutoCloseable {
         String itemId;
         String callId;
         String name;
+        boolean isComputerCall;
+        ObjectNode rawComputerCallItem;
         StringBuilder arguments = new StringBuilder();
     }
 

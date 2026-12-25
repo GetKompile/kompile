@@ -141,6 +141,38 @@ final class HarnessGatewayContractTests: XCTestCase {
         XCTAssertEqual(parsedTranscript.turns.first?.thinking, "Checked logs")
         XCTAssertEqual(parsedTranscript.turns.first?.toolUses.first?.displayName, "Read log")
     }
+
+    @MainActor
+    func testPeerComputerResponseParsingAndViewModelAction() async {
+        let parsed = KompileHarnessGateway.parsePeerComputerResponse([
+            "ok": true,
+            "hostname": "spark",
+            "action": "screenshot",
+            "backend": "docker-vnc",
+            "available": true,
+            "sandboxed": true,
+            "screenWidth": 1920,
+            "screenHeight": 1080,
+            "image": [
+                "mimeType": "image/jpeg",
+                "dataUrl": "data:image/jpeg;base64,BBBB",
+                "width": 1280,
+                "height": 720
+            ]
+        ], fallbackPeer: "spark")
+        XCTAssertTrue(parsed.ok)
+        XCTAssertEqual(parsed.peer, "spark")
+        XCTAssertTrue(parsed.sandboxed)
+        XCTAssertEqual(parsed.imageBase64, "BBBB")
+
+        let vm = HarnessViewModel(gateway: StubHarnessGateway())
+        await vm.openRemoteComputer(peerName: "spark")
+        XCTAssertEqual(vm.remoteComputerPeer, "spark")
+        XCTAssertEqual(vm.remoteComputer?.backend, "docker-vnc")
+        XCTAssertEqual(vm.remoteComputer?.imageBase64, "AAAA")
+        vm.closeRemoteComputer()
+        XCTAssertNil(vm.remoteComputerPeer)
+    }
 }
 
 private final class StubHarnessGateway: MobileHarnessGateway {
@@ -245,6 +277,26 @@ private final class StubHarnessGateway: MobileHarnessGateway {
     func fetchPeerLogs(peerName: String, tail: Int) async -> String { "" }
     func fetchPeerAgents(peerName: String) async -> [HarnessPeerAgent] { [] }
     func fetchPeerInbox(peerName: String) async -> [HarnessPeerInboxItem] { [] }
+    func peerComputerAction(peerName: String, subAction: String, extra: [String: Any]) async -> Result<HarnessPeerComputerResponse, Error> {
+        .success(HarnessPeerComputerResponse(
+            ok: true,
+            peer: peerName,
+            hostname: peerName,
+            action: subAction,
+            backend: "docker-vnc",
+            available: true,
+            sandboxed: true,
+            screenWidth: 1920,
+            screenHeight: 1080,
+            detail: "ready",
+            output: "ok",
+            error: "",
+            imageMimeType: "image/jpeg",
+            imageDataUrl: "data:image/jpeg;base64,AAAA",
+            imageWidth: 1280,
+            imageHeight: 720
+        ))
+    }
     func fetchPeerChats(peerName: String, query: String, source: String, limit: Int) async -> Result<HarnessPeerChatsResponse, Error> {
         .success(HarnessPeerChatsResponse(
             peersQueried: ["workstation"],

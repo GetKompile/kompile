@@ -61,8 +61,20 @@ export interface ToolCallView {
   sections: ToolCallSectionView[];
   /** The tool's chart of the same answer, drawn by ToolCallChartComponent. */
   chart?: ToolCallChart;
+  /** Inline screenshots rendered inside the tool card with optional click crosshair overlay. */
+  images?: ToolCallScreenshotView[];
   /** Present only after host identity, success and registration checks. Never HTML. */
   presentation?: ToolPresentation;
+}
+
+export interface ToolCallScreenshotView {
+  dataUrl: string;
+  mimeType: string;
+  path?: string;
+  width?: number;
+  height?: number;
+  caption: string;
+  crosshair?: { xPct: number; yPct: number; label: string };
 }
 
 /** A host-owned registration, never populated from a model or descriptor. */
@@ -433,8 +445,66 @@ export class MarkdownRendererService {
         note: section.note
       })),
       chart: completed ? detail?.chart : undefined,
+      images: completed ? MarkdownRendererService.buildToolScreenshots(call) : undefined,
       presentation: validateToolPresentation(call, context)
     };
+  }
+
+  /** Extract safe data:image/ screenshots and optional click crosshair from tool call input. */
+  static buildToolScreenshots(call: ToolUseEvent): ToolCallScreenshotView[] | undefined {
+    const raw = call.detail?.images;
+    if (!Array.isArray(raw) || raw.length === 0) return undefined;
+    const click = MarkdownRendererService.parseToolClickCoords(call.input);
+    const out: ToolCallScreenshotView[] = [];
+    for (const img of raw) {
+      if (!img || typeof img.dataUrl !== 'string' || !img.dataUrl.startsWith('data:image/')) continue;
+      let crosshair: { xPct: number; yPct: number; label: string } | undefined;
+      if (click) {
+        let xPct: number | undefined;
+        let yPct: number | undefined;
+        if (click.normalized1000) {
+          xPct = Math.max(0, Math.min(100, click.x / 10));
+          yPct = Math.max(0, Math.min(100, click.y / 10));
+        } else if (img.width && img.height && img.width > 0 && img.height > 0) {
+          xPct = Math.max(0, Math.min(100, (click.x / img.width) * 100));
+          yPct = Math.max(0, Math.min(100, (click.y / img.height) * 100));
+        }
+        if (xPct !== undefined && yPct !== undefined) {
+          crosshair = { xPct, yPct, label: `(${Math.round(click.x)}, ${Math.round(click.y)})` };
+        }
+      }
+      const dims = img.width && img.height ? `${img.width}×${img.height}` : '';
+      const name = img.path ? img.path.split(/[\\/]/).pop() || img.path : 'screenshot';
+      const caption = [name, dims, crosshair?.label].filter(Boolean).join(' · ');
+      out.push({
+        dataUrl: img.dataUrl,
+        mimeType: img.mimeType || 'image/png',
+        path: img.path,
+        width: img.width,
+        height: img.height,
+        caption,
+        crosshair
+      });
+    }
+    return out.length > 0 ? out : undefined;
+  }
+
+  private static parseToolClickCoords(input: string | undefined): { x: number; y: number; normalized1000: boolean } | undefined {
+    if (!input || !input.trim().startsWith('{')) return undefined;
+    try {
+      const obj = JSON.parse(input) as Record<string, unknown>;
+      if (typeof obj['x'] === 'number' && typeof obj['y'] === 'number'
+          && Number.isFinite(obj['x']) && Number.isFinite(obj['y'])) {
+        const rawMode = typeof obj['coord_mode'] === 'string'
+          ? obj['coord_mode']
+          : (typeof obj['coordMode'] === 'string' ? obj['coordMode'] : '');
+        const mode = rawMode.toLowerCase();
+        return { x: obj['x'], y: obj['y'], normalized1000: mode.includes('1000') || mode === 'normalized' };
+      }
+    } catch {
+      // ignore non-JSON inputs
+    }
+    return undefined;
   }
 
   /** Compact duration label matching TerminalRenderer.formatToolDuration; undefined when unmeasured. */

@@ -120,7 +120,7 @@ public final class PeerService {
             case "search" -> search(args);
             case "read" -> readPeer(args);
             case "status", "agents", "send", "judge" -> remote(args);
-            case "host_processes", "host_enforcers", "host_terminal", "host_companions" -> remoteHostControl(args);
+            case "host_processes", "host_enforcers", "host_terminal", "host_companions", "host_computer" -> remoteHostControl(args);
             default -> throw new IllegalArgumentException("Unknown peer action: " + action);
         };
     }
@@ -1232,10 +1232,12 @@ public final class PeerService {
             case "host_enforcers" -> PeerHostControlHandler.OP_HOST_ENFORCERS;
             case "host_terminal" -> PeerHostControlHandler.OP_HOST_TERMINAL;
             case "host_companions" -> PeerHostControlHandler.OP_HOST_COMPANIONS;
+            case "host_computer" -> PeerHostControlHandler.OP_HOST_COMPUTER;
             default -> throw new IllegalArgumentException("Unknown host control action: " + action);
         };
         String subAction = args.path("subAction").asText("").trim().toLowerCase(Locale.ROOT);
-        if (List.of("kill", "cleanup", "config_set", "set_process", "set_build", "launch", "input", "stop", "remove")
+        if (List.of("kill", "cleanup", "config_set", "set_process", "set_build", "launch", "input", "stop", "remove",
+                "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "batch")
                 .contains(subAction)) {
             confirm(args);
         }
@@ -1570,6 +1572,14 @@ public final class PeerService {
         var values = new java.util.ArrayList<String>(); args.path("artifacts").forEach(n -> values.add(n.asText()));
         return SyncCatalog.validateArtifacts(values);
     }
+    /** Open a persistent mTLS connection to a named peer (caller owns closing it). */
+    public PeerConnection openConnection(String peerName) throws Exception {
+        if (peerName == null || peerName.isBlank()) {
+            throw new IllegalArgumentException("peer name is required");
+        }
+        return connection(SyncProtocol.mapper().createObjectNode().put("peer", peerName.trim()));
+    }
+
     private PeerConnection connection(JsonNode args) throws Exception {
         JsonNode peer = args.hasNonNull("address") ? args : peers.loadPeer(required(args, "peer")).orElseThrow(() -> new IOException("Unknown peer."));
         if (!args.hasNonNull("address")

@@ -1,8 +1,15 @@
 package ai.kompile.chat.local.android.ui.screens
 
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.provider.Settings
 import android.text.format.DateUtils
+import android.util.Base64
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -11,18 +18,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
@@ -42,10 +54,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +67,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,7 +80,11 @@ import androidx.compose.ui.window.DialogProperties
 import ai.kompile.chat.local.android.harness.HarnessPeerChatSummaryUi
 import ai.kompile.chat.local.android.harness.HarnessPeerChatTranscriptUi
 import ai.kompile.chat.local.android.harness.HarnessPeerChatTurnUi
+import ai.kompile.chat.local.android.harness.HarnessPeerComputerResultUi
+import ai.kompile.chat.local.android.phone.KompilePhoneAccessibilityService
 import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -80,6 +102,10 @@ fun PeersScreen(
     val activePeerChat by harnessVm.activePeerChat.collectAsState()
     val peerChatLoading by harnessVm.peerChatLoading.collectAsState()
     val peerChatError by harnessVm.peerChatError.collectAsState()
+    val remoteComputerPeer by harnessVm.remoteComputerPeer.collectAsState()
+    val remoteComputer by harnessVm.remoteComputer.collectAsState()
+    val remoteComputerLoading by harnessVm.remoteComputerLoading.collectAsState()
+    val context = LocalContext.current
     val busy by harnessVm.busy.collectAsState()
     val statusBanner by harnessVm.statusBanner.collectAsState()
     val errorBanner by harnessVm.errorBanner.collectAsState()
@@ -278,6 +304,14 @@ fun PeersScreen(
                                     Spacer(Modifier.padding(2.dp))
                                     Text("Chats")
                                 }
+                                OutlinedButton(
+                                    onClick = { harnessVm.openRemoteComputer(peer.name) },
+                                    enabled = !busy,
+                                ) {
+                                    Icon(Icons.Default.DesktopWindows, contentDescription = null)
+                                    Spacer(Modifier.padding(2.dp))
+                                    Text("Remote Screen")
+                                }
                                 OutlinedButton(onClick = { harnessVm.syncPeer(peer.name, apply = false) }, enabled = !busy) {
                                     Text("Preview Sync")
                                 }
@@ -304,6 +338,60 @@ fun PeersScreen(
                                     Text("Remove")
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // On-Device Android Phone Control (Opt-In AccessibilityService)
+            item {
+                val phoneControlConnected = KompilePhoneAccessibilityService.isConnected()
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Default.PhoneAndroid, contentDescription = null)
+                                Text("On-Device Phone Control", style = MaterialTheme.typography.titleSmall)
+                            }
+                            AssistChip(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }
+                                },
+                                label = { Text(if (phoneControlConnected) "Enabled" else "Off (Opt-In)") },
+                            )
+                        }
+                        Text(
+                            if (phoneControlConnected) {
+                                "Kompile Phone Control AccessibilityService is active. Agents can use the on-device 'phone' tool (snapshot, tap, swipe, type, takeover)."
+                            } else {
+                                "Disabled by default. Enable 'Kompile Phone Control' in Android Accessibility Settings to let agents automate apps directly on this device."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            },
+                        ) {
+                            Text("Open Accessibility Settings")
                         }
                     }
                 }
@@ -447,6 +535,18 @@ fun PeersScreen(
             onRefresh = { harnessVm.refreshActivePeerChat() },
             onLoadOlder = { harnessVm.loadOlderPeerChatTurns() },
             onDismiss = { harnessVm.closePeerChat() },
+        )
+    }
+
+    val activeRemotePeer = remoteComputerPeer
+    if (activeRemotePeer != null) {
+        PeerRemoteComputerDialog(
+            peerName = activeRemotePeer,
+            result = remoteComputer,
+            loading = remoteComputerLoading,
+            onRefresh = { harnessVm.refreshRemoteComputerScreenshot(activeRemotePeer) },
+            onAction = { subAction, extra -> harnessVm.sendRemoteComputerAction(activeRemotePeer, subAction, extra) },
+            onDismiss = { harnessVm.closeRemoteComputer() },
         )
     }
 }
@@ -790,6 +890,208 @@ private fun PeerChatTurnCard(turn: HarnessPeerChatTurnUi) {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun PeerRemoteComputerDialog(
+    peerName: String,
+    result: HarnessPeerComputerResultUi?,
+    loading: Boolean,
+    onRefresh: () -> Unit,
+    onAction: (String, Map<String, Any?>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var controlEnabled by remember { mutableStateOf(false) }
+    var autoRefresh by remember { mutableStateOf(false) }
+    var typeInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(autoRefresh, peerName) {
+        while (autoRefresh) {
+            delay(2000L)
+            onRefresh()
+        }
+    }
+
+    val decodedBitmap = remember(result?.imageDataUrl) {
+        val b64 = result?.imageBase64.orEmpty()
+        if (b64.isBlank()) {
+            null
+        } else {
+            runCatching {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("Remote Screen — $peerName", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val meta = buildList {
+                                result?.backend?.takeIf(String::isNotBlank)?.let { add(it) }
+                                if ((result?.screenWidth ?: 0) > 0 && (result?.screenHeight ?: 0) > 0) {
+                                    add("${result?.screenWidth}×${result?.screenHeight}")
+                                }
+                                if (result?.sandboxed == true) add("sandbox")
+                            }.joinToString(" • ")
+                            if (meta.isNotBlank()) {
+                                Text(
+                                    text = meta,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close remote screen")
+                        }
+                    },
+                    actions = {
+                        if (loading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.padding(end = 12.dp).size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            IconButton(onClick = onRefresh) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Capture screenshot")
+                            }
+                        }
+                    },
+                )
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(12.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (result != null && !result.ok && result.error.isNotBlank()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = result.error,
+                            modifier = Modifier.padding(10.dp),
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Switch(checked = controlEnabled, onCheckedChange = { controlEnabled = it })
+                        Text(if (controlEnabled) "Tap to Click ON" else "View Only", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Switch(checked = autoRefresh, onCheckedChange = { autoRefresh = it })
+                        Text("Auto (2s)", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                Surface(
+                    tonalElevation = 2.dp,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (decodedBitmap != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 180.dp, max = 420.dp)
+                                .pointerInput(controlEnabled, peerName) {
+                                    detectTapGestures { offset ->
+                                        if (controlEnabled && size.width > 0 && size.height > 0) {
+                                            val nx = ((offset.x / size.width.toFloat()) * 1000f).roundToInt().coerceIn(0, 1000)
+                                            val ny = ((offset.y / size.height.toFloat()) * 1000f).roundToInt().coerceIn(0, 1000)
+                                            onAction("click", mapOf("x" to nx, "y" to ny, "coord_mode" to "normalized-1000"))
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                bitmap = decodedBitmap,
+                                contentDescription = "Remote desktop screen for $peerName",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().height(200.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (loading) "Capturing remote screen…" else "Tap Refresh to capture $peerName's screen.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                if (controlEnabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = typeInput,
+                            onValueChange = { typeInput = it },
+                            label = { Text("Type text on $peerName") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = {
+                                val text = typeInput
+                                if (text.isNotEmpty()) {
+                                    typeInput = ""
+                                    onAction("type", mapOf("text" to text))
+                                }
+                            },
+                            enabled = !loading && typeInput.isNotEmpty(),
+                        ) {
+                            Text("Type")
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "Return")) }, enabled = !loading) { Text("Enter") }
+                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "Tab")) }, enabled = !loading) { Text("Tab") }
+                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "Escape")) }, enabled = !loading) { Text("Esc") }
+                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "BackSpace")) }, enabled = !loading) { Text("Backspace") }
+                        OutlinedButton(onClick = { onAction("scroll", mapOf("delta_y" to -3)) }, enabled = !loading) { Text("Scroll Up") }
+                        OutlinedButton(onClick = { onAction("scroll", mapOf("delta_y" to 3)) }, enabled = !loading) { Text("Scroll Down") }
                     }
                 }
             }

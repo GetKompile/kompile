@@ -32,6 +32,7 @@ import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
+import ai.kompile.cli.main.chat.harness.LoopDetector;
 import ai.kompile.cli.main.chat.mcp.McpConfigStore;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
@@ -40,6 +41,9 @@ import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
 import ai.kompile.cli.main.chat.skill.SkillConfig;
 import ai.kompile.cli.main.chat.skill.SkillRegistry;
 import ai.kompile.cli.main.chat.tools.CliTool;
+import ai.kompile.cli.main.chat.tools.ComputerReplayStore;
+import ai.kompile.cli.main.chat.tools.ComputerUseEvent;
+import ai.kompile.cli.main.chat.tools.ComputerUseRecorder;
 import ai.kompile.cli.main.chat.tools.CostTool;
 import ai.kompile.cli.main.chat.tools.EnforcerConfigTool;
 import ai.kompile.cli.main.chat.tools.GcTool;
@@ -76,13 +80,16 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -107,6 +114,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final int MAX_TOOL_ROUNDS = 12;
+    private static final long MAX_EVENT_IMAGE_B64_CHARS = 2_000_000L;
 
     private final Path userHome;
     private final Path kompileHome;
@@ -1377,6 +1385,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 List<ToolCallResultInput> pendingResults = null;
                 String currentUserInput = effectiveMessage;
                 DirectLlmClient.StreamResult lastResult = null;
+                MobileVisualStallTracker visualStall = new MobileVisualStallTracker();
 
                 for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
                     if (cancelled.get()) {
@@ -1474,21 +1483,78 @@ public final class MobileHarnessEngine implements AutoCloseable {
 
                         emit("tool_call", n -> n.put("callId", callId).put("tool", toolName).put("argsJson", argsJson));
 
+                        long toolStartMs = System.currentTimeMillis();
                         ToolCallResultInput toolOut;
                         if (localTools.containsKey(toolName)) {
                             toolOut = executeLocalTool(localTools.get(toolName), callId, call.arguments, ctx);
                         } else if (hostToolsByName.containsKey(toolName)) {
                             toolOut = executeHostTool(callId, toolName, argsJson);
+                            recordMobileHostComputerUse(
+                                    sessionId, turnId, callId, config, toolName, call.arguments,
+                                    toolOut, System.currentTimeMillis() - toolStartMs);
                         } else {
                             toolOut = new ToolCallResultInput(callId, toolName,
                                     "Unknown tool: " + toolName, true);
                         }
+
+                        // Device-Peer Hybrid Escalation: track visual stalls across tool screenshots.
+                        if (toolOut.hasImageAttachments()) {
+                            int identicalFrames = visualStall.observe(toolOut.attachments);
+                            if (identicalFrames >= MobileVisualStallTracker.ESCALATION_THRESHOLD) {
+                                final int stallCount = identicalFrames;
+                                final String escalationMsg = "Screen stayed visually unchanged across "
+                                        + stallCount + " consecutive frames. Consider escalating to a paired "
+                                        + "peer VLM or requesting user takeover.";
+                                emit("escalation_recommended", n -> n
+                                        .put("reason", "visual_stall")
+                                        .put("unchangedCount", stallCount)
+                                        .put("suggestedTarget", "peer")
+                                        .put("tool", toolName)
+                                        .put("message", escalationMsg));
+                                String baseOutput = nullToEmpty(toolOut.output);
+                                String hinted = baseOutput + (baseOutput.isEmpty() ? "" : "\n")
+                                        + "[Device-Peer Escalation Hint] " + escalationMsg;
+                                toolOut = new ToolCallResultInput(
+                                        toolOut.callId, toolOut.name, hinted, toolOut.isError, toolOut.attachments);
+                            }
+                        }
+
                         nextResults.add(toolOut);
-                        emit("tool_result", n -> n
-                                .put("callId", callId)
-                                .put("tool", toolName)
-                                .put("output", nullToEmpty(toolOut.output))
-                                .put("isError", toolOut.isError));
+                        final ToolCallResultInput emittedOut = toolOut;
+                        emit("tool_result", n -> {
+                            n.put("callId", callId);
+                            n.put("tool", toolName);
+                            n.put("output", nullToEmpty(emittedOut.output));
+                            n.put("isError", emittedOut.isError);
+                            List<AttachmentInput> atts = emittedOut.attachments;
+                            if (atts != null && !atts.isEmpty()) {
+                                int imageCount = 0;
+                                long totalB64 = 0L;
+                                ArrayNode imgsArr = MAPPER.createArrayNode();
+                                for (AttachmentInput att : atts) {
+                                    if (att != null && att.isImage()
+                                            && att.base64Data() != null && !att.base64Data().isBlank()) {
+                                        imageCount++;
+                                        if (totalB64 + att.base64Data().length() <= MAX_EVENT_IMAGE_B64_CHARS) {
+                                            totalB64 += att.base64Data().length();
+                                            ObjectNode imgNode = MAPPER.createObjectNode();
+                                            imgNode.put("mimeType", nullToEmpty(att.mimeType()));
+                                            imgNode.put("base64Data", att.base64Data());
+                                            if (att.path() != null && !att.path().isBlank()) {
+                                                imgNode.put("path", att.path());
+                                            }
+                                            imgsArr.add(imgNode);
+                                        }
+                                    }
+                                }
+                                if (imageCount > 0) {
+                                    n.put("imageCount", imageCount);
+                                    if (!imgsArr.isEmpty()) {
+                                        n.set("images", imgsArr);
+                                    }
+                                }
+                            }
+                        });
                     }
                     pendingResults = nextResults;
                     currentUserInput = null;
@@ -1525,7 +1591,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 ToolResult res = tool instanceof SourcesTool st
                         ? st.executeWithHome(effectiveArgs, ctx, kompileHome)
                         : tool.execute(effectiveArgs, ctx);
-                return new ToolCallResultInput(callId, tool.id(), nullToEmpty(res.getOutput()), res.isError());
+                return fromLocalToolResult(callId, tool.id(), res);
             } catch (Exception e) {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 return new ToolCallResultInput(callId, tool.id(), "Tool error: " + msg, true);
@@ -1540,7 +1606,14 @@ public final class MobileHarnessEngine implements AutoCloseable {
                     .put("tool", toolName)
                     .put("argsJson", argsJson));
             try {
-                return future.get(60, TimeUnit.SECONDS);
+                ToolCallResultInput res = future.get(60, TimeUnit.SECONDS);
+                if (res != null && (res.name == null || res.name.isBlank())) {
+                    return new ToolCallResultInput(
+                            callId, toolName, nullToEmpty(res.output), res.isError, res.attachments);
+                }
+                return res != null
+                        ? res
+                        : new ToolCallResultInput(callId, toolName, "", false);
             } catch (Exception e) {
                 return new ToolCallResultInput(callId, toolName,
                         "Host tool '" + toolName + "' timed out or was cancelled.", true);
@@ -1552,7 +1625,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
         void completeHostToolCall(String callId, String resultJson, boolean isError) {
             CompletableFuture<ToolCallResultInput> future = pendingHostCalls.remove(callId);
             if (future != null) {
-                future.complete(new ToolCallResultInput(callId, "", resultJson, isError));
+                future.complete(parseHostToolResult(callId, "", resultJson, isError));
             }
         }
 
@@ -1595,6 +1668,211 @@ public final class MobileHarnessEngine implements AutoCloseable {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
+    static ToolCallResultInput fromLocalToolResult(String callId, String toolId, ToolResult res) {
+        if (res == null) {
+            return new ToolCallResultInput(callId, toolId, "", false);
+        }
+        List<AttachmentInput> images = List.of();
+        if (res.hasImages()) {
+            List<AttachmentInput> list = new ArrayList<>();
+            for (ToolResult.ImageContent img : res.getImages()) {
+                if (img == null || img.base64Data() == null || img.base64Data().isBlank()) continue;
+                String mime = (img.mimeType() == null || img.mimeType().isBlank()) ? "image/png" : img.mimeType();
+                list.add(new AttachmentInput(nullToEmpty(img.path()), mime, true, img.base64Data(), null));
+            }
+            images = list;
+        }
+        return new ToolCallResultInput(callId, toolId, nullToEmpty(res.getOutput()), res.isError(), images);
+    }
+
+    /**
+     * Parse a host tool result JSON payload, extracting any inline {@code _kompileImages}
+     * array into multimodal {@link AttachmentInput} entries so the model receives screenshots
+     * returned by mobile host tools (e.g. Android Accessibility {@code phone} tool).
+     */
+    static ToolCallResultInput parseHostToolResult(
+            String callId, String toolName, String resultJson, boolean isError) {
+        String raw = resultJson == null ? "" : resultJson;
+        String trimmed = raw.trim();
+        if (!trimmed.startsWith("{")) {
+            return new ToolCallResultInput(callId, toolName, raw, isError);
+        }
+        try {
+            JsonNode root = MAPPER.readTree(trimmed);
+            if (!root.isObject()) {
+                return new ToolCallResultInput(callId, toolName, raw, isError);
+            }
+            JsonNode imagesNode = root.path("_kompileImages");
+            if (!imagesNode.isArray() || imagesNode.isEmpty()) {
+                return new ToolCallResultInput(callId, toolName, raw, isError);
+            }
+            List<AttachmentInput> images = new ArrayList<>();
+            for (JsonNode n : imagesNode) {
+                if (!n.isObject()) continue;
+                String b64 = n.path("base64Data").asText("").trim();
+                if (b64.isEmpty()) continue;
+                String mime = n.path("mimeType").asText("image/jpeg").trim();
+                if (mime.isEmpty()) mime = "image/jpeg";
+                String path = n.hasNonNull("path")
+                        ? n.path("path").asText("")
+                        : n.path("filename").asText("");
+                images.add(new AttachmentInput(path, mime, true, b64, null));
+            }
+            if (images.isEmpty()) {
+                return new ToolCallResultInput(callId, toolName, raw, isError);
+            }
+            String textOut;
+            if (root.has("output") && root.get("output").isTextual()) {
+                textOut = root.get("output").asText();
+            } else {
+                ObjectNode copy = ((ObjectNode) root).deepCopy();
+                copy.remove("_kompileImages");
+                textOut = MAPPER.writeValueAsString(copy);
+            }
+            return new ToolCallResultInput(callId, toolName, textOut, isError, images);
+        } catch (Exception ignored) {
+            return new ToolCallResultInput(callId, toolName, raw, isError);
+        }
+    }
+
+    /**
+     * Tracks consecutive visually unchanged screenshots within a mobile chat turn.
+     * Uses {@link LoopDetector#computeDHash(byte[])} when AWT/ImageIO is available and falls
+     * back to SHA-256 byte identity inside AOT mobile isolates where AWT is absent.
+     */
+    static final class MobileVisualStallTracker {
+        static final int ESCALATION_THRESHOLD = 3;
+        static final int VISUAL_DHASH_TOLERANCE_BITS = 4;
+
+        private Long lastDHash;
+        private String lastSha256;
+        private int identicalFrameCount;
+
+        int observe(List<AttachmentInput> attachments) {
+            if (attachments == null || attachments.isEmpty()) {
+                return 0;
+            }
+            AttachmentInput lastImage = null;
+            for (int i = attachments.size() - 1; i >= 0; i--) {
+                AttachmentInput att = attachments.get(i);
+                if (att != null && att.isImage()
+                        && att.base64Data() != null && !att.base64Data().isBlank()) {
+                    lastImage = att;
+                    break;
+                }
+            }
+            if (lastImage == null) {
+                return 0;
+            }
+            byte[] decoded;
+            try {
+                decoded = Base64.getDecoder().decode(lastImage.base64Data().strip());
+            } catch (IllegalArgumentException ignored) {
+                return 0;
+            }
+            if (decoded.length == 0) {
+                return 0;
+            }
+            OptionalLong dHash = OptionalLong.empty();
+            try {
+                dHash = LoopDetector.computeDHash(decoded);
+            } catch (Throwable ignored) {
+                // GraalVM mobile AOT isolates may omit AWT/ImageIO; fall back to SHA-256 below.
+            }
+            String sha = sha256Hex(decoded);
+            boolean same;
+            if (dHash.isPresent() && lastDHash != null) {
+                same = LoopDetector.hammingDistance(lastDHash, dHash.getAsLong())
+                        <= VISUAL_DHASH_TOLERANCE_BITS;
+            } else if (lastSha256 != null) {
+                same = lastSha256.equals(sha);
+            } else {
+                same = false;
+            }
+            identicalFrameCount = same ? identicalFrameCount + 1 : 1;
+            lastDHash = dHash.isPresent() ? dHash.getAsLong() : null;
+            lastSha256 = sha;
+            return identicalFrameCount;
+        }
+
+        private static String sha256Hex(byte[] bytes) {
+            try {
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+                StringBuilder sb = new StringBuilder(digest.length * 2);
+                for (byte b : digest) {
+                    sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+                    sb.append(Character.forDigit(b & 0xF, 16));
+                }
+                return sb.toString();
+            } catch (Exception e) {
+                return Integer.toHexString(java.util.Arrays.hashCode(bytes));
+            }
+        }
+    }
+
+    private static void recordMobileHostComputerUse(
+            String sessionId,
+            String turnId,
+            String callId,
+            ChatConfig cfg,
+            String toolName,
+            JsonNode args,
+            ToolCallResultInput result,
+            long latencyMs) {
+        if (!"phone".equalsIgnoreCase(toolName) && !"computer".equalsIgnoreCase(toolName)
+                && !"browser".equalsIgnoreCase(toolName)) {
+            return;
+        }
+        ComputerUseRecorder recorder = ComputerReplayStore.sharedRecorder();
+        if (recorder.mode() == ComputerUseRecorder.RecordingMode.OFF) return;
+        ComputerUseEvent.Surface surface = ComputerUseEvent.Surface.parse(toolName);
+        String action = args != null ? args.path("action").asText("action") : "action";
+        if ("status".equalsIgnoreCase(action)) return;
+
+        byte[] imgBytes = null;
+        String mime = null;
+        if (result != null && result.attachments != null) {
+            for (AttachmentInput att : result.attachments) {
+                if (att != null && att.isImage() && att.base64Data() != null && !att.base64Data().isBlank()) {
+                    try {
+                        imgBytes = Base64.getDecoder().decode(att.base64Data().strip());
+                        mime = att.mimeType();
+                        break;
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                }
+            }
+        }
+        String output = result == null ? "" : nullToEmpty(result.output);
+        boolean flagSecure = output.contains("FLAG_SECURE");
+        ComputerUseEvent.Builder b = ComputerUseEvent.builder(surface, action)
+                .sessionId(sessionId)
+                .turnId(turnId)
+                .callId(callId)
+                .provider(cfg != null ? cfg.getProvider() : null)
+                .model(cfg != null ? cfg.getModel() : null)
+                .target("mobile-host")
+                .backend("mobile-host-" + toolName)
+                .source("mobile-agent")
+                .x(args != null && args.has("x") && args.get("x").isNumber() ? args.get("x").asDouble() : null)
+                .y(args != null && args.has("y") && args.get("y").isNumber() ? args.get("y").asDouble() : null)
+                .endX(args != null && args.has("end_x") && args.get("end_x").isNumber() ? args.get("end_x").asDouble() : null)
+                .endY(args != null && args.has("end_y") && args.get("end_y").isNumber() ? args.get("end_y").asDouble() : null)
+                .coordMode(args != null ? args.path("coord_mode").asText(null) : null)
+                .ref(args != null ? args.path("ref").asText(null) : null)
+                .text(args != null && args.has("text") ? args.path("text").asText(null) : null)
+                .key(args != null && args.has("key") ? args.path("key").asText(null) : null)
+                .urlOrApp(args != null ? args.path("package").asText(args.path("url").asText(null)) : null)
+                .latencyMs(latencyMs)
+                .isError(result != null && result.isError)
+                .output(output)
+                .flagSecure(flagSecure);
+        if (imgBytes != null && imgBytes.length > 0) {
+            b.image(mime, imgBytes, 0, 0);
+        }
+        recorder.record(b.build());
+    }
+
     private List<CliTool> mobileChatTools() {
         List<CliTool> list = new ArrayList<>();
         list.add(new MemoryTool());
@@ -1630,7 +1908,9 @@ public final class MobileHarnessEngine implements AutoCloseable {
         StringBuilder sb = new StringBuilder();
         sb.append("You are Kompile Mobile, a local-first AI assistant with access to persistent memory, ")
                 .append("paired Kompile peers, unified harness sources, tasks/todos, progress reports, ")
-                .append("integrations, skills, roles, and local knowledge graphs.\n");
+                .append("integrations, skills, roles, and local knowledge graphs.\n")
+                .append("To view or control a paired desktop computer (move mouse, click, type, screenshot), ")
+                .append("list paired peers via peer(action=\"list\") and use peer(action=\"host_computer\", ...).\n");
         if (planMode) {
             sb.append("\n## Plan Mode Active\n")
                     .append("Do not execute mutating operations before presenting a clear step-by-step plan ")

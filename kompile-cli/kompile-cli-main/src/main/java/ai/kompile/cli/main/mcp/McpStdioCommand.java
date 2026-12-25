@@ -50,9 +50,12 @@ import ai.kompile.cli.main.chat.tools.AmbientMemoryGardener;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.BashTool;
 import ai.kompile.cli.main.chat.tools.BrowserTool;
+import ai.kompile.cli.main.chat.tools.BuiltinEvalTool;
 import ai.kompile.cli.main.chat.tools.ChannelTool;
 import ai.kompile.cli.main.chat.tools.CliTool;
+import ai.kompile.cli.main.chat.tools.ComputerTool;
 import ai.kompile.cli.main.chat.tools.ConfigArchiveTool;
+import ai.kompile.cli.main.chat.tools.PhoneTool;
 import ai.kompile.cli.main.chat.tools.ConversationImportTool;
 import ai.kompile.cli.main.chat.tools.DictationTool;
 import ai.kompile.cli.main.chat.tools.CostTool;
@@ -2268,8 +2271,13 @@ public class McpStdioCommand implements Callable<Integer> {
             System.err.println("[MCP] Warning: FileWatcherService not available: " + e.getMessage());
         }
 
-        // ── Browser automation (CDP-based) ────────────────────────────────
+        // ── Browser, desktop computer, and mobile phone automation ────────
         registerCliTool(tools, new BrowserTool(), om, wd);
+        registerCliTool(tools, new ComputerTool(), om, wd);
+        registerCliTool(tools, new PhoneTool(), om, wd);
+
+        // ── Built-in pure-Java benchmark evaluations ──────────────────────
+        registerCliTool(tools, new BuiltinEvalTool(), om, wd);
 
         // ── Ambient memory gardening ──────────────────────────────────────
         Path memoryDir = MemoryTool.memoryDirectory("project", wd);

@@ -225,4 +225,44 @@ class HarnessJsonParserTest {
         assertEquals("SDX_LOAD=73s", transcript.turns[1].toolUses[0].preview)
         assertEquals(true, transcript.turns[1].toolUses[0].ok)
     }
+
+    @Test
+    fun parsesPeerComputerScreenshotAndErrorPayload() {
+        val okRaw = """
+            {
+              "ok": true,
+              "hostname": "spark",
+              "action": "screenshot",
+              "backend": "docker-vnc",
+              "available": true,
+              "sandboxed": true,
+              "screenWidth": 1920,
+              "screenHeight": 1080,
+              "detail": "Docker sandbox ready",
+              "output": "Captured 1920x1080",
+              "image": {
+                "mimeType": "image/jpeg",
+                "dataUrl": "data:image/jpeg;base64,AAAA",
+                "width": 1280,
+                "height": 720
+              }
+            }
+        """.trimIndent()
+        val parsed = HarnessJsonParser.parsePeerComputer(okRaw, "spark")
+        assertTrue(parsed.ok)
+        assertEquals("spark", parsed.peer)
+        assertEquals("docker-vnc", parsed.backend)
+        assertTrue(parsed.available)
+        assertTrue(parsed.sandboxed)
+        assertEquals(1920, parsed.screenWidth)
+        assertEquals(1080, parsed.screenHeight)
+        assertEquals("image/jpeg", parsed.imageMimeType)
+        assertEquals("AAAA", parsed.imageBase64)
+        assertEquals(1280, parsed.imageWidth)
+
+        val errRaw = """{"ok":false,"error":"Host control disabled on peer"}"""
+        val errParsed = HarnessJsonParser.parsePeerComputer(errRaw, "spark")
+        assertFalse(errParsed.ok)
+        assertEquals("Host control disabled on peer", errParsed.error)
+    }
 }

@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">Kompile Chat</string>
     <string name="brand_logo_description">Kompile</string>
+    <string name="kompile_phone_accessibility_description">Opt-in on-device phone automation for Kompile agents (inspect UI elements, capture screenshots, and perform tap/swipe/type actions only when explicitly approved).</string>
 </resources>

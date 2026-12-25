@@ -28,7 +28,9 @@ import ai.kompile.chat.local.android.harness.HarnessObsidianVaultUi
 import ai.kompile.chat.local.android.harness.HarnessParityJsonParser
 import ai.kompile.chat.local.android.harness.HarnessPeerChatSummaryUi
 import ai.kompile.chat.local.android.harness.HarnessPeerChatTranscriptUi
+import ai.kompile.chat.local.android.harness.HarnessPeerComputerResultUi
 import ai.kompile.chat.local.android.harness.HarnessPeerUi
+import ai.kompile.chat.local.android.phone.KompilePhoneAccessibilityService
 import ai.kompile.chat.local.android.harness.HarnessPermissionRowUi
 import ai.kompile.chat.local.android.harness.HarnessPluginUi
 import ai.kompile.chat.local.android.harness.HarnessProviderUi
@@ -236,6 +238,15 @@ class HarnessViewModel @JvmOverloads constructor(
 
     private val _costOutput = MutableStateFlow("")
     val costOutput: StateFlow<String> = _costOutput.asStateFlow()
+
+    private val _remoteComputerPeer = MutableStateFlow<String?>(null)
+    val remoteComputerPeer: StateFlow<String?> = _remoteComputerPeer.asStateFlow()
+
+    private val _remoteComputer = MutableStateFlow<HarnessPeerComputerResultUi?>(null)
+    val remoteComputer: StateFlow<HarnessPeerComputerResultUi?> = _remoteComputer.asStateFlow()
+
+    private val _remoteComputerLoading = MutableStateFlow(false)
+    val remoteComputerLoading: StateFlow<Boolean> = _remoteComputerLoading.asStateFlow()
 
     private val _usageQuotaOutput = MutableStateFlow("")
     val usageQuotaOutput: StateFlow<String> = _usageQuotaOutput.asStateFlow()
@@ -1141,21 +1152,28 @@ class HarnessViewModel @JvmOverloads constructor(
 
         activeChatJob = viewModelScope.launch {
             try {
-                val hostTools: List<Map<String, Any?>>? = hostGraphToolCatalogJson?.takeIf(String::isNotBlank)?.let { raw ->
+                val hostToolsList = mutableListOf<Map<String, Any?>>()
+                hostGraphToolCatalogJson?.takeIf(String::isNotBlank)?.let { raw ->
                     runCatching {
-                        val parsed = MiniJson.parse(raw) as? List<*> ?: return@runCatching null
-                        parsed.mapNotNull { entry ->
-                            val t = entry as? Map<*, *> ?: return@mapNotNull null
+                        val parsed = MiniJson.parse(raw) as? List<*> ?: return@runCatching
+                        parsed.forEach { entry ->
+                            val t = entry as? Map<*, *> ?: return@forEach
                             val name = HarnessJsonParser.str(t, "name")
-                            if (name.isBlank()) return@mapNotNull null
-                            mapOf(
-                                "name" to name,
-                                "description" to HarnessJsonParser.str(t, "description"),
-                                "inputSchema" to (t["inputSchema"] ?: t["parameters"] ?: mapOf("type" to "object")),
+                            if (name.isBlank()) return@forEach
+                            hostToolsList.add(
+                                mapOf(
+                                    "name" to name,
+                                    "description" to HarnessJsonParser.str(t, "description"),
+                                    "inputSchema" to (t["inputSchema"] ?: t["parameters"] ?: mapOf("type" to "object")),
+                                )
                             )
-                        }.takeIf { it.isNotEmpty() }
-                    }.getOrNull()
+                        }
+                    }
                 }
+                if (KompilePhoneAccessibilityService.isConnected()) {
+                    hostToolsList.add(KompilePhoneAccessibilityService.phoneToolDefinition())
+                }
+                val hostTools: List<Map<String, Any?>>? = hostToolsList.takeIf { it.isNotEmpty() }
 
                 val attachPayload = attached.takeIf { it.isNotEmpty() }?.map { a ->
                     mapOf(
@@ -1248,8 +1266,18 @@ class HarnessViewModel @JvmOverloads constructor(
                                 val tool = HarnessJsonParser.str(ev, "tool")
                                 val argsJson = HarnessJsonParser.str(ev, "argsJson", "{}")
                                 val res = withContext(Dispatchers.IO) {
-                                    executeHostGraphTool?.invoke(tool, argsJson)
-                                        ?: Result.failure(IllegalStateException("Host graph tool '$tool' unavailable"))
+                                    if (tool == "phone") {
+                                        val svc = KompilePhoneAccessibilityService.instance
+                                        svc?.executeToolCall(argsJson)
+                                            ?: Result.failure(
+                                                IllegalStateException(
+                                                    "Android Accessibility 'Kompile Phone Control' is not enabled. Enable it in Android Accessibility Settings first."
+                                                )
+                                            )
+                                    } else {
+                                        executeHostGraphTool?.invoke(tool, argsJson)
+                                            ?: Result.failure(IllegalStateException("Host graph tool '$tool' unavailable"))
+                                    }
                                 }
                                 gateway.chatToolResult(
                                     turnId = turnId,
@@ -1257,6 +1285,14 @@ class HarnessViewModel @JvmOverloads constructor(
                                     resultJson = res.getOrElse { it.message ?: "Host tool error" },
                                     isError = res.isFailure,
                                 )
+                            }
+                            "escalation_recommended" -> {
+                                val msg = HarnessJsonParser.str(
+                                    ev,
+                                    "message",
+                                    "Screen visually stalled — consider switching to a paired peer VLM or taking over.",
+                                )
+                                _statusBanner.value = msg
                             }
                             "usage" -> {
                                 _lastUsage.value = HarnessUsageUi(
@@ -1807,6 +1843,81 @@ class HarnessViewModel @JvmOverloads constructor(
                     _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to launch terminal")
                 }
             }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun openRemoteComputer(peerName: String) {
+        if (peerName.isBlank()) return
+        _remoteComputerPeer.value = peerName
+        _remoteComputer.value = null
+        refreshRemoteComputerScreenshot(peerName)
+    }
+
+    fun closeRemoteComputer() {
+        _remoteComputerPeer.value = null
+        _remoteComputer.value = null
+        _remoteComputerLoading.value = false
+    }
+
+    fun refreshRemoteComputerScreenshot(peerName: String) {
+        if (peerName.isBlank()) return
+        viewModelScope.launch {
+            _remoteComputerLoading.value = true
+            runCatching {
+                val raw = gateway.callJson(
+                    "peer.execute",
+                    json(
+                        "action" to "host_computer",
+                        "subAction" to "screenshot",
+                        "peer" to peerName,
+                        "confirmed" to true,
+                    ),
+                )
+                HarnessJsonParser.parsePeerComputer(raw, peerName)
+            }.onSuccess { parsed ->
+                _remoteComputer.value = parsed
+                if (!parsed.ok && parsed.error.isNotBlank()) {
+                    _errorBanner.value = parsed.error
+                }
+            }.onFailure { err ->
+                _remoteComputer.value = HarnessPeerComputerResultUi(
+                    ok = false,
+                    peer = peerName,
+                    error = err.message ?: "Remote computer capture failed",
+                )
+            }
+            _remoteComputerLoading.value = false
+        }
+    }
+
+    fun sendRemoteComputerAction(
+        peerName: String,
+        subAction: String,
+        extra: Map<String, Any?> = emptyMap(),
+    ) {
+        if (peerName.isBlank()) return
+        viewModelScope.launch {
+            _remoteComputerLoading.value = true
+            runCatching {
+                val payload = linkedMapOf<String, Any?>(
+                    "action" to "host_computer",
+                    "subAction" to subAction,
+                    "peer" to peerName,
+                    "confirmed" to true,
+                    "withScreenshot" to true,
+                )
+                payload.putAll(extra)
+                val raw = gateway.callJson("peer.execute", HarnessJsonParser.writeJson(payload))
+                HarnessJsonParser.parsePeerComputer(raw, peerName)
+            }.onSuccess { parsed ->
+                _remoteComputer.value = parsed
+                if (!parsed.ok && parsed.error.isNotBlank()) {
+                    _errorBanner.value = parsed.error
+                }
+            }.onFailure { err ->
+                _errorBanner.value = err.message ?: "Remote computer action failed"
+            }
+            _remoteComputerLoading.value = false
         }
     }
 

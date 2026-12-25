@@ -817,6 +817,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   pendingAttachments: MessageAttachment[] = [];
   isDragOver: boolean = false;
   agentSupportsVision: boolean = false;
+  showRemoteComputer: boolean = false;
   /** The CLI loader's image types (ChatAttachmentLoader.IMAGE_MIME_TYPES) and their extensions. */
   private static readonly IMAGE_EXTENSIONS = new Map<string, string>([
     ['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/gif', 'gif'], ['image/webp', 'webp']]);
@@ -5331,6 +5332,34 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   removeAttachment(index: number): void {
     this.pendingAttachments.splice(index, 1);
+    this.cdr.markForCheck();
+  }
+
+  toggleRemoteComputer(): void {
+    if (this.managedEmbedding) return;
+    this.showRemoteComputer = !this.showRemoteComputer;
+    this.cdr.markForCheck();
+  }
+
+  onAttachRemoteScreenshot(shot: {
+    filename: string;
+    mimeType: string;
+    base64Data: string;
+    previewUrl: string;
+    size: number;
+  }): void {
+    if (this.pendingAttachments.length >= 8) {
+      this.snackBar.open('Maximum 8 attachments per message', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+      return;
+    }
+    this.pendingAttachments.push({
+      filename: shot.filename,
+      mimeType: shot.mimeType,
+      base64Data: shot.base64Data,
+      previewUrl: shot.previewUrl,
+      isImage: true,
+      size: shot.size
+    });
     this.cdr.markForCheck();
   }
 

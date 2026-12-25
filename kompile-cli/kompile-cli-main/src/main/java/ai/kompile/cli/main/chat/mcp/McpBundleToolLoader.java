@@ -25,6 +25,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -1045,18 +1046,22 @@ public final class McpBundleToolLoader implements AutoCloseable {
 
     record RemoteTool(String name, String description, JsonNode inputSchema) { }
     record RemoteCallResult(String content, Map<String, Object> extraContent, boolean error,
-                            JsonNode presentationCandidate) {
-        RemoteCallResult(String content, Map<String, Object> extraContent, boolean error) {
-            this(content, extraContent, error, null);
+                            JsonNode presentationCandidate, List<ToolResult.ImageContent> images) {
+        RemoteCallResult(String content, Map<String, Object> extraContent, boolean error,
+                         JsonNode presentationCandidate) {
+            this(content, extraContent, error, presentationCandidate, List.of());
         }
-        RemoteCallResult(String content, boolean error) { this(content, null, error, null); }
+        RemoteCallResult(String content, Map<String, Object> extraContent, boolean error) {
+            this(content, extraContent, error, null, List.of());
+        }
+        RemoteCallResult(String content, boolean error) { this(content, null, error, null, List.of()); }
     }
 
     // A private typed carrier, not a metadata key that native tool output can impersonate.
     private static final class PresentedMcpResult extends ToolResult {
         private final ObjectNode presentation;
         private PresentedMcpResult(String title, RemoteCallResult result, ObjectNode presentation) {
-            super(title, result.content(), result.extraContent());
+            super(title, result.content(), result.extraContent(), false, result.images());
             this.presentation = presentation.deepCopy();
         }
     }
@@ -1065,8 +1070,8 @@ public final class McpBundleToolLoader implements AutoCloseable {
     static final class PresentedToolResult extends ToolResult {
         private final ObjectNode presentation;
         PresentedToolResult(String title, String output, Map<String, Object> metadata, boolean error,
-                            ObjectNode presentation) {
-            super(title, output, metadata, error);
+                            List<ToolResult.ImageContent> images, ObjectNode presentation) {
+            super(title, output, metadata, error, images);
             this.presentation = presentation.deepCopy();
         }
     }
@@ -1080,7 +1085,8 @@ public final class McpBundleToolLoader implements AutoCloseable {
     /** Package-private re-attach used by the loop after an output-only rebuild. Rejects errors. */
     public static ToolResult reattach(ToolResult rebuilt, ObjectNode presentation) {
         if (presentation == null || rebuilt == null || rebuilt.isError()) return rebuilt;
-        return new PresentedToolResult(rebuilt.getTitle(), rebuilt.getOutput(), rebuilt.getMetadata(), false, presentation);
+        return new PresentedToolResult(rebuilt.getTitle(), rebuilt.getOutput(), rebuilt.getMetadata(),
+                false, rebuilt.getImages(), presentation);
     }
 
     private static final class RequiredMcpServerException extends IllegalStateException {
@@ -1198,6 +1204,7 @@ public final class McpBundleToolLoader implements AutoCloseable {
         JsonNode content = result.path("content");
         StringBuilder text = new StringBuilder();
         Map<String, Object> extraContent = new LinkedHashMap<>();
+        List<ToolResult.ImageContent> images = new ArrayList<>();
         if (content.isArray()) {
             for (JsonNode item : content) {
                 String type = item.path("type").asText();
@@ -1205,11 +1212,20 @@ public final class McpBundleToolLoader implements AutoCloseable {
                     if (!text.isEmpty()) text.append('\n');
                     text.append(item.path("text").asText());
                 } else if ("image".equals(type) || "audio".equals(type)) {
+                    String mimeType = item.path("mimeType").asText("application/octet-stream");
+                    String base64Data = item.path("data").asText("");
                     extraContent.computeIfAbsent("attachments", k -> new ArrayList<String>());
                     @SuppressWarnings("unchecked")
                     List<String> attachments = (List<String>) extraContent.get("attachments");
-                    attachments.add(type + ":" + item.path("mimeType").asText("application/octet-stream")
-                            + ";base64," + item.path("data").asText(""));
+                    attachments.add(type + ":" + mimeType + ";base64," + base64Data);
+                    if ("image".equals(type) && !base64Data.isBlank()) {
+                        String normalizedMime = mimeType.toLowerCase(Locale.ROOT).startsWith("image/")
+                                ? mimeType : "image/png";
+                        ToolResult.ImageContent img = decodeAndBoundMcpImage(normalizedMime, base64Data);
+                        if (img != null) {
+                            images.add(img);
+                        }
+                    }
                 } else if ("resource".equals(type)) {
                     JsonNode resource = item.path("resource");
                     if (!text.isEmpty()) text.append('\n');
@@ -1222,9 +1238,14 @@ public final class McpBundleToolLoader implements AutoCloseable {
         if (structured != null && !structured.isMissingNode()) {
             extraContent.put("structuredContent", structured.toString());
         }
-        String rendered = text.isEmpty()
-                ? (result.isTextual() ? result.asText() : result.toString())
-                : text.toString();
+        String rendered;
+        if (!text.isEmpty()) {
+            rendered = text.toString();
+        } else if (!images.isEmpty()) {
+            rendered = "[MCP tool returned " + images.size() + " image(s)]";
+        } else {
+            rendered = result.isTextual() ? result.asText() : result.toString();
+        }
         // Only a complete MCP result with exactly one full text payload can nominate display
         // data. Never scan concatenated content, resources, previews or an SSE text summary.
         JsonNode candidate = null;
@@ -1236,7 +1257,22 @@ public final class McpBundleToolLoader implements AutoCloseable {
                 && content.get(0).path("text").isTextual()) {
             candidate = ai.kompile.cli.common.chat.ToolPresentationV1.candidateFromPayload(content.get(0).path("text").textValue());
         }
-        return new RemoteCallResult(rendered, extraContent.isEmpty() ? null : extraContent, error, candidate);
+        return new RemoteCallResult(rendered, extraContent.isEmpty() ? null : extraContent, error,
+                candidate, images.isEmpty() ? List.of() : List.copyOf(images));
+    }
+
+    private static ToolResult.ImageContent decodeAndBoundMcpImage(String mimeType, String base64Data) {
+        try {
+            byte[] raw = Base64.getDecoder().decode(base64Data.strip());
+            if (raw.length == 0) return null;
+            ai.kompile.cli.main.chat.tools.ScreenshotCodec.EncodedScreenshot encoded =
+                    ai.kompile.cli.main.chat.tools.ScreenshotCodec.encode(
+                            raw, ai.kompile.cli.main.chat.tools.ScreenshotCodec.Profile.ANTHROPIC, 0);
+            return encoded.toImageContent("mcp-image");
+        } catch (Exception ignored) {
+            // Preserve valid raw base64 images when ImageIO does not support the format (e.g. WebP)
+            return new ToolResult.ImageContent(mimeType, base64Data.strip(), "mcp-image");
+        }
     }
 
     static final class McpTool implements CliTool {
@@ -1276,10 +1312,11 @@ public final class McpBundleToolLoader implements AutoCloseable {
                             result.presentationCandidate(), serverId, info.name());
                     if (presentation != null) return new PresentedMcpResult("MCP " + serverId + "/" + info.name(), result, presentation);
                 } catch (RuntimeException ignored) { /* Optional display is unavailable, not a failed action. */ }
-                return result.extraContent() == null || result.extraContent().isEmpty()
+                ToolResult toolResult = result.extraContent() == null || result.extraContent().isEmpty()
                         ? ToolResult.success("MCP " + serverId + "/" + info.name(), result.content())
                         : ToolResult.success("MCP " + serverId + "/" + info.name(),
                                 result.content(), result.extraContent());
+                return toolResult.withImages(result.images());
             } catch (Exception e) {
                 if (e instanceof McpCancelledException) {
                     // The server was told to cancel (notifications/cancelled): the remote

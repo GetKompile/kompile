@@ -1490,6 +1490,17 @@
                     <span class="tool-call-dim tool-call-preview" *ngIf="call.preview">· {{ call.preview }}</span>
                   </summary>
                   <app-tool-call-chart *ngIf="call.chart" [chart]="call.chart"></app-tool-call-chart>
+                  <div class="tool-call-screenshots" *ngIf="call.images?.length" data-testid="tool-call-screenshots">
+                    <figure class="tool-call-screenshot-item" *ngFor="let img of call.images">
+                      <div class="tool-call-screenshot-frame">
+                        <img class="tool-call-screenshot-img" [src]="img.dataUrl" [alt]="img.caption" loading="lazy" />
+                        <span class="tool-call-crosshair" *ngIf="img.crosshair"
+                              [style.left.%]="img.crosshair.xPct" [style.top.%]="img.crosshair.yPct"
+                              [title]="img.crosshair.label" data-testid="tool-call-crosshair"></span>
+                      </div>
+                      <figcaption class="tool-call-dim tool-call-screenshot-caption">{{ img.caption }}</figcaption>
+                    </figure>
+                  </div>
                   <div class="tool-call-section" *ngFor="let section of call.sections">
                     <div class="tool-call-dim">↳ {{ section.label }}:</div>
                     <pre class="tool-call-body" [class.tool-call-diff]="section.diff"><code class="hljs" [innerHTML]="section.html"></code></pre>
@@ -2108,6 +2119,11 @@
         </button>
       </div>
 
+      <app-remote-computer-panel *ngIf="showRemoteComputer && !managedEmbedding"
+        (attachScreenshot)="onAttachRemoteScreenshot($event)"
+        (closePanel)="showRemoteComputer = false">
+      </app-remote-computer-panel>
+
       <div class="pending-attachments" *ngIf="pendingAttachments.length > 0"
         data-testid="pending-attachments">
         <div class="pending-attachment" *ngFor="let attachment of pendingAttachments; let i = index">
@@ -2187,6 +2203,13 @@
           [disabled]="isLoading || isStreaming || !selectedAgent"
           title="Attach PNG, JPEG, GIF or WebP images, PDFs, or text files (8 files, 5 MiB each, 20 MiB total)"
           aria-label="Attach files" data-testid="attach-btn"><mat-icon>attach_file</mat-icon></button>
+        <button *ngIf="!managedEmbedding" mat-icon-button type="button" class="attach-btn"
+          (click)="toggleRemoteComputer()" [class.active]="showRemoteComputer"
+          [attr.aria-pressed]="showRemoteComputer"
+          title="Remote Screen — take screenshots, attach to chat, or drive desktop / peer"
+          aria-label="Toggle remote screen" data-testid="remote-computer-btn">
+          <mat-icon>desktop_windows</mat-icon>
+        </button>
         <textarea #chatTextarea [ngModel]="userInput" (ngModelChange)="onUserInputChange($event)" [ngModelOptions]="{standalone: true}"
           placeholder="{{ managedEmbedding ? (isStreaming ? 'Queue a follow-up message' : 'Type your message...') : (!selectedAgent ? 'Select an agent to start chatting' : (isStreaming ? (liveControlsReady ? 'Queue a follow-up, or type / for live commands' : 'Queue a message — it sends when the run finishes') : (oneOffMode ? 'Type your message… (@ for entities, # for relations)' : 'Type your message...'))) }}"
           (keydown)="handleKeydown($event)" (blur)="dismissSlashMenu()"

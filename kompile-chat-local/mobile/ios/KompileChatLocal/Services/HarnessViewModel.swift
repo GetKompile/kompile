@@ -79,6 +79,11 @@ final class HarnessViewModel: ObservableObject {
     @Published var peerChatLoading: Bool = false
     @Published var peerChatError: String? = nil
 
+    @Published var remoteComputerPeer: String? = nil
+    @Published var remoteComputer: HarnessPeerComputerResponse? = nil
+    @Published var remoteComputerLoading: Bool = false
+    @Published var remoteComputerError: String? = nil
+
     // MARK: - Tasks, Logs, Peer-Delegated Desktop Host Control
     @Published var todos: [HarnessTodoItem] = []
     @Published var progressReports: [HarnessProgressReport] = []
@@ -699,6 +704,47 @@ final class HarnessViewModel: ObservableObject {
     func closePeerChat() {
         activePeerChat = nil
         peerChatError = nil
+    }
+
+    func openRemoteComputer(peerName: String) async {
+        guard !peerName.isEmpty else { return }
+        remoteComputerPeer = peerName
+        remoteComputer = nil
+        remoteComputerError = nil
+        await refreshRemoteComputerScreenshot(peerName: peerName)
+    }
+
+    func closeRemoteComputer() {
+        remoteComputerPeer = nil
+        remoteComputer = nil
+        remoteComputerError = nil
+        remoteComputerLoading = false
+    }
+
+    func refreshRemoteComputerScreenshot(peerName: String) async {
+        guard !peerName.isEmpty else { return }
+        remoteComputerLoading = true
+        remoteComputerError = nil
+        switch await gateway.peerComputerAction(peerName: peerName, subAction: "screenshot", extra: [:]) {
+        case .success(let resp):
+            remoteComputer = resp
+        case .failure(let err):
+            remoteComputerError = err.localizedDescription
+        }
+        remoteComputerLoading = false
+    }
+
+    func sendRemoteComputerAction(peerName: String, subAction: String, extra: [String: Any] = [:]) async {
+        guard !peerName.isEmpty else { return }
+        remoteComputerLoading = true
+        remoteComputerError = nil
+        switch await gateway.peerComputerAction(peerName: peerName, subAction: subAction, extra: extra) {
+        case .success(let resp):
+            remoteComputer = resp
+        case .failure(let err):
+            remoteComputerError = err.localizedDescription
+        }
+        remoteComputerLoading = false
     }
 
     func refreshHostProcessesAndEnforcers() async {
