@@ -1839,9 +1839,14 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             public SameDiff load(String path) throws IOException {
                 try {
                     ConversionOptions base = ConversionOptions.forInference();
+                    org.nd4j.linalg.api.buffer.DataType targetDtype = base.getTargetDataType();
+                    if (base.isRuntimeQuantizedMatmul()
+                            && !"fp16".equalsIgnoreCase(System.getProperty("kompile.gguf.workingDtype", "bf16"))) {
+                        targetDtype = org.nd4j.linalg.api.buffer.DataType.BFLOAT16;
+                    }
                     ConversionOptions options = ConversionOptions.builder()
                             .quantizationMode(base.getQuantizationMode())
-                            .targetDataType(base.getTargetDataType())
+                            .targetDataType(targetDtype)
                             .embeddingDataType(base.getEmbeddingDataType())
                             .preserveTokenizerInfo(base.isPreserveTokenizerInfo())
                             .useMemoryMapping(base.isUseMemoryMapping())
@@ -1998,7 +2003,18 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                         intOpt(opts, "continuationChunkTokens",
                                 CONTINUATION_CHUNK_TOKENS_DEFAULT));
                 KvCacheStrategy kvCacheStrategy = kvCacheStrategyOpt(opts);
-                PrefixCacheOptions prefixCache = prefixCacheOptions(opts, kvCacheStrategy);
+                QuantizedPagedKVCache.QuantFormat singleStreamActiveKvQuant = parseKvCacheQuantFormat(
+                        stringOpt(opts, "activeKvQuantFormat",
+                                System.getProperty("kompile.local.serving.activeKvQuantFormat", "")));
+                int kvQuantFormatCode = mapActiveKvQuantFormatCode(singleStreamActiveKvQuant);
+                boolean autoPromotedQuantized = kvQuantFormatCode > 0 && kvCacheStrategy == KvCacheStrategy.STATIC;
+                if (autoPromotedQuantized) {
+                    kvCacheStrategy = KvCacheStrategy.QUANTIZED;
+                }
+                PrefixCacheOptions prefixCache = autoPromotedQuantized
+                        ? new PrefixCacheOptions(false, 0L, 0, false, null,
+                                DEFAULT_PREFIX_CACHE_DISK_MAX_BYTES, DEFAULT_PREFIX_CACHE_DISK_MIN_TOKENS)
+                        : prefixCacheOptions(opts, kvCacheStrategy);
                 int maxKvCacheLength = intOpt(opts, "maxKvCacheLength", 0);
                 int prefillChunkSize = intOpt(opts, "prefillChunkSize", 0);
                 boolean autoSizeRuntimeEnvelope = booleanOpt(
@@ -2044,6 +2060,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 .maxSpeculativeTokens(maxSpeculativeTokens)
                                 .speculativeDrafter(speculativeDrafter)
                                 .kvCacheStrategy(kvCacheStrategy)
+                                .kvQuantFormat(kvQuantFormatCode)
                                 .prefixCacheEnabled(prefixCache.enabled())
                                 .prefixCacheMaxBytes(prefixCache.maxBytes())
                                 .prefixCacheBlockSize(prefixCache.blockSize())
@@ -2666,6 +2683,18 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             logger.warn("Ignoring unsupported kvCacheQuantFormat '{}'; keeping unquantized cold prefix tier", raw);
             return null;
         }
+    }
+
+    private static int mapActiveKvQuantFormatCode(QuantizedPagedKVCache.QuantFormat format) {
+        if (format == null) {
+            return 0;
+        }
+        return switch (format) {
+            case INT8 -> 1;
+            case FP8_E4M3 -> 2;
+            case FP8_E5M2 -> 3;
+            case INT4 -> 4;
+        };
     }
 
     static final long DEFAULT_PREFIX_CACHE_DISK_MAX_BYTES = 16L * 1024L * 1024L * 1024L;
