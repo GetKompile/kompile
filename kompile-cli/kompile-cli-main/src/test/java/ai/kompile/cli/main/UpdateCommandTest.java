@@ -224,7 +224,7 @@ class UpdateCommandTest {
     }
 
     @Test
-    void windowsApplyFailsClosedWithoutLaunchingInstaller(@TempDir Path tempDir) throws Exception {
+    void windowsLegacyBashFallbackRefusesWithoutLaunchingInstaller(@TempDir Path tempDir) throws Exception {
         writeMetadata(tempDir, "1.0.0", "cli-only", "windows-x86_64",
                 "none", "cli-only-windows-x86_64");
         AtomicBoolean launched = new AtomicBoolean();
@@ -247,7 +247,49 @@ class UpdateCommandTest {
 
         assertEquals(3, new CommandLine(command).execute("--version", "2.0.0"));
         assertFalse(launched.get());
-        assertTrue(stderr.toString().contains("Windows can check for updates"));
+        assertTrue(stderr.toString().contains("built-in Java updater"));
+    }
+
+    @Test
+    void windowsApplyUsesJavaApplierAndRunsOverlaysBeforeBase(@TempDir Path tempDir) throws Exception {
+        writeMetadata(tempDir, "1.0.0", "cli-only", "windows-x86_64",
+                "none", "cli-only-windows-x86_64");
+        Files.writeString(tempDir.resolve(".local-runtime-dist-info.json"), """
+                {
+                  "version": "1.0.0",
+                  "variant": "local-runtime",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "cpu",
+                  "distributionClassifier": "local-runtime-windows-x86_64"
+                }
+                """);
+
+        List<String> appliedOrder = new ArrayList<>();
+        StringWriter stdout = new StringWriter();
+        StringWriter stderr = new StringWriter();
+        UpdateCommand command = new UpdateCommand(
+                () -> tempDir,
+                () -> "windows-x86_64",
+                () -> true,
+                Map.of(),
+                (installed, version, baseUrl, includePrerelease) -> artifact("2.0.0",
+                        installed.distributionClassifier(), "zip"),
+                null,
+                null,
+                (target, art, overlay, force, verbose, out, err) -> {
+                    appliedOrder.add((overlay ? "overlay:" : "base:") + target.variant() + "@" + art.version());
+                    return 0;
+                },
+                JsonUtils.standardMapper(),
+                new PrintWriter(stdout, true),
+                new PrintWriter(stderr, true),
+                tempDir.resolve("config/update.json"),
+                tempDir.resolve("cache/update-check.json"));
+
+        assertEquals(0, new CommandLine(command).execute("--version", "2.0.0"));
+        assertEquals(List.of("overlay:local-runtime@2.0.0", "base:cli-only@2.0.0"), appliedOrder);
+        assertTrue(stdout.toString().contains("applying automatically as Kompile exits"), stdout.toString());
+        assertTrue(stderr.toString().isBlank(), stderr.toString());
     }
 
     @Test

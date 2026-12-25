@@ -446,24 +446,32 @@ public final class UpdateCommand implements Callable<Integer> {
             return 0;
         }
 
+        boolean hasWindowsBaseUpdate = false;
         for (PlannedUpdate entry : toApply) {
             InstalledDistribution target = entry.target();
-            // On Windows, overlay updates (pipeline-serving, local-runtime, model-staging, etc.)
-            // run natively in Java without bash/curl; only replacing the active base CLI binary
-            // in-process is blocked to avoid file-lock corruption.
-            boolean isWindowsTarget = target.platform().startsWith("windows-")
-                    || ("any".equals(target.platform()) && "windows".equalsIgnoreCase(OSResolver.os()));
-            if (isWindowsTarget && (!entry.overlay() || updateApplier == null)) {
-                err.println("Windows can check for updates, but in-process replacement is not yet supported safely.");
+            boolean isWindowsTarget = DistributionArchiveInstaller.isWindowsDeferredUpdateTarget(target.platform());
+            if (isWindowsTarget && updateApplier == null) {
+                err.println("Windows updates require the built-in Java updater; the legacy bash installer is not supported on Windows.");
                 err.println("Close Kompile and run the installer for " + entry.artifact().version()
                         + " with variant " + target.variant() + " at " + target.root() + ".");
                 return 3;
             }
+            if (isWindowsTarget && !entry.overlay()) {
+                hasWindowsBaseUpdate = true;
+            }
         }
+
+        // On Windows, apply companion overlays synchronously first and run the base CLI update last
+        // so the detached post-exit promoter runs right as this process exits.
+        List<PlannedUpdate> orderedToApply = hasWindowsBaseUpdate
+                ? toApply.stream()
+                        .sorted((a, b) -> Boolean.compare(b.overlay(), a.overlay()))
+                        .toList()
+                : toApply;
 
         if (updateApplier != null) {
             try {
-                for (PlannedUpdate entry : toApply) {
+                for (PlannedUpdate entry : orderedToApply) {
                     int rc = updateApplier.apply(entry.target(), entry.artifact(), entry.overlay(),
                             force, verbose, out, err);
                     if (rc != 0) {
@@ -537,7 +545,17 @@ public final class UpdateCommand implements Callable<Integer> {
                     .findFirst()
                     .map(entry -> entry.artifact().version())
                     .orElse("");
-            if (updatedComponents.isEmpty()) {
+            if (hasWindowsBaseUpdate) {
+                Path logPath = installed.root().resolve(DistributionArchiveInstaller.WINDOWS_UPDATE_LOG_NAME);
+                if (updatedComponents.isEmpty()) {
+                    out.println("Kompile update to " + baseVersion
+                            + " staged and applying automatically as Kompile exits (log: " + logPath + ").");
+                } else {
+                    out.println("Kompile update to " + baseVersion
+                            + " staged (components updated: " + String.join(", ", updatedComponents)
+                            + ") and applying automatically as Kompile exits (log: " + logPath + ").");
+                }
+            } else if (updatedComponents.isEmpty()) {
                 out.println("Kompile updated to " + baseVersion + ". Restart running Kompile services to use it.");
             } else {
                 out.println("Kompile updated to " + baseVersion

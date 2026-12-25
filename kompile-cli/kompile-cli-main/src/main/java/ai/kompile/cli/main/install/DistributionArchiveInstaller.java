@@ -22,6 +22,7 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipFile;
 import org.nd4j.common.io.ResumableDownloader;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -71,6 +72,8 @@ import java.util.stream.Stream;
  */
 public final class DistributionArchiveInstaller {
 
+    public static final String WINDOWS_UPDATE_LOG_NAME = ".last-windows-update.log";
+
     private static final int BUFFER_SIZE = 1024 * 1024;
     private static final int DEFAULT_MAX_ATTEMPTS = 6;
     private static final int DEFAULT_PART_CONCURRENCY = 2;
@@ -102,20 +105,43 @@ public final class DistributionArchiveInstaller {
             "config", "data", "models", "components", "fact-sheets", "archives", "anserini"
     );
 
+    @FunctionalInterface
+    interface WindowsDeferredLauncher {
+        void launch(Path scriptPath, Path planPath, Path logPath) throws IOException;
+    }
+
     private final ResumableDownloader downloader;
     private final ResumableDownloader.DownloadPolicy policy;
     private final ObjectMapper objectMapper;
+    private final WindowsDeferredLauncher windowsDeferredLauncher;
 
     public DistributionArchiveInstaller() {
-        this(new ResumableDownloader(), defaultPolicy(), JsonUtils.standardMapper());
+        this(new ResumableDownloader(), defaultPolicy(), JsonUtils.standardMapper(),
+                DistributionArchiveInstaller::launchWindowsDeferredPromoter);
     }
 
     public DistributionArchiveInstaller(ResumableDownloader downloader,
                                         ResumableDownloader.DownloadPolicy policy,
                                         ObjectMapper objectMapper) {
+        this(downloader, policy, objectMapper, DistributionArchiveInstaller::launchWindowsDeferredPromoter);
+    }
+
+    DistributionArchiveInstaller(ResumableDownloader downloader,
+                                 ResumableDownloader.DownloadPolicy policy,
+                                 ObjectMapper objectMapper,
+                                 WindowsDeferredLauncher windowsDeferredLauncher) {
         this.downloader = Objects.requireNonNull(downloader, "downloader");
         this.policy = Objects.requireNonNull(policy, "policy");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper");
+        this.windowsDeferredLauncher = Objects.requireNonNull(windowsDeferredLauncher, "windowsDeferredLauncher");
+    }
+
+    public static boolean isWindowsDeferredUpdateTarget(String platform) {
+        if (platform == null) {
+            return false;
+        }
+        return platform.startsWith("windows-")
+                || ("any".equals(platform) && "windows".equalsIgnoreCase(OSResolver.os()));
     }
 
     public static ResumableDownloader.DownloadPolicy defaultPolicy() {
@@ -196,6 +222,7 @@ public final class DistributionArchiveInstaller {
 
         Path lockDir = request.updateMode() ? acquireUpdateLock(installRoot) : null;
         Path workDir = null;
+        boolean handedOffToDeferredPromoter = false;
         try {
             out.println("==> Downloading " + request.archiveName());
             String expectedSha256 = resolveExpectedChecksum(request, downloadCacheDir, out);
@@ -219,11 +246,19 @@ public final class DistributionArchiveInstaller {
 
             if (request.updateMode()) {
                 validateStagedDistribution(stagedRoot, request, expectedBackend, extraction.relPathSha256());
-                out.println("==> Promoting update payload into " + installRoot);
-                promoteManagedUpdate(stagedRoot, installRoot, workDir, request.force(), request.faultAfterFiles());
-                setExecutablePermissions(installRoot, readManifestPaths(stagedRoot.resolve("manifest.sha256"), true));
-                clearBootInfExtracted(installRoot);
-                out.println("==> Update complete (" + request.distributionClassifier() + " " + request.version() + ")");
+                if (isWindowsDeferredUpdateTarget(request.platform()) && request.faultAfterFiles() <= 0) {
+                    out.println("==> Preparing post-exit Windows update promotion into " + installRoot);
+                    stageAndLaunchWindowsDeferredUpdate(
+                            stagedRoot, installRoot, workDir, lockDir, archiveFile, downloadCacheDir,
+                            request.force(), out);
+                    handedOffToDeferredPromoter = true;
+                } else {
+                    out.println("==> Promoting update payload into " + installRoot);
+                    promoteManagedUpdate(stagedRoot, installRoot, workDir, request.force(), request.faultAfterFiles());
+                    setExecutablePermissions(installRoot, readManifestPaths(stagedRoot.resolve("manifest.sha256"), true));
+                    clearBootInfExtracted(installRoot);
+                    out.println("==> Update complete (" + request.distributionClassifier() + " " + request.version() + ")");
+                }
             } else if (request.overlayMode() || isCompanionOverlay(request.variant())) {
                 out.println("==> Overlaying " + request.variant() + " into " + installRoot);
                 promoteCompanionOverlay(stagedRoot, installRoot, request.variant(), workDir);
@@ -236,14 +271,18 @@ public final class DistributionArchiveInstaller {
                 out.println("==> Installation complete (" + request.variant() + " " + request.version() + ")");
             }
 
-            // Clean up cached archive after successful install; keep .partial on failure so retries resume.
-            Files.deleteIfExists(archiveFile);
-            Files.deleteIfExists(sibling(archiveFile, ".partial.metadata"));
-            cleanupEmptyDirQuietly(downloadCacheDir);
+            if (!handedOffToDeferredPromoter) {
+                // Clean up cached archive after successful install; keep .partial on failure so retries resume.
+                Files.deleteIfExists(archiveFile);
+                Files.deleteIfExists(sibling(archiveFile, ".partial.metadata"));
+                cleanupEmptyDirQuietly(downloadCacheDir);
+            }
         } finally {
-            deleteTreeQuietly(workDir);
-            if (lockDir != null) {
-                deleteTreeQuietly(lockDir);
+            if (!handedOffToDeferredPromoter) {
+                deleteTreeQuietly(workDir);
+                if (lockDir != null) {
+                    deleteTreeQuietly(lockDir);
+                }
             }
         }
     }
@@ -1046,6 +1085,394 @@ public final class DistributionArchiveInstaller {
 
     // ── Managed atomic base update with backup & rollback ────────────────────
 
+    private static void verifyUnmodifiedManagedFiles(
+            Path installRoot,
+            Map<String, String> oldManaged,
+            boolean force) throws IOException {
+        if (force || oldManaged.isEmpty()) {
+            return;
+        }
+        List<Map.Entry<String, String>> existingOld = new ArrayList<>();
+        for (Map.Entry<String, String> oldEntry : oldManaged.entrySet()) {
+            Path target = installRoot.resolve(oldEntry.getKey());
+            if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                existingOld.add(oldEntry);
+            }
+        }
+        if (existingOld.size() <= 1) {
+            for (Map.Entry<String, String> oldEntry : existingOld) {
+                Path target = installRoot.resolve(oldEntry.getKey());
+                String actual = sha256File(target);
+                if (!oldEntry.getValue().equals(actual)) {
+                    throw new IOException("Managed file was modified locally: " + oldEntry.getKey()
+                            + " (re-run with --force to replace it)");
+                }
+            }
+            return;
+        }
+        int workers = Math.min(
+                Math.min(MAX_EXTRACT_WORKERS, Math.max(2, Runtime.getRuntime().availableProcessors())),
+                existingOld.size());
+        ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
+            Thread t = new Thread(r, "kompile-manifest-verify");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<Future<?>> futures = new ArrayList<>(existingOld.size());
+            for (Map.Entry<String, String> oldEntry : existingOld) {
+                futures.add(pool.submit(() -> {
+                    Path target = installRoot.resolve(oldEntry.getKey());
+                    String actual = sha256File(target);
+                    if (!oldEntry.getValue().equals(actual)) {
+                        throw new IOException("Managed file was modified locally: " + oldEntry.getKey()
+                                + " (re-run with --force to replace it)");
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted verifying installed managed files", interrupted);
+                } catch (ExecutionException exec) {
+                    Throwable cause = exec.getCause();
+                    if (cause instanceof IOException io) throw io;
+                    if (cause instanceof RuntimeException re) throw re;
+                    throw new IOException("Failed verifying installed managed files", cause);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * Stages a verified base CLI update on Windows and hands final file replacement off to a
+     * detached post-exit PowerShell promoter so Windows file locks on the running CLI JAR/EXE
+     * and launcher scripts are released before promotion begins.
+     */
+    private void stageAndLaunchWindowsDeferredUpdate(
+            Path stagedRoot,
+            Path installRoot,
+            Path workDir,
+            Path lockDir,
+            Path archiveFile,
+            Path downloadCacheDir,
+            boolean force,
+            PrintWriter out) throws IOException {
+        Path newManifestPath = stagedRoot.resolve("manifest.sha256");
+        Map<String, String> newManaged = readManifestEntries(newManifestPath, true);
+        Map<String, String> newAll = readManifestEntries(newManifestPath, false);
+
+        Path oldManifestPath = installRoot.resolve("manifest.sha256");
+        Map<String, String> oldManaged = Files.isRegularFile(oldManifestPath, LinkOption.NOFOLLOW_LINKS)
+                ? readManifestEntries(oldManifestPath, true)
+                : Map.of();
+
+        // Run all local-modification and symlink checks in-process BEFORE handing off.
+        verifyUnmodifiedManagedFiles(installRoot, oldManaged, force);
+        for (String path : newAll.keySet()) {
+            validateInstallTargetParent(installRoot, path);
+        }
+        for (String path : oldManaged.keySet()) {
+            validateInstallTargetParent(installRoot, path);
+        }
+
+        // Compute deterministic backup, non-bin, bin, and state-seed file lists.
+        Set<String> toBackup = new LinkedHashSet<>(oldManaged.keySet());
+        toBackup.addAll(newManaged.keySet());
+        if (Files.exists(oldManifestPath, LinkOption.NOFOLLOW_LINKS)) {
+            toBackup.add("manifest.sha256");
+        }
+        List<String> nonBinManaged = new ArrayList<>();
+        List<String> binManaged = new ArrayList<>();
+        for (String rel : newManaged.keySet()) {
+            if (rel.startsWith("bin/")) {
+                binManaged.add(rel);
+            } else {
+                nonBinManaged.add(rel);
+            }
+        }
+        List<String> stateSeedFiles = new ArrayList<>();
+        for (String rel : newAll.keySet()) {
+            if (isStateOwnedPath(rel)) {
+                stateSeedFiles.add(rel);
+            }
+        }
+
+        StringBuilder manifestOut = new StringBuilder();
+        for (Map.Entry<String, String> entry : newManaged.entrySet()) {
+            manifestOut.append(entry.getValue()).append("  ").append(entry.getKey()).append('\n');
+        }
+        Path manifestFile = workDir.resolve("new-manifest.sha256");
+        Files.writeString(manifestFile, manifestOut.toString(), StandardCharsets.UTF_8);
+
+        Path backupRoot = workDir.resolve("backup");
+        Path logFile = installRoot.resolve(WINDOWS_UPDATE_LOG_NAME);
+        ObjectNode plan = objectMapper.createObjectNode();
+        plan.put("parentPid", ProcessHandle.current().pid());
+        plan.put("installRoot", installRoot.toString());
+        plan.put("stagedRoot", stagedRoot.toString());
+        plan.put("backupRoot", backupRoot.toString());
+        plan.put("workDir", workDir.toString());
+        plan.put("lockDir", lockDir != null ? lockDir.toString() : "");
+        plan.put("archiveFile", archiveFile.toString());
+        plan.put("archiveMetaFile", sibling(archiveFile, ".partial.metadata").toString());
+        plan.put("downloadCacheDir", downloadCacheDir.toString());
+        plan.put("manifestFile", manifestFile.toString());
+        plan.put("logFile", logFile.toString());
+        var toBackupArr = plan.putArray("toBackup");
+        toBackup.forEach(toBackupArr::add);
+        var nonBinArr = plan.putArray("nonBinManaged");
+        nonBinManaged.forEach(nonBinArr::add);
+        var binArr = plan.putArray("binManaged");
+        binManaged.forEach(binArr::add);
+        var seedArr = plan.putArray("stateSeedFiles");
+        stateSeedFiles.forEach(seedArr::add);
+
+        Path planPath = workDir.resolve("promotion-plan.json");
+        objectMapper.writerWithDefaultPrettyPrinter().writeValue(planPath.toFile(), plan);
+
+        Path scriptPath = workDir.resolve("apply-windows-update.ps1");
+        Files.writeString(scriptPath, buildWindowsDeferredPromoterScript(), StandardCharsets.UTF_8);
+
+        windowsDeferredLauncher.launch(scriptPath, planPath, logFile);
+        out.println("==> Staged Windows update; detached promoter started (log: " + logFile + ")");
+    }
+
+    static String buildWindowsDeferredPromoterScript() {
+        return """
+                param(
+                    [Parameter(Mandatory = $true)]
+                    [string]$PlanPath
+                )
+                Set-StrictMode -Version Latest
+                $ErrorActionPreference = "Stop"
+
+                $plan = Get-Content -LiteralPath $PlanPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $parentPid = [int]$plan.parentPid
+                $installRoot = [string]$plan.installRoot
+                $stagedRoot = [string]$plan.stagedRoot
+                $backupRoot = [string]$plan.backupRoot
+                $workDir = [string]$plan.workDir
+                $lockDir = [string]$plan.lockDir
+                $archiveFile = [string]$plan.archiveFile
+                $archiveMetaFile = [string]$plan.archiveMetaFile
+                $downloadCacheDir = [string]$plan.downloadCacheDir
+                $manifestFile = [string]$plan.manifestFile
+
+                function Write-Log([string]$Msg) {
+                    $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    Write-Output "[$ts] $Msg"
+                }
+
+                function Resolve-RelPath([string]$Base, [string]$Rel) {
+                    $osRel = $Rel -replace '/', [System.IO.Path]::DirectorySeparatorChar
+                    return [System.IO.Path]::Combine($Base, $osRel)
+                }
+
+                function Move-WithRetry([string]$Src, [string]$Dst) {
+                    $parent = [System.IO.Path]::GetDirectoryName($Dst)
+                    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+                        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+                    }
+                    $lastErr = $null
+                    for ($attempt = 1; $attempt -le 40; $attempt++) {
+                        try {
+                            if (Test-Path -LiteralPath $Dst) {
+                                [System.IO.File]::Delete($Dst)
+                            }
+                            [System.IO.File]::Move($Src, $Dst)
+                            return
+                        }
+                        catch {
+                            $lastErr = $_
+                            Start-Sleep -Milliseconds 250
+                        }
+                    }
+                    throw "Failed moving '$Src' -> '$Dst' after retries (close running Kompile processes and retry): $lastErr"
+                }
+
+                Write-Log "Waiting for Kompile process $parentPid to exit..."
+                $deadline = (Get-Date).AddSeconds(30)
+                while ((Get-Date) -lt $deadline) {
+                    $proc = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
+                    if ($null -eq $proc) { break }
+                    Start-Sleep -Milliseconds 150
+                }
+                # Allow parent cmd.exe batch wrapper (kompile.cmd) to finish its final exit line.
+                Start-Sleep -Milliseconds 500
+
+                $backedUp = New-Object System.Collections.Generic.List[string]
+                $installed = New-Object System.Collections.Generic.List[string]
+                $cleanWorkDir = $false
+
+                try {
+                    [System.IO.Directory]::CreateDirectory($backupRoot) | Out-Null
+
+                    Write-Log "Backing up existing managed files..."
+                    foreach ($rel in @($plan.toBackup)) {
+                        if ([string]::IsNullOrWhiteSpace([string]$rel)) { continue }
+                        $existing = Resolve-RelPath $installRoot ([string]$rel)
+                        if (Test-Path -LiteralPath $existing -PathType Leaf) {
+                            $backupTarget = Resolve-RelPath $backupRoot ([string]$rel)
+                            Move-WithRetry $existing $backupTarget
+                            $backedUp.Add([string]$rel)
+                        }
+                    }
+
+                    Write-Log "Promoting updated payload files..."
+                    foreach ($rel in @($plan.nonBinManaged)) {
+                        if ([string]::IsNullOrWhiteSpace([string]$rel)) { continue }
+                        $src = Resolve-RelPath $stagedRoot ([string]$rel)
+                        $dst = Resolve-RelPath $installRoot ([string]$rel)
+                        $installed.Add([string]$rel)
+                        Move-WithRetry $src $dst
+                    }
+                    foreach ($rel in @($plan.binManaged)) {
+                        if ([string]::IsNullOrWhiteSpace([string]$rel)) { continue }
+                        $src = Resolve-RelPath $stagedRoot ([string]$rel)
+                        $dst = Resolve-RelPath $installRoot ([string]$rel)
+                        $installed.Add([string]$rel)
+                        Move-WithRetry $src $dst
+                    }
+
+                    foreach ($rel in @($plan.stateSeedFiles)) {
+                        if ([string]::IsNullOrWhiteSpace([string]$rel)) { continue }
+                        $src = Resolve-RelPath $stagedRoot ([string]$rel)
+                        $dst = Resolve-RelPath $installRoot ([string]$rel)
+                        if (-not (Test-Path -LiteralPath $dst)) {
+                            $parent = [System.IO.Path]::GetDirectoryName($dst)
+                            if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
+                                [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+                            }
+                            $installed.Add([string]$rel)
+                            [System.IO.File]::Copy($src, $dst, $false)
+                        }
+                    }
+
+                    $manifestDst = Resolve-RelPath $installRoot "manifest.sha256"
+                    $installed.Add("manifest.sha256")
+                    Move-WithRetry $manifestFile $manifestDst
+
+                    foreach ($rel in (@($plan.nonBinManaged) + @($plan.binManaged))) {
+                        if ([string]::IsNullOrWhiteSpace([string]$rel)) { continue }
+                        $target = Resolve-RelPath $installRoot ([string]$rel)
+                        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+                            throw "Promoted file missing after move: $rel"
+                        }
+                    }
+
+                    foreach ($stale in @(".boot-inf-extracted", "lib/.boot-inf-extracted")) {
+                        $stalePath = Resolve-RelPath $installRoot $stale
+                        if (Test-Path -LiteralPath $stalePath) {
+                            Remove-Item -LiteralPath $stalePath -Recurse -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    foreach ($cacheItem in @($archiveFile, $archiveMetaFile)) {
+                        if (-not [string]::IsNullOrWhiteSpace($cacheItem) -and (Test-Path -LiteralPath $cacheItem)) {
+                            Remove-Item -LiteralPath $cacheItem -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($downloadCacheDir) -and (Test-Path -LiteralPath $downloadCacheDir)) {
+                        $remaining = @(Get-ChildItem -LiteralPath $downloadCacheDir -Force -ErrorAction SilentlyContinue)
+                        if ($remaining.Count -eq 0) {
+                            Remove-Item -LiteralPath $downloadCacheDir -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+
+                    Write-Log "Kompile Windows update applied successfully."
+                    $cleanWorkDir = $true
+                }
+                catch {
+                    Write-Log "ERROR: $_"
+                    Write-Log "Rolling back partial Windows update..."
+                    $rollbackOk = $true
+                    for ($i = $installed.Count - 1; $i -ge 0; $i--) {
+                        $rel = $installed[$i]
+                        try {
+                            $target = Resolve-RelPath $installRoot $rel
+                            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                                [System.IO.File]::Delete($target)
+                            }
+                        }
+                        catch {
+                            $rollbackOk = $false
+                            Write-Log "Rollback remove warning for '$rel': $_"
+                        }
+                    }
+                    for ($i = $backedUp.Count - 1; $i -ge 0; $i--) {
+                        $rel = $backedUp[$i]
+                        try {
+                            $bak = Resolve-RelPath $backupRoot $rel
+                            $dst = Resolve-RelPath $installRoot $rel
+                            if (Test-Path -LiteralPath $bak -PathType Leaf) {
+                                Move-WithRetry $bak $dst
+                            }
+                        }
+                        catch {
+                            $rollbackOk = $false
+                            Write-Log "Rollback restore warning for '$rel': $_"
+                        }
+                    }
+                    if ($rollbackOk) {
+                        Write-Log "Rollback completed cleanly."
+                        $cleanWorkDir = $true
+                    }
+                    else {
+                        Write-Log "Rollback encountered errors; staging backup preserved at $workDir"
+                    }
+                    exit 1
+                }
+                finally {
+                    if (-not [string]::IsNullOrWhiteSpace($lockDir) -and (Test-Path -LiteralPath $lockDir)) {
+                        Remove-Item -LiteralPath $lockDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                    if ($cleanWorkDir -and -not [string]::IsNullOrWhiteSpace($workDir) -and (Test-Path -LiteralPath $workDir)) {
+                        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                """;
+    }
+
+    private static void launchWindowsDeferredPromoter(Path scriptPath, Path planPath, Path logPath) throws IOException {
+        String powerShell = resolveWindowsPowerShellExecutable();
+        if (logPath.getParent() != null) {
+            Files.createDirectories(logPath.getParent());
+        }
+        List<String> cmd = List.of(
+                powerShell,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-WindowStyle", "Hidden",
+                "-File", scriptPath.toAbsolutePath().normalize().toString(),
+                "-PlanPath", planPath.toAbsolutePath().normalize().toString()
+        );
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(ProcessBuilder.Redirect.to(logPath.toFile()));
+        File nullFile = new File("windows".equalsIgnoreCase(OSResolver.os()) ? "NUL" : "/dev/null");
+        if (nullFile.exists() || "windows".equalsIgnoreCase(OSResolver.os())) {
+            pb.redirectInput(ProcessBuilder.Redirect.from(nullFile));
+        }
+        pb.start();
+    }
+
+    private static String resolveWindowsPowerShellExecutable() {
+        String systemRoot = System.getenv("SystemRoot");
+        if (systemRoot != null && !systemRoot.isBlank()) {
+            Path builtin = Path.of(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (Files.isRegularFile(builtin)) {
+                return builtin.toString();
+            }
+        }
+        return "powershell.exe";
+    }
+
     private static void promoteManagedUpdate(
             Path stagedRoot,
             Path installRoot,
@@ -1062,63 +1489,7 @@ public final class DistributionArchiveInstaller {
                 : Map.of();
 
         // Reject locally modified managed files unless --force (hash in parallel across cores).
-        if (!force && !oldManaged.isEmpty()) {
-            List<Map.Entry<String, String>> existingOld = new ArrayList<>();
-            for (Map.Entry<String, String> oldEntry : oldManaged.entrySet()) {
-                Path target = installRoot.resolve(oldEntry.getKey());
-                if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
-                    existingOld.add(oldEntry);
-                }
-            }
-            if (existingOld.size() <= 1) {
-                for (Map.Entry<String, String> oldEntry : existingOld) {
-                    Path target = installRoot.resolve(oldEntry.getKey());
-                    String actual = sha256File(target);
-                    if (!oldEntry.getValue().equals(actual)) {
-                        throw new IOException("Managed file was modified locally: " + oldEntry.getKey()
-                                + " (re-run with --force to replace it)");
-                    }
-                }
-            } else {
-                int workers = Math.min(
-                        Math.min(MAX_EXTRACT_WORKERS, Math.max(2, Runtime.getRuntime().availableProcessors())),
-                        existingOld.size());
-                ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
-                    Thread t = new Thread(r, "kompile-manifest-verify");
-                    t.setDaemon(true);
-                    return t;
-                });
-                try {
-                    List<Future<?>> futures = new ArrayList<>(existingOld.size());
-                    for (Map.Entry<String, String> oldEntry : existingOld) {
-                        futures.add(pool.submit(() -> {
-                            Path target = installRoot.resolve(oldEntry.getKey());
-                            String actual = sha256File(target);
-                            if (!oldEntry.getValue().equals(actual)) {
-                                throw new IOException("Managed file was modified locally: " + oldEntry.getKey()
-                                        + " (re-run with --force to replace it)");
-                            }
-                            return null;
-                        }));
-                    }
-                    for (Future<?> f : futures) {
-                        try {
-                            f.get();
-                        } catch (InterruptedException interrupted) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException("Interrupted verifying installed managed files", interrupted);
-                        } catch (ExecutionException exec) {
-                            Throwable cause = exec.getCause();
-                            if (cause instanceof IOException io) throw io;
-                            if (cause instanceof RuntimeException re) throw re;
-                            throw new IOException("Failed verifying installed managed files", cause);
-                        }
-                    }
-                } finally {
-                    pool.shutdownNow();
-                }
-            }
-        }
+        verifyUnmodifiedManagedFiles(installRoot, oldManaged, force);
 
         // Validate all target parents before mutating anything (reject symlink traversal).
         for (String path : newAll.keySet()) {
