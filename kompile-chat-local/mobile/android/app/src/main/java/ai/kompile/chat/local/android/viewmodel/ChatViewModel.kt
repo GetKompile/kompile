@@ -321,6 +321,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** Exact native preparation phase; NNAPI compilation exposes no numeric percentage. */
     private val _modelLoadProgress = MutableStateFlow<ModelLoadProgressUi?>(null)
     val modelLoadProgress: StateFlow<ModelLoadProgressUi?> = _modelLoadProgress.asStateFlow()
+    private var modelLoadWatcher: Job? = null
 
     private val _navigationEvents = Channel<AppNavigationEvent>(Channel.BUFFERED)
     val navigationEvents: Flow<AppNavigationEvent> = _navigationEvents.receiveAsFlow()
@@ -344,6 +345,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private fun publishModelPreparationStage(stage: PreparationStage) {
+        modelLoadWatcher?.cancel()
+        modelLoadWatcher = null
+        val backendName = when (BuildConfig.ACCELERATOR_PROVIDER) {
+            "vulkan-gpu" -> "Vulkan GPU"
+            "hexagon-htp" -> "Hexagon HTP"
+            "google-tensor-g5" -> "Tensor G5"
+            else -> "Edge TPU"
+        }
         _modelLoadProgress.value = when (stage) {
             PreparationStage.MEMORY_PREFLIGHT -> ModelLoadProgressUi(
                 title = "Checking model memory…",
@@ -359,19 +368,70 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             )
             PreparationStage.TARGET_CACHE_READY -> ModelLoadProgressUi(
                 title = "Preparing accelerator artifacts…",
-                detail = "Canonical SDZ is ready; resolving the strict Tensor G3 target",
+                detail = "Canonical SDZ is ready; resolving the $backendName target",
             )
             PreparationStage.LOAD_ACCELERATOR -> {
                 val driverCache = SdxStorageLayout.dspCacheRoot(context)
                 val cacheCandidatePresent = driverCache.list()?.isNotEmpty() == true
-                ModelLoadProgressUi(
-                    title = "Compiling or restoring Edge TPU plan…",
-                    detail = if (cacheCandidatePresent) {
-                        "DSP/NNAPI cache files found; Android is validating the google-edgetpu plan"
-                    } else {
-                        "First load: compiling google-edgetpu segments; later loads reuse the DSP disk cache"
-                    },
+                val initialTitle = "Loading & warming $backendName plan…"
+                val initialDetail = if (cacheCandidatePresent) {
+                    "Device shader/plan cache found; restoring or compiling $backendName plan"
+                } else {
+                    "First load: compiling $backendName kernels; later loads reuse the DSP disk cache"
+                }
+                startModelLoadWatcher(
+                    backendName = backendName,
+                    fallbackTitle = initialTitle,
+                    fallbackDetail = initialDetail,
                 )
+                ModelLoadProgressUi(title = initialTitle, detail = initialDetail)
+            }
+        }
+    }
+
+    private fun startModelLoadWatcher(
+        backendName: String,
+        fallbackTitle: String,
+        fallbackDetail: String,
+    ) {
+        val loadStartedAtMs = System.currentTimeMillis()
+        val diagnosticsFile = File(
+            File(context.applicationContext.filesDir, DspDiagnosticsExportPolicy.DIRECTORY),
+            DspDiagnosticsExportPolicy.ACTIVE_FILE
+        )
+        val livePhaseFile = DspLivePhaseFile.file(context)
+        val dspCacheRoot = SdxStorageLayout.dspCacheRoot(context)
+        modelLoadWatcher = viewModelScope.launch(Dispatchers.IO) {
+            var tick = 0
+            var lastMemSummary: String? = null
+            while (isActive && _modelLoadProgress.value != null) {
+                if (tick % 2 == 0) {
+                    lastMemSummary = RuntimeMemoryReader.sampleSummary(context)
+                }
+                tick++
+                val elapsedSec = ((System.currentTimeMillis() - loadStartedAtMs).coerceAtLeast(0L) / 1_000L).toInt()
+                val elapsedText = if (elapsedSec < 60) {
+                    "${elapsedSec}s"
+                } else {
+                    "${elapsedSec / 60}:${(elapsedSec % 60).toString().padStart(2, '0')}"
+                }
+                val activity = DspLiveActivityReader.inspect(
+                    diagnosticsFile = diagnosticsFile,
+                    dspCacheRoot = dspCacheRoot,
+                    turnStartedAtMs = loadStartedAtMs,
+                    livePhaseFile = livePhaseFile,
+                )
+                val badge = (activity?.stage ?: InferenceStageKind.MODEL_LOAD).badge
+                val titleCore = activity?.title ?: fallbackTitle
+                val detailCore = activity?.detail ?: fallbackDetail
+                val detail = listOfNotNull(detailCore, lastMemSummary).joinToString(" · ")
+                if (_modelLoadProgress.value != null) {
+                    _modelLoadProgress.value = ModelLoadProgressUi(
+                        title = "[$badge] $titleCore · $elapsedText",
+                        detail = detail.ifBlank { "Loading $backendName runtime" },
+                    )
+                }
+                delay(1_000L)
             }
         }
     }

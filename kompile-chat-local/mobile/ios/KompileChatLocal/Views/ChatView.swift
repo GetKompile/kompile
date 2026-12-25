@@ -42,6 +42,11 @@ struct ChatView: View {
             VStack(spacing: 0) {
                 harnessControlBar
 
+                LocalModelLoadBannerView(
+                    sdxService: inferenceRouter.sdxService,
+                    isGenerating: isGenerating
+                )
+
                 if graphReasoningService.isLoaded, let overview = graphReasoningService.overviewSummary {
                     graphBannerView(overview: overview)
                 }
@@ -660,6 +665,21 @@ struct ChatView: View {
             graphService: graphReasoningService,
             maxToolRounds: appSettings.maxToolRounds
         )
+    }
+}
+
+private struct LocalModelLoadBannerView: View {
+    @ObservedObject var sdxService: SdxLlmService
+    let isGenerating: Bool
+
+    var body: some View {
+        if !isGenerating, let state = sdxService.liveState {
+            LocalLivePhaseCard(
+                sdxService: sdxService,
+                fallbackStartedAt: state.startedAt
+            )
+            .padding(.vertical, 6)
+        }
     }
 }
 
