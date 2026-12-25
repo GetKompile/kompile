@@ -1,11 +1,13 @@
 import { CommonModule } from '@angular/common';
-import { Component, ElementRef, EventEmitter, OnDestroy, OnInit, Output, ViewChild } from '@angular/core';
+import { Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, OnInit, Output, SimpleChanges, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import {
+  ComputerPeerOption,
+  ComputerPermissionLevel,
   HarnessComputerService,
   RemoteComputerActionRequest,
   RemoteComputerImage,
@@ -45,9 +47,36 @@ export interface CapturedScreenshotAttachment {
         </div>
 
         <div class="rcp-controls" *ngIf="mode === 'live'">
-          <input type="text" class="rcp-peer-input" [(ngModel)]="peerName"
-            placeholder="Local host (or peer name)" (keydown.enter)="refreshStatusAndScreenshot()"
+          <select class="rcp-select rcp-peer-select"
+            [ngModel]="peerSelectValue"
+            (ngModelChange)="onPeerSelectChange($event)"
+            aria-label="Target host or paired peer"
+            data-testid="remote-computer-peer-select">
+            <option value="">Local host</option>
+            <option *ngFor="let p of pairedPeers" [value]="p.name">
+              {{ p.name }}{{ p.hostname ? ' (' + p.hostname + ')' : '' }}
+            </option>
+            <option value="__custom__">Custom peer…</option>
+          </select>
+          <input *ngIf="customPeerMode" type="text" class="rcp-peer-input" [(ngModel)]="peerName"
+            placeholder="Peer name" (keydown.enter)="refreshStatusAndScreenshot()"
             aria-label="Target peer name" data-testid="remote-computer-peer-input">
+          <label class="rcp-perm-wrap"
+            matTooltip="Agent computer-use tool permission for this chat (applies on next turn)">
+            <span class="rcp-perm-label">Agent:</span>
+            <select class="rcp-select rcp-perm-select"
+              [class.perm-allow]="permissionLevel === 'allow'"
+              [class.perm-deny]="permissionLevel === 'deny'"
+              [ngModel]="permissionLevel"
+              (ngModelChange)="onPermissionChange($event)"
+              [disabled]="permissionSaving || !sessionId"
+              aria-label="Computer tool permission"
+              data-testid="remote-computer-permission-select">
+              <option value="ask">Ask</option>
+              <option value="allow">Allow</option>
+              <option value="deny">Deny</option>
+            </select>
+          </label>
           <button mat-stroked-button type="button" (click)="takeScreenshot()" [disabled]="busy || liveStreamActive"
             data-testid="remote-computer-screenshot-btn">
             <mat-icon>photo_camera</mat-icon>
@@ -311,7 +340,28 @@ export interface CapturedScreenshotAttachment {
       background: transparent;
       color: inherit;
     }
-    .rcp-peer-input { width: 155px; }
+    .rcp-peer-input { width: 140px; }
+    .rcp-peer-select { max-width: 190px; }
+    .rcp-perm-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+    }
+    .rcp-perm-label {
+      opacity: 0.78;
+      font-weight: 600;
+    }
+    .rcp-perm-select.perm-allow {
+      border-color: rgba(16, 185, 129, 0.55);
+      color: #047857;
+      font-weight: 600;
+    }
+    .rcp-perm-select.perm-deny {
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #b91c1c;
+      font-weight: 600;
+    }
     .rcp-replay-select { min-width: 220px; }
     .rcp-type-input { flex: 1; min-width: 160px; }
     .rcp-error {
@@ -395,8 +445,12 @@ export interface CapturedScreenshotAttachment {
     }
   `]
 })
-export class RemoteComputerPanelComponent implements OnInit, OnDestroy {
+export class RemoteComputerPanelComponent implements OnInit, OnChanges, OnDestroy {
+  @Input() sessionId?: string;
+  @Input() workspace?: string;
   @Output() attachScreenshot = new EventEmitter<CapturedScreenshotAttachment>();
+  @Output() statusChanged = new EventEmitter<RemoteComputerResponse>();
+  @Output() permissionChanged = new EventEmitter<ComputerPermissionLevel>();
   @Output() closePanel = new EventEmitter<void>();
 
   @ViewChild('liveImg') liveImgRef?: ElementRef<HTMLImageElement>;
@@ -405,7 +459,11 @@ export class RemoteComputerPanelComponent implements OnInit, OnDestroy {
   mode: 'live' | 'replay' = 'live';
   status: RemoteComputerResponse | null = null;
   currentImage: RemoteComputerImage | null = null;
+  pairedPeers: ComputerPeerOption[] = [];
+  customPeerMode = false;
   peerName = '';
+  permissionLevel: ComputerPermissionLevel = 'ask';
+  permissionSaving = false;
   typeText = '';
   interactiveMode = false;
   liveStreamActive = false;
@@ -434,11 +492,109 @@ export class RemoteComputerPanelComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.refreshStatus();
+    this.loadPairedPeers();
+    this.refreshPermission();
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if ((changes['sessionId'] && !changes['sessionId'].firstChange)
+        || (changes['workspace'] && !changes['workspace'].firstChange)) {
+      this.refreshPermission();
+    }
   }
 
   ngOnDestroy(): void {
     this.stopLiveStream();
     this.stopReplayPlayback();
+  }
+
+  get peerSelectValue(): string {
+    if (this.customPeerMode) return '__custom__';
+    const trimmed = this.peerName.trim();
+    if (!trimmed) return '';
+    return this.pairedPeers.some(p => p.name === trimmed) ? trimmed : '__custom__';
+  }
+
+  onPeerSelectChange(value: string): void {
+    if (value === '__custom__') {
+      this.customPeerMode = true;
+      return;
+    }
+    this.customPeerMode = false;
+    this.peerName = value;
+    this.refreshStatus();
+    if (this.liveStreamActive) {
+      this.rebuildStreamUrl();
+    }
+  }
+
+  loadPairedPeers(): void {
+    this.computer.listPeers().subscribe({
+      next: res => {
+        const seen = new Set<string>();
+        const options: ComputerPeerOption[] = [];
+        for (const entry of res?.peers || []) {
+          const name = (entry.name || entry.peer || '').trim();
+          if (!name || seen.has(name) || entry.selfPeer || entry.inboundOnly || entry.invalidReason) {
+            continue;
+          }
+          seen.add(name);
+          options.push({
+            name,
+            hostname: entry.remoteHostname?.trim() || undefined,
+            address: (entry.address || entry.remoteAddress || '').trim() || undefined,
+            platform: entry.remotePlatform?.trim() || undefined
+          });
+        }
+        this.pairedPeers = options;
+      },
+      error: () => {
+        // Optional peer list — Local host + Custom peer remain available.
+      }
+    });
+  }
+
+  refreshPermission(): void {
+    const sid = this.sessionId?.trim();
+    if (!sid) {
+      this.permissionLevel = 'ask';
+      return;
+    }
+    this.computer.getPermission(sid, this.workspace).subscribe({
+      next: res => {
+        if (res?.ok && (res.level === 'ask' || res.level === 'allow' || res.level === 'deny')) {
+          this.permissionLevel = res.level;
+          this.permissionChanged.emit(res.level);
+        }
+      },
+      error: () => {
+        // Keep current permission display on background read failure.
+      }
+    });
+  }
+
+  onPermissionChange(next: ComputerPermissionLevel): void {
+    const sid = this.sessionId?.trim();
+    if (!sid || this.permissionSaving) return;
+    const prev = this.permissionLevel;
+    this.permissionLevel = next;
+    this.permissionSaving = true;
+    this.errorMessage = '';
+    this.computer.setPermission(sid, next, this.workspace).subscribe({
+      next: res => {
+        this.permissionSaving = false;
+        const resolved: ComputerPermissionLevel =
+          res?.level === 'ask' || res?.level === 'allow' || res?.level === 'deny' ? res.level : next;
+        this.permissionLevel = resolved;
+        this.permissionChanged.emit(resolved);
+        this.lastActionMessage = `Agent computer permission set to ${resolved.toUpperCase()} (applies on next turn)`;
+      },
+      error: err => {
+        this.permissionSaving = false;
+        this.permissionLevel = prev;
+        this.errorMessage = err?.error?.message || err?.message || 'Failed to save computer permission';
+      }
+    });
   }
 
   get statusLabel(): string {
@@ -498,6 +654,7 @@ export class RemoteComputerPanelComponent implements OnInit, OnDestroy {
     this.computer.status(this.peerName).subscribe({
       next: res => {
         this.status = res;
+        this.statusChanged.emit(res);
         if (!res.ok && res.error) this.errorMessage = res.error;
       },
       error: err => {
@@ -523,6 +680,7 @@ export class RemoteComputerPanelComponent implements OnInit, OnDestroy {
       next: res => {
         this.busy = false;
         this.status = res;
+        this.statusChanged.emit(res);
         if (res.ok && res.image && res.image.dataUrl?.startsWith('data:image/')) {
           this.currentImage = res.image;
           this.lastActionMessage = res.output || 'Captured';

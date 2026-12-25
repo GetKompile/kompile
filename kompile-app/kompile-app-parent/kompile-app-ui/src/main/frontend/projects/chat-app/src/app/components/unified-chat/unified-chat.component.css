@@ -3949,6 +3949,103 @@
   margin-left: 8px;
 }
 
+/* Computer Use status pill in header */
+.computer-status-pill.mat-mdc-outlined-button {
+  min-width: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border-color: rgba(148, 163, 184, 0.42);
+  background: rgba(148, 163, 184, 0.12);
+  font-size: 0.72em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.computer-pill-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.computer-status-pill:hover,
+.computer-status-pill.active {
+  border-color: rgba(37, 99, 235, 0.55);
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.computer-status-pill.ready {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.computer-status-pill.sandbox {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.computer-status-pill.unavailable {
+  border-color: rgba(148, 163, 184, 0.35);
+  opacity: 0.78;
+}
+
+.computer-status-pill.controlling {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(239, 68, 68, 0.16);
+  color: #b91c1c;
+}
+
+.computer-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
+.computer-status-pill.ready .computer-pill-dot {
+  background: #10b981;
+}
+
+.computer-status-pill.sandbox .computer-pill-dot {
+  background: #2563eb;
+}
+
+.computer-status-pill.controlling .computer-pill-dot {
+  background: #ef4444;
+  animation: computer-pill-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes computer-pill-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(1.3);
+  }
+}
+
+.computer-pill-perm {
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 0.88em;
+  background: rgba(148, 163, 184, 0.22);
+  letter-spacing: 0.04em;
+}
+
+.computer-pill-perm.perm-allow {
+  background: rgba(16, 185, 129, 0.22);
+  color: #047857;
+}
+
+.computer-pill-perm.perm-deny {
+  background: rgba(239, 68, 68, 0.2);
+  color: #b91c1c;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════════
    FOLDER SIDEBAR
    ═══════════════════════════════════════════════════════════════════════════════ */

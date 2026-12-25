@@ -11,6 +11,7 @@ package ai.kompile.app.services.agent;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -22,15 +23,21 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -48,9 +55,14 @@ public class HarnessComputerWebService {
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
     private static final Pattern SAFE_RECORDING_ID = Pattern.compile("[A-Za-z0-9._-]{1,128}");
     private static final Pattern SAFE_FRAME_FILE = Pattern.compile("f-[0-9]{5}\\.(jpg|jpeg|png)");
+    private static final Pattern SAFE_SESSION_ID = Pattern.compile("[A-Za-z0-9_-]{1,200}");
+    private static final String DEFAULT_COMPUTER_PERMISSION = "ask";
+    private static final Set<String> VALID_PERMISSION_LEVELS = Set.of("ask", "allow", "deny");
     private static final Set<String> VALID_ACTIONS = Set.of(
             "click", "double_click", "right_click", "move", "drag",
             "type", "key", "scroll", "wait", "zoom");
+
+    public record PermissionRequest(String sessionId, String workspace, String level, boolean confirm) { }
 
     @FunctionalInterface
     public interface CommandRunner {
@@ -112,6 +124,157 @@ public class HarnessComputerWebService {
         List<String> args = new ArrayList<>(List.of("computer", "status", "--json"));
         addPeer(args, peer);
         return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode getComputerPermission(String sessionId, String workspace) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return MAPPER.createObjectNode()
+                    .put("ok", true)
+                    .put("level", DEFAULT_COMPUTER_PERMISSION)
+                    .put("defaultLevel", DEFAULT_COMPUTER_PERMISSION)
+                    .put("persisted", false)
+                    .put("managed", false);
+        }
+        Path workDir = KompileCliHarnessClient.resolveWorkingDirectory(workspace);
+        String canonicalId = resolveSafeSessionId(workDir, sessionId);
+        Path storeFile = permissionStorePath(canonicalId);
+        verifySafePermissionStore(storeFile);
+        boolean exists = Files.exists(storeFile);
+        Map<String, String> overrides = readPermissionOverrides(storeFile, workDir);
+        String level = overrides.getOrDefault("computer", DEFAULT_COMPUTER_PERMISSION);
+        return MAPPER.createObjectNode()
+                .put("ok", true)
+                .put("sessionId", canonicalId)
+                .put("workspace", workDir.toString())
+                .put("level", level)
+                .put("defaultLevel", DEFAULT_COMPUTER_PERMISSION)
+                .put("persisted", exists)
+                .put("managed", true);
+    }
+
+    public synchronized ObjectNode setComputerPermission(PermissionRequest req) throws IOException {
+        if (req == null) {
+            throw new IllegalArgumentException("Request body required");
+        }
+        if (!req.confirm()) {
+            throw new IllegalArgumentException("Confirmation required to update computer permission");
+        }
+        if (req.sessionId() == null || req.sessionId().isBlank()) {
+            throw new IllegalArgumentException("sessionId is required");
+        }
+        if (req.level() == null || req.level().isBlank()) {
+            throw new IllegalArgumentException("level is required");
+        }
+        String normalizedLevel = req.level().trim().toLowerCase(Locale.ROOT);
+        if (!VALID_PERMISSION_LEVELS.contains(normalizedLevel)) {
+            throw new IllegalArgumentException("Invalid permission level: " + req.level() + " (expected ask, allow, or deny)");
+        }
+        Path workDir = KompileCliHarnessClient.resolveWorkingDirectory(req.workspace());
+        String canonicalId = resolveSafeSessionId(workDir, req.sessionId());
+        Path storeFile = permissionStorePath(canonicalId);
+        verifySafePermissionStore(storeFile);
+        // Validate existing scope before taking the lock / mutating
+        readPermissionOverrides(storeFile, workDir);
+        Files.createDirectories(storeFile.getParent());
+        verifySafePermissionStore(storeFile);
+
+        Path lockFile = storeFile.resolveSibling(storeFile.getFileName() + ".lock");
+        try (FileChannel channel = FileChannel.open(
+                lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+             var ignored = channel.lock()) {
+            verifySafePermissionStore(storeFile);
+            Map<String, String> merged = new TreeMap<>(readPermissionOverrides(storeFile, workDir));
+            merged.put("computer", normalizedLevel);
+
+            ObjectNode root = MAPPER.createObjectNode()
+                    .put("version", 1)
+                    .put("workspace", workDir.toRealPath().toString());
+            ObjectNode overridesNode = root.putObject("overrides");
+            merged.forEach(overridesNode::put);
+
+            Path tempFile = Files.createTempFile(storeFile.getParent(), ".web-permissions-", ".json");
+            try {
+                MAPPER.writeValue(tempFile.toFile(), root);
+                try {
+                    Files.move(tempFile, storeFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(tempFile, storeFile, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(tempFile);
+            }
+        }
+
+        return MAPPER.createObjectNode()
+                .put("ok", true)
+                .put("sessionId", canonicalId)
+                .put("workspace", workDir.toString())
+                .put("level", normalizedLevel)
+                .put("defaultLevel", DEFAULT_COMPUTER_PERMISSION)
+                .put("persisted", true)
+                .put("managed", true);
+    }
+
+    private static String resolveSafeSessionId(Path workDir, String rawSessionId) {
+        String trimmed = rawSessionId == null ? "" : rawSessionId.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 200 || !SAFE_SESSION_ID.matcher(trimmed).matches()) {
+            throw new IllegalArgumentException("Invalid sessionId");
+        }
+        String canonical = KompileCliHarnessClient.harnessSessionId(workDir, trimmed);
+        if (canonical == null || canonical.length() > 200 || !SAFE_SESSION_ID.matcher(canonical).matches()) {
+            throw new IllegalArgumentException("Invalid canonical sessionId");
+        }
+        return canonical;
+    }
+
+    private static Path permissionStorePath(String canonicalSessionId) {
+        return KompileHome.homeDirectory().toPath()
+                .resolve("conversations")
+                .resolve(canonicalSessionId + ".web-permissions.json");
+    }
+
+    private static void verifySafePermissionStore(Path file) throws IOException {
+        Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+        if (Files.exists(file.getParent()) && !file.getParent().toRealPath().startsWith(home.toRealPath())) {
+            throw new IOException("Unsafe permission store");
+        }
+        if (Files.isSymbolicLink(file) || Files.isSymbolicLink(file.resolveSibling(file.getFileName() + ".lock"))) {
+            throw new IOException("Unsafe permission store");
+        }
+    }
+
+    private static Map<String, String> readPermissionOverrides(Path file, Path workDir) throws IOException {
+        if (!Files.exists(file)) {
+            return Map.of();
+        }
+        if (Files.size(file) > 65_536) {
+            throw new IllegalArgumentException("Permission store too large");
+        }
+        JsonNode root = MAPPER.reader()
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .readTree(Files.readAllBytes(file));
+        if (root == null || !root.isObject()
+                || !root.path("version").isIntegralNumber()
+                || root.path("version").asInt() != 1
+                || !workDir.toRealPath().toString().equals(root.path("workspace").asText())) {
+            throw new IllegalArgumentException("Permission store scope mismatch");
+        }
+        JsonNode overrides = root.path("overrides");
+        if (!overrides.isObject()) {
+            throw new IllegalArgumentException("Permission store overrides invalid");
+        }
+        Map<String, String> result = new TreeMap<>();
+        overrides.fields().forEachRemaining(entry -> {
+            if (!entry.getValue().isTextual()) {
+                throw new IllegalArgumentException("Permission store value invalid");
+            }
+            String lvl = entry.getValue().asText().trim().toLowerCase(Locale.ROOT);
+            if (!VALID_PERMISSION_LEVELS.contains(lvl)) {
+                throw new IllegalArgumentException("Invalid stored permission level: " + entry.getKey());
+            }
+            result.put(entry.getKey(), lvl);
+        });
+        return result;
     }
 
     public ObjectNode screenshot(String peer, String record) throws IOException {

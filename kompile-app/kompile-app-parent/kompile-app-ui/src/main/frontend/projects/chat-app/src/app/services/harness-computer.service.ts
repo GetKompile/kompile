@@ -1,6 +1,43 @@
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpContext, HttpParams } from '@angular/common/http';
 import { Observable } from 'rxjs';
+import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
+
+export type ComputerPermissionLevel = 'ask' | 'allow' | 'deny';
+
+export interface ComputerPermissionResponse {
+  ok: boolean;
+  sessionId?: string;
+  workspace?: string;
+  level: ComputerPermissionLevel;
+  defaultLevel?: ComputerPermissionLevel;
+  persisted?: boolean;
+  managed?: boolean;
+  error?: string;
+}
+
+export interface ComputerPeerOption {
+  name: string;
+  hostname?: string;
+  address?: string;
+  platform?: string;
+}
+
+export interface ComputerPeerListResponse {
+  ok: boolean;
+  localHostname?: string;
+  peers?: Array<{
+    name?: string;
+    peer?: string;
+    remoteHostname?: string;
+    address?: string;
+    remoteAddress?: string;
+    remotePlatform?: string;
+    selfPeer?: boolean;
+    inboundOnly?: boolean;
+    invalidReason?: string;
+  }>;
+}
 
 export interface RemoteComputerImage {
   mimeType: string;
@@ -117,12 +154,44 @@ export class HarnessComputerService {
 
   constructor(private http: HttpClient) {}
 
-  status(peer?: string): Observable<RemoteComputerResponse> {
+  status(peer?: string, silent = false): Observable<RemoteComputerResponse> {
     let params = new HttpParams();
     if (peer && peer.trim()) {
       params = params.set('peer', peer.trim());
     }
-    return this.http.get<RemoteComputerResponse>(`${this.baseUrl}/status`, { params });
+    const opts = silent
+      ? { params, context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }
+      : { params };
+    return this.http.get<RemoteComputerResponse>(`${this.baseUrl}/status`, opts);
+  }
+
+  getPermission(sessionId?: string, workspace?: string): Observable<ComputerPermissionResponse> {
+    let params = new HttpParams();
+    if (sessionId && sessionId.trim()) params = params.set('sessionId', sessionId.trim());
+    if (workspace && workspace.trim()) params = params.set('workspace', workspace.trim());
+    return this.http.get<ComputerPermissionResponse>(`${this.baseUrl}/permission`, {
+      params,
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    });
+  }
+
+  setPermission(
+    sessionId: string,
+    level: ComputerPermissionLevel,
+    workspace?: string
+  ): Observable<ComputerPermissionResponse> {
+    return this.http.post<ComputerPermissionResponse>(`${this.baseUrl}/permission`, {
+      sessionId: sessionId.trim(),
+      workspace: workspace && workspace.trim() ? workspace.trim() : undefined,
+      level,
+      confirm: true
+    });
+  }
+
+  listPeers(): Observable<ComputerPeerListResponse> {
+    return this.http.get<ComputerPeerListResponse>('/api/agents/chat/sources/peers', {
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    });
   }
 
   screenshot(peer?: string, record?: string): Observable<RemoteComputerResponse> {

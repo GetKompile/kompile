@@ -124,4 +124,87 @@ class HarnessComputerControllerTest {
             if (prevHome != null) System.setProperty("user.home", prevHome);
         }
     }
+
+    @Test
+    void computerPermissionGetAndSetPersistsWebPermissionSettingsSchema() throws Exception {
+        HarnessComputerWebService service = new HarnessComputerWebService((args, timeout) ->
+                new HarnessComputerWebService.CommandOutcome(0, "{\"ok\":true}", ""));
+        HarnessComputerController controller = new HarnessComputerController(service);
+
+        String prevHome = System.getProperty("user.home");
+        try {
+            System.setProperty("user.home", temp.toString());
+
+            // Blank sessionId returns default ask without persisting
+            ObjectNode unmanaged = controller.getPermission(null, null);
+            assertTrue(unmanaged.path("ok").asBoolean());
+            assertEquals("ask", unmanaged.path("level").asText());
+            assertFalse(unmanaged.path("managed").asBoolean());
+
+            // Valid sessionId before any override exists returns default ask
+            ObjectNode initial = controller.getPermission("session_cu_1", null);
+            assertTrue(initial.path("ok").asBoolean());
+            assertEquals("ask", initial.path("level").asText());
+            assertFalse(initial.path("persisted").asBoolean());
+            assertTrue(initial.path("managed").asBoolean());
+            String canonicalId = initial.path("sessionId").asText();
+            String workspace = initial.path("workspace").asText();
+            assertFalse(canonicalId.isBlank());
+            assertFalse(workspace.isBlank());
+
+            // Unconfirmed POST or invalid level must fail with 400
+            ResponseStatusException noConfirm = assertThrows(ResponseStatusException.class, () ->
+                    controller.setPermission(new HarnessComputerWebService.PermissionRequest(
+                            "session_cu_1", null, "allow", false)));
+            assertEquals(400, noConfirm.getStatusCode().value());
+
+            ResponseStatusException badLevel = assertThrows(ResponseStatusException.class, () ->
+                    controller.setPermission(new HarnessComputerWebService.PermissionRequest(
+                            "session_cu_1", null, "yolo", true)));
+            assertEquals(400, badLevel.getStatusCode().value());
+
+            ResponseStatusException badSession = assertThrows(ResponseStatusException.class, () ->
+                    controller.setPermission(new HarnessComputerWebService.PermissionRequest(
+                            "../escape", null, "allow", true)));
+            assertEquals(400, badSession.getStatusCode().value());
+
+            // Confirmed POST writes exact WebPermissionSettings v1 schema
+            ObjectNode savedAllow = controller.setPermission(new HarnessComputerWebService.PermissionRequest(
+                    "session_cu_1", null, "ALLOW", true));
+            assertTrue(savedAllow.path("ok").asBoolean());
+            assertEquals("allow", savedAllow.path("level").asText());
+            assertTrue(savedAllow.path("persisted").asBoolean());
+
+            Path storeFile = temp.resolve(".kompile/conversations").resolve(canonicalId + ".web-permissions.json");
+            assertTrue(Files.isRegularFile(storeFile));
+            String rawJson = Files.readString(storeFile);
+            assertTrue(rawJson.contains("\"version\":1") || rawJson.contains("\"version\" : 1"));
+            assertTrue(rawJson.contains("\"computer\":\"allow\"") || rawJson.contains("\"computer\" : \"allow\""));
+
+            // Unrelated override keys are preserved when updating computer permission
+            ObjectNode seed = (ObjectNode) ai.kompile.cli.common.util.JsonUtils.standardMapper().readTree(rawJson);
+            ((ObjectNode) seed.get("overrides")).put("bash", "allow");
+            ai.kompile.cli.common.util.JsonUtils.standardMapper().writeValue(storeFile.toFile(), seed);
+
+            ObjectNode savedDeny = controller.setPermission(new HarnessComputerWebService.PermissionRequest(
+                    "session_cu_1", null, "deny", true));
+            assertEquals("deny", savedDeny.path("level").asText());
+            ObjectNode afterUpdate = (ObjectNode) ai.kompile.cli.common.util.JsonUtils.standardMapper().readTree(storeFile.toFile());
+            assertEquals("allow", afterUpdate.path("overrides").path("bash").asText());
+            assertEquals("deny", afterUpdate.path("overrides").path("computer").asText());
+
+            ObjectNode readBack = controller.getPermission("session_cu_1", null);
+            assertEquals("deny", readBack.path("level").asText());
+            assertTrue(readBack.path("persisted").asBoolean());
+
+            // Workspace scope mismatch fails closed with 400
+            afterUpdate.put("workspace", "/nonexistent-other-workspace");
+            ai.kompile.cli.common.util.JsonUtils.standardMapper().writeValue(storeFile.toFile(), afterUpdate);
+            ResponseStatusException scopeMismatch = assertThrows(ResponseStatusException.class, () ->
+                    controller.getPermission("session_cu_1", null));
+            assertEquals(400, scopeMismatch.getStatusCode().value());
+        } finally {
+            if (prevHome != null) System.setProperty("user.home", prevHome);
+        }
+    }
 }

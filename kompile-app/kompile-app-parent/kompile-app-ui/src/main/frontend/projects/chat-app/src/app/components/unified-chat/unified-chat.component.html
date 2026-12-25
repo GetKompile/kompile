@@ -2120,7 +2120,11 @@
       </div>
 
       <app-remote-computer-panel *ngIf="showRemoteComputer && !managedEmbedding"
+        [sessionId]="activeComputerSessionId"
+        [workspace]="activeComputerWorkspace"
         (attachScreenshot)="onAttachRemoteScreenshot($event)"
+        (statusChanged)="onRemoteComputerStatusChanged($event)"
+        (permissionChanged)="onRemoteComputerPermissionChanged($event)"
         (closePanel)="showRemoteComputer = false">
       </app-remote-computer-panel>
 
@@ -2334,6 +2338,27 @@
           <button *ngIf="!harnessBackendMode" mat-icon-button type="button" class="icon-btn folder-toggle-btn" (click)="toggleFolderSidebar()"
             title="Toggle folder sidebar" aria-label="Toggle folder sidebar">
             <mat-icon>folder_open</mat-icon>
+          </button>
+
+          <!-- Computer Use status pill -->
+          <button mat-stroked-button *ngIf="!managedEmbedding" type="button" class="computer-status-pill"
+            [class.active]="showRemoteComputer"
+            [class.controlling]="isAgentControllingScreen"
+            [class.sandbox]="!isAgentControllingScreen && computerStatus?.available && computerStatus?.sandboxed"
+            [class.ready]="!isAgentControllingScreen && computerStatus?.available && !computerStatus?.sandboxed"
+            [class.unavailable]="!isAgentControllingScreen && computerStatus && !computerStatus.available"
+            [attr.aria-pressed]="showRemoteComputer"
+            (click)="toggleRemoteComputer()"
+            [title]="computerPillTooltip"
+            data-testid="computer-status-pill">
+            <span class="computer-pill-inner">
+              <span class="computer-pill-dot"></span>
+              <span class="computer-pill-text">{{ computerPillLabel }}</span>
+              <span class="computer-pill-perm"
+                [class.perm-allow]="computerPermission === 'allow'"
+                [class.perm-deny]="computerPermission === 'deny'"
+                data-testid="computer-status-pill-perm">{{ computerPermission | uppercase }}</span>
+            </span>
           </button>
         </div>
 

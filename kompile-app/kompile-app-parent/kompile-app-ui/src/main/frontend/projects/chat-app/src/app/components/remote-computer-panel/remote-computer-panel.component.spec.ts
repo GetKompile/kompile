@@ -31,6 +31,16 @@ describe('RemoteComputerPanelComponent', () => {
       screenWidth: 1280,
       screenHeight: 720
     });
+    const peersReq = httpMock.expectOne('/api/agents/chat/sources/peers');
+    peersReq.flush({
+      ok: true,
+      localHostname: 'devbox',
+      peers: [
+        { name: 'workstation', remoteHostname: 'win-rig', address: 'tls://192.168.1.50:9443' },
+        { name: 'self-host', selfPeer: true },
+        { name: 'inbound-only', inboundOnly: true }
+      ]
+    });
     fixture.detectChanges();
   });
 
@@ -153,5 +163,60 @@ describe('RemoteComputerPanelComponent', () => {
     component.stepReplay(1);
     expect(component.replayIndex).toBe(1);
     expect(component.activeReplayCrosshair).toEqual({ xPct: 50, yPct: 25, label: '(500, 250)' });
+  });
+
+  it('populates paired-peer dropdown excluding self/inbound peers and supports custom peer fallback', () => {
+    expect(component.pairedPeers.map(p => p.name)).toEqual(['workstation']);
+    expect(component.peerSelectValue).toBe('');
+
+    const statusEvents: boolean[] = [];
+    component.statusChanged.subscribe(st => statusEvents.push(!!st.available));
+
+    component.onPeerSelectChange('workstation');
+    expect(component.peerName).toBe('workstation');
+    expect(component.customPeerMode).toBeFalse();
+    expect(component.peerSelectValue).toBe('workstation');
+
+    const peerStatusReq = httpMock.expectOne('/api/agents/chat/computer/status?peer=workstation');
+    peerStatusReq.flush({
+      ok: true,
+      target: 'workstation',
+      backend: 'local-robot',
+      available: true,
+      screenWidth: 1920,
+      screenHeight: 1080
+    });
+    expect(statusEvents).toEqual([true]);
+
+    component.onPeerSelectChange('__custom__');
+    expect(component.customPeerMode).toBeTrue();
+    expect(component.peerSelectValue).toBe('__custom__');
+  });
+
+  it('loads and updates per-session computer permission and emits permissionChanged', () => {
+    component.sessionId = 'sess_42';
+    component.workspace = '/workspace/demo';
+    const emitted: string[] = [];
+    component.permissionChanged.subscribe(level => emitted.push(level));
+
+    component.refreshPermission();
+    const getReq = httpMock.expectOne('/api/agents/chat/computer/permission?sessionId=sess_42&workspace=/workspace/demo');
+    expect(getReq.request.method).toBe('GET');
+    getReq.flush({ ok: true, sessionId: 'sess_42', level: 'ask', persisted: false, managed: true });
+    expect(component.permissionLevel).toBe('ask');
+    expect(emitted).toEqual(['ask']);
+
+    component.onPermissionChange('allow');
+    const postReq = httpMock.expectOne('/api/agents/chat/computer/permission');
+    expect(postReq.request.method).toBe('POST');
+    expect(postReq.request.body).toEqual({
+      sessionId: 'sess_42',
+      workspace: '/workspace/demo',
+      level: 'allow',
+      confirm: true
+    });
+    postReq.flush({ ok: true, sessionId: 'sess_42', level: 'allow', persisted: true, managed: true });
+    expect(component.permissionLevel).toBe('allow');
+    expect(emitted).toEqual(['ask', 'allow']);
   });
 });

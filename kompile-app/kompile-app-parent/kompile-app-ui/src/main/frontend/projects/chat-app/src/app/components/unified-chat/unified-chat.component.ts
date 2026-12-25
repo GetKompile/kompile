@@ -54,6 +54,11 @@ import {
   VoicePlaybackSettings,
   VoicePlaybackStatus,
 } from '../../services/real-time-audio-stream.service';
+import {
+  ComputerPermissionLevel,
+  HarnessComputerService,
+  RemoteComputerResponse
+} from '../../services/harness-computer.service';
 import { CliTranscriptService, CliSessionSummary, CliTranscriptDetail, CliSourceInfo, ChatSyncStatus } from '@shared/services/cli-transcript.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ModelContextService } from '@shared/services/model-context.service';
@@ -601,6 +606,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   ngOnChanges(): void {
+    if (!this.managedEmbedding) {
+      this.refreshComputerPermission();
+    }
     if (this.viewActive) {
       this.registerSessionConfigOpener();
       if (!this.managedEmbedding && !this.harnessViewDestroyed && this.sessionChat
@@ -818,6 +826,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   isDragOver: boolean = false;
   agentSupportsVision: boolean = false;
   showRemoteComputer: boolean = false;
+  computerStatus: RemoteComputerResponse | null = null;
+  computerPermission: ComputerPermissionLevel = 'ask';
+  private lastComputerPermissionKey = '';
+  private computerStatusSub?: Subscription;
+  private computerPermissionSub?: Subscription;
   /** The CLI loader's image types (ChatAttachmentLoader.IMAGE_MIME_TYPES) and their extensions. */
   private static readonly IMAGE_EXTENSIONS = new Map<string, string>([
     ['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/gif', 'gif'], ['image/webp', 'webp']]);
@@ -962,7 +975,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     /** Present under the real router; spec constructions pass null. */
     @Optional() @Inject(ActivatedRoute) private route: ActivatedRoute | null,
     @Optional() private endpointRouter?: ServiceEndpointRouter,
-    @Optional() private readonly realTimeAudioService?: RealTimeAudioStreamService
+    @Optional() private readonly realTimeAudioService?: RealTimeAudioStreamService,
+    @Optional() private readonly harnessComputer?: HarnessComputerService
   ) {}
 
   /**
@@ -1238,6 +1252,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.registerSessionConfigOpener();
     this.loadSessions();
     this.loadAgents();
+    this.refreshComputerStatus();
+    this.refreshComputerPermission();
     if (!isHarnessBackendMode()) {
       this.checkRagServiceStatus();
       this.loadFolders();
@@ -1314,6 +1330,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.unregisterSessionConfigOpener();
     this.detachRunView();
     this.subscriptions.forEach(sub => sub.unsubscribe());
+    this.computerStatusSub?.unsubscribe();
+    this.computerPermissionSub?.unsubscribe();
     this.localServersSub?.unsubscribe();
     if (this.streamingSubscription) {
       this.streamingSubscription.unsubscribe();
@@ -2657,6 +2675,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.pendingAttachments = [];
     this.saveSessions();
     this.updateMonitorSubscription();
+    this.refreshComputerPermission(true);
     this.cdr.detectChanges();
   }
 
@@ -2672,6 +2691,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.messages = [...session.messages];
     this.currentConversationId = session.conversationId || null;
     this.pendingAttachments = [];
+    this.refreshComputerPermission(true);
 
     if (session.agentName) {
       this.selectedAgent = this.agents.find(a => a.name === session.agentName) || null;
@@ -3508,6 +3528,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
         lastMsg.toolUses = calls;
         this.shouldScrollToBottom = true;
+        this.cdr.markForCheck();
       }
     });
 
@@ -5332,6 +5353,106 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   removeAttachment(index: number): void {
     this.pendingAttachments.splice(index, 1);
+    this.cdr.markForCheck();
+  }
+
+  get activeComputerSessionId(): string | undefined {
+    return this.currentSession?.id || this.workspaceChat?.id || this.agentSession?.id || undefined;
+  }
+
+  get activeComputerWorkspace(): string | undefined {
+    return this.agentWorkingDirectory();
+  }
+
+  get isAgentControllingScreen(): boolean {
+    if (!this.isStreaming) return false;
+    const lastMsg = this.messages[this.messages.length - 1];
+    const uses = lastMsg?.role === 'assistant' && lastMsg.isStreaming ? lastMsg.toolUses : undefined;
+    if (!uses || uses.length === 0) return false;
+    return uses.some(call => {
+      if (call.status !== 'started') return false;
+      const name = (call.toolName || call.tool || '').trim().toLowerCase();
+      if (name === 'computer' || name === 'browser' || name === 'phone') return true;
+      if (name === 'peer') {
+        return (call.input || '').toLowerCase().includes('host_computer');
+      }
+      return false;
+    });
+  }
+
+  get computerPillLabel(): string {
+    if (this.isAgentControllingScreen) return 'Screen: Controlling…';
+    if (!this.computerStatus) return 'Screen';
+    if (!this.computerStatus.available) return 'Screen: Off';
+    return this.computerStatus.sandboxed ? 'Screen: Sandbox' : 'Screen: Ready';
+  }
+
+  get computerPillTooltip(): string {
+    const parts: string[] = [];
+    if (this.isAgentControllingScreen) {
+      parts.push('Agent is actively controlling a screen');
+    } else if (this.computerStatus?.available) {
+      const dims = this.computerStatus.screenWidth && this.computerStatus.screenHeight
+        ? ` (${this.computerStatus.screenWidth}×${this.computerStatus.screenHeight})`
+        : '';
+      parts.push(`Desktop ready: ${this.computerStatus.backend || 'local'}${dims}`);
+    } else if (this.computerStatus) {
+      parts.push(`Desktop unavailable: ${this.computerStatus.detail || this.computerStatus.backend || 'off'}`);
+    } else {
+      parts.push('Remote Screen');
+    }
+    parts.push(`Agent computer permission: ${this.computerPermission.toUpperCase()}`);
+    parts.push('Click to toggle Remote Screen drawer');
+    return parts.join(' · ');
+  }
+
+  refreshComputerStatus(): void {
+    if (!this.harnessComputer || this.managedEmbedding) return;
+    this.computerStatusSub?.unsubscribe();
+    this.computerStatusSub = this.harnessComputer.status(undefined, true).subscribe({
+      next: res => {
+        this.computerStatus = res;
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        // Optional probe — keep pill usable even if computer backend is not present.
+      }
+    });
+  }
+
+  refreshComputerPermission(force = false): void {
+    if (!this.harnessComputer || this.managedEmbedding) return;
+    const sessionId = this.activeComputerSessionId;
+    const workspace = this.activeComputerWorkspace;
+    const key = `${sessionId || ''}\0${workspace || ''}`;
+    if (!force && key === this.lastComputerPermissionKey) return;
+    this.lastComputerPermissionKey = key;
+    if (!sessionId) {
+      this.computerPermission = 'ask';
+      this.cdr.markForCheck();
+      return;
+    }
+    this.computerPermissionSub?.unsubscribe();
+    this.computerPermissionSub = this.harnessComputer.getPermission(sessionId, workspace).subscribe({
+      next: res => {
+        if (res?.ok && (res.level === 'ask' || res.level === 'allow' || res.level === 'deny')) {
+          this.computerPermission = res.level;
+          this.cdr.markForCheck();
+        }
+      },
+      error: () => {
+        // Keep current permission display if endpoint is unavailable.
+      }
+    });
+  }
+
+  onRemoteComputerStatusChanged(status: RemoteComputerResponse): void {
+    this.computerStatus = status;
+    this.cdr.markForCheck();
+  }
+
+  onRemoteComputerPermissionChanged(level: ComputerPermissionLevel): void {
+    this.computerPermission = level;
     this.cdr.markForCheck();
   }
 

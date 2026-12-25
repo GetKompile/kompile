@@ -51,6 +51,18 @@ public class HarnessComputerController {
         return invoke(() -> service.status(peer));
     }
 
+    @GetMapping("/permission")
+    public ObjectNode getPermission(
+            @RequestParam(required = false) String sessionId,
+            @RequestParam(required = false) String workspace) {
+        return invoke(() -> service.getComputerPermission(sessionId, workspace));
+    }
+
+    @PostMapping("/permission")
+    public ObjectNode setPermission(@RequestBody HarnessComputerWebService.PermissionRequest request) {
+        return invoke(() -> service.setComputerPermission(request));
+    }
+
     @PostMapping("/screenshot")
     public ObjectNode screenshot(@RequestBody(required = false) ScreenshotRequest request) {
         return invoke(() -> service.screenshot(
