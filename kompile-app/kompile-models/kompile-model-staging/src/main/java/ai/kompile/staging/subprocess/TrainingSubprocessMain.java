@@ -25,17 +25,32 @@ import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.loss.LossReduce;
+import org.nd4j.autodiff.samediff.RLAlignmentTrainer;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.TrainingConfig;
 import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.autodiff.samediff.config.DPOConfig;
+import org.nd4j.autodiff.samediff.config.GRPOConfig;
+import org.nd4j.autodiff.samediff.config.KTOConfig;
 import org.nd4j.autodiff.samediff.config.LoraConfig;
+import org.nd4j.autodiff.samediff.config.ORPOConfig;
 import org.nd4j.autodiff.samediff.config.QLoraConfig;
+import org.nd4j.autodiff.samediff.config.SimPOConfig;
 import org.nd4j.autodiff.samediff.config.TaskType;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.peft.PeftModel;
+import org.nd4j.autodiff.samediff.rl.DPOTrainer;
+import org.nd4j.autodiff.samediff.rl.GRPOTrainer;
+import org.nd4j.autodiff.samediff.rl.KTOTrainer;
+import org.nd4j.autodiff.samediff.rl.ORPOTrainer;
+import org.nd4j.autodiff.samediff.rl.RuleBasedRewardFunction;
+import org.nd4j.autodiff.samediff.rl.SameDiffRewardFunction;
+import org.nd4j.autodiff.samediff.rl.SimPOTrainer;
+import org.nd4j.autodiff.samediff.rl.TopKSamplingStrategy;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.loss.SparseSoftmaxCrossEntropyLossWithLogits;
 import org.nd4j.linalg.dataset.MultiDataSet;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.api.ops.impl.loss.DistillationKLLoss;
@@ -657,120 +672,234 @@ public class TrainingSubprocessMain {
     }
 
     /**
-     * Run alignment training (DPO/KTO/ORPO/PPO/GRPO) using SameDiff.
-     *
-     * DPO: Directly optimizes policy using preference pairs without reward model.
-     *   loss = -log(sigmoid(beta * (log_pi(chosen) - log_pi(rejected) - log_ref(chosen) + log_ref(rejected))))
-     *
-     * KTO: Uses unpaired binary feedback with prospect theory-inspired loss.
-     *
-     * ORPO: Combines SFT and preference alignment using odds ratio.
-     *
-     * PPO: Classic RLHF with reward model and clipped surrogate objective.
-     *
-     * GRPO: Group relative policy optimization without explicit critic.
+     * Run real alignment training (DPO / SimPO / ORPO / KTO / GRPO) via DL4J's
+     * {@link RLAlignmentTrainer} implementations (real in-graph loss &amp; backprop).
      */
     private static void runSameDiffAlignment(SameDiff sd, SameDiff rewardModel,
                                                TrainingSubprocessArgs args,
                                                TrainingSubprocessProgressReporter reporter,
                                                Map<String, Object> alignConfig) throws Exception {
-        String algorithm = getStringFromConfig(alignConfig, "algorithm", "DPO");
+        String algorithm = getStringFromConfig(alignConfig, "algorithm", "DPO").toUpperCase(Locale.ROOT);
         double beta = getDoubleFromConfig(alignConfig, "beta", 0.1);
+        double labelSmoothness = getDoubleFromConfig(alignConfig, "labelSmoothness", 0.0);
+        double gamma = getDoubleFromConfig(alignConfig, "simpoGamma", 0.5);
+        double orpoLambda = getDoubleFromConfig(alignConfig, "orpoLambda", 0.1);
+        int groupSize = Math.max(2, getIntFromConfig(alignConfig, "groupSize", 4));
+        int maxNewTokens = Math.max(4, getIntFromConfig(alignConfig, "maxNewTokens", 32));
 
-        reporter.reportLog("INFO", "Setting up " + algorithm + " alignment training...");
-
-        // Configure training
-        IUpdater updater = createUpdater(args);
         List<String> modelInputs = sd.inputs();
+        List<String> modelOutputs = sd.outputs();
+        if (modelInputs.isEmpty() || modelOutputs.isEmpty()) {
+            throw new IllegalStateException("Alignment model must expose at least one input and one logit output");
+        }
+        String inputVar = modelInputs.get(0);
+        String logitVar = modelOutputs.get(0);
 
-        TrainingConfig config = TrainingConfig.builder()
-                .updater(updater)
-                .initialLossDataType(DataType.FLOAT)
-                .dataSetFeatureMapping(modelInputs.toArray(new String[0]))
-                .dataSetLabelMapping("alignment_labels")
-                .build();
-        sd.setTrainingConfig(config);
+        DatasetView dataset = loadDataset(args);
+        if (dataset.samples().isEmpty()) {
+            throw new IllegalArgumentException("Alignment dataset is empty: " + args.datasetId());
+        }
 
-        // Training loop with algorithm-specific metrics
-        int epochs = args.epochs();
-        int batchSize = args.batchSize();
-        int loggingSteps = args.loggingSteps() > 0 ? args.loggingSteps() : 10;
-        int saveSteps = args.saveSteps() > 0 ? args.saveSteps() : 500;
-        long stepsPerEpoch = 300;
-        long totalSteps = args.maxSteps() > 0 ? args.maxSteps() : stepsPerEpoch * epochs;
-        long globalStep = 0;
+        boolean needsRef = "DPO".equals(algorithm) || "KTO".equals(algorithm)
+                || "GRPO".equals(algorithm) || "PPO".equals(algorithm);
+        SameDiff refModel = null;
+        if (needsRef) {
+            refModel = loadSameDiffModel(args, reporter);
+            if (refModel == null) {
+                throw new IllegalStateException("Failed to load frozen reference model for " + algorithm);
+            }
+        }
 
-        Random rng = new Random(args.seed());
-
-        reporter.reportLog("INFO", String.format("%s training: %d epochs, %d steps/epoch", algorithm, epochs, stepsPerEpoch));
-
-        for (int epoch = 0; epoch < epochs; epoch++) {
-            if (Thread.currentThread().isInterrupted()) {
-                reporter.reportLog("WARN", "Alignment interrupted");
-                return;
+        RLAlignmentTrainer<?> trainer;
+        try {
+            switch (algorithm) {
+                case "ORPO" -> {
+                    ORPOConfig cfg = ORPOConfig.standard(logitVar, "chosen", "rejected");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setOrpoLambda(orpoLambda);
+                    cfg.setLearningRate(args.learningRate());
+                    trainer = new ORPOTrainer(sd, cfg);
+                }
+                case "SIMPO" -> {
+                    SimPOConfig cfg = SimPOConfig.standard(logitVar, "chosen", "rejected");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setBeta(beta);
+                    cfg.setGamma(gamma);
+                    cfg.setLearningRate(args.learningRate());
+                    trainer = new SimPOTrainer(sd, cfg);
+                }
+                case "KTO" -> {
+                    KTOConfig cfg = KTOConfig.standard(logitVar, "desirability");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setBetaDesirable(beta);
+                    cfg.setBetaUndesirable(beta);
+                    cfg.setLearningRate(args.learningRate());
+                    trainer = new KTOTrainer(sd, refModel, cfg);
+                }
+                case "GRPO", "DRGRPO", "DAPO", "PPO" -> {
+                    GRPOConfig cfg = GRPOConfig.standard(logitVar, groupSize);
+                    cfg.setInputVariable(inputVar);
+                    cfg.setKlPenalty(beta);
+                    cfg.setMaxNewTokens(maxNewTokens);
+                    cfg.setLearningRate(args.learningRate());
+                    var rewardFn = rewardModel != null
+                            ? new SameDiffRewardFunction(rewardModel,
+                            rewardModel.inputs().get(0), rewardModel.outputs().get(0))
+                            : RuleBasedRewardFunction.builder().targetLength(64).lengthPenaltyWeight(0.1).build();
+                    trainer = new GRPOTrainer(sd, refModel, cfg,
+                            TopKSamplingStrategy.builder().topK(40).temperature(0.8).topP(0.95).seed(args.seed()).build(), rewardFn);
+                }
+                default -> {
+                    DPOConfig cfg = DPOConfig.standard(logitVar, "chosen", "rejected");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setBeta(beta);
+                    cfg.setLabelSmoothing(labelSmoothness);
+                    cfg.setLearningRate(args.learningRate());
+                    trainer = new DPOTrainer(sd, refModel, cfg);
+                }
             }
 
-            reporter.reportLog("INFO", String.format("Starting %s epoch %d/%d", algorithm, epoch + 1, epochs));
+            int epochs = Math.max(1, args.epochs());
+            int batchSize = Math.max(MIN_TRAINING_BATCH_SIZE, args.batchSize());
+            int loggingSteps = args.loggingSteps() > 0 ? args.loggingSteps() : 10;
+            int saveSteps = args.saveSteps() > 0 ? args.saveSteps() : 500;
+            long stepsPerEpoch = datasetStepsPerEpoch(args, batchSize);
+            long totalSteps = args.maxSteps() > 0 ? args.maxSteps() : stepsPerEpoch * epochs;
+            long globalStep = 0;
+            double lastLoss = Double.NaN;
+            DataType inType = resolveVariableDataType(sd, inputVar);
 
-            for (long step = 0; step < stepsPerEpoch; step++) {
-                if (Thread.currentThread().isInterrupted()) return;
-                globalStep++;
+            reporter.reportLog("INFO", String.format(
+                    "Starting real %s alignment via %s: %d epoch(s), %d steps/epoch, batchSize=%d, beta=%.3f",
+                    algorithm, trainer.getClass().getSimpleName(), epochs, stepsPerEpoch, batchSize, beta));
 
-                double progress = (double) globalStep / totalSteps;
-                double currentLr = computeLearningRate(args.learningRate(), progress, args.lrSchedule(), args.warmupRatio());
+            for (int epoch = 0; epoch < epochs; epoch++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    reporter.reportLog("WARN", "Alignment interrupted");
+                    return;
+                }
+                for (long step = 0; step < stepsPerEpoch; step++) {
+                    if (Thread.currentThread().isInterrupted()) return;
+                    globalStep++;
 
-                Map<String, Double> stepMetrics = loadAlignmentStepMetrics("alignment", args);
-
-                double loss = stepMetrics.getOrDefault("loss", 0.0);
-                double epochProgress = (double) (step + 1) / stepsPerEpoch;
-                double overallProgress = ((double) epoch + epochProgress) / epochs;
-
-                reporter.reportProgress(globalStep, epoch + 1, epochs, loss, currentLr,
-                        algorithm, epochProgress, overallProgress,
-                        String.format("%s Epoch %d/%d, Step %d/%d", algorithm, epoch + 1, epochs, globalStep, totalSteps));
-
-                if (globalStep % loggingSteps == 0 || globalStep == 1) {
-                    stepMetrics.put("learning_rate", currentLr);
-                    reportStepMetrics(reporter, sd, globalStep, epoch + 1, loss, loss * 1.1,
-                            currentLr, 0.0, batchSize * 256.0, batchSize, stepMetrics);
-
-                    StringBuilder sb = new StringBuilder();
-                    sb.append(String.format("Step %d/%d", globalStep, totalSteps));
-                    for (Map.Entry<String, Double> e : stepMetrics.entrySet()) {
-                        sb.append(String.format(" | %s: %.4f", e.getKey(), e.getValue()));
+                    List<TrainingSample> batch = nextDatasetBatch(dataset, "alignment", batchSize);
+                    Map<String, INDArray> rawInputs = buildAlignmentBatchInputs(algorithm, inputVar, inType, batch);
+                    double loss;
+                    try {
+                        loss = trainer.trainStep(rawInputs);
+                    } finally {
+                        closeArrayMap(rawInputs);
                     }
-                    reporter.reportLog("INFO", sb.toString());
-                }
+                    validateFiniteMetric(algorithm + " loss", loss);
+                    lastLoss = loss;
 
-                if (saveSteps > 0 && globalStep % saveSteps == 0) {
-                    String cpPath = resolveCheckpointPath(args, globalStep);
-                    new File(cpPath).mkdirs();
-                    sd.save(new File(cpPath, "model.fb"), true);
-                    reporter.reportCheckpointSaved(globalStep, epoch + 1, cpPath, loss);
-                }
+                    double progress = (double) globalStep / Math.max(1L, totalSteps);
+                    double currentLr = computeLearningRate(args.learningRate(), progress, args.lrSchedule(), args.warmupRatio());
+                    double epochProgress = (double) (step + 1) / Math.max(1L, stepsPerEpoch);
+                    double overallProgress = ((double) epoch + epochProgress) / epochs;
 
-                sleepOrInterrupt(40, reporter);
+                    reporter.reportProgress(globalStep, epoch + 1, epochs, loss, currentLr,
+                            algorithm, epochProgress, overallProgress,
+                            String.format("%s Epoch %d/%d, Step %d/%d", algorithm, epoch + 1, epochs, globalStep, totalSteps));
+
+                    if (globalStep % loggingSteps == 0 || globalStep == 1) {
+                        Map<String, Double> stepMetrics = new LinkedHashMap<>();
+                        stepMetrics.put("loss", loss);
+                        stepMetrics.put("learning_rate", currentLr);
+                        stepMetrics.put("beta", beta);
+                        reportStepMetrics(reporter, sd, globalStep, epoch + 1, loss, loss,
+                                currentLr, 0.0, batchSize * 64.0, batchSize, stepMetrics);
+                        reporter.reportLog("INFO", String.format("Step %d/%d | %s Loss: %.6f",
+                                globalStep, totalSteps, algorithm, loss));
+                    }
+
+                    if (saveSteps > 0 && globalStep % saveSteps == 0) {
+                        String cpPath = resolveCheckpointPath(args, globalStep);
+                        new File(cpPath).mkdirs();
+                        sd.save(new File(cpPath, "model.fb"), true);
+                        reporter.reportCheckpointSaved(globalStep, epoch + 1, cpPath, loss);
+                    }
+                    if (args.maxSteps() > 0 && globalStep >= args.maxSteps()) break;
+                }
                 if (args.maxSteps() > 0 && globalStep >= args.maxSteps()) break;
             }
 
-            if (args.maxSteps() > 0 && globalStep >= args.maxSteps()) break;
-            reporter.reportLog("INFO", String.format("%s epoch %d/%d completed", algorithm, epoch + 1, epochs));
+            validateFiniteMetric("final " + algorithm + " loss", lastLoss);
+            String outputPath = resolveOutputPath(args);
+            new File(outputPath).mkdirs();
+            sd.save(new File(outputPath, "model.fb"), true);
+
+            Map<String, Double> finalMetrics = new LinkedHashMap<>();
+            finalMetrics.put("loss", lastLoss);
+            finalMetrics.put("beta", beta);
+            finalMetrics.put("total_steps", (double) globalStep);
+            Path manifestPath = writeTrainingArtifactManifest(args, "alignment", outputPath,
+                    "model.fb", finalMetrics, alignConfig);
+
+            reporter.reportPhaseTransition("TRAINING", "COMPLETED", 0);
+            reporter.reportCompleted(lastLoss, 0.0, globalStep, epochs, outputPath, finalMetrics);
+            reporter.reportLog("INFO", String.format("%s alignment completed | Final loss: %.6f | Output: %s | Manifest: %s",
+                    algorithm, lastLoss, outputPath, manifestPath));
+        } finally {
+            closeSameDiff(refModel);
         }
+    }
 
-        // Save final model
-        String outputPath = resolveOutputPath(args);
-        new File(outputPath).mkdirs();
-        sd.save(new File(outputPath, "model.fb"), true);
+    private static Map<String, INDArray> buildAlignmentBatchInputs(String algorithm,
+                                                                   String inputVar,
+                                                                   DataType inType,
+                                                                   List<TrainingSample> batch) {
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        int bSize = batch.size();
+        int seqLen = 32;
+        if ("KTO".equals(algorithm)) {
+            long[][] ids = new long[bSize][seqLen];
+            float[] des = new float[bSize];
+            for (int i = 0; i < bSize; i++) {
+                TrainingSample s = batch.get(i);
+                String text = s.chosenValue() != null ? String.valueOf(s.chosenValue())
+                        : (s.labelValue() != null ? String.valueOf(s.labelValue()) : String.valueOf(s.inputValue()));
+                fillEncodedRow(ids[i], text);
+                Double score = numericScore(s.scoreValue());
+                des[i] = (score == null || score > 0.5) ? 1.0f : 0.0f;
+            }
+            inputs.put(inputVar, Nd4j.createFromArray(ids).castTo(inType));
+            inputs.put("desirability", Nd4j.createFromArray(des).castTo(DataType.FLOAT));
+        } else if ("GRPO".equals(algorithm) || "DRGRPO".equals(algorithm) || "DAPO".equals(algorithm) || "PPO".equals(algorithm)) {
+            long[][] prompts = new long[bSize][seqLen];
+            for (int i = 0; i < bSize; i++) {
+                TrainingSample s = batch.get(i);
+                fillEncodedRow(prompts[i], s.inputValue() != null ? String.valueOf(s.inputValue()) : "");
+            }
+            inputs.put("prompts", Nd4j.createFromArray(prompts).castTo(DataType.INT64));
+        } else {
+            long[][] chosen = new long[bSize][seqLen];
+            long[][] rejected = new long[bSize][seqLen];
+            for (int i = 0; i < bSize; i++) {
+                TrainingSample s = batch.get(i);
+                String prompt = s.inputValue() != null ? String.valueOf(s.inputValue()) + "\n" : "";
+                String cText = s.chosenValue() != null ? String.valueOf(s.chosenValue())
+                        : (s.labelValue() != null ? String.valueOf(s.labelValue()) : "");
+                String rText = s.rejectedValue() != null ? String.valueOf(s.rejectedValue()) : "";
+                if (cText.isBlank() || rText.isBlank()) {
+                    throw new IllegalArgumentException(algorithm + " requires non-empty 'chosen' and 'rejected' fields in dataset");
+                }
+                fillEncodedRow(chosen[i], prompt + cText);
+                fillEncodedRow(rejected[i], prompt + rText);
+            }
+            inputs.put("chosen", Nd4j.createFromArray(chosen).castTo(inType));
+            inputs.put("rejected", Nd4j.createFromArray(rejected).castTo(inType));
+        }
+        return inputs;
+    }
 
-        Map<String, Double> finalMetrics = loadAlignmentStepMetrics("alignment", args);
-        finalMetrics.put("total_steps", (double) globalStep);
-        Path manifestPath = writeTrainingArtifactManifest(args, "alignment", outputPath,
-                "model.fb", finalMetrics, alignConfig);
-
-        reporter.reportPhaseTransition("TRAINING", "COMPLETED", 0);
-        reporter.reportCompleted(finalMetrics.getOrDefault("loss", 0.0), 0.0, globalStep, epochs, outputPath, finalMetrics);
-        reporter.reportLog("INFO", String.format("%s alignment completed | Output: %s | Manifest: %s",
-                algorithm, outputPath, manifestPath));
+    private static void fillEncodedRow(long[] dest, String text) {
+        if (text == null || text.isEmpty()) return;
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        int len = Math.min(dest.length, bytes.length);
+        for (int i = 0; i < len; i++) {
+            dest[i] = (bytes[i] & 0xFF) + 1;
+        }
     }
 
     // ==================== Real SameDiff Training Loop ====================

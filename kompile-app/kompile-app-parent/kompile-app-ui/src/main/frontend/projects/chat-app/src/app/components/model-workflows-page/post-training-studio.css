@@ -1,0 +1,230 @@
+/* Post-Training Studio additions — kept separate from model-workflows-page.component.css */
+
+.mode-toggle-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.mode-pill {
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mode-pill.active {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.14);
+  color: #2563eb;
+}
+
+.subsection-title {
+  margin: 12px 0 8px 0;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.78;
+}
+
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.stage-pipeline {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.stage-card {
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.stage-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.stage-index-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: rgba(37, 99, 235, 0.16);
+  color: #2563eb;
+  font-size: 12px;
+  font-weight: 700;
+  margin-right: 6px;
+}
+
+/* Dataset Mask Preview */
+.inspection-stats {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+
+.stat-chip {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  font-size: 12px;
+}
+
+.warning-list {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  font-size: 12px;
+}
+
+.preview-card {
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.mask-legend {
+  display: flex;
+  gap: 12px;
+  font-size: 12px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.legend-dot.masked { background: rgba(148, 163, 184, 0.45); }
+.legend-dot.trained { background: rgba(16, 185, 129, 0.45); }
+.legend-dot.rejected { background: rgba(239, 68, 68, 0.45); }
+
+.mask-segments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mask-segment {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-left: 3px solid transparent;
+}
+
+.mask-segment.masked {
+  background: rgba(148, 163, 184, 0.12);
+  border-left-color: #94a3b8;
+  opacity: 0.78;
+}
+
+.mask-segment.trained {
+  background: rgba(16, 185, 129, 0.14);
+  border-left-color: #10b981;
+}
+
+.mask-segment.rejected {
+  background: rgba(239, 68, 68, 0.12);
+  border-left-color: #ef4444;
+}
+
+.seg-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-right: 8px;
+  opacity: 0.85;
+}
+
+/* Telemetry Charts */
+.charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px;
+  margin: 12px 0;
+}
+
+.chart-card {
+  border: 1px solid rgba(128, 128, 128, 0.26);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.chart-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.telemetry-svg {
+  width: 100%;
+  height: 120px;
+  display: block;
+}
+
+/* Eval Samples & Run Compare */
+.studio-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-top: 8px;
+}
+
+.studio-table th,
+.studio-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  vertical-align: top;
+}
+
+.studio-table th {
+  font-weight: 600;
+  opacity: 0.8;
+}
+
+.mono-cell {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  max-width: 280px;
+  word-break: break-word;
+}
+
+.delta-pos { color: #10b981; font-weight: 600; }
+.delta-neg { color: #ef4444; font-weight: 600; }

@@ -137,6 +137,7 @@ private struct AddSourceSheet: View {
         NavigationStack {
             Form {
                 TextField("Source name", text: $name)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 Picker("Kind", selection: $kind) {
                     Text("Local").tag("local")
                     Text("Git").tag("git")
@@ -145,7 +146,9 @@ private struct AddSourceSheet: View {
                     Text("Peer").tag("peer")
                 }
                 TextField("Path or URI", text: $pathOrUrl)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Add Source")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

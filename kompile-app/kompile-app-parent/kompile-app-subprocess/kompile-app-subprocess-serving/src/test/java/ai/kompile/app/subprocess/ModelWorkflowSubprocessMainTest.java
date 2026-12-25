@@ -9,6 +9,8 @@
  */
 package ai.kompile.app.subprocess;
 
+import ai.kompile.app.subprocess.posttrain.PostTrainData;
+import ai.kompile.app.subprocess.posttrain.PostTrainVerifiers;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -295,5 +297,217 @@ class ModelWorkflowSubprocessMainTest {
                 null, null, null, null, null, Map.of("benchmark", "perplexity", "limit", 4, "contextLength", 16), null,
                 null, null, null, null, null), null);
         assertEquals(true, evalRes.get("ok"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void realPostTrainingEnginesWorkEndToEndOnMultiPlaceholderLlm(@TempDir Path tempDir) throws Exception {
+        Path baseDir = tempDir.resolve("pt-base");
+        Path baseModel = createMiniLlm(baseDir, "mini-pt", 300, 8);
+        Path teacherModel = createMiniLlm(tempDir.resolve("pt-teacher"), "mini-teacher", 300, 8);
+        Path mismatchedTeacher = createMiniLlm(tempDir.resolve("pt-bad-teacher"), "bad-teacher", 128, 8);
+
+        // 1. Assistant-masked SFT with multi-turn messages, dedup, valSplit, cosine warmup, gradAccum
+        Path sftDs = tempDir.resolve("sft.jsonl");
+        Files.writeString(sftDs, """
+                {"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"What is 2+2?"},{"role":"assistant","content":"4"}]}
+                {"messages":[{"role":"user","content":"What is 2+2?"},{"role":"assistant","content":"4"}]}
+                {"messages":[{"role":"user","content":"Name a planet."},{"role":"assistant","content":"Mars"}]}
+                {"messages":[{"role":"user","content":"What is 3+5?"},{"role":"assistant","content":"8"}]}
+                {"messages":[{"role":"user","content":"Name a planet."},{"role":"assistant","content":"Mars"}]}
+                """, StandardCharsets.UTF_8);
+
+        Path sftOut = tempDir.resolve("out-sft");
+        Map<String, Object> sftRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                "job-pt-sft", "FINETUNE", "mini-pt", baseModel.toString(), baseDir.toString(), null,
+                null, null, null, null, sftDs.toString(), "jsonl",
+                "mini-pt-sft", sftOut.toString(), "sdz", true, "FULL",
+                null, null, null, null, null, null,
+                Map.ofEntries(
+                        Map.entry("epochs", 1),
+                        Map.entry("batchSize", 2),
+                        Map.entry("learningRate", 0.005),
+                        Map.entry("maxSeqLength", 64),
+                        Map.entry("chatTemplate", "CHATML"),
+                        Map.entry("maskPromptTokens", true),
+                        Map.entry("lrSchedule", "cosine"),
+                        Map.entry("warmupRatio", 0.1),
+                        Map.entry("gradientAccumulationSteps", 2),
+                        Map.entry("maxGradNorm", 1.0),
+                        Map.entry("weightDecay", 0.01),
+                        Map.entry("valSplitRatio", 0.25),
+                        Map.entry("deduplicate", true)),
+                null, null, null, null, null), null);
+        assertEquals(true, sftRes.get("ok"));
+        Map<String, Object> sftMetrics = (Map<String, Object>) sftRes.get("metrics");
+        assertEquals(true, sftMetrics.get("maskPromptTokens"));
+        assertEquals("CHATML", sftMetrics.get("chatTemplate"));
+        assertTrue(((Number) sftMetrics.get("promptTokensMasked")).longValue() > 0, "Prompt tokens must be masked");
+        assertTrue(((Number) sftMetrics.get("assistantTokensTrained")).longValue() > 0, "Assistant tokens must be trained");
+        assertEquals(1, ((Number) sftMetrics.get("deduplicatedDropped")).intValue(), "Duplicate row must be dropped");
+        assertTrue(sftMetrics.containsKey("valLoss"), "Validation split must compute valLoss");
+        try (SameDiff reloaded = SameDiff.load(sftOut.resolve("mini-pt-sft.sdz").toFile(), false)) {
+            assertFalse(reloaded.hasVariable("_pt_target_ids"));
+            assertFalse(reloaded.hasVariable("_pt_loss_mask"));
+            assertTrue(reloaded.hasVariable("lm_logits"));
+        }
+
+        // 2. Real DPO, SimPO, ORPO, KTO alignment on LLM
+        Path prefDs = tempDir.resolve("prefs.jsonl");
+        Files.writeString(prefDs, """
+                {"prompt":"Explain tests","chosen":"Write deterministic assertions.","rejected":"Skip tests."}
+                {"prompt":"Explain cache","chosen":"Store hot entries near callers.","rejected":"Ignore latency."}
+                {"prompt":"Explain git","chosen":"Commit small atomic changes.","rejected":"Never commit."}
+                """, StandardCharsets.UTF_8);
+
+        for (String algo : List.of("DPO", "SIMPO", "ORPO", "KTO")) {
+            Path alOut = tempDir.resolve("out-" + algo.toLowerCase());
+            Map<String, Object> alRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                    "job-al-" + algo, "ALIGN", "mini-pt", baseModel.toString(), baseDir.toString(), null,
+                    null, null, null, null, prefDs.toString(), "jsonl",
+                    "mini-" + algo.toLowerCase(), alOut.toString(), "sdz", true, "FULL",
+                    null, null,
+                    Map.of("algorithm", algo, "beta", 0.1, "simpoGamma", 0.5, "orpoLambda", 0.1),
+                    null, null, null,
+                    Map.of("epochs", 1, "batchSize", 2, "learningRate", 0.002, "maxSeqLength", 48, "valSplitRatio", 0.0),
+                    null, null, null, null, null), null);
+            assertEquals(true, alRes.get("ok"), algo + " should succeed");
+            Map<String, Object> alMetrics = (Map<String, Object>) alRes.get("metrics");
+            assertEquals(algo, alMetrics.get("algorithm"));
+            assertTrue(Files.isRegularFile(alOut.resolve("mini-" + algo.toLowerCase() + ".sdz")));
+            if (!"KTO".equals(algo)) {
+                assertTrue(alMetrics.containsKey("finalRewardMargin"), algo + " must report rewardMargin");
+                assertTrue(alMetrics.containsKey("rewardAccuracy"), algo + " must report rewardAccuracy");
+            }
+            try (SameDiff reloaded = SameDiff.load(alOut.resolve("mini-" + algo.toLowerCase() + ".sdz").toFile(), false)) {
+                assertFalse(reloaded.hasVariable("_al_chosen_idx"));
+                assertFalse(reloaded.hasVariable("_kto_targets"));
+            }
+        }
+
+        // 3. Real Online GRPO (RLVR) with autoregressive rollouts + pluggable verifier
+        Path rlvrDs = tempDir.resolve("rlvr.jsonl");
+        Files.writeString(rlvrDs, """
+                {"prompt":"Compute 2 + 2","expected":"4","verifier":"MATH"}
+                {"prompt":"Return valid JSON with key ok","required_keys":["ok"],"verifier":"JSON"}
+                """, StandardCharsets.UTF_8);
+
+        Path grpoOut = tempDir.resolve("out-grpo");
+        Map<String, Object> grpoRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                "job-grpo", "ALIGN", "mini-pt", baseModel.toString(), baseDir.toString(), null,
+                null, null, null, null, rlvrDs.toString(), "jsonl",
+                "mini-grpo", grpoOut.toString(), "sdz", true, "FULL",
+                null, null,
+                Map.of("algorithm", "GRPO", "groupSize", 2, "maxNewTokens", 6, "klPenalty", 0.04, "verifierType", "AUTO"),
+                null, null, null,
+                Map.of("epochs", 1, "learningRate", 0.001, "maxSeqLength", 48),
+                null, null, null, null, null), null);
+        assertEquals(true, grpoRes.get("ok"));
+        Map<String, Object> grpoMetrics = (Map<String, Object>) grpoRes.get("metrics");
+        assertEquals("GRPO", grpoMetrics.get("algorithm"));
+        assertEquals(4L, ((Number) grpoMetrics.get("totalRollouts")).longValue());
+        assertTrue(grpoMetrics.containsKey("meanReward"));
+        assertTrue(grpoMetrics.containsKey("passRate"));
+        assertTrue(grpoMetrics.containsKey("finalKl"));
+        try (SameDiff reloaded = SameDiff.load(grpoOut.resolve("mini-grpo.sdz").toFile(), false)) {
+            assertFalse(reloaded.hasVariable("_rl_targets"));
+        }
+
+        // 4. Real Masked Token-Level KL+CE Distillation + explicit vocab-mismatch guard
+        Path kdOut = tempDir.resolve("out-kd");
+        Map<String, Object> kdRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                "job-kd", "DISTILL", "mini-pt", baseModel.toString(), baseDir.toString(), null,
+                "mini-teacher", teacherModel.toString(), null, null, sftDs.toString(), "jsonl",
+                "mini-kd", kdOut.toString(), "sdz", true, null,
+                null, null, null, Map.of("temperature", 2.0, "alpha", 0.6), null, null,
+                Map.of("epochs", 1, "batchSize", 2, "learningRate", 0.002, "maxSeqLength", 48),
+                null, null, null, null, null), null);
+        assertEquals(true, kdRes.get("ok"));
+        Map<String, Object> kdMetrics = (Map<String, Object>) kdRes.get("metrics");
+        assertTrue(kdMetrics.containsKey("finalKlLoss"));
+        assertTrue(kdMetrics.containsKey("finalCeLoss"));
+
+        assertThrows(IllegalArgumentException.class, () -> ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                "job-kd-bad", "DISTILL", "mini-pt", baseModel.toString(), baseDir.toString(), null,
+                "bad-teacher", mismatchedTeacher.toString(), null, null, sftDs.toString(), "jsonl",
+                "mini-kd-bad", tempDir.resolve("out-kd-bad").toString(), "sdz", true, null,
+                null, null, null, Map.of("temperature", 2.0, "alpha", 0.5), null, null,
+                Map.of("epochs", 1, "batchSize", 2, "learningRate", 0.002, "maxSeqLength", 48),
+                null, null, null, null, null), null));
+
+        // 5. Real Verifiable Eval + Side-by-Side Base Comparison
+        Map<String, Object> evalRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                "job-eval-verif", "EVALUATE", "mini-pt-sft", sftOut.resolve("mini-pt-sft.sdz").toString(), sftOut.toString(), null,
+                null, null, null, null, rlvrDs.toString(), "jsonl",
+                null, null, "sdz", true, null,
+                null, null, null, null, null,
+                Map.of("benchmark", "verifiable", "limit", 2, "maxNewTokens", 6,
+                        "compareBaseModelId", "mini-pt", "compareBaseModelPath", baseModel.toString()),
+                null, null, null, null, null, null), null);
+        assertEquals(true, evalRes.get("ok"));
+        Map<String, Object> evMetrics = (Map<String, Object>) evalRes.get("metrics");
+        assertEquals(2, ((Number) evMetrics.get("samplesEvaluated")).intValue());
+        assertTrue(evMetrics.containsKey("passRate"));
+        assertTrue(evMetrics.containsKey("basePassRate"));
+        assertTrue(evMetrics.containsKey("passRateDelta"));
+        List<?> samples = (List<?>) evMetrics.get("samples");
+        assertEquals(2, samples.size());
+    }
+
+    @Test
+    void postTrainVerifiersAndResponseMaskingWorkDeterministically() {
+        // Response masking: prompt tokens = 0.0, assistant tokens = 1.0
+        List<PostTrainData.ChatMessage> msgs = List.of(
+                new PostTrainData.ChatMessage("system", "You are helpful.", null, null),
+                new PostTrainData.ChatMessage("user", "What is 6 * 7?", null, null),
+                new PostTrainData.ChatMessage("assistant", "42", null, "Multiply 6 by 7.")
+        );
+        PostTrainData.TokenizedSample sample = PostTrainData.tokenizeConversation(
+                msgs, null, PostTrainData.TemplateStyle.CHATML, 256, true);
+        assertNotNull(sample);
+        assertTrue(sample.promptTokens() > 0);
+        assertTrue(sample.responseTokens() > 0);
+        assertEquals(sample.inputIds().length, sample.promptTokens() + sample.responseTokens());
+        assertEquals(0.0f, sample.lossMask()[0], "First prompt token must be masked");
+        assertEquals(1.0f, sample.lossMask()[sample.lossMask().length - 1], "Assistant tokens must be unmasked");
+
+        // Verifiers
+        assertTrue(PostTrainVerifiers.verifyMath("Let's solve it. \\boxed{42}", "42").passed());
+        assertTrue(PostTrainVerifiers.verifyMath("Work...\n#### 1,234.5", "1234.5").passed());
+        assertFalse(PostTrainVerifiers.verifyMath("The answer is 41", "42").passed());
+        assertTrue(PostTrainVerifiers.verifyJson("```json\n{\"status\":\"ok\",\"count\":3}\n```", List.of("status", "count")).passed());
+        assertFalse(PostTrainVerifiers.verifyJson("{\"status\":\"ok\"}", List.of("status", "count")).passed());
+        assertTrue(PostTrainVerifiers.verifyToolCall("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>", "read_file").passed());
+        assertTrue(PostTrainVerifiers.verifyRegex("Result: PASS-2026", "PASS-[0-9]{4}").passed());
+    }
+
+    private Path createMiniLlm(Path dir, String name, int vocabSize, int hiddenSize) throws Exception {
+        Files.createDirectories(dir);
+        Path modelFile = dir.resolve(name + ".sdz");
+        SameDiff sd = SameDiff.create();
+        try {
+            SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT32, -1, -1);
+            SDVariable attentionMask = sd.placeHolder("attention_mask", DataType.INT64, -1, -1);
+            SDVariable positionIds = sd.placeHolder("position_ids", DataType.INT64, -1, -1);
+
+            SDVariable embWeight = sd.var("token_embd.weight", Nd4j.randn(DataType.FLOAT, vocabSize, hiddenSize).muli(0.1));
+            SDVariable embedded = sd.gather(embWeight, inputIds, 0);
+            SDVariable maskScale = sd.expandDims(attentionMask.castTo(DataType.FLOAT), 2);
+            SDVariable posBias = sd.expandDims(positionIds.castTo(DataType.FLOAT).mul(0.001), 2);
+            SDVariable h0 = embedded.mul(maskScale).add(posBias);
+
+            SDVariable attnOutW = sd.var("blk.0.attn_output.weight", Nd4j.randn(DataType.FLOAT, hiddenSize, hiddenSize).muli(0.1));
+            SDVariable postAttn = h0.mmul("blk.0.post_attn", attnOutW).add(h0);
+            SDVariable ffnDownW = sd.var("blk.0.ffn_down.weight", Nd4j.randn(DataType.FLOAT, hiddenSize, hiddenSize).muli(0.1));
+            SDVariable postMlp = postAttn.mmul("blk.0.post_mlp", ffnDownW).add(postAttn);
+            SDVariable lmHeadW = sd.var("output.weight", Nd4j.randn(DataType.FLOAT, hiddenSize, vocabSize).muli(0.1));
+            SDVariable lmLogits = postMlp.mmul("lm_logits", lmHeadW);
+            sd.setOutputs(lmLogits.name());
+            sd.save(modelFile.toFile(), true);
+        } finally {
+            sd.close();
+        }
+        Files.writeString(dir.resolve("config.json"), "{\"model_type\":\"qwen2\",\"vocab_size\":" + vocabSize + "}\n");
+        return modelFile;
     }
 }

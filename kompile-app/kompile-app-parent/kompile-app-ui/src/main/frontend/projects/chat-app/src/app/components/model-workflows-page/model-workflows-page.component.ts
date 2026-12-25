@@ -11,9 +11,12 @@ import { CommonModule } from '@angular/common';
 import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router } from '@angular/router';
+import { Subscription } from 'rxjs';
+import { finalize } from 'rxjs/operators';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
+import { MatChipsModule } from '@angular/material/chips';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
@@ -24,13 +27,16 @@ import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTabsModule } from '@angular/material/tabs';
 import { MatTooltipModule } from '@angular/material/tooltip';
-import { Subscription } from 'rxjs';
-import { finalize } from 'rxjs/operators';
 import {
+  DatasetInspectionResponse,
   HarnessModelWorkflowsService,
+  ManagedDataset,
+  MetricHistoryPoint,
   ModelWorkflowCatalogResponse,
   ModelWorkflowJob,
   ModelWorkflowSpec,
+  RecipePreset,
+  RecipeStageSpec,
   StartModelWorkflowRequest
 } from './model-workflows-page.service';
 import { HarnessSourcesService, LocalModelEntry } from '../sources-page/sources-page.service';
@@ -45,6 +51,7 @@ import { LocalModelsPanelComponent } from '../local-models-panel/local-models-pa
     MatButtonModule,
     MatCardModule,
     MatCheckboxModule,
+    MatChipsModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
@@ -58,11 +65,14 @@ import { LocalModelsPanelComponent } from '../local-models-panel/local-models-pa
     LocalModelsPanelComponent
   ],
   templateUrl: './model-workflows-page.component.html',
-  styleUrls: ['./model-workflows-page.component.css']
+  styleUrls: ['./model-workflows-page.component.css', './post-training-studio.css']
 })
 export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
+  // 0 = Installed & Serving, 1 = Studio & Post-Training, 2 = Datasets & Curation, 3 = Runs & Telemetry
   activeTab = 0;
+  studioMode: 'single' | 'pipeline' = 'single';
   openDiagnosticsSection = false;
+
   loadingCatalog = false;
   loadingJobs = false;
   submitting = false;
@@ -72,58 +82,123 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
 
   catalog: ModelWorkflowCatalogResponse | null = null;
   jobs: ModelWorkflowJob[] = [];
-  selectedJob: ModelWorkflowJob | null = null;
   jobStatusFilter = 'all';
+  selectedJob: ModelWorkflowJob | null = null;
 
-  // Launch form state
+  // Single-stage Studio configuration
   selectedWorkflow = 'finetune';
   baseModelId = '';
   outputModelId = '';
   teacherModelId = '';
   rewardModelId = '';
-  datasetMode: 'file' | 'sessions' = 'file';
+
+  datasetMode: 'managed' | 'file' | 'sessions' = 'file';
+  selectedManagedDatasetId = '';
   datasetPath = '';
   fromSessions = 'all';
+
   peftType = 'LORA';
   loraRank = 8;
   loraAlpha = 16;
   mergeAdapter = true;
-  epochs = 1;
+
+  // Real SFT / shared post-training hyperparameters
+  epochs = 2;
   batchSize = 2;
-  learningRate = 0.0002;
-  optimizer = 'adam';
-  maxSeqLength = 128;
+  learningRate = 2e-4;
+  optimizer = 'adamw';
+  lrSchedule = 'cosine';
+  warmupRatio = 0.05;
+  gradientAccumulationSteps = 2;
+  maxGradNorm = 1.0;
+  weightDecay = 0.01;
+  maxSeqLength = 512;
+  chatTemplate = 'AUTO';
+  maskPromptTokens = true;
+  valSplitRatio = 0.1;
+  deduplicate = true;
+  saveEverySteps = 0;
 
   // Abliteration options
   abliterationMethod = 'PROJECTED';
   layerSelection = 'BEST_SINGLE';
   topK = 3;
   ablationStrength = 1.0;
-  winsorize = true;
+  winsorize = false;
   harmfulPromptsFile = '';
   harmlessPromptsFile = '';
   maxPrompts = 16;
 
-  // Alignment options
+  // Preference alignment & Online RLVR options
   alignmentAlgorithm = 'DPO';
+  alignmentVariant = 'STANDARD';
   alignmentBeta = 0.1;
+  simpoGamma = 0.5;
+  orpoLambda = 0.1;
+  klPenalty = 0.04;
+  clipEpsilon = 0.2;
+  clipEpsilonHigh = 0.28;
+  groupSize = 4;
+  rlvrMaxNewTokens = 64;
+  rlvrTemperature = 0.8;
+  verifierType = 'AUTO';
+  verifierPattern = '';
+  verifierCommand = '';
 
   // Distillation options
   distillationTemperature = 2.0;
   distillationAlpha = 0.5;
 
-  // Optimize options
+  // Optimization options
   optimizationProfile = 'INFERENCE';
   optimizationDtype = '';
 
-  // Evaluate options
-  evalBenchmark = 'perplexity';
+  // Evaluation options
+  evalBenchmark = 'verifiable';
   evalLimit = 32;
+  evalMaxNewTokens = 64;
+  compareBaseModelId = '';
 
   saveToCatalog = true;
   viaStaging = false;
   dryRun = false;
   tagsInput = '';
+
+  // Multi-stage Recipe Pipeline Builder
+  pipelineName = 'chat-sft-dpo-recipe';
+  pipelineStages: RecipeStageSpec[] = [
+    { name: 'Masked SFT', workflowType: 'finetune', peftType: 'LORA', epochs: 2, learningRate: 2e-4 },
+    { name: 'DPO Alignment', workflowType: 'align', alignmentAlgorithm: 'DPO', alignmentBeta: 0.1, peftType: 'LORA', epochs: 1, learningRate: 5e-5 },
+    { name: 'Eval Gate', workflowType: 'evaluate', evalBenchmark: 'verifiable', evalLimit: 32, minPassRate: 0.5 }
+  ];
+
+  // Datasets & Curation workbench
+  datasets: ManagedDataset[] = [];
+  inspectingDataset = false;
+  curatingDataset = false;
+  inspectPathInput = '';
+  inspectTemplate = 'CHATML';
+  datasetInspection: DatasetInspectionResponse | null = null;
+
+  curateName = '';
+  curateSourceMode: 'sessions' | 'file' = 'sessions';
+  curateFromSessions = 'all';
+  curateSourcePath = '';
+  curateChatTemplate = 'CHATML';
+  curateDeduplicate = true;
+  curateIncludeToolCalls = true;
+  curateIncludeThinking = true;
+  curateValSplit = 0.1;
+
+  // Run comparison
+  compareSelection = new Set<string>();
+  comparingRuns = false;
+  comparedRuns: ModelWorkflowJob[] = [];
+
+  // Telemetry chart series selectors
+  readonly lossSelector = (p: MetricHistoryPoint): number | undefined => p.loss;
+  readonly valLossSelector = (p: MetricHistoryPoint): number | undefined => p.valLoss;
+  readonly rewardSelector = (p: MetricHistoryPoint): number | undefined => p.meanReward ?? p.rewardMargin ?? p.passRate;
 
   // Catalog registration form
   regModelId = '';
@@ -153,7 +228,8 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
         if (wf) this.selectedWorkflow = wf;
         if (base) this.baseModelId = base;
         this.openDiagnosticsSection = section === 'diagnostics' || section === 'log-level' || section === 'logging';
-        if (tab === 'jobs') this.activeTab = 2;
+        if (tab === 'jobs' || tab === 'runs') this.activeTab = 3;
+        else if (tab === 'datasets' || tab === 'curation') this.activeTab = 2;
         else if (tab === 'workflows' || tab === 'studio' || wf || base) this.activeTab = 1;
         else if (tab === 'installed' || tab === 'catalog' || tab === 'local-models' || this.openDiagnosticsSection) this.activeTab = 0;
       });
@@ -179,9 +255,13 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       .subscribe({
         next: res => {
           this.catalog = res;
+          this.datasets = res.datasets || [];
           if (!this.baseModelId && res.models?.length) {
             const firstDeployable = res.models.find(m => m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER');
             this.baseModelId = (firstDeployable || res.models[0]).id;
+          }
+          if (!this.selectedManagedDatasetId && this.datasets.length > 0) {
+            this.selectedManagedDatasetId = this.datasets[0].id;
           }
         },
         error: err => {
@@ -226,11 +306,57 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
     return this.catalogModels.filter(m => m.artifactKind === 'PEFT_ADAPTER' || m.deployable === false);
   }
 
+  get isOnlineRlAlgorithm(): boolean {
+    return ['GRPO', 'DRGRPO', 'DAPO', 'GSPO', 'PPO'].includes((this.alignmentAlgorithm || '').toUpperCase());
+  }
+
+  get isPreferencePairAlgorithm(): boolean {
+    return ['DPO', 'SIMPO', 'ORPO'].includes((this.alignmentAlgorithm || '').toUpperCase());
+  }
+
+  get isReferenceFreeAlignment(): boolean {
+    return ['SIMPO', 'ORPO'].includes((this.alignmentAlgorithm || '').toUpperCase());
+  }
+
   selectWorkflow(id: string): void {
     this.selectedWorkflow = id;
     if (id === 'peft-merge' && this.adapterEntries.length > 0 && !this.adapterEntries.some(a => a.id === this.baseModelId)) {
       this.baseModelId = this.adapterEntries[0].id;
     }
+    if (id === 'pretrain') {
+      this.maskPromptTokens = false;
+    } else if (id === 'finetune') {
+      this.maskPromptTokens = true;
+    }
+  }
+
+  applyRecipePreset(preset: RecipePreset): void {
+    this.pipelineName = preset.id;
+    this.pipelineStages = preset.stages.map(s => ({ ...s }));
+    this.studioMode = 'pipeline';
+    this.notify(`Loaded recipe preset: ${preset.label}`);
+  }
+
+  addPipelineStage(): void {
+    this.pipelineStages = [
+      ...this.pipelineStages,
+      { name: `Stage ${this.pipelineStages.length + 1}`, workflowType: 'evaluate', evalBenchmark: 'verifiable', evalLimit: 32 }
+    ];
+  }
+
+  removePipelineStage(index: number): void {
+    if (this.pipelineStages.length <= 1) return;
+    this.pipelineStages = this.pipelineStages.filter((_, i) => i !== index);
+  }
+
+  effectiveDatasetInput(): string | undefined {
+    if (this.datasetMode === 'managed') {
+      return this.selectedManagedDatasetId.trim() || undefined;
+    }
+    if (this.datasetMode === 'file') {
+      return this.datasetPath.trim() || undefined;
+    }
+    return undefined;
   }
 
   launchWorkflow(): void {
@@ -240,13 +366,28 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
     }
     const spec = this.currentWorkflowSpec;
     const useSessions = this.selectedWorkflow === 'finetune' && this.datasetMode === 'sessions';
-    if (spec?.requiresDataset && !useSessions && !this.datasetPath.trim()) {
-      this.notify('Provide a dataset JSONL/CSV path (or switch to Chat Sessions export).');
+    const resolvedDs = this.effectiveDatasetInput();
+    if (spec?.requiresDataset && !useSessions && !resolvedDs) {
+      this.notify('Select a curated dataset, enter a JSONL path, or switch to Chat Sessions export.');
       return;
     }
     if (spec?.supportsTeacher && !this.teacherModelId.trim()) {
       this.notify('Select a teacher model for distillation.');
       return;
+    }
+
+    const postTrainOptions: Record<string, any> = {};
+    if (['finetune', 'align', 'distill', 'pretrain'].includes(this.selectedWorkflow)) {
+      postTrainOptions['chatTemplate'] = this.chatTemplate;
+      postTrainOptions['maskPromptTokens'] = this.selectedWorkflow === 'pretrain' ? false : this.maskPromptTokens;
+      postTrainOptions['lrSchedule'] = this.lrSchedule;
+      postTrainOptions['warmupRatio'] = this.warmupRatio;
+      postTrainOptions['gradientAccumulationSteps'] = this.gradientAccumulationSteps;
+      postTrainOptions['maxGradNorm'] = this.maxGradNorm;
+      postTrainOptions['weightDecay'] = this.weightDecay;
+      postTrainOptions['valSplitRatio'] = this.valSplitRatio;
+      postTrainOptions['deduplicate'] = this.deduplicate;
+      if (this.saveEverySteps > 0) postTrainOptions['saveEverySteps'] = this.saveEverySteps;
     }
 
     const req: StartModelWorkflowRequest = {
@@ -261,8 +402,8 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
 
     if (useSessions) {
       req.fromSessions = this.fromSessions.trim() || 'all';
-    } else if (this.datasetPath.trim()) {
-      req.datasetPath = this.datasetPath.trim();
+    } else if (resolvedDs) {
+      req.datasetPath = resolvedDs;
     }
 
     if (spec?.supportsPeft) {
@@ -298,6 +439,20 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       req.alignmentAlgorithm = this.alignmentAlgorithm;
       req.alignmentBeta = this.alignmentBeta;
       if (this.rewardModelId.trim()) req.rewardModelId = this.rewardModelId.trim();
+      postTrainOptions['alignmentVariant'] = this.alignmentVariant;
+      postTrainOptions['simpoGamma'] = this.simpoGamma;
+      postTrainOptions['orpoLambda'] = this.orpoLambda;
+      if (this.isOnlineRlAlgorithm) {
+        postTrainOptions['klPenalty'] = this.klPenalty;
+        postTrainOptions['clipEpsilon'] = this.clipEpsilon;
+        postTrainOptions['clipEpsilonHigh'] = this.clipEpsilonHigh;
+        postTrainOptions['groupSize'] = this.groupSize;
+        postTrainOptions['maxNewTokens'] = this.rlvrMaxNewTokens;
+        postTrainOptions['temperature'] = this.rlvrTemperature;
+        postTrainOptions['verifierType'] = this.verifierType;
+        if (this.verifierPattern.trim()) postTrainOptions['verifierPattern'] = this.verifierPattern.trim();
+        if (this.verifierCommand.trim()) postTrainOptions['verifierCommand'] = this.verifierCommand.trim();
+      }
     }
 
     if (this.selectedWorkflow === 'distill') {
@@ -314,6 +469,15 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
     if (this.selectedWorkflow === 'evaluate') {
       req.evalBenchmark = this.evalBenchmark;
       req.evalLimit = this.evalLimit;
+      postTrainOptions['chatTemplate'] = this.chatTemplate;
+      postTrainOptions['maxNewTokens'] = this.evalMaxNewTokens;
+      postTrainOptions['verifierType'] = this.verifierType;
+      if (this.verifierPattern.trim()) postTrainOptions['verifierPattern'] = this.verifierPattern.trim();
+      if (this.compareBaseModelId.trim()) postTrainOptions['compareBaseModelId'] = this.compareBaseModelId.trim();
+    }
+
+    if (Object.keys(postTrainOptions).length > 0) {
+      req.postTrainOptions = postTrainOptions;
     }
 
     this.submitting = true;
@@ -326,7 +490,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
             : `Started ${job.workflowType} job ${job.jobId}.`);
           this.selectedJob = job;
           if (!job.dryRun) {
-            this.activeTab = 1;
+            this.activeTab = 3;
             this.loadJobs();
             this.watchJobStream(job.jobId);
           }
@@ -336,6 +500,117 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
         }
       });
   }
+
+  launchPipeline(): void {
+    if (!this.baseModelId.trim()) {
+      this.notify('Select a base model first.');
+      return;
+    }
+    if (!this.pipelineStages.length) {
+      this.notify('Add at least one stage to the post-training recipe.');
+      return;
+    }
+    this.submitting = true;
+    this.workflowsApi.startPipeline({
+      name: this.pipelineName.trim() || 'posttrain-recipe',
+      baseModelId: this.baseModelId.trim(),
+      saveToCatalog: this.saveToCatalog,
+      dryRun: this.dryRun,
+      stages: this.pipelineStages
+    })
+      .pipe(finalize(() => { this.submitting = false; }))
+      .subscribe({
+        next: job => {
+          this.notify(job.dryRun
+            ? `Validated ${this.pipelineStages.length}-stage recipe.`
+            : `Launched ${this.pipelineStages.length}-stage pipeline ${job.jobId}.`);
+          this.selectedJob = job;
+          if (!job.dryRun) {
+            this.activeTab = 3;
+            this.loadJobs();
+            this.watchJobStream(job.jobId);
+          }
+        },
+        error: err => this.notify(err?.error?.message || err?.message || 'Failed to start pipeline.')
+      });
+  }
+
+  // ==================== Datasets & Masking Workbench ====================
+
+  inspectDatasetPath(pathOrId?: string, switchToDatasetsTab = false): void {
+    const target = (pathOrId || this.inspectPathInput || this.effectiveDatasetInput() || '').trim();
+    if (!target) {
+      this.notify('Enter a dataset path or select a curated dataset to inspect.');
+      return;
+    }
+    this.inspectPathInput = target;
+    this.inspectingDataset = true;
+    this.workflowsApi.inspectDataset(target, this.inspectTemplate || this.chatTemplate || 'CHATML', 5)
+      .pipe(finalize(() => { this.inspectingDataset = false; }))
+      .subscribe({
+        next: res => {
+          this.datasetInspection = res;
+          if (switchToDatasetsTab) {
+            this.activeTab = 2;
+          }
+        },
+        error: err => this.notify(err?.error?.message || err?.message || 'Failed to inspect dataset.')
+      });
+  }
+
+  curateNewDataset(): void {
+    if (!this.curateName.trim()) {
+      this.notify('Provide a name for the curated dataset.');
+      return;
+    }
+    this.curatingDataset = true;
+    this.workflowsApi.curateDataset({
+      name: this.curateName.trim(),
+      fromSessions: this.curateSourceMode === 'sessions' ? (this.curateFromSessions.trim() || 'all') : undefined,
+      sourcePath: this.curateSourceMode === 'file' ? this.curateSourcePath.trim() : undefined,
+      chatTemplate: this.curateChatTemplate,
+      deduplicate: this.curateDeduplicate,
+      includeToolCalls: this.curateIncludeToolCalls,
+      includeThinking: this.curateIncludeThinking,
+      requireAssistant: true,
+      valSplitRatio: this.curateValSplit
+    })
+      .pipe(finalize(() => { this.curatingDataset = false; }))
+      .subscribe({
+        next: res => {
+          this.notify(`Curated dataset "${res.dataset.id}" (${res.dataset.trainRows} train / ${res.dataset.valRows} val).`);
+          this.datasetInspection = res.inspection;
+          this.datasets = [res.dataset, ...this.datasets.filter(d => d.id !== res.dataset.id)];
+          this.selectedManagedDatasetId = res.dataset.id;
+          this.curateName = '';
+        },
+        error: err => this.notify(err?.error?.message || err?.message || 'Failed to curate dataset.')
+      });
+  }
+
+  useDatasetInStudio(ds: ManagedDataset): void {
+    this.datasetMode = 'managed';
+    this.selectedManagedDatasetId = ds.id;
+    if (ds.schema === 'PREFERENCE_PAIRS') {
+      this.selectedWorkflow = 'align';
+      this.alignmentAlgorithm = 'DPO';
+    } else if (ds.schema === 'RLVR_PROMPTS') {
+      this.selectedWorkflow = 'align';
+      this.alignmentAlgorithm = 'GRPO';
+    } else if (ds.schema === 'KTO_BINARY') {
+      this.selectedWorkflow = 'align';
+      this.alignmentAlgorithm = 'KTO';
+    } else if (ds.schema === 'RAW_TEXT') {
+      this.selectedWorkflow = 'pretrain';
+    } else {
+      this.selectedWorkflow = 'finetune';
+    }
+    this.studioMode = 'single';
+    this.activeTab = 1;
+    this.notify(`Selected dataset "${ds.id}" (${ds.schema}) for ${this.selectedWorkflow}.`);
+  }
+
+  // ==================== Jobs, Telemetry Charts & Run Comparison ====================
 
   inspectJob(job: ModelWorkflowJob): void {
     this.workflowsApi.getJob(job.jobId, 150).subscribe({
@@ -347,6 +622,80 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       },
       error: err => this.notify(err?.error?.message || err?.message || 'Failed to load job details.')
     });
+  }
+
+  toggleCompareJob(jobId: string, checked: boolean): void {
+    if (checked) this.compareSelection.add(jobId);
+    else this.compareSelection.delete(jobId);
+  }
+
+  runComparison(): void {
+    const ids = Array.from(this.compareSelection);
+    if (ids.length < 2) {
+      this.notify('Select at least 2 runs to compare.');
+      return;
+    }
+    this.comparingRuns = true;
+    this.workflowsApi.compareJobs(ids)
+      .pipe(finalize(() => { this.comparingRuns = false; }))
+      .subscribe({
+        next: res => {
+          this.comparedRuns = res.runs || [];
+        },
+        error: err => this.notify(err?.error?.message || err?.message || 'Failed to compare runs.')
+      });
+  }
+
+  /** Builds an SVG polyline path for any numeric series inside metricsHistory. */
+  buildSeriesPolyline(history: MetricHistoryPoint[] | undefined,
+                      selector: (p: MetricHistoryPoint) => number | undefined,
+                      width = 300,
+                      height = 100): string {
+    if (!history || history.length < 2) return '';
+    const vals: Array<{ i: number; v: number }> = [];
+    history.forEach((pt, idx) => {
+      const v = selector(pt);
+      if (typeof v === 'number' && Number.isFinite(v)) vals.push({ i: idx, v });
+    });
+    if (vals.length < 2) return '';
+    const minV = Math.min(...vals.map(x => x.v));
+    const maxV = Math.max(...vals.map(x => x.v));
+    const span = Math.max(1e-6, maxV - minV);
+    const maxI = Math.max(1, history.length - 1);
+    return vals
+      .map(x => {
+        const px = 8 + (x.i / maxI) * (width - 16);
+        const py = height - 8 - ((x.v - minV) / span) * (height - 16);
+        return `${px.toFixed(1)},${py.toFixed(1)}`;
+      })
+      .join(' ');
+  }
+
+  hasMetricSeries(history: MetricHistoryPoint[] | undefined,
+                  selector: (p: MetricHistoryPoint) => number | undefined): boolean {
+    if (!history) return false;
+    let count = 0;
+    for (const p of history) {
+      const v = selector(p);
+      if (typeof v === 'number' && Number.isFinite(v)) count++;
+      if (count >= 2) return true;
+    }
+    return false;
+  }
+
+  latestSeriesValue(history: MetricHistoryPoint[] | undefined,
+                    selector: (p: MetricHistoryPoint) => number | undefined): string {
+    if (!history) return '—';
+    for (let i = history.length - 1; i >= 0; i--) {
+      const v = selector(history[i]);
+      if (typeof v === 'number' && Number.isFinite(v)) return v.toFixed(4);
+    }
+    return '—';
+  }
+
+  get selectedEvalSamples(): Array<Record<string, any>> {
+    const s = this.selectedJob?.metrics?.['samples'];
+    return Array.isArray(s) ? s : [];
   }
 
   watchJobStream(jobId: string): void {
@@ -466,6 +815,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
   prepareWorkflowForModel(modelId: string, workflowId: string): void {
     this.selectedWorkflow = workflowId;
     this.baseModelId = modelId;
+    this.studioMode = 'single';
     this.activeTab = 1;
   }
 

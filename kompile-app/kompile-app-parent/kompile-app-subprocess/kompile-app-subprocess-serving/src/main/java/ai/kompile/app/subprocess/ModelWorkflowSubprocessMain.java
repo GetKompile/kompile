@@ -9,6 +9,8 @@
  */
 package ai.kompile.app.subprocess;
 
+import ai.kompile.app.subprocess.posttrain.PostTrainData;
+import ai.kompile.app.subprocess.posttrain.PostTrainEngines;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -208,21 +210,49 @@ public final class ModelWorkflowSubprocessMain {
             int epochs = positiveInt(trainCfg, "epochs", 1);
             int batchSize = positiveInt(trainCfg, "batchSize", 2);
             double lr = positiveDouble(trainCfg, "learningRate", usePeft ? 2e-4 : 5e-5);
-            String optimizerName = stringVal(trainCfg, "optimizer", "adam");
-            int maxSeqLen = positiveInt(trainCfg, "maxSeqLength", 128);
-
-            reporter.phase("DATASET", 25.0, "Preparing fine-tuning dataset");
-            List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, batchSize, maxSeqLen, false);
-            if (batches.isEmpty()) {
-                throw new IllegalArgumentException("Dataset produced 0 training batches: " + args.datasetPath());
-            }
-
-            TrainOutcome outcome = runTrainingLoop(activeGraph, batches, epochs, lr, optimizerName, 30.0, 82.0, reporter);
+            String optimizerName = stringVal(trainCfg, "optimizer", "adamw");
+            int maxSeqLen = positiveInt(trainCfg, "maxSeqLength", 512);
+            boolean maskPromptTokens = boolVal(trainCfg, "maskPromptTokens", true);
 
             Path outputDir = requireOutputDir(args);
             String outputModelId = defaultOutputId(args, usePeft ? "-peft-" + peftType.toLowerCase(Locale.ROOT) : "-finetuned");
             String artifactKind = (usePeft && !mergeAdapter) ? "PEFT_ADAPTER" : "MODEL";
             boolean deployable = "MODEL".equals(artifactKind);
+
+            TrainOutcome outcome;
+            Map<String, Object> engineExtra = Collections.emptyMap();
+            int datasetBatchCount;
+            if (isLanguageModelGraph(activeGraph)) {
+                String inVar = findPrimaryInputVar(activeGraph);
+                String logitsVar = findLogitsOutput(activeGraph);
+                long vocabSize = inferVocabSize(activeGraph, activeGraph.getVariable(logitsVar));
+                if (vocabSize <= 0) {
+                    throw new IllegalStateException("Cannot determine vocabSize for LLM fine-tuning");
+                }
+                Tokenizer tokenizer = tryLoadTokenizer(args.tokenizerPath(), args.baseModelDir(), modelFile.getParentFile());
+                Path modelDir = args.baseModelDir() != null && !args.baseModelDir().isBlank()
+                        ? Path.of(args.baseModelDir()) : modelFile.getParentFile().toPath();
+                try {
+                    PostTrainEngines.EngineOutcome eo = PostTrainEngines.runCausalSft(
+                            activeGraph, inVar, logitsVar, vocabSize, args, tokenizer, modelDir, outputDir,
+                            maskPromptTokens,
+                            (g, dest) -> saveCleanTrainedModel(modelFile, g, dest),
+                            reporter);
+                    outcome = new TrainOutcome(eo.initialLoss(), eo.finalLoss(), eo.stepsCompleted());
+                    engineExtra = eo.extraMetrics();
+                    datasetBatchCount = (int) Math.max(1L, eo.stepsCompleted() / Math.max(1, epochs));
+                } finally {
+                    closeQuietly(tokenizer);
+                }
+            } else {
+                reporter.phase("DATASET", 25.0, "Preparing fine-tuning dataset");
+                List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, batchSize, maxSeqLen, false);
+                if (batches.isEmpty()) {
+                    throw new IllegalArgumentException("Dataset produced 0 training batches: " + args.datasetPath());
+                }
+                datasetBatchCount = batches.size();
+                outcome = runTrainingLoop(activeGraph, batches, epochs, lr, optimizerName, 30.0, 82.0, reporter);
+            }
 
             reporter.phase("SAVING", 88.0, "Saving output artifact " + outputModelId);
             Path savedModelPath;
@@ -258,6 +288,7 @@ public final class ModelWorkflowSubprocessMain {
             metrics.put("trainableParameters", trainableParams);
             metrics.put("totalParameters", totalParams);
             metrics.put("merged", !usePeft || mergeAdapter);
+            metrics.putAll(engineExtra);
 
             Map<String, Object> configSummary = new LinkedHashMap<>(trainCfg);
             configSummary.put("peftType", usePeft ? peftType : "FULL");
@@ -265,12 +296,13 @@ public final class ModelWorkflowSubprocessMain {
             configSummary.put("learningRate", lr);
             configSummary.put("epochs", epochs);
             configSummary.put("batchSize", batchSize);
+            configSummary.put("maskPromptTokens", maskPromptTokens);
 
             String trainingType = usePeft ? peftType : "FINETUNE";
             Path manifestPath = writeArtifactManifest(
                     args.jobId(), args.baseModelId(), outputModelId, trainingType, artifactKind,
                     deployable, outputDir, savedModelPath,
-                    datasetSummary(args, batches.size()), configSummary, metrics, copiedAssets);
+                    datasetSummary(args, datasetBatchCount), configSummary, metrics, copiedAssets);
 
             return buildCompletionResult(outputModelId, trainingType, artifactKind, deployable,
                     outputDir, savedModelPath, manifestPath, metrics, copiedAssets);
@@ -376,14 +408,39 @@ public final class ModelWorkflowSubprocessMain {
                 activeGraph = peftModel.getModel();
             }
 
-            reporter.phase("DATASET", 25.0, "Loading preference dataset for " + algorithm);
-            List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, batchSize, maxSeqLen, true);
-            if (batches.isEmpty()) {
-                throw new IllegalArgumentException("Alignment dataset produced 0 batches: " + args.datasetPath());
+            TrainOutcome outcome;
+            Map<String, Object> engineExtra = Collections.emptyMap();
+            int datasetBatchCount;
+            if (isLanguageModelGraph(activeGraph)) {
+                String inVar = findPrimaryInputVar(activeGraph);
+                String logitsVar = findLogitsOutput(activeGraph);
+                long vocabSize = inferVocabSize(activeGraph, activeGraph.getVariable(logitsVar));
+                if (vocabSize <= 0) {
+                    throw new IllegalStateException("Cannot determine vocabSize for " + algorithm + " alignment");
+                }
+                Tokenizer tokenizer = tryLoadTokenizer(args.tokenizerPath(), args.baseModelDir(), modelFile.getParentFile());
+                Path modelDir = args.baseModelDir() != null && !args.baseModelDir().isBlank()
+                        ? Path.of(args.baseModelDir()) : modelFile.getParentFile().toPath();
+                try {
+                    PostTrainEngines.EngineOutcome eo = PostTrainEngines.runAlignment(
+                            activeGraph, modelFile, inVar, logitsVar, vocabSize,
+                            args, tokenizer, modelDir, reporter);
+                    outcome = new TrainOutcome(eo.initialLoss(), eo.finalLoss(), eo.stepsCompleted());
+                    engineExtra = eo.extraMetrics();
+                    datasetBatchCount = (int) Math.max(1L, eo.stepsCompleted() / Math.max(1, epochs));
+                } finally {
+                    closeQuietly(tokenizer);
+                }
+            } else {
+                reporter.phase("DATASET", 25.0, "Loading preference dataset for " + algorithm);
+                List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, batchSize, maxSeqLen, true);
+                if (batches.isEmpty()) {
+                    throw new IllegalArgumentException("Alignment dataset produced 0 batches: " + args.datasetPath());
+                }
+                datasetBatchCount = batches.size();
+                outcome = runTrainingLoop(activeGraph, batches, epochs, lr,
+                        stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, reporter);
             }
-
-            TrainOutcome outcome = runTrainingLoop(activeGraph, batches, epochs, lr,
-                    stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, reporter);
 
             Path outputDir = requireOutputDir(args);
             String outputModelId = defaultOutputId(args, "-" + algorithm.toLowerCase(Locale.ROOT));
@@ -411,6 +468,7 @@ public final class ModelWorkflowSubprocessMain {
             metrics.put("finalLoss", outcome.finalLoss);
             metrics.put("epochsCompleted", epochs);
             metrics.put("stepsCompleted", outcome.stepsCompleted);
+            metrics.putAll(engineExtra);
 
             Map<String, Object> configSummary = new LinkedHashMap<>(alignCfg);
             configSummary.put("algorithm", algorithm);
@@ -424,7 +482,7 @@ public final class ModelWorkflowSubprocessMain {
             Path manifestPath = writeArtifactManifest(
                     args.jobId(), args.baseModelId(), outputModelId, "ALIGNMENT_" + algorithm, "MODEL",
                     true, outputDir, savedModelPath,
-                    datasetSummary(args, batches.size()), configSummary, metrics, copiedAssets);
+                    datasetSummary(args, datasetBatchCount), configSummary, metrics, copiedAssets);
 
             return buildCompletionResult(outputModelId, "ALIGNMENT_" + algorithm, "MODEL", true,
                     outputDir, savedModelPath, manifestPath, metrics, copiedAssets);
@@ -456,38 +514,63 @@ public final class ModelWorkflowSubprocessMain {
         SameDiff student = SameDiff.load(studentFile, true);
         SameDiff teacher = SameDiff.load(teacherFile, false);
         try {
-            reporter.phase("DATASET", 25.0, "Loading distillation dataset");
-            List<MultiDataSet> rawBatches = loadTrainingBatches(student, args, batchSize, maxSeqLen, false);
-            if (rawBatches.isEmpty()) {
-                throw new IllegalArgumentException("Distillation dataset produced 0 batches");
-            }
-
-            // Generate teacher soft targets where shapes align with student label output
-            String teacherOutVar = findPrimaryOutputVar(teacher);
-            String teacherInVar = findPrimaryInputVar(teacher);
-            List<MultiDataSet> distilledBatches = new ArrayList<>(rawBatches.size());
-            for (MultiDataSet batch : rawBatches) {
-                INDArray features = batch.getFeatures(0);
-                INDArray labels = batch.getLabels(0);
-                if (teacherOutVar != null && teacherInVar != null) {
-                    try {
-                        Map<String, INDArray> teacherInputs = buildModelInputMap(teacher, teacherInVar, features);
-                        INDArray teacherOut = teacher.outputSingle(teacherInputs, teacherOutVar);
-                        if (teacherOut != null && Arrays.equals(teacherOut.shape(), labels.shape())) {
-                            INDArray soft = teacherOut.div(temperature);
-                            INDArray blended = soft.mul(alpha).add(labels.mul(1.0 - alpha));
-                            distilledBatches.add(new MultiDataSet(batch.getFeatures(), new INDArray[]{blended}));
-                            continue;
-                        }
-                    } catch (Exception ignored) {
-                        // Fall back to ground-truth batch if teacher input shape differs.
-                    }
+            TrainOutcome outcome;
+            Map<String, Object> engineExtra = Collections.emptyMap();
+            int batchCount;
+            if (isLanguageModelGraph(student) && isLanguageModelGraph(teacher)) {
+                String sIn = findPrimaryInputVar(student);
+                String sLogits = findLogitsOutput(student);
+                long sVocab = inferVocabSize(student, student.getVariable(sLogits));
+                String tIn = findPrimaryInputVar(teacher);
+                String tLogits = findLogitsOutput(teacher);
+                long tVocab = inferVocabSize(teacher, teacher.getVariable(tLogits));
+                Tokenizer tokenizer = tryLoadTokenizer(args.tokenizerPath(), args.baseModelDir(), studentFile.getParentFile());
+                Path modelDir = args.baseModelDir() != null && !args.baseModelDir().isBlank()
+                        ? Path.of(args.baseModelDir()) : studentFile.getParentFile().toPath();
+                try {
+                    PostTrainEngines.EngineOutcome eo = PostTrainEngines.runCausalDistillation(
+                            student, teacher, sIn, sLogits, sVocab, tIn, tLogits, tVocab,
+                            args, tokenizer, modelDir, reporter);
+                    outcome = new TrainOutcome(eo.initialLoss(), eo.finalLoss(), eo.stepsCompleted());
+                    engineExtra = eo.extraMetrics();
+                    batchCount = (int) Math.max(1L, eo.stepsCompleted() / Math.max(1, epochs));
+                } finally {
+                    closeQuietly(tokenizer);
                 }
-                distilledBatches.add(batch);
-            }
+            } else {
+                reporter.phase("DATASET", 25.0, "Loading distillation dataset");
+                List<MultiDataSet> rawBatches = loadTrainingBatches(student, args, batchSize, maxSeqLen, false);
+                if (rawBatches.isEmpty()) {
+                    throw new IllegalArgumentException("Distillation dataset produced 0 batches");
+                }
 
-            TrainOutcome outcome = runTrainingLoop(student, distilledBatches, epochs, lr,
-                    stringVal(trainCfg, "optimizer", "adam"), 35.0, 82.0, reporter);
+                // Generate teacher soft targets where shapes align with student label output
+                String teacherOutVar = findPrimaryOutputVar(teacher);
+                String teacherInVar = findPrimaryInputVar(teacher);
+                List<MultiDataSet> distilledBatches = new ArrayList<>(rawBatches.size());
+                for (MultiDataSet batch : rawBatches) {
+                    INDArray features = batch.getFeatures(0);
+                    INDArray labels = batch.getLabels(0);
+                    if (teacherOutVar != null && teacherInVar != null) {
+                        try {
+                            Map<String, INDArray> teacherInputs = buildModelInputMap(teacher, teacherInVar, features);
+                            INDArray teacherOut = teacher.outputSingle(teacherInputs, teacherOutVar);
+                            if (teacherOut != null && Arrays.equals(teacherOut.shape(), labels.shape())) {
+                                INDArray soft = teacherOut.div(temperature);
+                                INDArray blended = soft.mul(alpha).add(labels.mul(1.0 - alpha));
+                                distilledBatches.add(new MultiDataSet(batch.getFeatures(), new INDArray[]{blended}));
+                                continue;
+                            }
+                        } catch (Exception ignored) {
+                            // Fall back to ground-truth batch if teacher input shape differs.
+                        }
+                    }
+                    distilledBatches.add(batch);
+                }
+                batchCount = distilledBatches.size();
+                outcome = runTrainingLoop(student, distilledBatches, epochs, lr,
+                        stringVal(trainCfg, "optimizer", "adam"), 35.0, 82.0, reporter);
+            }
 
             Path outputDir = requireOutputDir(args);
             String outputModelId = defaultOutputId(args, "-distilled");
@@ -505,6 +588,7 @@ public final class ModelWorkflowSubprocessMain {
             metrics.put("finalLoss", outcome.finalLoss);
             metrics.put("epochsCompleted", epochs);
             metrics.put("stepsCompleted", outcome.stepsCompleted);
+            metrics.putAll(engineExtra);
 
             Map<String, Object> configSummary = new LinkedHashMap<>(distillCfg);
             configSummary.put("teacherModelId", args.teacherModelId());
@@ -516,7 +600,7 @@ public final class ModelWorkflowSubprocessMain {
             Path manifestPath = writeArtifactManifest(
                     args.jobId(), args.baseModelId(), outputModelId, "DISTILLATION", "MODEL",
                     true, outputDir, savedModelPath,
-                    datasetSummary(args, distilledBatches.size()), configSummary, metrics, copiedAssets);
+                    datasetSummary(args, batchCount), configSummary, metrics, copiedAssets);
 
             return buildCompletionResult(outputModelId, "DISTILLATION", "MODEL", true,
                     outputDir, savedModelPath, manifestPath, metrics, copiedAssets);
@@ -691,17 +775,41 @@ public final class ModelWorkflowSubprocessMain {
         reporter.phase("LOADING", 10.0, "Loading model for continued pretraining");
         SameDiff sd = SameDiff.load(modelFile, true);
         try {
-            reporter.phase("DATASET", 25.0, "Loading pretraining corpus");
-            List<MultiDataSet> batches = loadTrainingBatches(sd, args, batchSize, maxSeqLen, false);
-            if (batches.isEmpty()) {
-                throw new IllegalArgumentException("Pretraining dataset produced 0 batches: " + args.datasetPath());
-            }
-
-            TrainOutcome outcome = runTrainingLoop(sd, batches, epochs, lr,
-                    stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, reporter);
-
             Path outputDir = requireOutputDir(args);
             String outputModelId = defaultOutputId(args, "-pretrained");
+            TrainOutcome outcome;
+            Map<String, Object> engineExtra = Collections.emptyMap();
+            int batchCount;
+            if (isLanguageModelGraph(sd)) {
+                String inVar = findPrimaryInputVar(sd);
+                String logitsVar = findLogitsOutput(sd);
+                long vocabSize = inferVocabSize(sd, sd.getVariable(logitsVar));
+                Tokenizer tokenizer = tryLoadTokenizer(args.tokenizerPath(), args.baseModelDir(), modelFile.getParentFile());
+                Path modelDir = args.baseModelDir() != null && !args.baseModelDir().isBlank()
+                        ? Path.of(args.baseModelDir()) : modelFile.getParentFile().toPath();
+                try {
+                    PostTrainEngines.EngineOutcome eo = PostTrainEngines.runCausalSft(
+                            sd, inVar, logitsVar, vocabSize, args, tokenizer, modelDir, outputDir,
+                            false,
+                            (g, dest) -> saveCleanTrainedModel(modelFile, g, dest),
+                            reporter);
+                    outcome = new TrainOutcome(eo.initialLoss(), eo.finalLoss(), eo.stepsCompleted());
+                    engineExtra = eo.extraMetrics();
+                    batchCount = (int) Math.max(1L, eo.stepsCompleted() / Math.max(1, epochs));
+                } finally {
+                    closeQuietly(tokenizer);
+                }
+            } else {
+                reporter.phase("DATASET", 25.0, "Loading pretraining corpus");
+                List<MultiDataSet> batches = loadTrainingBatches(sd, args, batchSize, maxSeqLen, false);
+                if (batches.isEmpty()) {
+                    throw new IllegalArgumentException("Pretraining dataset produced 0 batches: " + args.datasetPath());
+                }
+                batchCount = batches.size();
+                outcome = runTrainingLoop(sd, batches, epochs, lr,
+                        stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, reporter);
+            }
+
             reporter.phase("SAVING", 88.0, "Saving pretrained model " + outputModelId);
             Path savedModelPath = outputDir.resolve(outputModelId + "." + args.effectiveSaveFormat());
             saveCleanTrainedModel(modelFile, sd, savedModelPath);
@@ -713,11 +821,12 @@ public final class ModelWorkflowSubprocessMain {
             metrics.put("finalLoss", outcome.finalLoss);
             metrics.put("epochsCompleted", epochs);
             metrics.put("stepsCompleted", outcome.stepsCompleted);
+            metrics.putAll(engineExtra);
 
             Path manifestPath = writeArtifactManifest(
                     args.jobId(), args.baseModelId(), outputModelId, "PRETRAIN", "MODEL",
                     true, outputDir, savedModelPath,
-                    datasetSummary(args, batches.size()), trainCfg, metrics, copiedAssets);
+                    datasetSummary(args, batchCount), trainCfg, metrics, copiedAssets);
 
             return buildCompletionResult(outputModelId, "PRETRAIN", "MODEL", true,
                     outputDir, savedModelPath, manifestPath, metrics, copiedAssets);
@@ -746,26 +855,24 @@ public final class ModelWorkflowSubprocessMain {
 
             Tokenizer tokenizer = tryLoadTokenizer(args.tokenizerPath(), args.baseModelDir(), modelFile.getParentFile());
             String logitsName = findLogitsOutput(sd);
-            if ("perplexity".equals(benchmark) && tokenizer != null && logitsName != null) {
-                reporter.phase("EVALUATING", 50.0, "Running sliding-window perplexity evaluation (" + logitsName + ")");
-                String evalText = loadEvaluationText(args.datasetPath(), maxSamples);
+            String inName = findPrimaryInputVar(sd);
+            Path modelDir = args.baseModelDir() != null && !args.baseModelDir().isBlank()
+                    ? Path.of(args.baseModelDir()) : modelFile.getParentFile().toPath();
+
+            Map<String, Object> llmEvalMetrics = null;
+            if (isLanguageModelGraph(sd) && logitsName != null && inName != null) {
                 try {
-                    String inName = findPrimaryInputVar(sd);
-                    PerplexityEvaluator.PerplexityResult ppl = PerplexityEvaluator.evaluate(
-                            sd, tokenizer, evalText, contextLen, stride,
-                            inName != null ? inName : "input_ids", logitsName);
-                    metrics.put("perplexity", ppl.getPerplexity());
-                    metrics.put("bitsPerByte", ppl.getBitsPerByte());
-                    metrics.put("avgNegLogLikelihood", ppl.getAvgNegLogLikelihood());
-                    metrics.put("numTokens", ppl.getNumTokens());
-                    metrics.put("evaluationTimeMs", ppl.getEvaluationTimeMs());
+                    llmEvalMetrics = PostTrainEngines.runLlmEvaluation(sd, inName, logitsName, args, tokenizer, modelDir, reporter);
                 } finally {
                     closeQuietly(tokenizer);
                 }
             } else {
-                if (tokenizer != null) {
-                    closeQuietly(tokenizer);
-                }
+                closeQuietly(tokenizer);
+            }
+
+            if (llmEvalMetrics != null) {
+                metrics.putAll(llmEvalMetrics);
+            } else {
                 reporter.phase("EVALUATING", 50.0, "Running dataset loss / accuracy evaluation");
                 List<MultiDataSet> batches = loadTrainingBatches(sd, args, 2, contextLen, false);
                 if (batches.isEmpty()) {
@@ -1736,12 +1843,24 @@ public final class ModelWorkflowSubprocessMain {
     }
 
     private static void saveCleanTrainedModel(File originalBaseFile, SameDiff trainedGraph, Path destination) throws IOException {
-        if (!trainedGraph.hasVariable(WORKFLOW_TARGET_IDS_VAR) && !trainedGraph.hasVariable(WORKFLOW_CAUSAL_LOSS_VAR)) {
+        boolean hasTrainingVars = false;
+        for (SDVariable v : trainedGraph.variables()) {
+            String n = v.name();
+            if (n.equals(WORKFLOW_TARGET_IDS_VAR) || n.equals(WORKFLOW_CAUSAL_LOSS_VAR)
+                    || n.startsWith("_pt_") || n.startsWith("_al_") || n.startsWith("_kto_")
+                    || n.startsWith("_rl_") || n.startsWith("_kd_") || n.startsWith("_simpo_")
+                    || n.startsWith("_orpo_") || n.startsWith("_dpo_") || n.startsWith("_ipo_")
+                    || n.startsWith("_rdpo_")) {
+                hasTrainingVars = true;
+                break;
+            }
+        }
+        if (!hasTrainingVars) {
             trainedGraph.save(destination.toFile(), false);
             return;
         }
         // Copy updated variable weights back into a clean base graph so no training-only
-        // placeholders (workflow_target_ids) leak into the saved inference .sdz artifact.
+        // placeholders or loss variables leak into the saved inference .sdz artifact.
         SameDiff clean = SameDiff.load(originalBaseFile, false);
         try {
             for (SDVariable v : clean.variables()) {

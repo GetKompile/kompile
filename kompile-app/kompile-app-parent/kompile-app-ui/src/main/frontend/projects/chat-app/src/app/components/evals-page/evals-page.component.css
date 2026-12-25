@@ -103,3 +103,25 @@
 .floor-fail { border-color: rgba(211, 47, 47, 0.6); color: #d32f2f; background: rgba(211, 47, 47, 0.12); }
 .whatif-box { margin-top: 14px; padding: 12px; border-radius: 8px; border: 1px solid rgba(128, 128, 128, 0.24); }
 .mini-btn { font-size: 11px; line-height: 24px; min-height: 26px; padding: 0 8px; }
+
+@media (max-width: 768px) {
+  .evals-page { padding: 12px 10px; overflow-x: hidden; }
+  .filter-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .field-sm,
+  .field-grow,
+  .filter-row mat-form-field,
+  .form-grid mat-form-field,
+  .panel-card mat-form-field {
+    width: 100%;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .form-grid { grid-template-columns: 1fr; gap: 8px; }
+  .field-span-2 { grid-column: span 1; }
+  .charts-grid { grid-template-columns: 1fr; }
+  .evals-page input,
+  .evals-page select,
+  .evals-page textarea {
+    font-size: 16px;
+  }
+}

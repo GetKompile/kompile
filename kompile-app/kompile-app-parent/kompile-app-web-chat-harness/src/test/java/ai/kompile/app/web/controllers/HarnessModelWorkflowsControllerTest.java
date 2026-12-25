@@ -109,4 +109,31 @@ class HarnessModelWorkflowsControllerTest {
         assertThrows(ResponseStatusException.class, () -> controller.listJobs("bogus"));
         assertThrows(ResponseStatusException.class, () -> controller.startWorkflow(null));
     }
+
+    @Test
+    void delegatesPostTrainingDatasetInspectCuratePipelineAndCompareToCliBridge() throws Exception {
+        List<List<String>> recorded = new ArrayList<>();
+        HarnessModelWorkflowsWebService service = new HarnessModelWorkflowsWebService((args, timeout) -> {
+            recorded.add(List.copyOf(args));
+            if (args.contains("datasets")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"count\":1,\"datasets\":[{\"id\":\"sft-1\"}]}", "");
+            if (args.contains("inspect-dataset")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"schema\":\"SFT_CONVERSATIONS\",\"totalRows\":5}", "");
+            if (args.contains("curate-dataset")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"dataset\":{\"id\":\"curated-v1\",\"trainRows\":8,\"valRows\":2}}", "");
+            if (args.contains("pipeline")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"jobId\":\"wf-pipeline-1\",\"workflowType\":\"PIPELINE\",\"dryRun\":true}", "");
+            if (args.contains("compare-jobs")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"count\":2,\"runs\":[{\"jobId\":\"wf-a\"},{\"jobId\":\"wf-b\"}]}", "");
+            return new HarnessModelWorkflowsWebService.CommandOutcome(1, "", "unexpected args: " + args);
+        });
+        HarnessModelWorkflowsController controller = new HarnessModelWorkflowsController(service);
+
+        assertEquals(1, controller.listDatasets().path("count").asInt());
+        assertEquals("SFT_CONVERSATIONS", controller.inspectDataset(
+                new HarnessModelWorkflowsWebService.InspectDatasetRequest("/tmp/train.jsonl", "CHATML", 5)).path("schema").asText());
+        assertEquals("curated-v1", controller.curateDataset(
+                new HarnessModelWorkflowsWebService.CurateDatasetRequest("curated-v1", "/tmp/raw.jsonl", null, "CHATML",
+                        true, true, true, true, null, null, 0.2, 42L, List.of())).path("dataset").path("id").asText());
+        var pipeSpec = ai.kompile.cli.common.util.JsonUtils.standardMapper().readTree(
+                "{\"name\":\"sft-dpo\",\"baseModelId\":\"qwen\",\"dryRun\":true,\"stages\":[{\"workflowType\":\"finetune\"}]}");
+        assertEquals("wf-pipeline-1", controller.startPipeline(pipeSpec).path("jobId").asText());
+        assertEquals(2, controller.compareJobs("wf-a,wf-b").path("count").asInt());
+        assertTrue(recorded.get(4).containsAll(List.of("local-models", "compare-jobs", "wf-a,wf-b", "--json")));
+    }
 }

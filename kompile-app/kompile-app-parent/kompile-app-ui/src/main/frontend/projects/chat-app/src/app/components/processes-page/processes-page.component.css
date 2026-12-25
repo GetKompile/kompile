@@ -138,7 +138,8 @@
   .compact-select,
   .tail-select,
   .grow-field,
-  .toolbar-row mat-form-field {
+  .toolbar-row mat-form-field,
+  .form-grid mat-form-field {
     width: 100%;
     min-width: 0;
   }

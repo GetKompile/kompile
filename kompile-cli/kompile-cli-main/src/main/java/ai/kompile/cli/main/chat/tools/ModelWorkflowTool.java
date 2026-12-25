@@ -11,6 +11,7 @@ package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.models.ModelWorkflowService;
+import ai.kompile.cli.main.models.PostTrainDatasetService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -32,8 +33,10 @@ import java.util.Set;
 public final class ModelWorkflowTool implements CliTool {
 
     private static final Set<String> ACTIONS = Set.of(
-            "catalog", "run", "list_jobs", "status", "logs", "cancel", "register_model");
-    private static final Set<String> MUTATING_ACTIONS = Set.of("run", "cancel", "register_model");
+            "catalog", "run", "run_pipeline", "list_jobs", "status", "logs", "cancel",
+            "register_model", "list_datasets", "inspect_dataset", "curate_dataset", "compare_jobs");
+    private static final Set<String> MUTATING_ACTIONS = Set.of(
+            "run", "run_pipeline", "cancel", "register_model", "curate_dataset");
 
     private final ObjectMapper mapper;
 
@@ -148,6 +151,17 @@ public final class ModelWorkflowTool implements CliTool {
                 .put("description", "status/logs/cancel: workflow job id.");
         props.putObject("status").put("type", "string")
                 .put("description", "list_jobs: all | running | completed | failed | cancelled.");
+        props.putObject("postTrainOptions").put("type", "object")
+                .put("description", "run: post-training config (chatTemplate, maskPromptTokens, lrSchedule, warmupRatio, gradientAccumulationSteps, maxGradNorm, weightDecay, valSplitRatio, alignmentVariant, simpoGamma, orpoLambda, klPenalty, clipEpsilon, clipEpsilonHigh, groupSize, maxNewTokens, temperature, verifierType, verifierPattern, verifierCommand, compareBaseModelId).");
+        props.putObject("pipeline").put("type", "object")
+                .put("description", "run_pipeline: multi-stage recipe spec ({name, baseModelId, stages:[...]}).");
+        props.putObject("chatTemplate").put("type", "string")
+                .put("description", "inspect_dataset/curate_dataset: AUTO | CHATML | QWEN | LLAMA3 | MISTRAL | ALPACA | RAW.");
+        props.putObject("datasetName").put("type", "string")
+                .put("description", "curate_dataset: target curated dataset name.");
+        ObjectNode cmpIds = props.putObject("jobIds").put("type", "array")
+                .put("description", "compare_jobs: list of job IDs to compare side-by-side.");
+        cmpIds.putObject("items").put("type", "string");
         props.putObject("tail").put("type", "integer").put("default", 100);
         schema.putArray("required").add("action");
         return schema;
@@ -194,6 +208,21 @@ public final class ModelWorkflowTool implements CliTool {
                         params.path("adapterOnly").asBoolean(false),
                         readStringList(params.path("tags")));
                 case "run" -> ModelWorkflowService.startWorkflow(home, installRoot, toRequest(params), null);
+                case "run_pipeline" -> ModelWorkflowService.startPipeline(home, installRoot,
+                        params.has("pipeline") ? params.get("pipeline") : params);
+                case "list_datasets" -> PostTrainDatasetService.listDatasets(home);
+                case "inspect_dataset" -> PostTrainDatasetService.inspectDataset(
+                        home, requiredText(params, "datasetPath"), optionalText(params, "chatTemplate"),
+                        params.path("evalLimit").asInt(5));
+                case "curate_dataset" -> PostTrainDatasetService.curateDataset(home, new PostTrainDatasetService.CurateRequest(
+                        requiredText(params, "datasetName"),
+                        optionalText(params, "datasetPath"),
+                        optionalText(params, "fromSessions"),
+                        optionalText(params, "chatTemplate"),
+                        params.has("deduplicate") ? params.get("deduplicate").asBoolean() : Boolean.TRUE,
+                        Boolean.TRUE, Boolean.TRUE, Boolean.TRUE, null, null,
+                        optionalDouble(params, "valSplitRatio"), 42L, readStringList(params.path("tags"))));
+                case "compare_jobs" -> ModelWorkflowService.compareJobs(home, readStringList(params.path("jobIds")));
                 default -> throw new IllegalStateException("Unhandled action: " + action);
             };
             return ToolResult.success("model_workflow " + action,
@@ -251,8 +280,15 @@ public final class ModelWorkflowTool implements CliTool {
                 optionalText(p, "heapSize"),
                 optionalText(p, "javaExecutable"),
                 optionalText(p, "placement"),
-                readStringMap(p.path("environment"))
+                readStringMap(p.path("environment")),
+                readObjectMap(p.path("postTrainOptions"))
         );
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> readObjectMap(JsonNode node) {
+        if (node == null || !node.isObject() || node.isEmpty()) return null;
+        return ai.kompile.cli.common.util.JsonUtils.standardMapper().convertValue(node, java.util.LinkedHashMap.class);
     }
 
     private static Map<String, String> readStringMap(JsonNode node) {

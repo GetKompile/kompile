@@ -5,9 +5,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -70,6 +76,7 @@ fun ProcessesAndLogsScreen(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = { Text("Processes, Tasks & Logs") },
@@ -89,7 +96,12 @@ fun ProcessesAndLogsScreen(
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+        ) {
             ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
                 tabs.forEachIndexed { idx, label ->
                     Tab(selected = tab == idx, onClick = { tab = idx }, text = { Text(label) })
@@ -146,8 +158,8 @@ fun ProcessesAndLogsScreen(
                         }
                         var resumeId by remember { mutableStateOf("") }
                         var resumePrompt by remember { mutableStateOf("Continue from where you left off.") }
-                        OutlinedTextField(value = resumeId, onValueChange = { resumeId = it }, label = { Text("Subagent session ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = resumePrompt, onValueChange = { resumePrompt = it }, label = { Text("Resume prompt") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = resumeId, onValueChange = { resumeId = it }, label = { Text("Subagent session ID") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                        OutlinedTextField(value = resumePrompt, onValueChange = { resumePrompt = it }, label = { Text("Resume prompt") }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         Button(
                             onClick = { if (resumeId.isNotBlank()) harnessVm.resumeSubagent(resumeId.trim(), resumePrompt) },
                             enabled = resumeId.isNotBlank(),
@@ -157,7 +169,7 @@ fun ProcessesAndLogsScreen(
                     2 -> {
                         Text("Mobile & Harness Logs (${logs.size})", style = MaterialTheme.typography.titleSmall)
                         var searchQ by remember { mutableStateOf("") }
-                        OutlinedTextField(value = searchQ, onValueChange = { searchQ = it }, label = { Text("Filter / Search inside log") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = searchQ, onValueChange = { searchQ = it }, label = { Text("Filter / Search inside log") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         logs.forEach { log ->
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Row(

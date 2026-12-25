@@ -867,6 +867,9 @@ private struct SessionsSheetView: View {
                 Section("New Session") {
                     HStack {
                         TextField("Session title", text: $newTitle)
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutPriority(1)
                         Button("Create") {
                             let t = newTitle.isEmpty ? "Mobile Session" : newTitle
                             newTitle = ""
@@ -916,6 +919,7 @@ private struct SessionsSheetView: View {
                 if let targetId = renameTargetId {
                     Section("Rename Session") {
                         TextField("New title", text: $renameTitle)
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                         Button("Save Name") {
                             let t = renameTitle
                             renameTargetId = nil
@@ -924,6 +928,7 @@ private struct SessionsSheetView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Chat Sessions")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

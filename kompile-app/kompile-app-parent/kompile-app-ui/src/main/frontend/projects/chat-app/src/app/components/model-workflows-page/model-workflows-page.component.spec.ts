@@ -194,4 +194,110 @@ describe('ModelWorkflowsPageComponent', () => {
     // Refreshes catalog after registration
     http.expectOne('/api/agents/chat/models/workflows/catalog').flush(sampleCatalog);
   });
+
+  it('sends post-training options for masked SFT, inspects datasets, launches pipelines, and compares runs', () => {
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush({
+      ...sampleCatalog,
+      datasets: [
+        {
+          id: 'coding-sft',
+          name: 'coding-sft',
+          schema: 'SFT_CONVERSATIONS',
+          trainRows: 40,
+          valRows: 4,
+          trainPath: '/tmp/coding-sft/train.jsonl'
+        }
+      ]
+    });
+    http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
+
+    // 1. Masked SFT with postTrainOptions
+    component.selectWorkflow('finetune');
+    component.datasetMode = 'managed';
+    component.selectedManagedDatasetId = 'coding-sft';
+    component.chatTemplate = 'QWEN';
+    component.maskPromptTokens = true;
+    component.lrSchedule = 'cosine';
+    component.gradientAccumulationSteps = 4;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const sftReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(sftReq.request.body.datasetPath).toBe('coding-sft');
+    expect(sftReq.request.body.postTrainOptions.chatTemplate).toBe('QWEN');
+    expect(sftReq.request.body.postTrainOptions.maskPromptTokens).toBeTrue();
+    expect(sftReq.request.body.postTrainOptions.lrSchedule).toBe('cosine');
+    expect(sftReq.request.body.postTrainOptions.gradientAccumulationSteps).toBe(4);
+    sftReq.flush({ ok: true, jobId: 'wf-sft-1', workflowType: 'FINETUNE', status: 'COMPLETED', dryRun: true });
+
+    // 2. Dataset inspection with prompt-mask preview
+    component.inspectDatasetPath('coding-sft', true);
+    const inspReq = http.expectOne('/api/agents/chat/models/datasets/inspect');
+    expect(inspReq.request.method).toBe('POST');
+    expect(inspReq.request.body.datasetPath).toBe('coding-sft');
+    inspReq.flush({
+      ok: true,
+      path: '/tmp/coding-sft/train.jsonl',
+      fileName: 'train.jsonl',
+      sizeBytes: 2048,
+      schema: 'SFT_CONVERSATIONS',
+      chatTemplate: 'CHATML',
+      totalRows: 40,
+      uniqueRows: 39,
+      duplicateCount: 1,
+      emptyRows: 0,
+      avgChars: 240,
+      p95Chars: 512,
+      withToolCalls: 8,
+      withThinking: 4,
+      withPreferencePairs: 0,
+      withVerifiableTargets: 0,
+      warnings: ['1 duplicate row detected'],
+      recommendedWorkflows: ['finetune'],
+      previews: [
+        {
+          index: 0,
+          schema: 'SFT_CONVERSATIONS',
+          segments: [
+            { role: 'user', text: 'Explain DPO', masked: true },
+            { role: 'assistant', text: 'DPO optimizes preference pairs.', masked: false }
+          ]
+        }
+      ]
+    });
+    expect(component.activeTab).toBe(2);
+    expect(component.datasetInspection?.schema).toBe('SFT_CONVERSATIONS');
+
+    // 3. Multi-stage recipe pipeline launch
+    component.pipelineName = 'sft-dpo-eval';
+    component.dryRun = true;
+    component.launchPipeline();
+    const pipeReq = http.expectOne('/api/agents/chat/models/workflows/pipeline');
+    expect(pipeReq.request.method).toBe('POST');
+    expect(pipeReq.request.body.stages.length).toBeGreaterThanOrEqual(2);
+    pipeReq.flush({ ok: true, jobId: 'wf-pipeline-1', workflowType: 'PIPELINE', status: 'COMPLETED', dryRun: true });
+
+    // 4. Side-by-side run comparison & SVG curve builder
+    component.toggleCompareJob('wf-sft-1', true);
+    component.toggleCompareJob('wf-dpo-1', true);
+    component.runComparison();
+    const cmpReq = http.expectOne('/api/agents/chat/models/workflows/compare?jobIds=wf-sft-1,wf-dpo-1');
+    cmpReq.flush({
+      ok: true,
+      count: 2,
+      runs: [
+        { jobId: 'wf-sft-1', workflowType: 'FINETUNE', status: 'COMPLETED', loss: 0.42 },
+        { jobId: 'wf-dpo-1', workflowType: 'ALIGN', status: 'COMPLETED', loss: 0.18 }
+      ]
+    });
+    expect(component.comparedRuns.length).toBe(2);
+
+    const pts = component.buildSeriesPolyline(
+      [{ step: 1, loss: 2.0 }, { step: 2, loss: 1.5 }, { step: 3, loss: 1.0 }],
+      component.lossSelector
+    );
+    expect(pts.split(' ').length).toBe(3);
+  });
 });

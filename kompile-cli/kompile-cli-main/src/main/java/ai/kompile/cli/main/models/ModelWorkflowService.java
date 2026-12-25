@@ -77,7 +77,16 @@ public final class ModelWorkflowService {
     private static final List<String> QUANTIZATION_DTYPES = List.of(
             "fp32", "fp16", "bf16");
     private static final List<String> EVAL_BENCHMARKS = List.of(
-            "perplexity", "mmlu", "gsm8k", "arc", "hellaswag", "truthfulqa", "winogrande", "custom");
+            "verifiable", "perplexity", "mmlu", "gsm8k", "arc_easy", "arc_challenge", "hellaswag", "truthfulqa", "custom");
+    private static final List<String> CHAT_TEMPLATES = List.of(
+            "AUTO", "CHATML", "QWEN", "LLAMA3", "MISTRAL", "ALPACA", "RAW");
+    private static final List<String> LR_SCHEDULES = List.of(
+            "cosine", "linear", "constant");
+    private static final List<String> VERIFIER_TYPES = List.of(
+            "AUTO", "MATH", "EXACT", "CONTAINS", "REGEX", "JSON", "TOOL_CALL", "COMMAND");
+    private static final List<String> ALIGNMENT_VARIANTS = List.of(
+            "STANDARD", "IPO", "RDPO");
+    private static final int MAX_METRICS_HISTORY_POINTS = 400;
 
     private ModelWorkflowService() {
     }
@@ -126,8 +135,66 @@ public final class ModelWorkflowService {
             String heapSize,
             String javaExecutable,
             String placement,
-            Map<String, String> environment
+            Map<String, String> environment,
+            Map<String, Object> postTrainOptions
     ) {
+        public WorkflowRequest(
+                String workflowType,
+                String baseModelId,
+                String outputModelId,
+                String teacherModelId,
+                String rewardModelId,
+                String datasetPath,
+                String fromSessions,
+                String peftType,
+                Integer loraRank,
+                Double loraAlpha,
+                Boolean mergeAdapter,
+                Integer epochs,
+                Integer batchSize,
+                Double learningRate,
+                String optimizer,
+                Integer maxSeqLength,
+                String abliterationMethod,
+                String layerSelection,
+                Integer topK,
+                Double ablationStrength,
+                Boolean winsorize,
+                String harmfulPromptsFile,
+                String harmlessPromptsFile,
+                List<String> harmfulPrompts,
+                List<String> harmlessPrompts,
+                Integer maxPrompts,
+                String alignmentAlgorithm,
+                Double alignmentBeta,
+                Double distillationTemperature,
+                Double distillationAlpha,
+                String optimizationProfile,
+                String optimizationDtype,
+                String evalBenchmark,
+                Integer evalLimit,
+                String saveFormat,
+                Boolean saveToCatalog,
+                Boolean viaStaging,
+                Boolean waitForCompletion,
+                Boolean dryRun,
+                List<String> tags,
+                String heapSize,
+                String javaExecutable,
+                String placement,
+                Map<String, String> environment
+        ) {
+            this(workflowType, baseModelId, outputModelId, teacherModelId, rewardModelId,
+                    datasetPath, fromSessions, peftType, loraRank, loraAlpha, mergeAdapter,
+                    epochs, batchSize, learningRate, optimizer, maxSeqLength,
+                    abliterationMethod, layerSelection, topK, ablationStrength, winsorize,
+                    harmfulPromptsFile, harmlessPromptsFile, harmfulPrompts, harmlessPrompts, maxPrompts,
+                    alignmentAlgorithm, alignmentBeta, distillationTemperature, distillationAlpha,
+                    optimizationProfile, optimizationDtype, evalBenchmark, evalLimit,
+                    saveFormat, saveToCatalog, viaStaging, waitForCompletion, dryRun, tags,
+                    heapSize, javaExecutable, placement, environment, null);
+        }
+
         public WorkflowRequest(
                 String workflowType,
                 String baseModelId,
@@ -264,14 +331,51 @@ public final class ModelWorkflowService {
 
         out.set("peftTypes", MAPPER.valueToTree(PEFT_TYPES));
         out.set("alignmentAlgorithms", MAPPER.valueToTree(ALIGNMENT_ALGORITHMS));
+        out.set("alignmentVariants", MAPPER.valueToTree(ALIGNMENT_VARIANTS));
         out.set("abliterationMethods", MAPPER.valueToTree(ABLITERATION_METHODS));
         out.set("abliterationLayerStrategies", MAPPER.valueToTree(ABLITERATION_LAYER_STRATEGIES));
         out.set("optimizationProfiles", MAPPER.valueToTree(OPTIMIZATION_PROFILES));
         out.set("quantizationDtypes", MAPPER.valueToTree(QUANTIZATION_DTYPES));
         out.set("evalBenchmarks", MAPPER.valueToTree(EVAL_BENCHMARKS));
+        out.set("chatTemplates", MAPPER.valueToTree(CHAT_TEMPLATES));
+        out.set("lrSchedules", MAPPER.valueToTree(LR_SCHEDULES));
+        out.set("verifierTypes", MAPPER.valueToTree(VERIFIER_TYPES));
+        out.set("recipePresets", buildRecipePresets());
+        out.set("datasets", PostTrainDatasetService.listDatasets(normHome).path("datasets"));
         out.set("models", list.path("models"));
         out.put("catalogCount", LocalModelCatalog.list(normHome).size());
         return out;
+    }
+
+    private static ArrayNode buildRecipePresets() {
+        ArrayNode presets = MAPPER.createArrayNode();
+        ObjectNode chatDpo = presets.addObject();
+        chatDpo.put("id", "chat-sft-dpo-eval");
+        chatDpo.put("label", "Chat SFT -> DPO -> Eval");
+        chatDpo.put("description", "Assistant-masked LoRA SFT on chat conversations, followed by DPO preference alignment and base-vs-candidate evaluation.");
+        ArrayNode s1 = chatDpo.putArray("stages");
+        s1.addObject().put("name", "Masked SFT").put("workflowType", "finetune").put("peftType", "LORA").put("epochs", 2).put("learningRate", 2e-4);
+        s1.addObject().put("name", "DPO Alignment").put("workflowType", "align").put("alignmentAlgorithm", "DPO").put("alignmentBeta", 0.1).put("peftType", "LORA").put("epochs", 1).put("learningRate", 5e-5);
+        s1.addObject().put("name", "Eval Gate").put("workflowType", "evaluate").put("evalBenchmark", "verifiable").put("evalLimit", 32);
+
+        ObjectNode rlvr = presets.addObject();
+        rlvr.put("id", "reasoning-sft-grpo-eval");
+        rlvr.put("label", "Reasoning SFT -> GRPO (RLVR) -> Eval");
+        rlvr.put("description", "Cold-start SFT followed by online GRPO reinforcement learning with verifiable rewards (math/JSON/tool-call/command verifiers) and pass@1 gating.");
+        ArrayNode s2 = rlvr.putArray("stages");
+        s2.addObject().put("name", "Cold-Start SFT").put("workflowType", "finetune").put("peftType", "LORA").put("epochs", 1).put("learningRate", 1e-4);
+        s2.addObject().put("name", "GRPO (RLVR)").put("workflowType", "align").put("alignmentAlgorithm", "GRPO").put("peftType", "LORA").put("epochs", 1).put("learningRate", 1e-5);
+        s2.addObject().put("name", "Verifiable Eval Gate").put("workflowType", "evaluate").put("evalBenchmark", "verifiable").put("evalLimit", 32);
+
+        ObjectNode simpoOpt = presets.addObject();
+        simpoOpt.put("id", "sft-simpo-optimize");
+        simpoOpt.put("label", "SFT -> SimPO (Ref-Free) -> Optimize");
+        simpoOpt.put("description", "Memory-efficient reference-free SimPO alignment after SFT, followed by inference graph fusion and precision cast.");
+        ArrayNode s3 = simpoOpt.putArray("stages");
+        s3.addObject().put("name", "Masked SFT").put("workflowType", "finetune").put("peftType", "LORA").put("epochs", 1).put("learningRate", 2e-4);
+        s3.addObject().put("name", "SimPO Alignment").put("workflowType", "align").put("alignmentAlgorithm", "SIMPO").put("alignmentBeta", 2.0).put("peftType", "LORA").put("epochs", 1).put("learningRate", 5e-5);
+        s3.addObject().put("name", "Inference Optimize").put("workflowType", "optimize").put("optimizationProfile", "INFERENCE").put("optimizationDtype", "bf16");
+        return presets;
     }
 
     /** Launches a model workflow (standalone local-runtime subprocess or via staging). */
@@ -295,10 +399,14 @@ public final class ModelWorkflowService {
         Path dir = jobDir(normHome, jobId);
         Files.createDirectories(dir);
 
-        // Export chat sessions if --from-sessions requested
+        // Export chat sessions if --from-sessions requested, or resolve managed dataset ID
         String effectiveDatasetPath = req.datasetPath();
-        if ((effectiveDatasetPath == null || effectiveDatasetPath.isBlank())
-                && req.fromSessions() != null && !req.fromSessions().isBlank()) {
+        if (effectiveDatasetPath != null && !effectiveDatasetPath.isBlank()) {
+            Path resolvedDs = PostTrainDatasetService.resolveDatasetPath(normHome, effectiveDatasetPath);
+            if (resolvedDs != null && Files.isRegularFile(resolvedDs)) {
+                effectiveDatasetPath = resolvedDs.toString();
+            }
+        } else if (req.fromSessions() != null && !req.fromSessions().isBlank()) {
             Path exported = exportSessionsToJsonl(normHome, req.fromSessions().trim(), dir.resolve("sessions-dataset.jsonl"));
             effectiveDatasetPath = exported.toString();
         }
@@ -336,7 +444,7 @@ public final class ModelWorkflowService {
 
         // Build subprocess args payload
         ObjectNode argsJson = buildSubprocessArgsJson(
-                jobId, normType, req, baseArtifact, teacherArtifact, rewardArtifact,
+                normHome, normInstall, jobId, normType, req, baseArtifact, teacherArtifact, rewardArtifact,
                 effectiveDatasetPath, outputModelId, outputModelDir);
 
         if (req.effectiveDryRun()) {
@@ -636,6 +744,26 @@ public final class ModelWorkflowService {
                     if (ev.has("totalSteps")) jobState.put("totalSteps", ev.path("totalSteps").asLong());
                     if (ev.has("loss")) jobState.put("loss", ev.path("loss").asDouble());
                     if (ev.has("learningRate")) jobState.put("learningRate", ev.path("learningRate").asDouble());
+                    ArrayNode history = jobState.has("metricsHistory") && jobState.get("metricsHistory").isArray()
+                            ? (ArrayNode) jobState.get("metricsHistory")
+                            : jobState.putArray("metricsHistory");
+                    ObjectNode point = MAPPER.createObjectNode();
+                    if (ev.has("step")) point.put("step", ev.path("step").asLong());
+                    if (ev.has("epoch")) point.put("epoch", ev.path("epoch").asInt());
+                    if (ev.has("loss")) point.put("loss", ev.path("loss").asDouble());
+                    if (ev.has("learningRate")) point.put("learningRate", ev.path("learningRate").asDouble());
+                    JsonNode extraM = ev.get("metrics");
+                    if (extraM != null && extraM.isObject()) {
+                        extraM.fields().forEachRemaining(e -> {
+                            if (e.getValue().isNumber()) {
+                                point.set(e.getKey(), e.getValue());
+                            }
+                        });
+                    }
+                    if (history.size() >= MAX_METRICS_HISTORY_POINTS) {
+                        history.remove(0);
+                    }
+                    history.add(point);
                 }
                 case "complete" -> {
                     jobState.put("status", "COMPLETED");
@@ -944,66 +1072,26 @@ public final class ModelWorkflowService {
                 req != null ? req.placement() : null);
     }
 
-    /** Exports Kompile chat session transcripts under {@code ~/.kompile/sessions} to JSONL for fine-tuning. */
+    /** Exports Kompile chat session transcripts under {@code ~/.kompile/sessions} to JSONL for fine-tuning, preserving tool calls &amp; thinking blocks. */
     static Path exportSessionsToJsonl(Path kompileHome, String sessionSelector, Path outputFile) throws IOException {
-        Path sessionsDir = kompileHome.resolve("sessions");
-        if (!Files.isDirectory(sessionsDir)) {
-            throw new IOException("No Kompile chat sessions directory found at " + sessionsDir);
+        List<ObjectNode> rows = PostTrainDatasetService.extractSessionsRows(
+                kompileHome, sessionSelector, true, true, true);
+        if (rows.isEmpty()) {
+            throw new IOException("No user/assistant conversation turns found to export from sessions (" + sessionSelector + ").");
         }
-        List<Path> sessionFiles;
-        if ("all".equalsIgnoreCase(sessionSelector)) {
-            try (Stream<Path> s = Files.list(sessionsDir)) {
-                sessionFiles = s.filter(Files::isRegularFile)
-                        .filter(p -> p.getFileName().toString().endsWith(".json"))
-                        .sorted()
-                        .toList();
-            }
-        } else {
-            Path single = sessionsDir.resolve(sessionSelector.endsWith(".json") ? sessionSelector : sessionSelector + ".json");
-            if (!Files.isRegularFile(single)) {
-                throw new IOException("Chat session not found: " + sessionSelector);
-            }
-            sessionFiles = List.of(single);
-        }
-
-        int exportedRows = 0;
         Files.createDirectories(outputFile.getParent());
         try (BufferedWriter out = Files.newBufferedWriter(outputFile, StandardCharsets.UTF_8)) {
-            for (Path sf : sessionFiles) {
-                try {
-                    JsonNode root = MAPPER.readTree(sf.toFile());
-                    JsonNode messages = root.has("messages") ? root.get("messages") : root.path("history");
-                    if (!messages.isArray() || messages.isEmpty()) continue;
-                    ArrayNode cleaned = MAPPER.createArrayNode();
-                    for (JsonNode m : messages) {
-                        String role = m.path("role").asText("").trim().toLowerCase(Locale.ROOT);
-                        String content = m.path("content").asText("").trim();
-                        if (("user".equals(role) || "assistant".equals(role) || "system".equals(role)) && !content.isEmpty()) {
-                            ObjectNode entry = MAPPER.createObjectNode();
-                            entry.put("role", role);
-                            entry.put("content", content);
-                            cleaned.add(entry);
-                        }
-                    }
-                    if (cleaned.size() >= 2) {
-                        ObjectNode row = MAPPER.createObjectNode();
-                        row.set("messages", cleaned);
-                        out.write(MAPPER.writeValueAsString(row));
-                        out.newLine();
-                        exportedRows++;
-                    }
-                } catch (Exception ignored) {
-                    // Skip malformed session file.
-                }
+            for (ObjectNode row : rows) {
+                out.write(MAPPER.writeValueAsString(row));
+                out.newLine();
             }
-        }
-        if (exportedRows == 0) {
-            throw new IOException("No user/assistant conversation turns found to export from sessions (" + sessionSelector + ").");
         }
         return outputFile;
     }
 
-    private static ObjectNode buildSubprocessArgsJson(String jobId,
+    private static ObjectNode buildSubprocessArgsJson(Path normHome,
+                                                      Path normInstall,
+                                                      String jobId,
                                                       String normType,
                                                       WorkflowRequest req,
                                                       ResolvedArtifact base,
@@ -1049,6 +1137,10 @@ public final class ModelWorkflowService {
         if (req.learningRate() != null) trainCfg.put("learningRate", req.learningRate());
         if (req.optimizer() != null && !req.optimizer().isBlank()) trainCfg.put("optimizer", req.optimizer());
         if (req.maxSeqLength() != null) trainCfg.put("maxSeqLength", req.maxSeqLength());
+        Map<String, Object> pt = req.postTrainOptions() != null ? req.postTrainOptions() : Map.of();
+        copyOpt(pt, trainCfg, "chatTemplate", "maskPromptTokens", "lrSchedule", "warmupRatio",
+                "gradientAccumulationSteps", "maxGradNorm", "weightDecay", "valSplitRatio",
+                "evalEverySteps", "saveEverySteps", "maxSamples", "deduplicate", "seed");
 
         ObjectNode ablitCfg = root.putObject("abliterationConfig");
         if (req.abliterationMethod() != null) ablitCfg.put("method", req.abliterationMethod());
@@ -1074,6 +1166,12 @@ public final class ModelWorkflowService {
         ObjectNode alignCfg = root.putObject("alignmentConfig");
         if (req.alignmentAlgorithm() != null) alignCfg.put("algorithm", req.alignmentAlgorithm());
         if (req.alignmentBeta() != null) alignCfg.put("beta", req.alignmentBeta());
+        copyOpt(pt, alignCfg, "variant", "alignmentVariant", "labelSmoothing", "simpoGamma", "orpoLambda",
+                "lossAversion", "klPenalty", "clipEpsilon", "clipEpsilonHigh", "groupSize", "maxNewTokens",
+                "temperature", "verifierType", "verifierPattern", "verifierCommand");
+        if (alignCfg.has("alignmentVariant") && !alignCfg.has("variant")) {
+            alignCfg.set("variant", alignCfg.get("alignmentVariant"));
+        }
 
         ObjectNode distillCfg = root.putObject("distillationConfig");
         if (req.distillationTemperature() != null) distillCfg.put("temperature", req.distillationTemperature());
@@ -1086,8 +1184,279 @@ public final class ModelWorkflowService {
         ObjectNode evalCfg = root.putObject("evaluationConfig");
         if (req.evalBenchmark() != null) evalCfg.put("benchmark", req.evalBenchmark());
         if (req.evalLimit() != null) evalCfg.put("limit", req.evalLimit());
+        copyOpt(pt, evalCfg, "chatTemplate", "maxNewTokens", "contextLength", "stride",
+                "verifierType", "verifierPattern", "verifierCommand", "compareBaseModelId");
+        Object cmpId = pt.get("compareBaseModelId");
+        if (cmpId != null && !String.valueOf(cmpId).isBlank()) {
+            try {
+                ResolvedArtifact cmpArt = resolveLocalModelArtifact(normHome, normInstall, String.valueOf(cmpId).trim());
+                evalCfg.put("compareBaseModelPath", cmpArt.modelFile().toString());
+            } catch (Exception ignored) {
+                // Best effort; subprocess skips comparison if path absent
+            }
+        }
 
         return root;
+    }
+
+    private static void copyOpt(Map<String, Object> src, ObjectNode dst, String... keys) {
+        if (src == null || src.isEmpty()) return;
+        for (String k : keys) {
+            Object v = src.get(k);
+            if (v != null && !(v instanceof String s && s.isBlank())) {
+                dst.set(k, MAPPER.valueToTree(v));
+            }
+        }
+    }
+
+    /**
+     * Compares 2 or more workflow runs side-by-side (hyperparams, metrics, eval scores, and sample outputs).
+     */
+    public static ObjectNode compareJobs(Path kompileHome, List<String> jobIds) throws IOException {
+        if (jobIds == null || jobIds.isEmpty()) {
+            throw new IllegalArgumentException("At least one jobId is required for comparison");
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        ArrayNode runs = out.putArray("runs");
+        for (String id : jobIds) {
+            if (id == null || id.isBlank()) continue;
+            try {
+                ObjectNode job = getJob(kompileHome, id.trim(), 0);
+                ObjectNode summary = MAPPER.createObjectNode();
+                summary.put("jobId", job.path("jobId").asText(id.trim()));
+                summary.put("workflowType", job.path("workflowType").asText(""));
+                summary.put("status", job.path("status").asText(""));
+                summary.put("baseModelId", job.path("baseModelId").asText(""));
+                summary.put("outputModelId", job.path("outputModelId").asText(""));
+                summary.put("startedAt", job.path("startedAt").asText(""));
+                summary.put("finishedAt", job.path("finishedAt").asText(""));
+                if (job.has("loss")) summary.put("loss", job.path("loss").asDouble());
+                if (job.has("metrics")) summary.set("metrics", job.get("metrics"));
+                if (job.has("metricsHistory")) summary.set("metricsHistory", job.get("metricsHistory"));
+                if (job.has("stages")) summary.set("stages", job.get("stages"));
+                runs.add(summary);
+            } catch (Exception ignored) {
+                // skip unknown job id
+            }
+        }
+        out.put("count", runs.size());
+        return out;
+    }
+
+    /**
+     * Orchestrates a multi-stage post-training pipeline (e.g. SFT -&gt; Eval Gate -&gt; DPO/GRPO -&gt; Eval Gate -&gt; Optimize),
+     * chaining each stage's output model into the next stage and enforcing optional eval regression gates.
+     */
+    public static ObjectNode startPipeline(Path kompileHome,
+                                           Path installRoot,
+                                           JsonNode pipelineSpec) throws IOException {
+        if (pipelineSpec == null || !pipelineSpec.isObject()) {
+            throw new IllegalArgumentException("Pipeline spec object is required");
+        }
+        String baseModelId = pipelineSpec.path("baseModelId").asText("").trim();
+        if (baseModelId.isBlank()) {
+            throw new IllegalArgumentException("Pipeline requires baseModelId");
+        }
+        JsonNode stagesNode = pipelineSpec.path("stages");
+        if (!stagesNode.isArray() || stagesNode.isEmpty()) {
+            throw new IllegalArgumentException("Pipeline requires at least one stage");
+        }
+        String pipelineName = pipelineSpec.path("name").asText("posttrain-recipe").trim();
+        boolean dryRun = pipelineSpec.path("dryRun").asBoolean(false);
+        boolean saveToCatalog = pipelineSpec.path("saveToCatalog").asBoolean(true);
+
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome != null ? kompileHome : KompileHome.homeDirectory().toPath());
+        Path normInstall = SafePaths.resolveTrustedPrefix(installRoot != null ? installRoot : normHome);
+
+        String jobId = "wf-pipeline-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        Path dir = jobDir(normHome, jobId);
+        Files.createDirectories(dir);
+
+        ObjectNode jobState = MAPPER.createObjectNode();
+        jobState.put("ok", true);
+        jobState.put("jobId", jobId);
+        jobState.put("workflowType", "PIPELINE");
+        jobState.put("pipelineName", pipelineName);
+        jobState.put("baseModelId", baseModelId);
+        jobState.put("status", dryRun ? "COMPLETED" : "RUNNING");
+        jobState.put("phase", dryRun ? "DRY_RUN" : "STAGE_1");
+        jobState.put("progress", dryRun ? 100.0 : 0.0);
+        jobState.put("dryRun", dryRun);
+        jobState.put("saveToCatalog", saveToCatalog);
+        jobState.put("startedAt", Instant.now().toString());
+        ArrayNode stageStates = jobState.putArray("stages");
+        for (int i = 0; i < stagesNode.size(); i++) {
+            JsonNode st = stagesNode.get(i);
+            ObjectNode ss = stageStates.addObject();
+            ss.put("index", i);
+            ss.put("name", st.path("name").asText("Stage " + (i + 1)));
+            ss.put("workflowType", st.path("workflowType").asText("finetune"));
+            ss.put("status", dryRun ? "VALIDATED" : "PENDING");
+        }
+        if (dryRun) {
+            jobState.put("finishedAt", Instant.now().toString());
+            jobState.put("message", "Dry-run validated " + stagesNode.size() + "-stage post-training pipeline.");
+            writeJobState(dir, jobState);
+            return jobState;
+        }
+        writeJobState(dir, jobState);
+
+        Thread runner = new Thread(() -> {
+            String currentModelId = baseModelId;
+            try {
+                for (int i = 0; i < stagesNode.size(); i++) {
+                    JsonNode st = stagesNode.get(i);
+                    ObjectNode ss = (ObjectNode) stageStates.get(i);
+                    String stageWf = st.path("workflowType").asText("finetune");
+                    ss.put("status", "RUNNING");
+                    ss.put("baseModelId", currentModelId);
+                    jobState.put("phase", "STAGE_" + (i + 1) + "_" + stageWf.toUpperCase(Locale.ROOT));
+                    jobState.put("progress", (100.0 * i) / stagesNode.size());
+                    writeJobState(dir, jobState);
+
+                    Map<String, Object> opts = new LinkedHashMap<>();
+                    st.fields().forEachRemaining(e -> opts.put(e.getKey(), MAPPER.convertValue(e.getValue(), Object.class)));
+                    if ("evaluate".equalsIgnoreCase(stageWf) && !opts.containsKey("compareBaseModelId")) {
+                        opts.put("compareBaseModelId", baseModelId);
+                    }
+
+                    WorkflowRequest stageReq = new WorkflowRequest(
+                            stageWf,
+                            currentModelId,
+                            textOrNull(st, "outputModelId"),
+                            textOrNull(st, "teacherModelId"),
+                            textOrNull(st, "rewardModelId"),
+                            textOrNull(st, "datasetPath"),
+                            textOrNull(st, "fromSessions"),
+                            textOrNull(st, "peftType"),
+                            intOrNull(st, "loraRank"),
+                            doubleOrNull(st, "loraAlpha"),
+                            st.has("mergeAdapter") ? st.get("mergeAdapter").asBoolean() : true,
+                            intOrNull(st, "epochs"),
+                            intOrNull(st, "batchSize"),
+                            doubleOrNull(st, "learningRate"),
+                            textOrNull(st, "optimizer"),
+                            intOrNull(st, "maxSeqLength"),
+                            textOrNull(st, "abliterationMethod"),
+                            textOrNull(st, "layerSelection"),
+                            intOrNull(st, "topK"),
+                            doubleOrNull(st, "ablationStrength"),
+                            st.has("winsorize") ? st.get("winsorize").asBoolean() : null,
+                            textOrNull(st, "harmfulPromptsFile"),
+                            textOrNull(st, "harmlessPromptsFile"),
+                            null, null,
+                            intOrNull(st, "maxPrompts"),
+                            textOrNull(st, "alignmentAlgorithm"),
+                            doubleOrNull(st, "alignmentBeta"),
+                            doubleOrNull(st, "distillationTemperature"),
+                            doubleOrNull(st, "distillationAlpha"),
+                            textOrNull(st, "optimizationProfile"),
+                            textOrNull(st, "optimizationDtype"),
+                            textOrNull(st, "evalBenchmark"),
+                            intOrNull(st, "evalLimit"),
+                            textOrNull(st, "saveFormat"),
+                            saveToCatalog,
+                            st.path("viaStaging").asBoolean(false),
+                            true, // wait for each stage synchronously inside pipeline thread
+                            false,
+                            null, null, null, null, null,
+                            opts
+                    );
+
+                    ObjectNode stageRes = startWorkflow(normHome, normInstall, stageReq, null);
+                    ss.put("jobId", stageRes.path("jobId").asText(""));
+                    ss.put("status", stageRes.path("status").asText("FAILED"));
+                    if (stageRes.has("outputModelId")) {
+                        String produced = stageRes.path("outputModelId").asText("");
+                        ss.put("outputModelId", produced);
+                        if (!produced.isBlank()) {
+                            currentModelId = produced;
+                            jobState.put("outputModelId", produced);
+                        }
+                    }
+                    if (stageRes.has("metrics")) ss.set("metrics", stageRes.get("metrics"));
+
+                    if (!"COMPLETED".equalsIgnoreCase(stageRes.path("status").asText())) {
+                        String err = stageRes.path("error").asText("Stage " + (i + 1) + " failed");
+                        ss.put("error", err);
+                        jobState.put("status", "FAILED");
+                        jobState.put("phase", "FAILED");
+                        jobState.put("error", "Pipeline failed at stage " + (i + 1) + " (" + ss.path("name").asText() + "): " + err);
+                        jobState.put("finishedAt", Instant.now().toString());
+                        writeJobState(dir, jobState);
+                        return;
+                    }
+
+                    // Optional regression gate on evaluation stages
+                    JsonNode metrics = stageRes.path("metrics");
+                    String gateFail = checkEvalGate(st, metrics);
+                    if (gateFail != null) {
+                        ss.put("gatePassed", false);
+                        ss.put("gateReason", gateFail);
+                        jobState.put("status", "FAILED");
+                        jobState.put("phase", "GATE_FAILED");
+                        jobState.put("error", "Eval regression gate failed at stage " + (i + 1) + ": " + gateFail);
+                        jobState.put("finishedAt", Instant.now().toString());
+                        writeJobState(dir, jobState);
+                        return;
+                    }
+                    ss.put("gatePassed", true);
+                    writeJobState(dir, jobState);
+                }
+
+                jobState.put("status", "COMPLETED");
+                jobState.put("phase", "COMPLETED");
+                jobState.put("progress", 100.0);
+                jobState.put("outputModelId", currentModelId);
+                jobState.put("deployable", true);
+                jobState.put("finishedAt", Instant.now().toString());
+                writeJobState(dir, jobState);
+            } catch (Exception e) {
+                jobState.put("status", "FAILED");
+                jobState.put("phase", "FAILED");
+                jobState.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
+                jobState.put("finishedAt", Instant.now().toString());
+                try { writeJobState(dir, jobState); } catch (IOException ignored) {}
+            }
+        }, "kompile-posttrain-pipeline-" + jobId);
+        runner.setDaemon(true);
+        runner.start();
+        return jobState;
+    }
+
+    private static String checkEvalGate(JsonNode stageSpec, JsonNode metrics) {
+        if (stageSpec.has("minPassRate") && stageSpec.get("minPassRate").isNumber() && metrics.has("passRate")) {
+            double req = stageSpec.get("minPassRate").asDouble();
+            double got = metrics.path("passRate").asDouble();
+            if (got < req) return String.format(Locale.ROOT, "passRate %.3f < threshold %.3f", got, req);
+        }
+        if (stageSpec.has("minAccuracy") && stageSpec.get("minAccuracy").isNumber() && metrics.has("accuracy")) {
+            double req = stageSpec.get("minAccuracy").asDouble();
+            double got = metrics.path("accuracy").asDouble();
+            if (got < req) return String.format(Locale.ROOT, "accuracy %.3f < threshold %.3f", got, req);
+        }
+        if (stageSpec.has("maxPerplexity") && stageSpec.get("maxPerplexity").isNumber() && metrics.has("perplexity")) {
+            double req = stageSpec.get("maxPerplexity").asDouble();
+            double got = metrics.path("perplexity").asDouble();
+            if (got > req) return String.format(Locale.ROOT, "perplexity %.3f > max %.3f", got, req);
+        }
+        return null;
+    }
+
+    private static String textOrNull(JsonNode n, String field) {
+        JsonNode c = n.get(field);
+        return (c != null && c.isTextual() && !c.asText().isBlank()) ? c.asText().trim() : null;
+    }
+
+    private static Integer intOrNull(JsonNode n, String field) {
+        JsonNode c = n.get(field);
+        return (c != null && c.isNumber()) ? c.asInt() : null;
+    }
+
+    private static Double doubleOrNull(JsonNode n, String field) {
+        JsonNode c = n.get(field);
+        return (c != null && c.isNumber()) ? c.asDouble() : null;
     }
 
     private static void writeJobState(Path dir, ObjectNode state) throws IOException {

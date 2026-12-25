@@ -337,6 +337,15 @@ interface ChatSessionOption {
     .form-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; gap: 8px; flex-wrap: wrap; }
     .spinner-wrap { display: flex; justify-content: center; padding: 24px; }
     .empty { opacity: 0.7; }
+    @media (max-width: 768px) {
+      .channels-page { padding: 12px 10px; }
+      .channels-header { flex-direction: column; align-items: stretch; gap: 10px; }
+      .two-col { grid-template-columns: 1fr; }
+      .form-card mat-form-field { width: 100%; min-width: 0; }
+      .test-row { flex-direction: column; align-items: stretch; }
+      .test-input { width: 100%; min-width: 0; box-sizing: border-box; min-height: 40px; font-size: 16px; }
+      .channels-page input, .channels-page select, .channels-page textarea { font-size: 16px; }
+    }
   `]
 })
 export class ChannelsPageComponent implements OnInit, OnDestroy {

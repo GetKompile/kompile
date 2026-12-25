@@ -343,3 +343,15 @@ mat-tab-nav-panel {
   display: block;
   margin: 12px 0 4px;
 }
+
+@media (max-width: 768px) {
+  .settings-fields {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .settings-fields mat-form-field {
+    width: 100%;
+    min-width: 0;
+  }
+}

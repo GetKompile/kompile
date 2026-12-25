@@ -251,6 +251,10 @@
   }
 
   .toolbar-row mat-form-field,
+  .form-grid mat-form-field,
+  .write-panel mat-form-field,
+  .dist-controls mat-form-field,
+  .section-card mat-form-field,
   .grow-field {
     width: 100%;
     min-width: 0;

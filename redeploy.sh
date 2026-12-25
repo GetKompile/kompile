@@ -463,10 +463,16 @@ for spec in "${JAR_SPECS[@]}"; do
             echo "         refusing to deploy — the launcher needs the SHADED uber-jar" >&2
             exit 1
         fi
-    elif [ "${kind}" = "server" ] || [ "${kind}" = "server-agnostic" ] || [ "${kind}" = "serving" ]; then
+    elif [ "${kind}" = "server" ] || [ "${kind}" = "server-agnostic" ]; then
         if ! jar_is_spring_boot_exec "${jar}"; then
             echo "  ERROR: ${jar} looks like a THIN jar (no Main-Class / BOOT-INF/lib jars)" >&2
             echo "         refusing to deploy — the server launcher needs the Spring Boot -exec.jar" >&2
+            exit 1
+        fi
+    elif [ "${kind}" = "serving" ]; then
+        if ! jar_is_spring_boot_exec "${jar}" && ! jar_is_executable_uber "${jar}"; then
+            echo "  ERROR: ${jar} looks like a THIN jar (no Main-Class / BOOT-INF/lib or shaded deps)" >&2
+            echo "         refusing to deploy — the serving launcher needs a fat -exec.jar" >&2
             exit 1
         fi
     fi

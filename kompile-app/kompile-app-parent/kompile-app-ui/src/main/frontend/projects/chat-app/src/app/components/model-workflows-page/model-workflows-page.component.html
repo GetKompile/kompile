@@ -1,10 +1,10 @@
 <div class="models-studio-shell">
   <div class="page-head">
     <div>
-      <h1>Models</h1>
+      <h1>Models &amp; Post-Training Studio</h1>
       <p class="muted">
-        Start, unload, and download local models with multi-stream request rotation — or fine-tune,
-        abliterate, align, distill, optimize, and evaluate them in Studio.
+        Serve local models, curate &amp; inspect masked conversation/preference/RLVR datasets, run real SFT, DPO, SimPO, ORPO, KTO, GRPO/RLVR,
+        distillation, and verifiable eval gates, and compare runs side-by-side.
       </p>
     </div>
     <div class="head-actions">
@@ -25,7 +25,7 @@
   </div>
 
   <mat-tab-group [(selectedIndex)]="activeTab">
-    <!-- TAB 1: INSTALLED & SERVING (DEFAULT) -->
+    <!-- TAB 0: INSTALLED & SERVING -->
     <mat-tab label="Installed &amp; Serving">
       <div class="tab-body">
         <app-local-models-panel
@@ -56,7 +56,7 @@
                 </mat-form-field>
                 <mat-form-field appearance="outline">
                   <mat-label>Lineage Tag</mat-label>
-                  <input matInput [(ngModel)]="regWorkflowType" placeholder="FINETUNE | ABLITERATION | IMPORTED" />
+                  <input matInput [(ngModel)]="regWorkflowType" placeholder="FINETUNE | ALIGNMENT_DPO | IMPORTED" />
                 </mat-form-field>
               </div>
               <div class="launch-footer">
@@ -74,266 +74,648 @@
       </div>
     </mat-tab>
 
-    <!-- TAB 2: STUDIO & WORKFLOWS -->
-    <mat-tab label="Studio &amp; Workflows">
+    <!-- TAB 1: STUDIO & POST-TRAINING -->
+    <mat-tab label="Studio &amp; Post-Training">
+      <div class="tab-body">
+        <div class="mode-toggle-bar">
+          <button type="button" class="mode-pill" [class.active]="studioMode === 'single'" (click)="studioMode = 'single'" data-testid="studio-mode-single">
+            Single Stage
+          </button>
+          <button type="button" class="mode-pill" [class.active]="studioMode === 'pipeline'" (click)="studioMode = 'pipeline'" data-testid="studio-mode-pipeline">
+            Multi-Stage Post-Training Recipe
+          </button>
+        </div>
+
+        <!-- MULTI-STAGE RECIPE PIPELINE BUILDER -->
+        <ng-container *ngIf="studioMode === 'pipeline'">
+          <mat-card class="section-card">
+            <h2>Post-Training Recipe Presets</h2>
+            <div class="preset-grid" *ngIf="catalog?.recipePresets?.length">
+              <button type="button" class="workflow-tile" *ngFor="let p of catalog!.recipePresets"
+                      (click)="applyRecipePreset(p)" [attr.data-testid]="'recipe-preset-' + p.id">
+                <div class="tile-title">{{ p.label }}</div>
+                <div class="tile-desc">{{ p.description }}</div>
+              </button>
+            </div>
+
+            <div class="form-grid">
+              <mat-form-field appearance="outline">
+                <mat-label>Recipe Name</mat-label>
+                <input matInput [(ngModel)]="pipelineName" placeholder="my-posttrain-recipe" data-testid="pipeline-name-input" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Starting Base Model</mat-label>
+                <mat-select [(ngModel)]="baseModelId">
+                  <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+            </div>
+
+            <div class="subsection-title">Pipeline Stages (Output Chains Automatically Stage &rarr; Stage)</div>
+            <div class="stage-pipeline">
+              <div class="stage-card" *ngFor="let st of pipelineStages; let i = index">
+                <div class="stage-card-head">
+                  <div>
+                    <span class="stage-index-pill">{{ i + 1 }}</span>
+                    <strong>{{ st.name }}</strong>
+                    <span class="badge">{{ st.workflowType }}</span>
+                  </div>
+                  <button mat-icon-button type="button" (click)="removePipelineStage(i)" [disabled]="pipelineStages.length <= 1" matTooltip="Remove stage">
+                    <mat-icon>delete_outline</mat-icon>
+                  </button>
+                </div>
+                <div class="form-grid">
+                  <mat-form-field appearance="outline">
+                    <mat-label>Stage Name</mat-label>
+                    <input matInput [(ngModel)]="st.name" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Workflow</mat-label>
+                    <mat-select [(ngModel)]="st.workflowType">
+                      <mat-option value="finetune">Fine-Tune (SFT)</mat-option>
+                      <mat-option value="align">Align (DPO/SimPO/ORPO/KTO/GRPO)</mat-option>
+                      <mat-option value="evaluate">Eval Gate</mat-option>
+                      <mat-option value="optimize">Optimize &amp; Quantize</mat-option>
+                      <mat-option value="abliterate">Abliterate</mat-option>
+                    </mat-select>
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align', 'evaluate'].includes(st.workflowType)">
+                    <mat-label>Dataset ID or Path</mat-label>
+                    <input matInput [(ngModel)]="st.datasetPath" placeholder="curated-id or /path/to/data.jsonl" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="st.workflowType === 'align'">
+                    <mat-label>Algorithm</mat-label>
+                    <mat-select [(ngModel)]="st.alignmentAlgorithm">
+                      <mat-option *ngFor="let a of catalog?.alignmentAlgorithms || ['DPO','SIMPO','ORPO','KTO','GRPO','DRGRPO','DAPO','PPO']" [value]="a">{{ a }}</mat-option>
+                    </mat-select>
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align'].includes(st.workflowType)">
+                    <mat-label>Epochs</mat-label>
+                    <input matInput type="number" [(ngModel)]="st.epochs" min="1" max="50" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align'].includes(st.workflowType)">
+                    <mat-label>Learning Rate</mat-label>
+                    <input matInput type="number" step="0.00001" [(ngModel)]="st.learningRate" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="st.workflowType === 'evaluate'">
+                    <mat-label>Eval Benchmark</mat-label>
+                    <mat-select [(ngModel)]="st.evalBenchmark">
+                      <mat-option *ngFor="let b of catalog?.evalBenchmarks || ['verifiable','perplexity','mmlu','gsm8k']" [value]="b">{{ b }}</mat-option>
+                    </mat-select>
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="st.workflowType === 'evaluate'">
+                    <mat-label>Min Pass Rate Gate (0–1, optional)</mat-label>
+                    <input matInput type="number" step="0.05" [(ngModel)]="st.minPassRate" min="0" max="1" />
+                  </mat-form-field>
+                </div>
+              </div>
+            </div>
+
+            <div class="launch-footer">
+              <div class="toggle-row">
+                <button mat-stroked-button type="button" (click)="addPipelineStage()">
+                  <mat-icon>add</mat-icon> Add Stage
+                </button>
+                <mat-checkbox [(ngModel)]="dryRun">Dry run (validate only)</mat-checkbox>
+              </div>
+              <button mat-flat-button color="primary" type="button" (click)="launchPipeline()" [disabled]="submitting || !baseModelId" data-testid="pipeline-launch-btn">
+                <mat-icon>playlist_play</mat-icon> {{ submitting ? 'Launching…' : 'Run Post-Training Recipe' }}
+              </button>
+            </div>
+          </mat-card>
+        </ng-container>
+
+        <!-- SINGLE STAGE STUDIO -->
+        <ng-container *ngIf="studioMode === 'single'">
+          <mat-card class="section-card">
+            <h2>1. Select Post-Training Stage</h2>
+            <div class="workflow-grid" *ngIf="catalog?.workflows?.length">
+              <button type="button"
+                      class="workflow-tile"
+                      *ngFor="let w of catalog!.workflows"
+                      [class.selected]="selectedWorkflow === w.id"
+                      [attr.data-testid]="'workflow-tile-' + w.id"
+                      (click)="selectWorkflow(w.id)">
+                <div class="tile-title">{{ w.label }}</div>
+                <div class="tile-desc">{{ w.description }}</div>
+              </button>
+            </div>
+          </mat-card>
+
+          <mat-card class="section-card">
+            <h2>2. Configure {{ currentWorkflowSpec?.label || selectedWorkflow }}</h2>
+
+            <div class="form-grid">
+              <mat-form-field appearance="outline">
+                <mat-label>{{ selectedWorkflow === 'distill' ? 'Student Model' : (selectedWorkflow === 'peft-merge' ? 'PEFT Model / Adapter' : 'Base Model') }}</mat-label>
+                <mat-select [(ngModel)]="baseModelId" data-testid="workflow-base-model-select">
+                  <mat-option *ngFor="let m of catalogModels" [value]="m.id">
+                    {{ m.id }} ({{ m.workflowType || m.source }})
+                  </mat-option>
+                </mat-select>
+              </mat-form-field>
+
+              <mat-form-field appearance="outline" *ngIf="currentWorkflowSpec?.producesModel">
+                <mat-label>Output Model ID (optional)</mat-label>
+                <input matInput [(ngModel)]="outputModelId" placeholder="Auto-generated (e.g. qwen-sft-v1)" data-testid="workflow-output-model-input" />
+              </mat-form-field>
+
+              <mat-form-field appearance="outline" *ngIf="selectedWorkflow === 'distill'">
+                <mat-label>Teacher Model (matching vocab)</mat-label>
+                <mat-select [(ngModel)]="teacherModelId" data-testid="workflow-teacher-model-select">
+                  <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+
+              <mat-form-field appearance="outline" *ngIf="selectedWorkflow === 'align' && isOnlineRlAlgorithm">
+                <mat-label>Reward Model (optional; blank = Verifier)</mat-label>
+                <mat-select [(ngModel)]="rewardModelId">
+                  <mat-option value="">None (use Pluggable Verifier / RLVR)</mat-option>
+                  <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+            </div>
+
+            <!-- Dataset selector + live mask inspection button -->
+            <div class="subsection" *ngIf="currentWorkflowSpec?.requiresDataset || selectedWorkflow === 'evaluate'">
+              <div class="subsection-title">Dataset &amp; Formatting</div>
+              <div class="row-controls">
+                <mat-form-field appearance="outline">
+                  <mat-label>Dataset Source</mat-label>
+                  <mat-select [(ngModel)]="datasetMode" data-testid="workflow-dataset-mode">
+                    <mat-option value="managed" *ngIf="datasets.length > 0">Curated Studio Dataset ({{ datasets.length }})</mat-option>
+                    <mat-option value="file">Local JSONL / Text File</mat-option>
+                    <mat-option value="sessions" *ngIf="selectedWorkflow === 'finetune'">Export Kompile Chat Sessions</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="datasetMode === 'managed'" class="grow">
+                  <mat-label>Curated Dataset</mat-label>
+                  <mat-select [(ngModel)]="selectedManagedDatasetId">
+                    <mat-option *ngFor="let ds of datasets" [value]="ds.id">
+                      {{ ds.id }} — {{ ds.schema }} ({{ ds.trainRows }} train / {{ ds.valRows }} val)
+                    </mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="datasetMode === 'sessions' && selectedWorkflow === 'finetune'" class="grow">
+                  <mat-label>Session Selector</mat-label>
+                  <input matInput [(ngModel)]="fromSessions" placeholder="all or specific session id" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="datasetMode === 'file'" class="grow">
+                  <mat-label>Dataset Path (JSONL — messages, chosen/rejected, or RLVR prompts)</mat-label>
+                  <input matInput [(ngModel)]="datasetPath" placeholder="/path/to/train.jsonl" data-testid="workflow-dataset-input" />
+                </mat-form-field>
+
+                <button mat-stroked-button type="button" *ngIf="datasetMode !== 'sessions'"
+                        (click)="inspectDatasetPath(effectiveDatasetInput(), true)"
+                        [disabled]="inspectingDataset || !effectiveDatasetInput()"
+                        data-testid="inline-inspect-dataset-btn"
+                        style="height: 52px;">
+                  <mat-icon>visibility</mat-icon> Preview Mask
+                </button>
+              </div>
+            </div>
+
+            <!-- PEFT options -->
+            <div *ngIf="currentWorkflowSpec?.supportsPeft">
+              <div class="subsection-title">Adaptation (Full Weights or PEFT)</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>Adaptation Method (PEFT)</mat-label>
+                  <mat-select [(ngModel)]="peftType" data-testid="workflow-peft-select">
+                    <mat-option *ngFor="let pt of catalog?.peftTypes || ['FULL', 'LORA', 'QLORA', 'DORA']" [value]="pt">{{ pt }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" *ngIf="peftType !== 'FULL'">
+                  <mat-label>LoRA Rank (r)</mat-label>
+                  <input matInput type="number" [(ngModel)]="loraRank" min="1" max="256" />
+                </mat-form-field>
+                <mat-form-field appearance="outline" *ngIf="peftType !== 'FULL'">
+                  <mat-label>LoRA Alpha</mat-label>
+                  <input matInput type="number" [(ngModel)]="loraAlpha" min="1" max="512" />
+                </mat-form-field>
+                <div class="toggle-cell" *ngIf="peftType !== 'FULL' && selectedWorkflow === 'finetune'">
+                  <mat-slide-toggle [(ngModel)]="mergeAdapter" data-testid="workflow-merge-toggle">
+                    Merge adapter into standalone model
+                  </mat-slide-toggle>
+                </div>
+              </div>
+            </div>
+
+            <!-- Alignment & RLVR options -->
+            <div *ngIf="selectedWorkflow === 'align'">
+              <div class="subsection-title">Alignment Objective &amp; Verifier</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>Alignment Algorithm</mat-label>
+                  <mat-select [(ngModel)]="alignmentAlgorithm" data-testid="alignment-algo-select">
+                    <mat-option *ngFor="let a of catalog?.alignmentAlgorithms || ['DPO', 'SIMPO', 'ORPO', 'KTO', 'GRPO', 'DRGRPO', 'DAPO', 'PPO']" [value]="a">
+                      {{ a }}
+                    </mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="alignmentAlgorithm === 'DPO'">
+                  <mat-label>DPO Variant</mat-label>
+                  <mat-select [(ngModel)]="alignmentVariant">
+                    <mat-option *ngFor="let v of catalog?.alignmentVariants || ['STANDARD', 'IPO', 'RDPO']" [value]="v">{{ v }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="!isOnlineRlAlgorithm">
+                  <mat-label>Beta (Preference / KL Strength)</mat-label>
+                  <input matInput type="number" step="0.05" [(ngModel)]="alignmentBeta" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="alignmentAlgorithm === 'SIMPO'">
+                  <mat-label>SimPO Target Margin (gamma)</mat-label>
+                  <input matInput type="number" step="0.1" [(ngModel)]="simpoGamma" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="alignmentAlgorithm === 'ORPO'">
+                  <mat-label>ORPO Odds-Ratio Weight (lambda)</mat-label>
+                  <input matInput type="number" step="0.05" [(ngModel)]="orpoLambda" />
+                </mat-form-field>
+
+                <!-- Online RLVR (GRPO / DrGRPO / DAPO / PPO) controls -->
+                <ng-container *ngIf="isOnlineRlAlgorithm">
+                  <mat-form-field appearance="outline">
+                    <mat-label>Rollout Group Size (G)</mat-label>
+                    <input matInput type="number" [(ngModel)]="groupSize" min="2" max="32" data-testid="rlvr-group-size" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Rollout Max New Tokens</mat-label>
+                    <input matInput type="number" [(ngModel)]="rlvrMaxNewTokens" min="4" max="2048" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Sampling Temperature</mat-label>
+                    <input matInput type="number" step="0.1" [(ngModel)]="rlvrTemperature" min="0.1" max="2.0" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>KL Penalty (Schulman k3)</mat-label>
+                    <input matInput type="number" step="0.01" [(ngModel)]="klPenalty" min="0" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Clip Epsilon (Low)</mat-label>
+                    <input matInput type="number" step="0.02" [(ngModel)]="clipEpsilon" min="0.01" max="0.5" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="alignmentAlgorithm === 'DAPO'">
+                    <mat-label>DAPO Clip-Higher Epsilon</mat-label>
+                    <input matInput type="number" step="0.02" [(ngModel)]="clipEpsilonHigh" min="0.05" max="0.8" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Reward Verifier (RLVR)</mat-label>
+                    <mat-select [(ngModel)]="verifierType" data-testid="rlvr-verifier-select">
+                      <mat-option *ngFor="let vt of catalog?.verifierTypes || ['AUTO','MATH','EXACT','CONTAINS','REGEX','JSON','TOOL_CALL','COMMAND']" [value]="vt">
+                        {{ vt }}
+                      </mat-option>
+                    </mat-select>
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="verifierType === 'REGEX'">
+                    <mat-label>Verifier Regex Pattern</mat-label>
+                    <input matInput [(ngModel)]="verifierPattern" placeholder="e.g. PASS-[0-9]+" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="verifierType === 'COMMAND'">
+                    <mat-label>Verifier Shell Command (exit 0 = reward 1.0)</mat-label>
+                    <input matInput [(ngModel)]="verifierCommand" placeholder="e.g. python3 verify.py" />
+                  </mat-form-field>
+                </ng-container>
+              </div>
+              <p class="muted small" *ngIf="isReferenceFreeAlignment">
+                Reference-free objective — runs in single-model VRAM without loading a frozen reference copy.
+              </p>
+            </div>
+
+            <!-- Abliteration options -->
+            <div class="form-grid" *ngIf="selectedWorkflow === 'abliterate'">
+              <mat-form-field appearance="outline">
+                <mat-label>Direction Method</mat-label>
+                <mat-select [(ngModel)]="abliterationMethod" data-testid="abliteration-method-select">
+                  <mat-option *ngFor="let m of catalog?.abliterationMethods || ['PROJECTED', 'DIFF_IN_MEANS', 'PCA']" [value]="m">{{ m }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Layer Selection</mat-label>
+                <mat-select [(ngModel)]="layerSelection">
+                  <mat-option *ngFor="let s of catalog?.abliterationLayerStrategies || ['BEST_SINGLE', 'TOP_K', 'ALL_LAYERS']" [value]="s">{{ s }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <mat-form-field appearance="outline" *ngIf="layerSelection === 'TOP_K'">
+                <mat-label>Top-K Layers</mat-label>
+                <input matInput type="number" [(ngModel)]="topK" min="1" max="64" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Ablation Strength</mat-label>
+                <input matInput type="number" step="0.1" [(ngModel)]="ablationStrength" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Max Prompts per Set</mat-label>
+                <input matInput type="number" [(ngModel)]="maxPrompts" min="2" max="256" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Harmful Prompts File (blank = built-in)</mat-label>
+                <input matInput [(ngModel)]="harmfulPromptsFile" placeholder="Optional path to .txt or .jsonl" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Harmless Prompts File (blank = built-in)</mat-label>
+                <input matInput [(ngModel)]="harmlessPromptsFile" placeholder="Optional path to .txt or .jsonl" />
+              </mat-form-field>
+              <div class="toggle-cell">
+                <mat-slide-toggle [(ngModel)]="winsorize">Winsorize outlier activations</mat-slide-toggle>
+              </div>
+            </div>
+
+            <!-- Distillation options -->
+            <div class="form-grid" *ngIf="selectedWorkflow === 'distill'">
+              <mat-form-field appearance="outline">
+                <mat-label>KL Softmax Temperature (T)</mat-label>
+                <input matInput type="number" step="0.5" [(ngModel)]="distillationTemperature" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>KL vs. CE Alpha (0.0–1.0)</mat-label>
+                <input matInput type="number" step="0.1" [(ngModel)]="distillationAlpha" />
+              </mat-form-field>
+            </div>
+
+            <!-- Optimization options -->
+            <div class="form-grid" *ngIf="selectedWorkflow === 'optimize'">
+              <mat-form-field appearance="outline">
+                <mat-label>Optimization Profile</mat-label>
+                <mat-select [(ngModel)]="optimizationProfile">
+                  <mat-option *ngFor="let p of catalog?.optimizationProfiles || ['DEFAULT', 'INFERENCE', 'QUANTIZATION', 'AGGRESSIVE']" [value]="p">{{ p }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Weight Precision Cast (optional)</mat-label>
+                <mat-select [(ngModel)]="optimizationDtype">
+                  <mat-option value="">Keep original precision</mat-option>
+                  <mat-option *ngFor="let d of catalog?.quantizationDtypes || ['fp32', 'fp16', 'bf16']" [value]="d">{{ d }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+            </div>
+
+            <!-- Evaluation options -->
+            <div class="form-grid" *ngIf="selectedWorkflow === 'evaluate'">
+              <mat-form-field appearance="outline">
+                <mat-label>Benchmark / Eval Suite</mat-label>
+                <mat-select [(ngModel)]="evalBenchmark" data-testid="eval-benchmark-select">
+                  <mat-option *ngFor="let b of catalog?.evalBenchmarks || ['verifiable', 'perplexity', 'mmlu', 'gsm8k', 'arc_easy', 'arc_challenge', 'hellaswag', 'truthfulqa']" [value]="b">{{ b }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Max Samples</mat-label>
+                <input matInput type="number" [(ngModel)]="evalLimit" min="1" max="1000" />
+              </mat-form-field>
+              <mat-form-field appearance="outline" *ngIf="evalBenchmark === 'verifiable' || evalBenchmark === 'custom'">
+                <mat-label>Verifier Type</mat-label>
+                <mat-select [(ngModel)]="verifierType">
+                  <mat-option *ngFor="let vt of catalog?.verifierTypes || ['AUTO','MATH','EXACT','CONTAINS','REGEX','JSON','TOOL_CALL']" [value]="vt">{{ vt }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <mat-form-field appearance="outline" *ngIf="evalBenchmark === 'verifiable' || evalBenchmark === 'custom'">
+                <mat-label>Compare Against Base Model (A/B diff)</mat-label>
+                <mat-select [(ngModel)]="compareBaseModelId" data-testid="eval-compare-base-select">
+                  <mat-option value="">None (single model eval)</mat-option>
+                  <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+            </div>
+
+            <!-- Real Training & Optimization Schedule Controls -->
+            <div *ngIf="['finetune', 'align', 'distill', 'pretrain'].includes(selectedWorkflow)">
+              <div class="subsection-title">Chat Template, Loss Masking &amp; Optimizer Schedule</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>Chat Template</mat-label>
+                  <mat-select [(ngModel)]="chatTemplate" data-testid="chat-template-select">
+                    <mat-option *ngFor="let ct of catalog?.chatTemplates || ['AUTO','CHATML','QWEN','LLAMA3','MISTRAL','ALPACA','RAW']" [value]="ct">{{ ct }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <div class="toggle-cell" *ngIf="selectedWorkflow === 'finetune'">
+                  <mat-slide-toggle [(ngModel)]="maskPromptTokens" data-testid="mask-prompt-toggle">
+                    Mask prompt tokens (assistant-only loss)
+                  </mat-slide-toggle>
+                </div>
+                <mat-form-field appearance="outline">
+                  <mat-label>Epochs</mat-label>
+                  <input matInput type="number" [(ngModel)]="epochs" min="1" max="100" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Micro-Batch Size</mat-label>
+                  <input matInput type="number" [(ngModel)]="batchSize" min="1" max="128" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Grad Accumulation Steps</mat-label>
+                  <input matInput type="number" [(ngModel)]="gradientAccumulationSteps" min="1" max="128" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Peak Learning Rate</mat-label>
+                  <input matInput type="number" step="0.00001" [(ngModel)]="learningRate" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>LR Schedule</mat-label>
+                  <mat-select [(ngModel)]="lrSchedule">
+                    <mat-option *ngFor="let s of catalog?.lrSchedules || ['cosine','linear','constant']" [value]="s">{{ s }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Warmup Ratio (0–0.5)</mat-label>
+                  <input matInput type="number" step="0.01" [(ngModel)]="warmupRatio" min="0" max="0.5" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Max Grad Norm (Clip)</mat-label>
+                  <input matInput type="number" step="0.1" [(ngModel)]="maxGradNorm" min="0" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Weight Decay (AdamW)</mat-label>
+                  <input matInput type="number" step="0.005" [(ngModel)]="weightDecay" min="0" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Max Sequence Length</mat-label>
+                  <input matInput type="number" [(ngModel)]="maxSeqLength" min="16" max="8192" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Validation Split Ratio</mat-label>
+                  <input matInput type="number" step="0.05" [(ngModel)]="valSplitRatio" min="0" max="0.5" />
+                </mat-form-field>
+                <div class="toggle-cell">
+                  <mat-slide-toggle [(ngModel)]="deduplicate">SHA-256 Deduplicate rows</mat-slide-toggle>
+                </div>
+              </div>
+            </div>
+
+            <div class="launch-footer">
+              <div class="toggle-row">
+                <mat-slide-toggle [(ngModel)]="saveToCatalog" *ngIf="currentWorkflowSpec?.producesModel" data-testid="workflow-save-catalog-toggle">
+                  Save to Local Model Catalog
+                </mat-slide-toggle>
+                <mat-slide-toggle [(ngModel)]="viaStaging" *ngIf="catalog?.stagingHealthy">
+                  Run via Model Staging (:8090)
+                </mat-slide-toggle>
+                <mat-checkbox [(ngModel)]="dryRun">Dry run (validate only)</mat-checkbox>
+              </div>
+              <button mat-flat-button color="primary" type="button"
+                      (click)="launchWorkflow()"
+                      [disabled]="submitting || !baseModelId"
+                      data-testid="workflow-launch-btn">
+                <mat-icon>play_arrow</mat-icon>
+                {{ submitting ? 'Launching…' : ('Run ' + (currentWorkflowSpec?.label || selectedWorkflow)) }}
+              </button>
+            </div>
+          </mat-card>
+        </ng-container>
+      </div>
+    </mat-tab>
+
+    <!-- TAB 2: DATASETS & CURATION WORKBENCH -->
+    <mat-tab label="Datasets &amp; Curation ({{ datasets.length }})">
       <div class="tab-body">
         <mat-card class="section-card">
-          <h2>1. Select Workflow</h2>
-          <div class="workflow-grid" *ngIf="catalog?.workflows?.length">
-            <button type="button"
-                    class="workflow-tile"
-                    *ngFor="let w of catalog!.workflows"
-                    [class.selected]="selectedWorkflow === w.id"
-                    [attr.data-testid]="'workflow-tile-' + w.id"
-                    (click)="selectWorkflow(w.id)">
-              <div class="tile-title">{{ w.label }}</div>
-              <div class="tile-desc">{{ w.description }}</div>
+          <h2>Curate Post-Training Dataset</h2>
+          <p class="muted small">
+            Ingest Kompile chat/agent trajectories (preserving tool calls &amp; thinking blocks) or local JSONL files with SHA-256 deduplication and deterministic train/val splitting.
+          </p>
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Dataset Name</mat-label>
+              <input matInput [(ngModel)]="curateName" placeholder="e.g. coding-trajectories-v1" data-testid="curate-name-input" />
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Source</mat-label>
+              <mat-select [(ngModel)]="curateSourceMode">
+                <mat-option value="sessions">Kompile Chat Sessions</mat-option>
+                <mat-option value="file">Local JSONL / Text File</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="curateSourceMode === 'sessions'">
+              <mat-label>Session Selector</mat-label>
+              <input matInput [(ngModel)]="curateFromSessions" placeholder="all or session id" />
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="curateSourceMode === 'file'">
+              <mat-label>Source File Path</mat-label>
+              <input matInput [(ngModel)]="curateSourcePath" placeholder="/path/to/raw.jsonl" />
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Preview Chat Template</mat-label>
+              <mat-select [(ngModel)]="curateChatTemplate">
+                <mat-option *ngFor="let ct of catalog?.chatTemplates || ['CHATML','QWEN','LLAMA3','MISTRAL','ALPACA','RAW']" [value]="ct">{{ ct }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Val Split Ratio</mat-label>
+              <input matInput type="number" step="0.05" [(ngModel)]="curateValSplit" min="0" max="0.5" />
+            </mat-form-field>
+          </div>
+          <div class="launch-footer">
+            <div class="toggle-row">
+              <mat-checkbox [(ngModel)]="curateDeduplicate">Deduplicate (SHA-256)</mat-checkbox>
+              <mat-checkbox [(ngModel)]="curateIncludeToolCalls">Preserve tool_calls &amp; tool outputs</mat-checkbox>
+              <mat-checkbox [(ngModel)]="curateIncludeThinking">Preserve thinking blocks</mat-checkbox>
+            </div>
+            <button mat-flat-button color="primary" type="button" (click)="curateNewDataset()" [disabled]="curatingDataset || !curateName" data-testid="curate-dataset-btn">
+              <mat-icon>auto_fix_high</mat-icon> {{ curatingDataset ? 'Curating…' : 'Curate &amp; Split Dataset' }}
             </button>
           </div>
         </mat-card>
 
         <mat-card class="section-card">
-          <h2>2. Configure {{ currentWorkflowSpec?.label || selectedWorkflow }}</h2>
-
-          <div class="form-grid">
-            <mat-form-field appearance="outline">
-              <mat-label>{{ selectedWorkflow === 'distill' ? 'Student Model' : (selectedWorkflow === 'peft-merge' ? 'PEFT Model / Adapter' : 'Base Model') }}</mat-label>
-              <mat-select [(ngModel)]="baseModelId" data-testid="workflow-base-model-select">
-                <mat-option *ngFor="let m of catalogModels" [value]="m.id">
-                  {{ m.id }} ({{ m.workflowType || m.source }})
-                </mat-option>
-              </mat-select>
-            </mat-form-field>
-
-            <mat-form-field appearance="outline" *ngIf="currentWorkflowSpec?.producesModel">
-              <mat-label>Output Model ID (optional)</mat-label>
-              <input matInput [(ngModel)]="outputModelId" placeholder="Auto-generated (e.g. my-model-abliterated)" data-testid="workflow-output-model-input" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline" *ngIf="selectedWorkflow === 'distill'">
-              <mat-label>Teacher Model</mat-label>
-              <mat-select [(ngModel)]="teacherModelId" data-testid="workflow-teacher-model-select">
-                <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-
-            <mat-form-field appearance="outline" *ngIf="selectedWorkflow === 'align'">
-              <mat-label>Reward Model (optional)</mat-label>
-              <mat-select [(ngModel)]="rewardModelId">
-                <mat-option value="">None (reference-free / preference pair)</mat-option>
-                <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-          </div>
-
-          <!-- Dataset controls -->
-          <div class="subsection" *ngIf="currentWorkflowSpec?.requiresDataset || selectedWorkflow === 'evaluate'">
-            <div class="row-controls" *ngIf="selectedWorkflow === 'finetune'">
-              <mat-form-field appearance="outline">
-                <mat-label>Dataset Source</mat-label>
-                <mat-select [(ngModel)]="datasetMode" data-testid="workflow-dataset-mode">
-                  <mat-option value="file">Local JSONL / CSV File</mat-option>
-                  <mat-option value="sessions">Export Kompile Chat Sessions</mat-option>
-                </mat-select>
-              </mat-form-field>
-
-              <mat-form-field appearance="outline" *ngIf="datasetMode === 'sessions'" class="grow">
-                <mat-label>Session Selector</mat-label>
-                <input matInput [(ngModel)]="fromSessions" placeholder="all or specific session id" />
-              </mat-form-field>
-            </div>
-
-            <mat-form-field appearance="outline" class="full-width" *ngIf="datasetMode === 'file' || selectedWorkflow !== 'finetune'">
-              <mat-label>Dataset Path (JSONL / CSV / text)</mat-label>
-              <input matInput [(ngModel)]="datasetPath" placeholder="/path/to/train.jsonl" data-testid="workflow-dataset-input" />
-            </mat-form-field>
-          </div>
-
-          <!-- PEFT options -->
-          <div class="form-grid" *ngIf="currentWorkflowSpec?.supportsPeft">
-            <mat-form-field appearance="outline">
-              <mat-label>Adaptation Method (PEFT)</mat-label>
-              <mat-select [(ngModel)]="peftType" data-testid="workflow-peft-select">
-                <mat-option *ngFor="let pt of catalog?.peftTypes || ['FULL', 'LORA', 'QLORA', 'DORA']" [value]="pt">{{ pt }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-
-            <mat-form-field appearance="outline" *ngIf="peftType !== 'FULL'">
-              <mat-label>LoRA Rank (r)</mat-label>
-              <input matInput type="number" [(ngModel)]="loraRank" min="1" max="256" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline" *ngIf="peftType !== 'FULL'">
-              <mat-label>LoRA Alpha</mat-label>
-              <input matInput type="number" [(ngModel)]="loraAlpha" min="1" max="512" />
-            </mat-form-field>
-
-            <div class="toggle-cell" *ngIf="peftType !== 'FULL' && selectedWorkflow === 'finetune'">
-              <mat-slide-toggle [(ngModel)]="mergeAdapter" data-testid="workflow-merge-toggle">
-                Merge adapter into standalone model
-              </mat-slide-toggle>
+          <h2>Managed Datasets</h2>
+          <p *ngIf="datasets.length === 0" class="muted small">
+            No curated datasets yet. Curate one above or inspect any local JSONL file below.
+          </p>
+          <div class="item-list" *ngIf="datasets.length > 0">
+            <div class="row-item" *ngFor="let ds of datasets">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ ds.id }}</strong>
+                  <span class="badge ok-badge">{{ ds.schema }}</span>
+                  <span class="muted small">{{ ds.trainRows }} train · {{ ds.valRows }} val</span>
+                  <span class="muted small" *ngIf="ds.deduplicatedDropped">· {{ ds.deduplicatedDropped }} dups dropped</span>
+                </div>
+                <div class="muted small">{{ ds.source }}</div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="inspectDatasetPath(ds.id)">
+                  <mat-icon>visibility</mat-icon> Inspect &amp; Mask
+                </button>
+                <button mat-flat-button color="primary" type="button" (click)="useDatasetInStudio(ds)">
+                  <mat-icon>play_arrow</mat-icon> Use in Studio
+                </button>
+              </div>
             </div>
           </div>
+        </mat-card>
 
-          <!-- Abliteration options -->
-          <div class="form-grid" *ngIf="selectedWorkflow === 'abliterate'">
+        <!-- LIVE SCHEMA DIAGNOSTICS & PROMPT-MASKING TOKEN PREVIEW -->
+        <mat-card class="section-card">
+          <h2>Dataset Inspector &amp; Assistant-Mask Preview</h2>
+          <div class="row-controls">
+            <mat-form-field appearance="outline" class="grow">
+              <mat-label>Dataset ID or Local JSONL Path</mat-label>
+              <input matInput [(ngModel)]="inspectPathInput" placeholder="dataset-id or /path/to/data.jsonl" data-testid="inspect-dataset-path" />
+            </mat-form-field>
             <mat-form-field appearance="outline">
-              <mat-label>Direction Method</mat-label>
-              <mat-select [(ngModel)]="abliterationMethod" data-testid="abliteration-method-select">
-                <mat-option *ngFor="let m of catalog?.abliterationMethods || ['PROJECTED', 'DIFF_IN_MEANS', 'PCA']" [value]="m">{{ m }}</mat-option>
+              <mat-label>Template</mat-label>
+              <mat-select [(ngModel)]="inspectTemplate">
+                <mat-option *ngFor="let ct of catalog?.chatTemplates || ['CHATML','QWEN','LLAMA3','MISTRAL','ALPACA','RAW']" [value]="ct">{{ ct }}</mat-option>
               </mat-select>
             </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Layer Selection</mat-label>
-              <mat-select [(ngModel)]="layerSelection">
-                <mat-option *ngFor="let s of catalog?.abliterationLayerStrategies || ['BEST_SINGLE', 'TOP_K', 'ALL_LAYERS']" [value]="s">{{ s }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-
-            <mat-form-field appearance="outline" *ngIf="layerSelection === 'TOP_K'">
-              <mat-label>Top-K Layers</mat-label>
-              <input matInput type="number" [(ngModel)]="topK" min="1" max="64" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Ablation Strength</mat-label>
-              <input matInput type="number" step="0.1" [(ngModel)]="ablationStrength" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Max Prompts per Set</mat-label>
-              <input matInput type="number" [(ngModel)]="maxPrompts" min="2" max="256" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Harmful Prompts File (blank = built-in)</mat-label>
-              <input matInput [(ngModel)]="harmfulPromptsFile" placeholder="Optional path to .txt or .jsonl" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Harmless Prompts File (blank = built-in)</mat-label>
-              <input matInput [(ngModel)]="harmlessPromptsFile" placeholder="Optional path to .txt or .jsonl" />
-            </mat-form-field>
-
-            <div class="toggle-cell">
-              <mat-slide-toggle [(ngModel)]="winsorize">Winsorize outlier activations</mat-slide-toggle>
-            </div>
-          </div>
-
-          <!-- Alignment options -->
-          <div class="form-grid" *ngIf="selectedWorkflow === 'align'">
-            <mat-form-field appearance="outline">
-              <mat-label>Alignment Algorithm</mat-label>
-              <mat-select [(ngModel)]="alignmentAlgorithm" data-testid="alignment-algo-select">
-                <mat-option *ngFor="let a of catalog?.alignmentAlgorithms || ['DPO', 'ORPO', 'GRPO', 'KTO', 'SIMPO', 'PPO']" [value]="a">{{ a }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Beta (KL / Preference Strength)</mat-label>
-              <input matInput type="number" step="0.05" [(ngModel)]="alignmentBeta" />
-            </mat-form-field>
-          </div>
-
-          <!-- Distillation options -->
-          <div class="form-grid" *ngIf="selectedWorkflow === 'distill'">
-            <mat-form-field appearance="outline">
-              <mat-label>Temperature</mat-label>
-              <input matInput type="number" step="0.5" [(ngModel)]="distillationTemperature" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Distillation Alpha (0.0–1.0)</mat-label>
-              <input matInput type="number" step="0.1" [(ngModel)]="distillationAlpha" />
-            </mat-form-field>
-          </div>
-
-          <!-- Optimization options -->
-          <div class="form-grid" *ngIf="selectedWorkflow === 'optimize'">
-            <mat-form-field appearance="outline">
-              <mat-label>Optimization Profile</mat-label>
-              <mat-select [(ngModel)]="optimizationProfile">
-                <mat-option *ngFor="let p of catalog?.optimizationProfiles || ['DEFAULT', 'INFERENCE', 'QUANTIZATION', 'AGGRESSIVE']" [value]="p">{{ p }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Weight Precision Cast (optional)</mat-label>
-              <mat-select [(ngModel)]="optimizationDtype">
-                <mat-option value="">Keep original precision</mat-option>
-                <mat-option *ngFor="let d of catalog?.quantizationDtypes || ['fp32', 'fp16', 'bf16']" [value]="d">{{ d }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-          </div>
-
-          <!-- Evaluation options -->
-          <div class="form-grid" *ngIf="selectedWorkflow === 'evaluate'">
-            <mat-form-field appearance="outline">
-              <mat-label>Benchmark</mat-label>
-              <mat-select [(ngModel)]="evalBenchmark">
-                <mat-option *ngFor="let b of catalog?.evalBenchmarks || ['perplexity', 'mmlu', 'gsm8k', 'arc', 'custom']" [value]="b">{{ b }}</mat-option>
-              </mat-select>
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Max Samples</mat-label>
-              <input matInput type="number" [(ngModel)]="evalLimit" min="1" max="1000" />
-            </mat-form-field>
-          </div>
-
-          <!-- Shared training hyperparameters -->
-          <div class="form-grid" *ngIf="['finetune', 'align', 'distill', 'pretrain'].includes(selectedWorkflow)">
-            <mat-form-field appearance="outline">
-              <mat-label>Epochs</mat-label>
-              <input matInput type="number" [(ngModel)]="epochs" min="1" max="100" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Batch Size</mat-label>
-              <input matInput type="number" [(ngModel)]="batchSize" min="1" max="128" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Learning Rate</mat-label>
-              <input matInput type="number" step="0.00005" [(ngModel)]="learningRate" />
-            </mat-form-field>
-
-            <mat-form-field appearance="outline">
-              <mat-label>Max Sequence Length</mat-label>
-              <input matInput type="number" [(ngModel)]="maxSeqLength" min="16" max="8192" />
-            </mat-form-field>
-          </div>
-
-          <div class="launch-footer">
-            <div class="toggle-row">
-              <mat-slide-toggle [(ngModel)]="saveToCatalog" *ngIf="currentWorkflowSpec?.producesModel" data-testid="workflow-save-catalog-toggle">
-                Save to Local Model Catalog
-              </mat-slide-toggle>
-              <mat-slide-toggle [(ngModel)]="viaStaging" *ngIf="catalog?.stagingHealthy">
-                Run via Model Staging (:8090)
-              </mat-slide-toggle>
-              <mat-checkbox [(ngModel)]="dryRun">Dry run (validate only)</mat-checkbox>
-            </div>
-            <button mat-flat-button color="primary" type="button"
-                    (click)="launchWorkflow()"
-                    [disabled]="submitting || !baseModelId"
-                    data-testid="workflow-launch-btn">
-              <mat-icon>play_arrow</mat-icon>
-              {{ submitting ? 'Launching…' : ('Run ' + (currentWorkflowSpec?.label || selectedWorkflow)) }}
+            <button mat-flat-button color="primary" type="button" (click)="inspectDatasetPath()" [disabled]="inspectingDataset || !inspectPathInput" data-testid="inspect-dataset-btn" style="height: 52px;">
+              <mat-icon>search</mat-icon> {{ inspectingDataset ? 'Inspecting…' : 'Inspect' }}
             </button>
+          </div>
+
+          <div *ngIf="datasetInspection" data-testid="dataset-inspection-panel">
+            <div class="inspection-stats">
+              <span class="stat-chip"><strong>Schema:</strong> {{ datasetInspection.schema }}</span>
+              <span class="stat-chip"><strong>Rows:</strong> {{ datasetInspection.totalRows }} ({{ datasetInspection.uniqueRows }} unique)</span>
+              <span class="stat-chip" *ngIf="datasetInspection.duplicateCount > 0"><strong>Duplicates:</strong> {{ datasetInspection.duplicateCount }}</span>
+              <span class="stat-chip"><strong>Avg / P95 chars:</strong> {{ datasetInspection.avgChars }} / {{ datasetInspection.p95Chars }}</span>
+              <span class="stat-chip" *ngIf="datasetInspection.withToolCalls > 0"><strong>Tool trajectories:</strong> {{ datasetInspection.withToolCalls }}</span>
+              <span class="stat-chip" *ngIf="datasetInspection.withPreferencePairs > 0"><strong>Chosen/Rejected pairs:</strong> {{ datasetInspection.withPreferencePairs }}</span>
+              <span class="stat-chip" *ngIf="datasetInspection.withVerifiableTargets > 0"><strong>Verifiable targets:</strong> {{ datasetInspection.withVerifiableTargets }}</span>
+            </div>
+
+            <div class="warning-list" *ngIf="datasetInspection.warnings?.length">
+              <div *ngFor="let w of datasetInspection.warnings">⚠ {{ w }}</div>
+            </div>
+
+            <div class="mask-legend">
+              <span><span class="legend-dot masked"></span>Masked (loss_mask = 0 · prompt/system/user/tool)</span>
+              <span><span class="legend-dot trained"></span>Trained (loss_mask = 1 · assistant / chosen)</span>
+              <span *ngIf="datasetInspection.schema === 'PREFERENCE_PAIRS'"><span class="legend-dot rejected"></span>Dispreferred (rejected)</span>
+            </div>
+
+            <div class="preview-card" *ngFor="let row of datasetInspection.previews">
+              <div class="muted small" style="margin-bottom: 6px;">Sample #{{ row.index + 1 }}</div>
+              <div class="mask-segments">
+                <div class="mask-segment"
+                     *ngFor="let seg of row.segments"
+                     [class.masked]="seg.masked"
+                     [class.trained]="!seg.masked && seg.role !== 'rejected'"
+                     [class.rejected]="seg.role === 'rejected'">
+                  <span class="seg-tag">{{ seg.masked ? 'MASKED' : (seg.role === 'rejected' ? 'REJECTED' : 'TRAINED') }} · {{ seg.role }}</span>{{ seg.text }}
+                </div>
+              </div>
+            </div>
           </div>
         </mat-card>
       </div>
     </mat-tab>
 
-    <!-- TAB 2: JOBS & LIVE PROGRESS -->
-    <mat-tab label="Jobs ({{ jobs.length }})">
+    <!-- TAB 3: RUNS, TELEMETRY & COMPARE -->
+    <mat-tab label="Runs &amp; Telemetry ({{ jobs.length }})">
       <div class="tab-body">
         <mat-card class="section-card">
           <div class="card-head">
-            <h2>Workflow Jobs</h2>
+            <h2>Post-Training Runs</h2>
             <div class="row-actions">
+              <button mat-stroked-button type="button" (click)="runComparison()"
+                      [disabled]="compareSelection.size < 2 || comparingRuns" data-testid="compare-runs-btn">
+                <mat-icon>compare_arrows</mat-icon> Compare Selected ({{ compareSelection.size }})
+              </button>
               <mat-form-field appearance="outline" class="compact-field">
                 <mat-label>Status</mat-label>
                 <mat-select [(ngModel)]="jobStatusFilter" (selectionChange)="loadJobs()">
@@ -348,11 +730,12 @@
           </div>
 
           <p *ngIf="!loadingJobs && jobs.length === 0" class="muted small">
-            No workflow jobs launched yet. Start a fine-tuning, abliteration, alignment, or optimization job from the Launch Workflow tab.
+            No post-training runs yet. Launch a stage or multi-stage recipe from Studio &amp; Post-Training.
           </p>
 
           <div class="item-list" *ngIf="jobs.length > 0">
             <div class="row-item" *ngFor="let job of jobs" [class.active-row]="selectedJob?.jobId === job.jobId">
+              <mat-checkbox [checked]="compareSelection.has(job.jobId)" (change)="toggleCompareJob(job.jobId, $event.checked)"></mat-checkbox>
               <div class="row-main">
                 <div class="row-title">
                   <strong>{{ job.jobId }}</strong>
@@ -369,12 +752,16 @@
                 <div class="muted small">
                   <span *ngIf="job.phase">{{ job.phase }}</span>
                   <span *ngIf="job.loss != null"> · loss {{ job.loss | number:'1.4-4' }}</span>
+                  <span *ngIf="job.metrics?.['passRate'] != null"> · pass&#64;1 {{ (job.metrics!['passRate'] * 100) | number:'1.1-1' }}%</span>
+                  <span *ngIf="job.metrics?.['rewardMargin'] != null || job.metrics?.['finalRewardMargin'] != null">
+                    · margin {{ (job.metrics!['finalRewardMargin'] ?? job.metrics!['rewardMargin']) | number:'1.3-3' }}
+                  </span>
                   <span *ngIf="job.error" class="error-text"> · {{ job.error }}</span>
                 </div>
               </div>
               <div class="row-actions">
                 <button mat-stroked-button type="button" (click)="inspectJob(job)">
-                  <mat-icon>visibility</mat-icon> Details
+                  <mat-icon>insights</mat-icon> Telemetry
                 </button>
                 <button *ngIf="job.status === 'RUNNING'" mat-stroked-button color="warn" type="button" (click)="cancelJob(job.jobId)">
                   <mat-icon>cancel</mat-icon> Cancel
@@ -389,18 +776,134 @@
           </div>
         </mat-card>
 
-        <mat-card class="section-card" *ngIf="selectedJob as job" data-testid="selected-job-detail">
-          <div class="card-head">
-            <h2>Job Detail: {{ job.jobId }}</h2>
-            <span class="badge">{{ job.status }} · {{ (job.progress || 0) | number:'1.0-0' }}%</span>
+        <!-- SIDE-BY-SIDE RUN COMPARISON -->
+        <mat-card class="section-card" *ngIf="comparedRuns.length >= 2" data-testid="run-compare-card">
+          <h2>Side-by-Side Run Comparison</h2>
+          <table class="studio-table">
+            <thead>
+              <tr>
+                <th>Run ID</th>
+                <th>Stage</th>
+                <th>Base &rarr; Output</th>
+                <th>Loss / Val Loss</th>
+                <th>Reward / Pass Rate</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *ngFor="let r of comparedRuns">
+                <td><strong>{{ r.jobId }}</strong></td>
+                <td>{{ r.workflowType }}</td>
+                <td>{{ r.baseModelId }} &rarr; {{ r.outputModelId || '—' }}</td>
+                <td>
+                  {{ r.loss != null ? (r.loss | number:'1.4-4') : '—' }}
+                  <span *ngIf="r.metrics?.['valLoss'] != null"> / {{ r.metrics!['valLoss'] | number:'1.4-4' }}</span>
+                </td>
+                <td>
+                  <span *ngIf="r.metrics?.['passRate'] != null">pass {{ (r.metrics!['passRate'] * 100) | number:'1.1-1' }}%</span>
+                  <span *ngIf="r.metrics?.['finalRewardMargin'] != null">margin {{ r.metrics!['finalRewardMargin'] | number:'1.3-3' }}</span>
+                  <span *ngIf="r.metrics?.['perplexity'] != null">ppl {{ r.metrics!['perplexity'] | number:'1.2-2' }}</span>
+                </td>
+                <td><span class="badge">{{ r.status }}</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </mat-card>
+
+        <!-- SELECTED RUN TELEMETRY, PIPELINE STAGES & EVAL SAMPLES -->
+        <mat-card class="section-card" *ngIf="selectedJob" data-testid="selected-job-card">
+          <h2>Run Telemetry: {{ selectedJob.jobId }} ({{ selectedJob.workflowType }})</h2>
+
+          <!-- Pipeline stages view -->
+          <div *ngIf="selectedJob.stages?.length" style="margin-bottom: 12px;">
+            <div class="subsection-title">Pipeline Stages</div>
+            <table class="studio-table">
+              <thead>
+                <tr><th>#</th><th>Stage</th><th>Workflow</th><th>Status</th><th>Output Model</th><th>Eval Gate</th></tr>
+              </thead>
+              <tbody>
+                <tr *ngFor="let st of selectedJob.stages">
+                  <td>{{ st.index + 1 }}</td>
+                  <td>{{ st.name }}</td>
+                  <td>{{ st.workflowType }}</td>
+                  <td><span class="badge">{{ st.status }}</span></td>
+                  <td>{{ st.outputModelId || '—' }}</td>
+                  <td>
+                    <span *ngIf="st.gatePassed === true" class="delta-pos">PASS</span>
+                    <span *ngIf="st.gatePassed === false" class="delta-neg">FAIL ({{ st.gateReason }})</span>
+                    <span *ngIf="st.gatePassed == null">—</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <div class="metrics-strip" *ngIf="metricEntries(job.metrics).length > 0">
-            <span class="metric-chip" *ngFor="let m of metricEntries(job.metrics)">
+
+          <!-- SVG Live Training Curves -->
+          <div class="charts-grid" *ngIf="selectedJob.metricsHistory?.length">
+            <div class="chart-card" *ngIf="hasMetricSeries(selectedJob.metricsHistory, $any(lossSelector))">
+              <div class="chart-head">
+                <span>Training Loss (blue) / Val Loss (amber)</span>
+                <span>{{ latestSeriesValue(selectedJob.metricsHistory, $any(lossSelector)) }}</span>
+              </div>
+              <svg class="telemetry-svg" viewBox="0 0 300 100" preserveAspectRatio="none">
+                <polyline fill="none" stroke="#2563eb" stroke-width="2"
+                          [attr.points]="buildSeriesPolyline(selectedJob.metricsHistory, $any(lossSelector))"></polyline>
+                <polyline *ngIf="hasMetricSeries(selectedJob.metricsHistory, $any(valLossSelector))"
+                          fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4 2"
+                          [attr.points]="buildSeriesPolyline(selectedJob.metricsHistory, $any(valLossSelector))"></polyline>
+              </svg>
+            </div>
+
+            <div class="chart-card" *ngIf="hasMetricSeries(selectedJob.metricsHistory, $any(rewardSelector))">
+              <div class="chart-head">
+                <span>Reward / Margin Curve</span>
+                <span>{{ latestSeriesValue(selectedJob.metricsHistory, $any(rewardSelector)) }}</span>
+              </div>
+              <svg class="telemetry-svg" viewBox="0 0 300 100" preserveAspectRatio="none">
+                <polyline fill="none" stroke="#10b981" stroke-width="2"
+                          [attr.points]="buildSeriesPolyline(selectedJob.metricsHistory, $any(rewardSelector))"></polyline>
+              </svg>
+            </div>
+          </div>
+
+          <!-- Summary Metrics -->
+          <div class="inspection-stats" *ngIf="metricEntries(selectedJob.metrics).length">
+            <span class="stat-chip" *ngFor="let m of metricEntries(selectedJob.metrics)">
               <strong>{{ m.key }}:</strong> {{ m.value }}
             </span>
           </div>
-          <pre class="log-box" *ngIf="job.logs?.length">{{ job.logs!.join('\n') }}</pre>
-          <pre class="log-box error-log" *ngIf="job.stderrTail?.length">{{ job.stderrTail!.join('\n') }}</pre>
+
+          <!-- Verifiable / Benchmark Sample Table (with Base vs. Candidate diff when available) -->
+          <div *ngIf="selectedEvalSamples.length > 0" style="margin-top: 12px;">
+            <div class="subsection-title">Evaluation Samples</div>
+            <table class="studio-table">
+              <thead>
+                <tr>
+                  <th>Prompt</th>
+                  <th>Expected</th>
+                  <th>Candidate Output</th>
+                  <th *ngIf="selectedEvalSamples[0]['baseGenerated'] !== undefined">Base Output</th>
+                  <th>Verdict</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr *ngFor="let s of selectedEvalSamples">
+                  <td class="mono-cell">{{ s['prompt'] || s['sampleId'] }}</td>
+                  <td class="mono-cell">{{ s['expected'] || s['references'] }}</td>
+                  <td class="mono-cell">{{ s['generated'] || s['prediction'] }}</td>
+                  <td class="mono-cell" *ngIf="selectedEvalSamples[0]['baseGenerated'] !== undefined">{{ s['baseGenerated'] }}</td>
+                  <td>
+                    <span [class.delta-pos]="s['passed'] || s['correct']" [class.delta-neg]="!(s['passed'] || s['correct'])">
+                      {{ (s['passed'] || s['correct']) ? 'PASS' : 'FAIL' }}
+                    </span>
+                    <div class="muted small" *ngIf="s['verifier']">{{ s['verifier'] }} ({{ s['score'] | number:'1.2-2' }})</div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <pre class="log-box" *ngIf="selectedJob.logs?.length">{{ selectedJob.logs!.join('\n') }}</pre>
         </mat-card>
       </div>
     </mat-tab>

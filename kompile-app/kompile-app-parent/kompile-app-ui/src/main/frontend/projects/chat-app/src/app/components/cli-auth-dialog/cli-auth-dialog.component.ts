@@ -897,6 +897,9 @@ export interface CliAuthDialogResult {
       .auth-dialog { min-width: 0; }
       .auth-layout { grid-template-columns: 1fr; }
       .provider-list { border-right: none; border-bottom: 1px solid var(--border-color, #dee2e6); padding-right: 0; padding-bottom: 10px; max-height: 180px; }
+      .vendor-inline-input { flex-direction: column; align-items: stretch; }
+      .vendor-inline-input input { flex: 1 1 auto; width: 100%; box-sizing: border-box; }
+      input, select { width: 100%; min-width: 0; box-sizing: border-box; min-height: 40px; font-size: 16px; }
     }
   `]
 })

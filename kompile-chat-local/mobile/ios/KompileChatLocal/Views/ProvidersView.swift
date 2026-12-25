@@ -164,8 +164,11 @@ private struct ProviderCredentialSheet: View {
         NavigationStack {
             Form {
                 TextField("Account label", text: $account)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 SecureField("Provider credential", text: $secret)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Credential: \(provider.displayName)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -194,6 +197,7 @@ private struct ProviderModelPickerSheet: View {
             List {
                 Section("Custom Model ID") {
                     TextField("Model ID", text: $customModel)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     Button("Use Custom Model") {
                         Task {
                             await harnessVm.setActiveRoute(
@@ -235,6 +239,7 @@ private struct ProviderModelPickerSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Select \(provider.displayName) Model")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -257,10 +262,15 @@ struct OAuthAppRegistrationSheet: View {
         NavigationStack {
             Form {
                 TextField("Provider (e.g. google, github, openai)", text: $provider)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 TextField("Client ID", text: $clientId)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 SecureField("Client secret", text: $clientSecret)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 TextField("Redirect URI", text: $redirectUri)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Register OAuth App")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

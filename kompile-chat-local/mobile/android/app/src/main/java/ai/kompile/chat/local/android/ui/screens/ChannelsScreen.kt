@@ -5,9 +5,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -59,6 +65,7 @@ fun ChannelsScreen(
     LaunchedEffect(Unit) { harnessVm.refreshChannels() }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = { Text("Chat Channels") },
@@ -79,6 +86,7 @@ fun ChannelsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
                 .verticalScroll(rememberScrollState())
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -87,7 +95,7 @@ fun ChannelsScreen(
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Control Plane Endpoint (Optional)", style = MaterialTheme.typography.titleSmall)
                     Text("Leave blank for offline mobile channel profiles, or enter your Kompile Web Harness URL for live bot/webhook control.", style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(value = cpInput, onValueChange = { cpInput = it }, label = { Text("e.g. https://workstation.local:8081") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = cpInput, onValueChange = { cpInput = it }, label = { Text("e.g. https://workstation.local:8081") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                     OutlinedButton(onClick = { harnessVm.setChannelControlPlaneUrl(cpInput) }) { Text("Apply Control Plane") }
                 }
             }
@@ -100,10 +108,10 @@ fun ChannelsScreen(
                             FilterChip(selected = provider == id, onClick = { provider = id }, label = { Text(id) })
                         }
                     }
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Connection name (e.g. ops-bot)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = botToken, onValueChange = { botToken = it }, label = { Text("Bot Token / Secret (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = defaultTarget, onValueChange = { defaultTarget = it }, label = { Text("Default Target / Chat ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = webhookUrl, onValueChange = { webhookUrl = it }, label = { Text("Webhook URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Connection name (e.g. ops-bot)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = botToken, onValueChange = { botToken = it }, label = { Text("Bot Token / Secret (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = defaultTarget, onValueChange = { defaultTarget = it }, label = { Text("Default Target / Chat ID") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = webhookUrl, onValueChange = { webhookUrl = it }, label = { Text("Webhook URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                     Button(
                         onClick = {
                             if (name.isNotBlank()) {

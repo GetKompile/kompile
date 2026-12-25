@@ -20,21 +20,36 @@ import ai.kompile.staging.config.StagingPropertyKeys;
 import ai.kompile.staging.web.dto.*;
 import ai.kompile.core.staging.TrainingJobStatus;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.nd4j.autodiff.samediff.RLAlignmentTrainer;
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.autodiff.samediff.TrainingConfig;
+import org.nd4j.autodiff.samediff.config.DPOConfig;
+import org.nd4j.autodiff.samediff.config.GRPOConfig;
+import org.nd4j.autodiff.samediff.config.KTOConfig;
+import org.nd4j.autodiff.samediff.config.ORPOConfig;
+import org.nd4j.autodiff.samediff.config.SimPOConfig;
+import org.nd4j.autodiff.samediff.rl.DPOTrainer;
+import org.nd4j.autodiff.samediff.rl.GRPOTrainer;
+import org.nd4j.autodiff.samediff.rl.KTOTrainer;
+import org.nd4j.autodiff.samediff.rl.ORPOTrainer;
+import org.nd4j.autodiff.samediff.rl.RuleBasedRewardFunction;
+import org.nd4j.autodiff.samediff.rl.SameDiffRewardFunction;
+import org.nd4j.autodiff.samediff.rl.SimPOTrainer;
+import org.nd4j.autodiff.samediff.rl.TopKSamplingStrategy;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.dataset.MultiDataSet;
 import org.nd4j.linalg.factory.Nd4j;
-import org.nd4j.linalg.learning.config.Adam;
-import org.nd4j.linalg.learning.config.IUpdater;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
@@ -183,143 +198,239 @@ public class AlignmentService {
     }
 
     /**
-     * Real alignment training using a SameDiff model.
+     * Real alignment training using DL4J's {@link RLAlignmentTrainer} implementations
+     * (DPO / ORPO / SimPO / KTO / GRPO) over actual preference/prompt dataset rows.
      */
     private void executeRealAlignment(String jobId, AlignmentConfigRequest request,
                                        File modelFile, String algorithm,
                                        int epochs, int loggingSteps, double learningRate,
                                        long startMs) {
         SameDiff sd = null;
+        SameDiff refModel = null;
         SameDiff rewardModel = null;
         try {
+            Path datasetFile = resolveAlignmentDatasetFile(request.getDatasetId());
+            List<com.fasterxml.jackson.databind.JsonNode> rows = readJsonlRows(datasetFile);
+            if (rows.isEmpty()) {
+                throw new IllegalArgumentException("Alignment dataset contains 0 rows: " + datasetFile);
+            }
+
             emitLog(jobId, "INFO", "Loading model from: " + modelFile.getAbsolutePath());
             sd = SameDiff.load(modelFile, true);
+            List<String> modelInputs = sd.inputs();
+            List<String> modelOutputs = sd.outputs();
+            if (modelInputs.isEmpty() || modelOutputs.isEmpty()) {
+                throw new IllegalStateException("Alignment model must expose at least one input and one logit output");
+            }
+            String inputVar = modelInputs.get(0);
+            String logitVar = modelOutputs.get(0);
 
-            // Load reward model for PPO if available
-            if ("PPO".equals(algorithm) && request.getRewardModelId() != null) {
+            boolean needsRef = "DPO".equals(algorithm) || "KTO".equals(algorithm)
+                    || "GRPO".equals(algorithm) || "PPO".equals(algorithm);
+            if (needsRef) {
+                refModel = SameDiff.load(modelFile, false);
+            }
+
+            if (("PPO".equals(algorithm) || "GRPO".equals(algorithm)) && request.getRewardModelId() != null) {
                 File rewardFile = resolveModelFile(request.getRewardModelId());
                 if (rewardFile != null && rewardFile.exists()) {
-                    rewardModel = SameDiff.load(rewardFile, true);
+                    rewardModel = SameDiff.load(rewardFile, false);
                     emitLog(jobId, "INFO", "Reward model loaded");
                 }
             }
 
-            // Configure training
-            IUpdater updater = new Adam(learningRate);
-            TrainingConfig config = TrainingConfig.builder()
-                    .updater(updater)
-                    .dataSetFeatureMapping("input")
-                    .dataSetLabelMapping("label")
-                    .build();
-            sd.setTrainingConfig(config);
+            double beta = request.getBeta() > 0 ? request.getBeta() : 0.1;
+            RLAlignmentTrainer<?> trainer;
+            switch (algorithm) {
+                case "ORPO" -> {
+                    ORPOConfig cfg = ORPOConfig.standard(logitVar, "chosen", "rejected");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setLearningRate(learningRate);
+                    trainer = new ORPOTrainer(sd, cfg);
+                }
+                case "SIMPO" -> {
+                    SimPOConfig cfg = SimPOConfig.standard(logitVar, "chosen", "rejected");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setBeta(beta);
+                    cfg.setLearningRate(learningRate);
+                    trainer = new SimPOTrainer(sd, cfg);
+                }
+                case "KTO" -> {
+                    KTOConfig cfg = KTOConfig.standard(logitVar, "desirability");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setBetaDesirable(beta);
+                    cfg.setBetaUndesirable(beta);
+                    cfg.setLearningRate(learningRate);
+                    trainer = new KTOTrainer(sd, refModel, cfg);
+                }
+                case "GRPO", "DRGRPO", "DAPO", "PPO" -> {
+                    GRPOConfig cfg = GRPOConfig.standard(logitVar, 4);
+                    cfg.setInputVariable(inputVar);
+                    cfg.setKlPenalty(beta);
+                    cfg.setLearningRate(learningRate);
+                    var rewardFn = rewardModel != null
+                            ? new SameDiffRewardFunction(rewardModel,
+                            rewardModel.inputs().get(0), rewardModel.outputs().get(0))
+                            : RuleBasedRewardFunction.builder().targetLength(64).lengthPenaltyWeight(0.1).build();
+                    trainer = new GRPOTrainer(sd, refModel, cfg,
+                            TopKSamplingStrategy.builder().topK(40).temperature(0.8).topP(0.95).seed(42L).build(), rewardFn);
+                }
+                default -> {
+                    DPOConfig cfg = DPOConfig.standard(logitVar, "chosen", "rejected");
+                    cfg.setInputVariable(inputVar);
+                    cfg.setBeta(beta);
+                    cfg.setLabelSmoothing(request.getLabelSmoothness());
+                    cfg.setLearningRate(learningRate);
+                    trainer = new DPOTrainer(sd, refModel, cfg);
+                }
+            }
 
-            long stepsPerEpoch = 300;
-            long totalSteps = stepsPerEpoch * epochs;
+            int batchSize = (request.getTrainingConfig() != null && request.getTrainingConfig().getBatchSize() > 0)
+                    ? request.getTrainingConfig().getBatchSize() : 4;
+            int batchesPerEpoch = Math.max(1, (rows.size() + batchSize - 1) / batchSize);
+            long totalSteps = (long) batchesPerEpoch * Math.max(1, epochs);
             long globalStep = 0;
-            int effectiveBatchSize = 8;
+            double lastLoss = Double.NaN;
+            DataType inType = sd.getVariable(inputVar).dataType() != null
+                    ? sd.getVariable(inputVar).dataType() : DataType.INT32;
 
-            emitLog(jobId, "INFO", String.format("Starting %s training: %d epochs, lr=%.2e, batchSize=%d",
-                    algorithm, epochs, learningRate, effectiveBatchSize));
+            emitLog(jobId, "INFO", String.format("Starting real %s training via %s: %d epochs, lr=%.2e, batchSize=%d, rows=%d",
+                    algorithm, trainer.getClass().getSimpleName(), epochs, learningRate, batchSize, rows.size()));
 
-            for (int epoch = 0; epoch < epochs; epoch++) {
+            for (int epoch = 0; epoch < Math.max(1, epochs); epoch++) {
                 if (Thread.currentThread().isInterrupted()) {
                     handleCancellation(jobId, startMs);
                     return;
                 }
-
                 emitLog(jobId, "INFO", String.format("Epoch %d/%d starting", epoch + 1, epochs));
-
-                for (long step = 0; step < stepsPerEpoch; step++) {
+                for (int start = 0; start < rows.size(); start += batchSize) {
                     if (Thread.currentThread().isInterrupted()) {
                         handleCancellation(jobId, startMs);
                         return;
                     }
-
+                    int end = Math.min(rows.size(), start + batchSize);
+                    List<com.fasterxml.jackson.databind.JsonNode> slice = rows.subList(start, end);
                     globalStep++;
 
-                    AlignmentStepResult stepResult = fitAlignmentStepWithRetry(
-                            sd, effectiveBatchSize, jobId, algorithm, globalStep);
-                    double loss = stepResult.loss();
-                    effectiveBatchSize = stepResult.batchSize();
+                    Map<String, INDArray> rawInputs = buildBatchInputs(algorithm, inputVar, inType, slice);
+                    double loss;
+                    try {
+                        loss = trainer.trainStep(rawInputs);
+                    } finally {
+                        for (INDArray arr : rawInputs.values()) closeArray(arr);
+                    }
+                    validateFiniteLoss(algorithm + " loss", loss);
+                    lastLoss = loss;
 
                     if (globalStep % loggingSteps == 0 || globalStep == 1) {
-                        emitLog(jobId, "INFO",
-                                String.format("Step %d/%d | %s Loss: %.4f | Batch: %d",
-                                        globalStep, totalSteps, algorithm, loss, effectiveBatchSize));
+                        emitLog(jobId, "INFO", String.format("Step %d/%d | %s Loss: %.6f | Batch: %d",
+                                globalStep, totalSteps, algorithm, loss, slice.size()));
                     }
-
-                    double epochProgress = (double) (step + 1) / stepsPerEpoch;
-                    double overallProgress = ((double) epoch + epochProgress) / epochs;
+                    double overallProgress = (double) globalStep / Math.max(1L, totalSteps);
                     updateJobStatus(jobId, "TRAINING", epoch + 1, overallProgress,
                             String.format("Epoch %d/%d, Step %d/%d", epoch + 1, epochs, globalStep, totalSteps));
                 }
-
                 emitLog(jobId, "INFO", String.format("Epoch %d/%d completed", epoch + 1, epochs));
             }
 
-            // Save aligned model
+            validateFiniteLoss("final " + algorithm + " loss", lastLoss);
             String outputDir = modelsDir + "/" + request.getBaseModelId() + "-" + algorithm.toLowerCase();
             new File(outputDir).mkdirs();
             File outputFile = new File(outputDir, request.getBaseModelId() + "-" + algorithm.toLowerCase() + ".fb");
             sd.save(outputFile, true);
             emitLog(jobId, "INFO", "Aligned model saved to: " + outputFile.getAbsolutePath());
 
-            completeAlignment(jobId, request, algorithm, epochs, globalStep, totalSteps, 0.0, startMs);
+            completeAlignment(jobId, request, algorithm, epochs, globalStep, totalSteps, lastLoss, startMs);
 
         } catch (Exception e) {
             throw new RuntimeException("Real alignment training failed: " + e.getMessage(), e);
         } finally {
             if (sd != null) try { sd.close(); } catch (Exception e) { log.warn("Failed to close base SameDiff model after alignment", e); }
+            if (refModel != null) try { refModel.close(); } catch (Exception e) { log.warn("Failed to close reference model after alignment", e); }
             if (rewardModel != null) try { rewardModel.close(); } catch (Exception e) { log.warn("Failed to close reward model after alignment", e); }
         }
     }
 
-    private record AlignmentStepResult(double loss, int batchSize) {}
-
-    private AlignmentStepResult fitAlignmentStepWithRetry(SameDiff sd,
-                                                          int initialBatchSize,
-                                                          String jobId,
-                                                          String algorithm,
-                                                          long globalStep) throws InterruptedException {
-        int currentBatchSize = Math.max(MIN_TRAINING_BATCH_SIZE, initialBatchSize);
-        int attempt = 0;
-        while (true) {
-            INDArray input = null;
-            INDArray label = null;
-            try {
-                input = Nd4j.randn(currentBatchSize, 768);
-                label = Nd4j.zeros(currentBatchSize, 10);
-                for (int i = 0; i < currentBatchSize; i++) {
-                    label.putScalar(i, i % 10, 1.0);
-                }
-
-                sd.fit(new MultiDataSet(new INDArray[]{input}, new INDArray[]{label}));
-                double loss = sd.calcRegularizationScore();
-                validateFiniteLoss(algorithm + " loss", loss);
-                return new AlignmentStepResult(loss, currentBatchSize);
-            } catch (Exception e) {
-                if (e instanceof InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw interrupted;
-                }
-                attempt++;
-                int reducedBatchSize = Math.max(MIN_TRAINING_BATCH_SIZE, currentBatchSize / 2);
-                if (attempt >= MAX_TRAINING_STEP_RETRIES || currentBatchSize <= MIN_TRAINING_BATCH_SIZE) {
-                    throw new IllegalStateException(algorithm + " step " + globalStep + " failed after " + attempt
-                            + " attempt(s) at batchSize=" + currentBatchSize + ": " + e.getMessage(), e);
-                }
-                long backoffMs = retryBackoffMs(attempt);
-                emitLog(jobId, "WARN", String.format(
-                        "%s step %d failed (attempt %d/%d, batchSize=%d): %s. Retrying with batchSize=%d after %dms",
-                        algorithm, globalStep, attempt, MAX_TRAINING_STEP_RETRIES, currentBatchSize,
-                        e.getMessage(), reducedBatchSize, backoffMs));
-                currentBatchSize = reducedBatchSize;
-                Thread.sleep(backoffMs);
-            } finally {
-                closeArray(input);
-                closeArray(label);
+    private Path resolveAlignmentDatasetFile(String datasetId) throws IOException {
+        if (datasetId == null || datasetId.isBlank()) {
+            throw new IllegalArgumentException("Alignment requires a datasetId or path to a preference/prompt JSONL file");
+        }
+        Path direct = Path.of(datasetId.trim());
+        if (Files.isRegularFile(direct)) return direct;
+        Path dsDir = Path.of(System.getProperty("user.home"), ".kompile", "datasets", datasetId.trim());
+        if (Files.isDirectory(dsDir)) {
+            for (String candidate : List.of("train.jsonl", "data.jsonl", "dataset.jsonl")) {
+                Path p = dsDir.resolve(candidate);
+                if (Files.isRegularFile(p)) return p;
+            }
+            try (var stream = Files.list(dsDir)) {
+                Optional<Path> anyJsonl = stream.filter(p -> p.toString().endsWith(".jsonl")).findFirst();
+                if (anyJsonl.isPresent()) return anyJsonl.get();
             }
         }
+        throw new IOException("Alignment dataset file not found for datasetId: " + datasetId);
+    }
+
+    private List<com.fasterxml.jackson.databind.JsonNode> readJsonlRows(Path file) throws IOException {
+        List<com.fasterxml.jackson.databind.JsonNode> rows = new ArrayList<>();
+        try (BufferedReader br = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) continue;
+                rows.add(objectMapper.readTree(trimmed));
+            }
+        }
+        return rows;
+    }
+
+    private Map<String, INDArray> buildBatchInputs(String algorithm, String inputVar, DataType inType,
+                                                   List<com.fasterxml.jackson.databind.JsonNode> rows) {
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        int bSize = rows.size();
+        int seqLen = 32;
+        if ("KTO".equals(algorithm)) {
+            long[][] ids = new long[bSize][seqLen];
+            float[] des = new float[bSize];
+            for (int i = 0; i < bSize; i++) {
+                var r = rows.get(i);
+                String text = r.path("chosen").asText(r.path("completion").asText(r.path("response").asText(r.path("text").asText(""))));
+                encodeBytes(ids[i], text);
+                des[i] = r.path("desirable").asBoolean(r.path("label").asDouble(1.0) > 0.5) ? 1.0f : 0.0f;
+            }
+            inputs.put(inputVar, Nd4j.createFromArray(ids).castTo(inType));
+            inputs.put("desirability", Nd4j.createFromArray(des).castTo(DataType.FLOAT));
+        } else if ("GRPO".equals(algorithm) || "DRGRPO".equals(algorithm) || "DAPO".equals(algorithm) || "PPO".equals(algorithm)) {
+            long[][] prompts = new long[bSize][seqLen];
+            for (int i = 0; i < bSize; i++) {
+                var r = rows.get(i);
+                encodeBytes(prompts[i], r.path("prompt").asText(r.path("input").asText(r.path("text").asText(""))));
+            }
+            inputs.put("prompts", Nd4j.createFromArray(prompts).castTo(DataType.INT64));
+        } else {
+            long[][] chosen = new long[bSize][seqLen];
+            long[][] rejected = new long[bSize][seqLen];
+            for (int i = 0; i < bSize; i++) {
+                var r = rows.get(i);
+                String prompt = r.path("prompt").asText("");
+                String c = r.path("chosen").asText("");
+                String rej = r.path("rejected").asText("");
+                if (c.isBlank() || rej.isBlank()) {
+                    throw new IllegalArgumentException(algorithm + " requires non-empty 'chosen' and 'rejected' fields");
+                }
+                encodeBytes(chosen[i], prompt.isBlank() ? c : prompt + "\n" + c);
+                encodeBytes(rejected[i], prompt.isBlank() ? rej : prompt + "\n" + rej);
+            }
+            inputs.put("chosen", Nd4j.createFromArray(chosen).castTo(inType));
+            inputs.put("rejected", Nd4j.createFromArray(rejected).castTo(inType));
+        }
+        return inputs;
+    }
+
+    private static void encodeBytes(long[] dest, String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        int len = Math.min(dest.length, bytes.length);
+        for (int i = 0; i < len; i++) dest[i] = (bytes[i] & 0xFF) + 1;
     }
 
     private void validateFiniteLoss(String label, double loss) {

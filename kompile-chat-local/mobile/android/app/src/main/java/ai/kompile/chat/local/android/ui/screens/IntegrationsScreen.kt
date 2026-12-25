@@ -3,9 +3,15 @@ package ai.kompile.chat.local.android.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -53,6 +59,7 @@ fun IntegrationsScreen(
     LaunchedEffect(Unit) { harnessVm.refreshIntegrations() }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = { Text("Integrations & NoteSync") },
@@ -69,7 +76,12 @@ fun IntegrationsScreen(
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+        ) {
             TabRow(selectedTabIndex = tab) {
                 listOf("Providers", "Obsidian", "ERP").forEachIndexed { idx, label ->
                     Tab(selected = tab == idx, onClick = { tab = idx }, text = { Text(label) })
@@ -92,9 +104,9 @@ fun IntegrationsScreen(
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("OAuth App Registration & Static Tokens", style = MaterialTheme.typography.titleSmall)
-                                OutlinedTextField(value = clientProvider, onValueChange = { clientProvider = it }, label = { Text("Provider ID (google, notion, slack, github, atlassian...)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = clientId, onValueChange = { clientId = it }, label = { Text("OAuth Client ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = clientSecret, onValueChange = { clientSecret = it }, label = { Text("OAuth Client Secret") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = clientProvider, onValueChange = { clientProvider = it }, label = { Text("Provider ID (google, notion, slack, github, atlassian...)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                                OutlinedTextField(value = clientId, onValueChange = { clientId = it }, label = { Text("OAuth Client ID") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                                OutlinedTextField(value = clientSecret, onValueChange = { clientSecret = it }, label = { Text("OAuth Client Secret") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(onClick = {
                                         if (clientProvider.isNotBlank() && clientId.isNotBlank()) {
@@ -106,7 +118,7 @@ fun IntegrationsScreen(
                                         harnessVm.runIntegrationAction("status")
                                     }) { Text("Check Readiness") }
                                 }
-                                OutlinedTextField(value = staticToken, onValueChange = { staticToken = it }, label = { Text("Static Token / Secret (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = staticToken, onValueChange = { staticToken = it }, label = { Text("Static Token / Secret (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                                 OutlinedButton(onClick = {
                                     if (clientProvider.isNotBlank() && staticToken.isNotBlank()) {
                                         harnessVm.saveApiKey(clientProvider.trim(), staticToken.trim())
@@ -140,9 +152,9 @@ fun IntegrationsScreen(
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Add / Update Obsidian Vault", style = MaterialTheme.typography.titleSmall)
-                                OutlinedTextField(value = vName, onValueChange = { vName = it }, label = { Text("Vault name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = vPath, onValueChange = { vPath = it }, label = { Text("Vault directory path") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = vRest, onValueChange = { vRest = it }, label = { Text("Local REST API URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = vName, onValueChange = { vName = it }, label = { Text("Vault name") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                                OutlinedTextField(value = vPath, onValueChange = { vPath = it }, label = { Text("Vault directory path") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                                OutlinedTextField(value = vRest, onValueChange = { vRest = it }, label = { Text("Local REST API URL (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                                 Button(onClick = {
                                     if (vName.isNotBlank() && vPath.isNotBlank()) {
                                         harnessVm.saveObsidianVault(vName.trim(), vPath.trim(), vRest.trim())
@@ -172,10 +184,10 @@ fun IntegrationsScreen(
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("Add / Update ERP Connection", style = MaterialTheme.typography.titleSmall)
-                                OutlinedTextField(value = eName, onValueChange = { eName = it }, label = { Text("Connection name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = eType, onValueChange = { eType = it }, label = { Text("ERP type (odoo, erpnext, netsuite, sap)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = eUrl, onValueChange = { eUrl = it }, label = { Text("Base URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                                OutlinedTextField(value = eToken, onValueChange = { eToken = it }, label = { Text("API Token") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = eName, onValueChange = { eName = it }, label = { Text("Connection name") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                                OutlinedTextField(value = eType, onValueChange = { eType = it }, label = { Text("ERP type (odoo, erpnext, netsuite, sap)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                                OutlinedTextField(value = eUrl, onValueChange = { eUrl = it }, label = { Text("Base URL") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                                OutlinedTextField(value = eToken, onValueChange = { eToken = it }, label = { Text("API Token") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                                 Button(onClick = {
                                     if (eName.isNotBlank() && eUrl.isNotBlank()) {
                                         harnessVm.saveErpConnection(eName.trim(), eType.trim(), eUrl.trim(), eToken.trim())

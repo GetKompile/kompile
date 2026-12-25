@@ -15,12 +15,17 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -117,6 +122,7 @@ fun PeersScreen(
     var peerChatQuery by remember { mutableStateOf("") }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             CenterAlignedTopAppBar(
                 title = { Text("Kompile Peers") },
@@ -132,6 +138,7 @@ fun PeersScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
                 .padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -228,21 +235,27 @@ fun PeersScreen(
                             onValueChange = { peerName = it },
                             label = { Text("Peer name (e.g. workstation)") },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp),
                         )
                         OutlinedTextField(
                             value = peerAddress,
                             onValueChange = { peerAddress = it },
                             label = { Text("Address (e.g. tls://192.168.1.50:7337)") },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp),
                         )
                         OutlinedTextField(
                             value = peerFingerprint,
                             onValueChange = { peerFingerprint = it },
                             label = { Text("SHA-256 fingerprint (optional if LAN broadcast enabled)") },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp),
                         )
                         Button(
                             onClick = {
@@ -439,7 +452,9 @@ fun PeersScreen(
                                 onValueChange = { peerChatQuery = it },
                                 label = { Text("Filter peer chats by title or project") },
                                 singleLine = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp),
                             )
                             IconButton(
                                 onClick = { harnessVm.loadPeerChats(peerChatsFilterPeer, peerChatQuery) },
@@ -497,7 +512,9 @@ fun PeersScreen(
                                 onValueChange = { searchQuery = it },
                                 label = { Text("Search memories, transcripts, skills across peers") },
                                 singleLine = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp),
                             )
                             IconButton(
                                 onClick = { if (searchQuery.isNotBlank()) harnessVm.searchPeers(searchQuery.trim()) },
@@ -935,6 +952,59 @@ private fun PeerRemoteComputerDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Scaffold(
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                if (controlEnabled) {
+                    Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = typeInput,
+                                    onValueChange = { typeInput = it },
+                                    label = { Text("Type text on $peerName") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 56.dp),
+                                )
+                                Button(
+                                    onClick = {
+                                        val text = typeInput
+                                        if (text.isNotEmpty()) {
+                                            typeInput = ""
+                                            onAction("type", mapOf("text" to text))
+                                        }
+                                    },
+                                    enabled = !loading && typeInput.isNotEmpty(),
+                                ) {
+                                    Text("Type")
+                                }
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(onClick = { onAction("key", mapOf("key" to "Return")) }, enabled = !loading) { Text("Enter") }
+                                OutlinedButton(onClick = { onAction("key", mapOf("key" to "Tab")) }, enabled = !loading) { Text("Tab") }
+                                OutlinedButton(onClick = { onAction("key", mapOf("key" to "Escape")) }, enabled = !loading) { Text("Esc") }
+                                OutlinedButton(onClick = { onAction("key", mapOf("key" to "BackSpace")) }, enabled = !loading) { Text("Backspace") }
+                                OutlinedButton(onClick = { onAction("scroll", mapOf("delta_y" to -3)) }, enabled = !loading) { Text("Scroll Up") }
+                                OutlinedButton(onClick = { onAction("scroll", mapOf("delta_y" to 3)) }, enabled = !loading) { Text("Scroll Down") }
+                            }
+                        }
+                    }
+                }
+            },
             topBar = {
                 TopAppBar(
                     title = {
@@ -1052,46 +1122,6 @@ private fun PeerRemoteComputerDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                    }
-                }
-
-                if (controlEnabled) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = typeInput,
-                            onValueChange = { typeInput = it },
-                            label = { Text("Type text on $peerName") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            onClick = {
-                                val text = typeInput
-                                if (text.isNotEmpty()) {
-                                    typeInput = ""
-                                    onAction("type", mapOf("text" to text))
-                                }
-                            },
-                            enabled = !loading && typeInput.isNotEmpty(),
-                        ) {
-                            Text("Type")
-                        }
-                    }
-
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "Return")) }, enabled = !loading) { Text("Enter") }
-                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "Tab")) }, enabled = !loading) { Text("Tab") }
-                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "Escape")) }, enabled = !loading) { Text("Esc") }
-                        OutlinedButton(onClick = { onAction("key", mapOf("key" to "BackSpace")) }, enabled = !loading) { Text("Backspace") }
-                        OutlinedButton(onClick = { onAction("scroll", mapOf("delta_y" to -3)) }, enabled = !loading) { Text("Scroll Up") }
-                        OutlinedButton(onClick = { onAction("scroll", mapOf("delta_y" to 3)) }, enabled = !loading) { Text("Scroll Down") }
                     }
                 }
             }

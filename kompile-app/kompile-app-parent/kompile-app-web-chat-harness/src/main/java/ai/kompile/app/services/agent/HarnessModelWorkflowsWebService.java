@@ -95,6 +95,50 @@ public class HarnessModelWorkflowsWebService {
             Boolean saveToCatalog,
             Boolean viaStaging,
             Boolean dryRun,
+            List<String> tags,
+            java.util.Map<String, Object> postTrainOptions
+    ) {
+        public StartWorkflowRequest(
+                String workflowType, String baseModelId, String outputModelId, String teacherModelId,
+                String rewardModelId, String datasetPath, String fromSessions, String peftType,
+                Integer loraRank, Double loraAlpha, Boolean mergeAdapter, Boolean adapterOnly,
+                Integer epochs, Integer batchSize, Double learningRate, String optimizer, Integer maxSeqLength,
+                String abliterationMethod, String layerSelection, Integer topK, Double ablationStrength,
+                Boolean winsorize, String harmfulPromptsFile, String harmlessPromptsFile, Integer maxPrompts,
+                String alignmentAlgorithm, Double alignmentBeta, Double distillationTemperature,
+                Double distillationAlpha, String optimizationProfile, String optimizationDtype,
+                String evalBenchmark, Integer evalLimit, String saveFormat, Boolean saveToCatalog,
+                Boolean viaStaging, Boolean dryRun, List<String> tags) {
+            this(workflowType, baseModelId, outputModelId, teacherModelId, rewardModelId, datasetPath,
+                    fromSessions, peftType, loraRank, loraAlpha, mergeAdapter, adapterOnly, epochs, batchSize,
+                    learningRate, optimizer, maxSeqLength, abliterationMethod, layerSelection, topK,
+                    ablationStrength, winsorize, harmfulPromptsFile, harmlessPromptsFile, maxPrompts,
+                    alignmentAlgorithm, alignmentBeta, distillationTemperature, distillationAlpha,
+                    optimizationProfile, optimizationDtype, evalBenchmark, evalLimit, saveFormat,
+                    saveToCatalog, viaStaging, dryRun, tags, null);
+        }
+    }
+
+    public record InspectDatasetRequest(
+            String datasetPath,
+            String chatTemplate,
+            Integer limit
+    ) {
+    }
+
+    public record CurateDatasetRequest(
+            String name,
+            String sourcePath,
+            String fromSessions,
+            String chatTemplate,
+            Boolean deduplicate,
+            Boolean includeToolCalls,
+            Boolean includeThinking,
+            Boolean requireAssistant,
+            Integer minChars,
+            Integer maxChars,
+            Double valSplitRatio,
+            Long seed,
             List<String> tags
     ) {
     }
@@ -210,8 +254,57 @@ public class HarnessModelWorkflowsWebService {
                 }
             }
         }
+        if (req.postTrainOptions() != null && !req.postTrainOptions().isEmpty()) {
+            args.add("--post-train-json");
+            args.add(MAPPER.writeValueAsString(req.postTrainOptions()));
+        }
         args.add("--json");
         return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode listDatasets() throws IOException {
+        return runJson(List.of("local-models", "datasets", "--json"), DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode inspectDataset(InspectDatasetRequest req) throws IOException {
+        if (req == null || req.datasetPath() == null || req.datasetPath().isBlank()) {
+            throw new IllegalArgumentException("datasetPath is required");
+        }
+        List<String> args = new ArrayList<>(List.of("local-models", "inspect-dataset", requireValue(req.datasetPath(), "datasetPath", 1024)));
+        addOpt(args, "--chat-template", req.chatTemplate(), 32);
+        addIntOpt(args, "--limit", req.limit());
+        args.add("--json");
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode curateDataset(CurateDatasetRequest req) throws IOException {
+        if (req == null || req.name() == null || req.name().isBlank()) {
+            throw new IllegalArgumentException("Dataset name is required");
+        }
+        List<String> args = new ArrayList<>(List.of(
+                "local-models", "curate-dataset", "--post-train-json", MAPPER.writeValueAsString(req), "--json"));
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode startPipeline(com.fasterxml.jackson.databind.JsonNode pipelineSpec) throws IOException {
+        if (pipelineSpec == null || !pipelineSpec.isObject()) {
+            throw new IllegalArgumentException("Pipeline spec is required");
+        }
+        List<String> args = new ArrayList<>(List.of(
+                "local-models", "pipeline", "--post-train-json", MAPPER.writeValueAsString(pipelineSpec), "--json"));
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode compareJobs(List<String> jobIds) throws IOException {
+        if (jobIds == null || jobIds.isEmpty()) {
+            throw new IllegalArgumentException("At least one jobId is required");
+        }
+        List<String> safe = new ArrayList<>();
+        for (String id : jobIds) {
+            if (id != null && !id.isBlank()) safe.add(validateSafeId(id, "jobId"));
+        }
+        if (safe.isEmpty()) throw new IllegalArgumentException("At least one valid jobId is required");
+        return runJson(List.of("local-models", "compare-jobs", String.join(",", safe), "--json"), DEFAULT_TIMEOUT_SECONDS);
     }
 
     public ObjectNode registerModel(RegisterModelRequest req) throws IOException {

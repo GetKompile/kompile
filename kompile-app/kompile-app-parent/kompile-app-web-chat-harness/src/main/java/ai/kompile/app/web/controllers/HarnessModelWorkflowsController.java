@@ -80,6 +80,46 @@ public class HarnessModelWorkflowsController {
         return invoke(() -> service.cancelJob(jobId));
     }
 
+    @GetMapping("/datasets")
+    public ObjectNode listDatasets() {
+        return invoke(service::listDatasets);
+    }
+
+    @PostMapping("/datasets/inspect")
+    public ObjectNode inspectDataset(@RequestBody HarnessModelWorkflowsWebService.InspectDatasetRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.inspectDataset(request));
+    }
+
+    @PostMapping("/datasets/curate")
+    public ObjectNode curateDataset(@RequestBody HarnessModelWorkflowsWebService.CurateDatasetRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.curateDataset(request));
+    }
+
+    @PostMapping("/workflows/pipeline")
+    public ObjectNode startPipeline(@RequestBody com.fasterxml.jackson.databind.JsonNode pipelineSpec) {
+        if (pipelineSpec == null || !pipelineSpec.isObject()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Pipeline spec is required");
+        }
+        return invoke(() -> service.startPipeline(pipelineSpec));
+    }
+
+    @GetMapping("/workflows/compare")
+    public ObjectNode compareJobs(@RequestParam("jobIds") String jobIds) {
+        java.util.List<String> ids = new java.util.ArrayList<>();
+        if (jobIds != null) {
+            for (String p : jobIds.split(",")) {
+                if (!p.isBlank()) ids.add(p.trim());
+            }
+        }
+        return invoke(() -> service.compareJobs(ids));
+    }
+
     @PostMapping("/catalog/register")
     public ObjectNode registerModel(@RequestBody HarnessModelWorkflowsWebService.RegisterModelRequest request) {
         if (request == null) {

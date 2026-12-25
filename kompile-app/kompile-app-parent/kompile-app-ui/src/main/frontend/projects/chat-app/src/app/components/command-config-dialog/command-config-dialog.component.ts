@@ -825,6 +825,16 @@ export interface CommandConfigDialogData {
       --mdc-text-button-container-height: 24px; --mat-text-button-horizontal-padding: 6px;
       --mdc-text-button-label-text-size: 12px; min-width: 0;
     }
+    @media (max-width: 600px) {
+      .command-config { min-width: 0; width: 100%; max-width: 100%; }
+      .cc-add-row { flex-direction: column; align-items: stretch; gap: 8px; }
+      .cc-input, .cc-grow {
+        width: 100%; min-width: 0; flex: 1 1 auto; box-sizing: border-box;
+        min-height: 42px; font-size: 16px;
+      }
+      label.cc-grow { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+      .cc-add-btn { width: 100%; min-height: 40px; }
+    }
   `]
 })
 export class CommandConfigDialogComponent implements OnInit, OnDestroy {

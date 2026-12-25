@@ -71,6 +71,9 @@ struct RemoteTerminalView: View {
                     HStack {
                         TextField("Command line", text: $commandInput)
                             .font(.system(.body, design: .monospaced))
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutPriority(1)
                         Button("Send") {
                             guard !commandInput.isEmpty else { return }
                             let cmd = commandInput + "\n"
@@ -115,6 +118,7 @@ struct RemoteTerminalView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Host Terminal & Apps")
         .task { await harnessVm.refreshHostTerminalsAndCompanions() }
     }

@@ -402,6 +402,14 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For workflows: compute placement override (e.g. gpu, cpu, gpu:0).")
     private String placement;
 
+    @CommandLine.Option(names = "--post-train-json",
+            description = "For workflows/datasets/pipeline: inline JSON object or @/path/to/spec.json with post-training options.")
+    private String postTrainJson;
+
+    @CommandLine.Option(names = "--chat-template",
+            description = "For inspect-dataset/curate-dataset/workflows: AUTO | CHATML | QWEN | LLAMA3 | MISTRAL | ALPACA | RAW.")
+    private String chatTemplate;
+
     @CommandLine.Option(names = "--mode", defaultValue = "auto",
             description = "For audio: execution mode (auto | local | peer | staging). Default: ${DEFAULT-VALUE}")
     private String audioMode = "auto";
@@ -607,6 +615,50 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             baseModelId, workflowTag, adapterOnly, tags);
                 }
                 case "workflows", "workflow-catalog" -> ModelWorkflowService.catalog(home, installRoot);
+                case "datasets", "list-datasets" -> PostTrainDatasetService.listDatasets(home);
+                case "inspect-dataset" -> {
+                    String dsTarget = (target != null && !target.isBlank()) ? target.trim()
+                            : (datasetPath != null && !datasetPath.isBlank() ? datasetPath.trim() : null);
+                    if (dsTarget == null) {
+                        throw new IllegalArgumentException("Usage: kompile local-models inspect-dataset <path-or-dataset-id> [--chat-template CHATML] [--limit 5]");
+                    }
+                    yield PostTrainDatasetService.inspectDataset(home, dsTarget, chatTemplate, limit > 0 ? Math.min(limit, 20) : 5);
+                }
+                case "curate-dataset" -> {
+                    JsonNode spec = parseJsonOrFile(postTrainJson);
+                    PostTrainDatasetService.CurateRequest creq = new PostTrainDatasetService.CurateRequest(
+                            spec != null && spec.has("name") ? spec.path("name").asText() : (target != null ? target.trim() : outputModelId),
+                            spec != null && spec.has("sourcePath") ? spec.path("sourcePath").asText(null) : datasetPath,
+                            spec != null && spec.has("fromSessions") ? spec.path("fromSessions").asText(null) : fromSessions,
+                            spec != null && spec.has("chatTemplate") ? spec.path("chatTemplate").asText(null) : chatTemplate,
+                            spec != null && spec.has("deduplicate") ? spec.get("deduplicate").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("includeToolCalls") ? spec.get("includeToolCalls").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("includeThinking") ? spec.get("includeThinking").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("requireAssistant") ? spec.get("requireAssistant").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("minChars") ? spec.get("minChars").asInt() : null,
+                            spec != null && spec.has("maxChars") ? spec.get("maxChars").asInt() : null,
+                            spec != null && spec.has("valSplitRatio") ? spec.get("valSplitRatio").asDouble() : 0.1,
+                            spec != null && spec.has("seed") ? spec.get("seed").asLong() : 42L,
+                            tags
+                    );
+                    yield PostTrainDatasetService.curateDataset(home, creq);
+                }
+                case "pipeline", "run-pipeline" -> {
+                    JsonNode spec = parseJsonOrFile(postTrainJson != null ? postTrainJson : target);
+                    if (spec == null) {
+                        throw new IllegalArgumentException("Usage: kompile local-models pipeline --post-train-json <json-or-@file>");
+                    }
+                    yield ModelWorkflowService.startPipeline(home, installRoot, spec);
+                }
+                case "compare-jobs" -> {
+                    String rawIds = target != null && !target.isBlank() ? target.trim() : "";
+                    java.util.List<String> ids = new java.util.ArrayList<>();
+                    for (String part : rawIds.split(",")) {
+                        if (!part.isBlank()) ids.add(part.trim());
+                    }
+                    if (secondTarget != null && !secondTarget.isBlank()) ids.add(secondTarget.trim());
+                    yield ModelWorkflowService.compareJobs(home, ids);
+                }
                 case "finetune", "fine-tune", "sft",
                      "abliterate", "abliteration",
                      "align", "alignment",
@@ -733,6 +785,11 @@ public final class LocalModelsCommand implements Callable<Integer> {
             throw new IllegalArgumentException("Usage: kompile local-models " + act + " <model-id> [options]");
         }
         boolean effMerge = !adapterOnly && mergeAdapter;
+        java.util.Map<String, Object> ptOpts = parseJsonMapOrFile(postTrainJson);
+        if (chatTemplate != null && !chatTemplate.isBlank()) {
+            ptOpts = new java.util.LinkedHashMap<>(ptOpts);
+            ptOpts.putIfAbsent("chatTemplate", chatTemplate);
+        }
         ModelWorkflowService.WorkflowRequest req = new ModelWorkflowService.WorkflowRequest(
                 act,
                 modelTarget,
@@ -777,7 +834,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 heapSize,
                 null,
                 placement,
-                null
+                null,
+                ptOpts.isEmpty() ? null : ptOpts
         );
         if (progressJsonl) {
             var mapper = JsonUtils.standardMapper();
@@ -793,6 +851,24 @@ public final class LocalModelsCommand implements Callable<Integer> {
             return res;
         }
         return ModelWorkflowService.startWorkflow(home, installRoot, req, null);
+    }
+
+    private static JsonNode parseJsonOrFile(String raw) throws java.io.IOException {
+        if (raw == null || raw.isBlank()) return null;
+        String trimmed = raw.trim();
+        var mapper = JsonUtils.standardMapper();
+        if (trimmed.startsWith("@")) {
+            Path p = Path.of(trimmed.substring(1));
+            return mapper.readTree(p.toFile());
+        }
+        return mapper.readTree(trimmed);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<String, Object> parseJsonMapOrFile(String raw) throws java.io.IOException {
+        JsonNode node = parseJsonOrFile(raw);
+        if (node == null || !node.isObject()) return java.util.Collections.emptyMap();
+        return JsonUtils.standardMapper().convertValue(node, java.util.LinkedHashMap.class);
     }
 
     private ObjectNode handleAudioAction(Path home, Path installRoot) throws Exception {

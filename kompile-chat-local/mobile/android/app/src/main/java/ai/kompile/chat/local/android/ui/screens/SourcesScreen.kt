@@ -6,10 +6,16 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -63,6 +69,7 @@ fun SourcesScreen(harnessVm: HarnessViewModel) {
     var selectedTab by remember { mutableIntStateOf(0) }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             CenterAlignedTopAppBar(
                 title = { Text("Sources & Components") },
@@ -81,6 +88,7 @@ fun SourcesScreen(harnessVm: HarnessViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
         ) {
             ScrollableTabRow(selectedTabIndex = selectedTab) {
                 tabs.forEachIndexed { idx, title ->
@@ -145,13 +153,15 @@ private fun SourcesTab(
                             FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t) })
                         }
                     }
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Source name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Source name") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                     OutlinedTextField(
                         value = ref,
                         onValueChange = { ref = it },
                         label = { Text("Ref (peer name, blob store, owner/repo, or path)") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp),
                     )
                     Button(
                         onClick = {
@@ -172,7 +182,9 @@ private fun SourcesTab(
                     onValueChange = { searchQuery = it },
                     label = { Text("Search across all sources & local") },
                     singleLine = true,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 56.dp),
                 )
                 IconButton(onClick = { if (searchQuery.isNotBlank()) harnessVm.searchSources(searchQuery.trim()) }) {
                     Icon(Icons.Default.Search, contentDescription = "Search sources")
@@ -298,9 +310,9 @@ private fun MemoriesTab(harnessVm: HarnessViewModel, memoryOutput: String) {
                             FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t) })
                         }
                     }
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Memory slug (e.g. concise-style)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = description, onValueChange = { description = it }, label = { Text("Short description") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text("Memory content") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Memory slug (e.g. concise-style)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = description, onValueChange = { description = it }, label = { Text("Short description") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = content, onValueChange = { content = it }, label = { Text("Memory content") }, minLines = 3, modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp))
                     Button(
                         onClick = {
                             harnessVm.saveMemory(name, type, description, content)
@@ -361,9 +373,9 @@ private fun SkillsAndRolesTab(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Create Custom Skill (invoke via /name in chat)", style = MaterialTheme.typography.titleSmall)
-                    OutlinedTextField(value = skillName, onValueChange = { skillName = it }, label = { Text("Skill name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = skillDesc, onValueChange = { skillDesc = it }, label = { Text("Description") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = skillBody, onValueChange = { skillBody = it }, label = { Text("Prompt template (use {{args}})") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = skillName, onValueChange = { skillName = it }, label = { Text("Skill name") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = skillDesc, onValueChange = { skillDesc = it }, label = { Text("Description") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = skillBody, onValueChange = { skillBody = it }, label = { Text("Prompt template (use {{args}})") }, minLines = 3, modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp))
                     Button(
                         onClick = {
                             harnessVm.saveSkill(skillName, skillDesc, skillBody)
@@ -412,8 +424,8 @@ private fun McpAndPluginsTab(
                             FilterChip(selected = transport == t, onClick = { transport = t }, label = { Text(t.uppercase()) })
                         }
                     }
-                    OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("Server name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("HTTPS endpoint URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = mcpName, onValueChange = { mcpName = it }, label = { Text("Server name") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                    OutlinedTextField(value = mcpUrl, onValueChange = { mcpUrl = it }, label = { Text("HTTPS endpoint URL") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                     Button(
                         onClick = {
                             harnessVm.addMcpServer(mcpName, mcpUrl, transport)

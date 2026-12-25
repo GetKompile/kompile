@@ -199,6 +199,118 @@
   color: #2563eb;
 }
 
+@media (max-width: 960px), (pointer: coarse) {
+  :host ::ng-deep .mat-mdc-tab-header {
+    max-width: 100%;
+  }
+
+  :host ::ng-deep .mat-mdc-tab-label-container {
+    min-width: 0;
+    overflow-x: auto !important;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-inline: contain;
+    touch-action: pan-x pan-y;
+    scrollbar-width: thin;
+  }
+
+  :host ::ng-deep .mat-mdc-tab-list {
+    flex: 0 0 auto;
+    width: max-content;
+    min-width: 100%;
+    transform: none !important;
+    overflow: visible;
+  }
+
+  :host ::ng-deep .mat-mdc-tab-labels {
+    width: max-content;
+    min-width: 100%;
+  }
+
+  :host ::ng-deep .mat-mdc-tab {
+    flex: 0 0 auto;
+    min-width: max-content;
+    min-height: 44px;
+    padding-inline: 12px;
+  }
+
+  :host ::ng-deep .mat-mdc-tab-header-pagination {
+    display: none !important;
+  }
+}
+
+@media (max-width: 768px) {
+  .models-studio-shell {
+    padding: 12px 10px;
+    overflow-x: hidden;
+  }
+
+  .page-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .page-head h1 {
+    font-size: 19px;
+  }
+
+  .section-card {
+    padding: 12px;
+  }
+
+  .card-head,
+  .row-item,
+  .launch-footer {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .workflow-grid,
+  .form-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .row-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .row-controls mat-form-field,
+  .form-grid mat-form-field,
+  .section-card mat-form-field,
+  .grow,
+  .compact-field {
+    width: 100%;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .row-main {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .models-studio-shell {
+    padding: 8px 6px;
+  }
+
+  .section-card {
+    padding: 10px;
+  }
+
+  .models-studio-shell input,
+  .models-studio-shell select,
+  .models-studio-shell textarea {
+    font-size: 16px;
+  }
+}
+
 .muted-badge {
   opacity: 0.72;
 }

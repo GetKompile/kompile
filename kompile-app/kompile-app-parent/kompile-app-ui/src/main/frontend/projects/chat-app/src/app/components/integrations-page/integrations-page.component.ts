@@ -494,6 +494,15 @@ type ManagerSection = 'cloud' | 'obsidian' | 'erp';
     .test-result-head { display: flex; align-items: center; gap: 8px; font-size: 13px; }
     .test-result pre { margin: 8px 0 0; padding: 10px; border-radius: 6px; background: rgba(0, 0, 0, 0.25); font-size: 12px; white-space: pre-wrap; max-height: 280px; overflow: auto; }
     .empty-hint { font-size: 13px; color: var(--text-secondary, #6b7280); margin: 6px 0; }
+    @media (max-width: 768px) {
+      .integrations-page { padding: 12px 10px; }
+      .fields-grid { grid-template-columns: 1fr; }
+      .reply-form { flex-direction: column; align-items: stretch; }
+      .reply-form label { min-width: 0; width: 100%; }
+      .integrations-page input, .integrations-page select, .integrations-page textarea {
+        width: 100%; min-width: 0; box-sizing: border-box; min-height: 40px; font-size: 16px;
+      }
+    }
   `]
 })
 export class IntegrationsPageComponent implements OnInit, OnDestroy {

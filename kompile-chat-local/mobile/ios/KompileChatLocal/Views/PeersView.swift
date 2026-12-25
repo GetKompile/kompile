@@ -69,6 +69,7 @@ struct PeersView: View {
                         inboxSection
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("Peers & Sync")
             .toolbar {
@@ -171,6 +172,9 @@ struct PeersView: View {
 
             HStack(spacing: 8) {
                 TextField("Filter peer chats...", text: $chatSearchQuery)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                     .textInputAutocapitalization(.never)
                     .disableAutocorrection(true)
                     .onSubmit {
@@ -625,11 +629,20 @@ private struct PeerRemoteComputerSheet: View {
                     }
                     .background(Color.secondary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                    if controlEnabled {
-                        HStack {
+                }
+                .padding(14)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if controlEnabled {
+                    VStack(spacing: 8) {
+                        Divider()
+                        HStack(spacing: 8) {
                             TextField("Type text on \(peerName)…", text: $typeText)
                                 .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .layoutPriority(1)
                             Button("Type") {
                                 let text = typeText
                                 typeText = ""
@@ -644,6 +657,7 @@ private struct PeerRemoteComputerSheet: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(typeText.isEmpty || harnessVm.remoteComputerLoading)
                         }
+                        .padding(.horizontal, 14)
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
@@ -669,10 +683,13 @@ private struct PeerRemoteComputerSheet: View {
                             .buttonStyle(.bordered)
                             .font(.caption)
                             .disabled(harnessVm.remoteComputerLoading)
+                            .padding(.horizontal, 14)
                         }
+                        .padding(.bottom, 10)
                     }
+                    .background(Color(.systemBackground))
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(14)
             }
             .navigationTitle("Remote Screen — \(peerName)")
             .navigationBarTitleDisplayMode(.inline)
@@ -704,10 +721,14 @@ private struct AddPeerSheet: View {
         NavigationStack {
             Form {
                 TextField("Peer name", text: $name)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 TextField("Host / IP", text: $host)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 TextField("Port", text: $port)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     .keyboardType(.numberPad)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Add Desktop Peer")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

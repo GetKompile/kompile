@@ -156,5 +156,74 @@ class ModelWorkflowServiceAndToolTest {
         JsonNode parsed = MAPPER.readTree(res.getOutput());
         assertTrue(parsed.path("ok").asBoolean());
         assertTrue(parsed.path("workflows").size() >= 9);
+        assertTrue(parsed.path("recipePresets").size() >= 3);
+        assertTrue(parsed.path("chatTemplates").size() >= 5);
+        assertTrue(parsed.path("verifierTypes").size() >= 5);
+    }
+
+    @Test
+    void postTrainDatasetCurationMaskInspectionPipelineAndCompareWork(@TempDir Path tempDir) throws Exception {
+        // Seed sessions directory with a multi-turn tool-call + thinking session
+        Path sessionsDir = tempDir.resolve("sessions");
+        Files.createDirectories(sessionsDir);
+        for (int i = 0; i < 5; i++) {
+            String suffix = i == 4 ? "0" : String.valueOf(i); // duplicate row 0 on i=4
+            Files.writeString(sessionsDir.resolve("sess-" + i + ".json"), """
+                    {
+                      "messages": [
+                        {"role":"user","content":"Check file %s"},
+                        {"role":"assistant","content":"Inspecting file","thinking":"Need to read file","tool_calls":[{"name":"read","arguments":{"path":"f%s"}}]},
+                        {"role":"tool","tool_call_id":"tc1","content":"contents %s"},
+                        {"role":"assistant","content":"Done reading %s."}
+                      ]
+                    }
+                    """.formatted(suffix, suffix, suffix, suffix));
+        }
+
+        // 1. Curate from sessions: preserves tool calls & thinking, deduplicates, splits train/val
+        ObjectNode curated = PostTrainDatasetService.curateDataset(tempDir, new PostTrainDatasetService.CurateRequest(
+                "agent-trajectories", null, "all", "CHATML", true, true, true, true, null, null, 0.25, 42L, List.of("agent")));
+        assertTrue(curated.path("ok").asBoolean());
+        JsonNode ds = curated.path("dataset");
+        assertEquals("agent-trajectories", ds.path("id").asText());
+        assertEquals("SFT_CONVERSATIONS", ds.path("schema").asText());
+        assertEquals(1, ds.path("deduplicatedDropped").asInt());
+        assertEquals(3, ds.path("trainRows").asInt());
+        assertEquals(1, ds.path("valRows").asInt());
+
+        // 2. Inspect dataset: detects tool calls, thinking, and builds masked vs trained preview segments
+        ObjectNode inspected = PostTrainDatasetService.inspectDataset(tempDir, "agent-trajectories", "CHATML", 3);
+        assertTrue(inspected.path("ok").asBoolean());
+        assertEquals("SFT_CONVERSATIONS", inspected.path("schema").asText());
+        assertTrue(inspected.path("withToolCalls").asInt() > 0);
+        assertTrue(inspected.path("withThinking").asInt() > 0);
+        JsonNode segs = inspected.path("previews").get(0).path("segments");
+        assertTrue(segs.size() >= 3);
+        assertTrue(segs.get(0).path("masked").asBoolean(), "user turn must be masked");
+        assertFalse(segs.get(1).path("masked").asBoolean(), "assistant turn must be trained");
+
+        // 3. Managed datasets listing
+        ObjectNode listed = PostTrainDatasetService.listDatasets(tempDir);
+        assertEquals(1, listed.path("count").asInt());
+
+        // 4. Multi-stage pipeline dry-run + compareJobs
+        JsonNode pipeSpec = MAPPER.readTree("""
+                {
+                  "name": "sft-dpo-gate",
+                  "baseModelId": "qwen-base",
+                  "dryRun": true,
+                  "stages": [
+                    {"name":"SFT","workflowType":"finetune","datasetPath":"agent-trajectories"},
+                    {"name":"Eval Gate","workflowType":"evaluate","evalBenchmark":"verifiable","minPassRate":0.6}
+                  ]
+                }
+                """);
+        ObjectNode pipe1 = ModelWorkflowService.startPipeline(tempDir, tempDir, pipeSpec);
+        ObjectNode pipe2 = ModelWorkflowService.startPipeline(tempDir, tempDir, pipeSpec);
+        assertEquals("PIPELINE", pipe1.path("workflowType").asText());
+        assertEquals(2, pipe1.path("stages").size());
+
+        ObjectNode cmp = ModelWorkflowService.compareJobs(tempDir, List.of(pipe1.path("jobId").asText(), pipe2.path("jobId").asText()));
+        assertEquals(2, cmp.path("count").asInt());
     }
 }
