@@ -390,7 +390,7 @@ final class SdxLlmService: ObservableObject {
                     next.stage = .prefill
                     next.promptTokens = promptTokens
                     next.title = promptTokens.map { "Prefill (\($0) tokens)…" } ?? "Prefill…"
-                    next.detail = "Compiling Metal/SDX shaders (if cold) or evaluating prompt"
+                    next.detail = "Evaluating prompt tokens into KV cache"
                     self.liveState = next
                 }
 

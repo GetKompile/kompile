@@ -1738,7 +1738,7 @@ private fun liveStreamTitle(
         live.phase == "starting" || live.phase == "tools_disabled" ->
             if (live.promptTokens != null) "Prefill (${live.promptTokens} tokens)…"
             else if (elapsedSec < 3) "Preparing prompt…"
-            else "Prefill / accelerator warmup…"
+            else "Running prompt prefill…"
         else -> streamPhaseLabel(live.phase)
     }
     return "$base · $elapsedText"
@@ -1753,13 +1753,19 @@ private fun liveStreamDetail(
     if (runningTool != null || live.content.isNotBlank()) return null
     if (!live.nativeActivityDetail.isNullOrBlank()) return live.nativeActivityDetail
     if (live.reasoning.isNotBlank()) return "Model is reasoning before writing the final answer"
-    if (activeStage == InferenceStageKind.MODEL_LOAD || live.phase == "loading_model") {
-        return "Initializing native runtime and device buffers"
+    return when (activeStage) {
+        InferenceStageKind.MODEL_LOAD -> "Loading model weights and initializing device buffers"
+        InferenceStageKind.DSP_COMPILE -> "Compiling DSP shaders and device pipelines (cached for later turns)"
+        InferenceStageKind.PLAN_WARMUP -> "Freezing tensor shapes and capturing accelerator replay plan"
+        InferenceStageKind.PREFILL -> "Evaluating prompt tokens into KV cache before first output token"
+        else -> if (live.phase == "loading_model") {
+            "Loading model weights and initializing device buffers"
+        } else if (elapsedSec >= 3 && (live.phase == "starting" || live.phase == "tools_disabled")) {
+            "Evaluating prompt tokens into KV cache before first output token"
+        } else {
+            null
+        }
     }
-    if (elapsedSec >= 8 && (live.phase == "starting" || live.phase == "tools_disabled")) {
-        return "Compiling shaders or evaluating prompt prefill — first turn compiles once and caches"
-    }
-    return null
 }
 
 private fun liveStreamMetricsLine(live: StreamingUiState): String? {
@@ -1792,9 +1798,9 @@ private fun formatElapsedDuration(totalSeconds: Int): String {
 }
 
 private fun streamPhaseLabel(phase: String): String = when (phase) {
-    "loading_model" -> "Loading & compiling model…"
-    "starting" -> "Processing prompt…"
-    "tools_disabled" -> "Processing prompt…"
+    "loading_model" -> "Loading model…"
+    "starting" -> "Preparing prompt…"
+    "tools_disabled" -> "Running prompt prefill…"
     "tools_available" -> "Preparing graph tools…"
     "planning_tool_use" -> "Planning tool use…"
     "running_tool" -> "Running graph tool…"

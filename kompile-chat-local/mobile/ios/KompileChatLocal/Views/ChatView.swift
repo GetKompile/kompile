@@ -781,7 +781,7 @@ private struct LocalLivePhaseCard: View {
         guard let state else {
             return elapsedSeconds < 3
                 ? "Preparing prompt… · \(elapsedText)"
-                : "Prefill / Metal warmup… · \(elapsedText)"
+                : "Running prompt prefill… · \(elapsedText)"
         }
         if state.stage == .decode && !state.streamingText.isEmpty {
             let chars = state.streamingText.count
@@ -807,9 +807,21 @@ private struct LocalLivePhaseCard: View {
             if let detail = state.detail, !detail.isEmpty {
                 return detail
             }
+            switch state.stage {
+            case .modelLoad:
+                return "Loading model weights and initializing Metal buffers"
+            case .dspCompile:
+                return "Compiling Metal/SDX shaders and pipelines (cached for later turns)"
+            case .planWarmup:
+                return "Freezing tensor shapes and capturing Metal replay plan"
+            case .prefill:
+                return "Evaluating prompt tokens into KV cache before first output token"
+            default:
+                return nil
+            }
         }
-        if elapsedSeconds >= 8 {
-            return "Compiling Metal/SDX shaders or evaluating prefill — first turn compiles once and caches"
+        if elapsedSeconds >= 3 {
+            return "Evaluating prompt tokens into KV cache before first output token"
         }
         return nil
     }

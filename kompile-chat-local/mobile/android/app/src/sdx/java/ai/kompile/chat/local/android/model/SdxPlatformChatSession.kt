@@ -441,7 +441,7 @@ internal object SdxPlatformRuntimeOwner {
             DspLivePhaseFile.writeStage(
                 target = livePhaseFile,
                 phase = "prefill",
-                detail = "Running prefill or first-turn DSP compilation on $routeName",
+                detail = "Evaluating prompt tokens into KV cache on $routeName",
                 source = "app",
                 promptTokens = tokenCount.count,
                 maxTokens = opts.maxTokens(),
