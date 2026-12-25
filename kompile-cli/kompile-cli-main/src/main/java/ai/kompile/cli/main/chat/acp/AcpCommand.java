@@ -54,8 +54,16 @@ public final class AcpCommand implements Callable<Integer> {
     private String provider;
 
     @CommandLine.Option(names = "--auth", paramLabel = "METHOD",
-            description = "Override the configured authentication method.")
+            description = "Override the configured authentication method (oauth, native, api-key, none).")
     private String auth;
+
+    @CommandLine.Option(names = "--credential", paramLabel = "NAME",
+            description = "Named managed credential to pin for ACP sessions (see `kompile auth list`).")
+    private String credential;
+
+    @CommandLine.Option(names = {"--base-url", "--api-base"}, paramLabel = "URL",
+            description = "Override the provider API base URL (e.g. Ollama, vLLM, llama.cpp, LM Studio, or custom OpenAI-compatible server).")
+    private String baseUrl;
 
     @CommandLine.Option(names = {"--thinking", "--effort"},
             description = "Override reasoning effort (off, low, medium, high).")
@@ -73,6 +81,10 @@ public final class AcpCommand implements Callable<Integer> {
             description = "Always use Kompile's local bash tool even if the ACP client advertises terminal/* capabilities.")
     private boolean noClientTerminal;
 
+    @CommandLine.Option(names = "--no-tools", defaultValue = "false",
+            description = "Disable all built-in, client, and MCP tools so the model responds directly without tool schemas.")
+    private boolean noTools;
+
     @CommandLine.Option(names = "--log-file", paramLabel = "FILE",
             description = "Redirect diagnostic output (non-protocol stderr/stdout chrome) to FILE.")
     private Path logFile;
@@ -89,7 +101,10 @@ public final class AcpCommand implements Callable<Integer> {
                 skipPermissions,
                 !noClientFs,
                 !noClientTerminal,
-                null), logFile);
+                null,
+                credential,
+                baseUrl,
+                noTools), logFile);
     }
 
     /**

@@ -17,6 +17,8 @@
 package ai.kompile.cli.main.mcp;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.harness.HarnessHttpRouter;
+import ai.kompile.cli.main.harness.HarnessRuntimeService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -96,13 +98,17 @@ public final class McpHttpServer implements Closeable {
     private final int maxSessions;
     private final long idleTimeoutMs;
     private final SessionEngineFactory engineFactory;
+    private final java.util.function.Supplier<HarnessRuntimeService> harnessRuntimeFactory;
 
     private final Map<String, StreamableSession> streamableSessions = new ConcurrentHashMap<>();
     private final Map<String, LegacySseSession> legacySessions = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicLong lastActivityMs = new AtomicLong(System.currentTimeMillis());
     private final CountDownLatch stopped = new CountDownLatch(1);
+    private final Object harnessLock = new Object();
 
+    private volatile HarnessRuntimeService harnessRuntime;
+    private volatile HarnessHttpRouter harnessRouter;
     private volatile HttpServer server;
     private volatile ExecutorService executor;
     private volatile ScheduledExecutorService idleScheduler;
@@ -115,6 +121,17 @@ public final class McpHttpServer implements Closeable {
             int maxSessions,
             long idleTimeoutMs,
             SessionEngineFactory engineFactory) {
+        this(host, port, bearerToken, maxSessions, idleTimeoutMs, engineFactory, null);
+    }
+
+    public McpHttpServer(
+            String host,
+            int port,
+            String bearerToken,
+            int maxSessions,
+            long idleTimeoutMs,
+            SessionEngineFactory engineFactory,
+            java.util.function.Supplier<HarnessRuntimeService> harnessRuntimeFactory) {
         this.host = (host == null || host.isBlank()) ? "127.0.0.1" : host.trim();
         this.requestedPort = port;
         this.loopbackOnly = isLoopbackHost(this.host);
@@ -123,9 +140,10 @@ public final class McpHttpServer implements Closeable {
         this.maxSessions = Math.max(0, maxSessions);
         this.idleTimeoutMs = Math.max(0L, idleTimeoutMs);
         this.engineFactory = engineFactory;
+        this.harnessRuntimeFactory = harnessRuntimeFactory;
     }
 
-    /** Builds a workspace-backed MCP HTTP server using Kompile's standard CLI MCP engine. */
+    /** Builds a workspace-backed MCP HTTP server using Kompile's standard CLI MCP engine and /v1 Harness API. */
     public static McpHttpServer forWorkspace(
             String host,
             int port,
@@ -140,7 +158,8 @@ public final class McpHttpServer implements Closeable {
         Path normalized = workingDir.toAbsolutePath().normalize();
         return new McpHttpServer(host, port, bearerToken, maxSessions, idleTimeoutMs,
                 sink -> McpStdioCommand.openHttpEngine(
-                        normalized, profile, schemaLevel, baseUrl, graphUrl, sink));
+                        normalized, profile, schemaLevel, baseUrl, graphUrl, sink),
+                () -> HarnessRuntimeService.forWorkspace(normalized, baseUrl, null));
     }
 
     /** Binds the HTTP socket and starts accepting MCP connections. */
@@ -160,6 +179,9 @@ public final class McpHttpServer implements Closeable {
         httpServer.createContext(SSE_PATH, ex -> handleLegacySse(ex, MESSAGE_PATH));
         httpServer.createContext(MESSAGE_PATH, this::handleLegacyMessage);
         httpServer.createContext(HEALTH_PATH, this::handleHealth);
+        if (harnessRuntimeFactory != null) {
+            httpServer.createContext(HarnessHttpRouter.API_PREFIX, this::handleHarnessApi);
+        }
         httpServer.start();
 
         this.server = httpServer;
@@ -209,6 +231,38 @@ public final class McpHttpServer implements Closeable {
         return baseUrl() + HEALTH_PATH;
     }
 
+    public String harnessApiUrl() {
+        return baseUrl() + HarnessHttpRouter.API_PREFIX;
+    }
+
+    private void handleHarnessApi(HttpExchange exchange) {
+        HarnessHttpRouter router = getOrCreateHarnessRouter();
+        if (router == null) {
+            try {
+                status(exchange, 404);
+            } catch (IOException ignored) {
+            } finally {
+                exchange.close();
+            }
+            return;
+        }
+        router.handle(exchange);
+    }
+
+    private HarnessHttpRouter getOrCreateHarnessRouter() {
+        HarnessHttpRouter existing = harnessRouter;
+        if (existing != null) return existing;
+        if (harnessRuntimeFactory == null) return null;
+        synchronized (harnessLock) {
+            if (harnessRouter != null) return harnessRouter;
+            HarnessRuntimeService rt = harnessRuntimeFactory.get();
+            if (rt == null) return null;
+            this.harnessRuntime = rt;
+            this.harnessRouter = new HarnessHttpRouter(rt, this::authorizeAndCheckOrigin, this::touchActivity);
+            return this.harnessRouter;
+        }
+    }
+
     public int activeSessionCount() {
         return streamableSessions.size() + legacySessions.size();
     }
@@ -224,6 +278,8 @@ public final class McpHttpServer implements Closeable {
         streamableSessions.clear();
         for (LegacySseSession session : legacySessions.values()) session.close();
         legacySessions.clear();
+        HarnessRuntimeService rt = harnessRuntime;
+        if (rt != null) rt.close();
         ExecutorService exec = executor;
         if (exec != null) exec.shutdownNow();
         stopped.countDown();
@@ -259,6 +315,9 @@ public final class McpHttpServer implements Closeable {
             endpoints.put("streamableHttp", MCP_PATH);
             endpoints.put("legacySse", SSE_PATH);
             endpoints.put("legacyMessage", MESSAGE_PATH);
+            if (harnessRuntimeFactory != null) {
+                endpoints.put("harnessApi", HarnessHttpRouter.API_PREFIX);
+            }
             json(exchange, 200, body);
         } catch (IOException ignored) {
             // Client disconnected.

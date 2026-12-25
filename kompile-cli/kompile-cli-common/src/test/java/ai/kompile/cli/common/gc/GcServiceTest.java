@@ -131,6 +131,22 @@ class GcServiceTest {
         assertEquals("1.5 GiB", GcReport.formatBytes(3L * 512 * 1024 * 1024));
     }
 
+    @Test void withAdditionalResultsPlacesExtrasBeforeTotalAndDryRunNotice() {
+        GcReport base = new GcReport(true, List.of(
+                new GcResult("external-caches", true, 2048, 1024, 2, List.of(), List.of())));
+        GcReport combined = base.withAdditionalResults(List.of(
+                new GcResult("search-index", true, 4096, 0, 0, List.of("rebuildable"), List.of())));
+        assertEquals(6144, combined.totalScannedBytes());
+        assertEquals(1024, combined.totalReclaimedBytes());
+        String rendered = combined.render();
+        int extraIdx = rendered.indexOf("search-index");
+        int totalIdx = rendered.indexOf("total");
+        int dryIdx = rendered.indexOf("Dry run: nothing was changed.");
+        assertTrue(extraIdx >= 0 && extraIdx < totalIdx, rendered);
+        assertTrue(totalIdx < dryIdx, rendered);
+        assertFalse(rendered.contains("reclaimed"), "dry run must never say 'reclaimed': " + rendered);
+    }
+
     private TreeMap<String, String> snapshot() throws IOException {
         TreeMap<String, String> state = new TreeMap<>();
         try (var paths = Files.walk(home)) {

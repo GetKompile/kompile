@@ -92,6 +92,15 @@ export interface EvalReportSummary {
   jsonPath: string;
   hasMarkdown: boolean;
   mdPath?: string;
+  hasEconomics?: boolean;
+  targetModel?: string;
+  targetProvider?: string;
+  costPer1MValidSlaTokensUsd?: number;
+  grossMarginPct?: number;
+  qualityAtMaxContext?: number;
+  qualityFloorPassed?: boolean;
+  peakValidGoodputTokPerSec?: number;
+  maxContextTokens?: number;
   modifiedAt: string;
   totalCases: number;
   totalErrors: number;
@@ -100,6 +109,155 @@ export interface EvalReportSummary {
   bestScore?: number;
   arms: EvalReportArmSummary[];
   paired?: EvalPairedSummary[];
+}
+
+export interface EvalSelectableModel {
+  id: string;
+  label: string;
+  kind: 'local' | 'remote' | string;
+  provider: string;
+  runner?: string;
+  running?: boolean;
+  apiBase?: string;
+  auth?: string;
+  kvCacheQuantFormat?: string;
+  maxKvCacheLength?: number;
+  inputPricePer1M?: number;
+  outputPricePer1M?: number;
+  cacheReadPricePer1M?: number;
+}
+
+export interface EvalTcoPreset {
+  id: string;
+  label: string;
+  remoteApiMode: boolean;
+  gpuServerCapexUsd: number;
+  kvOffloadCapexUsd: number;
+  amortizationMonths: number;
+  gpuPowerKw: number;
+  kvOffloadPowerKw: number;
+  pue: number;
+  electricityUsdPerKwh: number;
+  gpuRackU: number;
+  kvOffloadRackU: number;
+  coloUsdPerUMonth: number;
+  utilization: number;
+  premiumSellPricePer1M: number;
+}
+
+export interface EvalSelectableModelsResponse {
+  ok: boolean;
+  localModels: EvalSelectableModel[];
+  remoteModels: EvalSelectableModel[];
+  tcoPresets: EvalTcoPreset[];
+}
+
+export interface LongContextQualityRow {
+  arm: string;
+  contextTokens: number;
+  rulerNiahScore: number;
+  rulerVtScore: number;
+  mrcrScore: number;
+  longBenchV2Score: number;
+  compositeQuality: number;
+  klAvailable: boolean;
+  meanKlDivergence: number;
+  p95KlDivergence: number;
+  perplexityDriftPct: number;
+  top1AgreementRate: number;
+  meetsQualityFloor: boolean;
+  evaluatedCases: number;
+  errors: number;
+}
+
+export interface LongContextGoodputRow {
+  arm: string;
+  contextTokens: number;
+  concurrency: number;
+  totalRequests: number;
+  errors: number;
+  ttftP50Ms: number;
+  ttftP95Ms: number;
+  tpotP50Ms: number;
+  tpotP95Ms: number;
+  itlP95Ms: number;
+  interactivityTokPerSec: number;
+  aggregateTokPerSec: number;
+  slaPassRate: number;
+  qualityPassRate: number;
+  validSlaGoodputReqPerSec: number;
+  validSlaGoodputTokPerSec: number;
+  peakKvPoolUtilization: number;
+  kvCacheQuantFormat: string;
+  activeKvQuantFormat: string;
+  hostSwapEnabled: boolean;
+  costPer1MValidSlaTokensUsd: number;
+  grossMarginUsdPer1M: number;
+  grossMarginPct: number;
+  meetsQualityFloor: boolean;
+}
+
+export interface LongContextArmEconomics {
+  arm: string;
+  maxContextTokens: number;
+  qualityAtMaxContext: number;
+  meanQualityAcrossBuckets: number;
+  meetsQualityFloorAtMaxContext: boolean;
+  peakValidGoodputTokPerSec: number;
+  peakInteractivityTokPerSec: number;
+  meanKlDivergence: number;
+  perplexityDriftPct: number;
+  bestCostPer1MValidSlaTokensUsd: number;
+  grossMarginUsdPer1M: number;
+  grossMarginPct: number;
+  roiMultipleVsBaseline: number;
+  capexPerHourUsd: number;
+  powerOpexPerHourUsd: number;
+  coloOpexPerHourUsd: number;
+  kvChassisDragPerHourUsd: number;
+  totalHourlyCostUsd: number;
+  kvCacheQuantFormat: string;
+  hostSwapEnabled: boolean;
+  peakKvPoolUtilization: number;
+}
+
+export interface LongContextParetoPoint {
+  id: string;
+  arm: string;
+  contextTokens: number;
+  concurrency: number;
+  qualityScore: number;
+  interactivityTokPerSec: number;
+  costPer1MValidSlaTokensUsd: number;
+  meetsQualityFloor: boolean;
+  paretoOptimal: boolean;
+}
+
+export interface LongContextEconomicsReport {
+  schema: string;
+  suite: string;
+  generatedAt: string;
+  baselineArm: string;
+  targetModel: string;
+  targetProvider: string;
+  targetRunner: string;
+  contextBuckets: number[];
+  concurrencyLevels: number[];
+  sloTtftMs: number;
+  sloTpotMs: number;
+  qualityFloorRatio: number;
+  tcoConfig: EvalTcoPreset & {
+    qualityFloorRatio?: number;
+    degradedSellPricePer1M?: number;
+    inputPricePer1M?: number;
+    outputPricePer1M?: number;
+    cacheReadPricePer1M?: number;
+  };
+  qualityByContext: LongContextQualityRow[];
+  goodputMatrix: LongContextGoodputRow[];
+  armEconomics: LongContextArmEconomics[];
+  paretoQualityCost: LongContextParetoPoint[];
+  paretoInteractivityCost: LongContextParetoPoint[];
 }
 
 export interface EvalJobEntry {
@@ -175,6 +333,7 @@ export interface EvalRunRequest {
   inProcess?: boolean | null;
   resume?: boolean | null;
   dryRun?: boolean | null;
+  extraArgs?: string[];
   workingDirectory?: string | null;
 }
 
@@ -203,6 +362,8 @@ export interface EvalReportDetailResponse {
   mdPath?: string | null;
   modifiedAt: string;
   markdown?: string;
+  economicsPath?: string | null;
+  economics?: LongContextEconomicsReport;
   report: {
     schema?: string;
     track?: string;
@@ -247,6 +408,10 @@ export class HarnessEvalsService {
     if (query) params = params.set('query', query);
     if (workingDirectory) params = params.set('workingDirectory', workingDirectory);
     return this.http.get<EvalCatalogResponse>(`${this.baseUrl}/catalog`, { params });
+  }
+
+  models(): Observable<EvalSelectableModelsResponse> {
+    return this.http.get<EvalSelectableModelsResponse>(`${this.baseUrl}/models`);
   }
 
   listJobs(status = 'all', workingDirectory?: string): Observable<EvalJobsResponse> {

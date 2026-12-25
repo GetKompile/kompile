@@ -3,7 +3,7 @@
     <div>
       <h1>Built-In Evals</h1>
       <p class="subtitle">
-        Run Kompile's pure-Java benchmark suites (Graph/PSL, HaluEval, Long-Term Memory, OfficeQA, Multi-Hop, RAGBench, Legal, Multilingual) and inspect paired A/B reports.
+        Run Kompile's built-in pure-Java benchmark suites (Long-Context Quality &amp; $/Valid Token, KV Quant Drift, Graph/PSL, HaluEval, Long-Term Memory, OfficeQA, Multi-Hop, RAGBench) and inspect paired A/B reports.
         <span *ngIf="evalsDir" class="mono small"> · {{ evalsDir }}</span>
       </p>
     </div>
@@ -147,6 +147,24 @@
                   <input matInput type="number" min="1" max="100000" [(ngModel)]="limit" />
                 </mat-form-field>
 
+                <mat-form-field appearance="outline" class="field-span-2"
+                                *ngIf="localModels.length > 0 || remoteModels.length > 0">
+                  <mat-label>Pick Model (Local Serving or Remote API)</mat-label>
+                  <mat-select [ngModel]="selectedModelKey" (ngModelChange)="onPickModel($event)" data-testid="eval-model-picker">
+                    <mat-option value="">(custom provider / model below)</mat-option>
+                    <mat-optgroup label="Local Models (Kompile Serving)" *ngIf="localModels.length > 0">
+                      <mat-option *ngFor="let m of localModels" [value]="modelOptionKey(m)">
+                        {{ m.label }}<span *ngIf="m.kvCacheQuantFormat && m.kvCacheQuantFormat !== 'NONE'"> [KV: {{ m.kvCacheQuantFormat }}]</span>
+                      </mat-option>
+                    </mat-optgroup>
+                    <mat-optgroup label="Remote Provider Models" *ngIf="remoteModels.length > 0">
+                      <mat-option *ngFor="let m of remoteModels" [value]="modelOptionKey(m)">
+                        {{ m.label }}
+                      </mat-option>
+                    </mat-optgroup>
+                  </mat-select>
+                </mat-form-field>
+
                 <mat-form-field appearance="outline">
                   <mat-label>Provider</mat-label>
                   <mat-select [(ngModel)]="provider">
@@ -156,7 +174,7 @@
                 </mat-form-field>
 
                 <mat-form-field appearance="outline">
-                  <mat-label>Model</mat-label>
+                  <mat-label>Model (or custom ID)</mat-label>
                   <input matInput [(ngModel)]="model" placeholder="opus, gpt-5.4, Qwen2.5-7B-Instruct" />
                 </mat-form-field>
 
@@ -179,6 +197,70 @@
                   <mat-label>Credential</mat-label>
                   <input matInput [(ngModel)]="credential" placeholder="default" />
                 </mat-form-field>
+              </div>
+
+              <div *ngIf="isLongContextSuite" class="lc-config-box" data-testid="long-context-config">
+                <div class="section-label">Long-Context Quality, Goodput &amp; Unit Economics</div>
+                <div class="form-grid">
+                  <mat-form-field appearance="outline">
+                    <mat-label>Context Buckets</mat-label>
+                    <input matInput [(ngModel)]="lcContextBuckets" placeholder="4K,16K,32K or 32K,128K,256K,512K" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Concurrency Sweep</mat-label>
+                    <input matInput [(ngModel)]="lcConcurrencyCsv" placeholder="1,2,4,8" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Quality Tasks</mat-label>
+                    <input matInput [(ngModel)]="lcTasksCsv" placeholder="ruler-niah,ruler-vt,mrcr,longbench-v2,kl-probe" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>TTFT SLA (ms)</mat-label>
+                    <input matInput type="number" min="50" [(ngModel)]="lcSloTtftMs" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>TPOT SLA (ms)</mat-label>
+                    <input matInput type="number" min="1" [(ngModel)]="lcSloTpotMs" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Quality Floor (%)</mat-label>
+                    <input matInput type="number" min="50" max="100" [(ngModel)]="lcQualityFloorPct" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Hardware / TCO Preset</mat-label>
+                    <mat-select [(ngModel)]="lcTcoPreset">
+                      <mat-option value="workstation-1x-gpu">Workstation 1x GPU (Local)</mat-option>
+                      <mat-option value="b300-8x-hbm">8x B300 (HBM-Only)</mat-option>
+                      <mat-option value="b300-8x-kv100-lowpower">8x B300 + 4x KV100 (Low-Power Hub)</mat-option>
+                      <mat-option value="b300-8x-kv100-highcolo">8x B300 + 4x KV100 (High-Cost Colo)</mat-option>
+                      <mat-option value="6000d-kv10">6000D + KV10 Offload</mat-option>
+                      <mat-option value="remote-api">Remote API Token Pricing</mat-option>
+                    </mat-select>
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="lcTcoPreset === 'remote-api'">
+                    <mat-label>Input $/1M Tok</mat-label>
+                    <input matInput type="number" step="0.05" [(ngModel)]="lcInputPricePer1M" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="lcTcoPreset === 'remote-api'">
+                    <mat-label>Output $/1M Tok</mat-label>
+                    <input matInput type="number" step="0.05" [(ngModel)]="lcOutputPricePer1M" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Target Sell $/1M Tok</mat-label>
+                    <input matInput type="number" step="0.1" [(ngModel)]="lcSellPricePer1M" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Max Cost Cap ($ USD)</mat-label>
+                    <input matInput type="number" step="0.25" [(ngModel)]="lcMaxCostUsd" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Per-Arm Kompile Endpoints</mat-label>
+                    <input matInput [(ngModel)]="lcArmApiBaseCsv" placeholder="bf16-baseline=http://...:8080/v1,int4-kv=http://...:8081/v1" />
+                  </mat-form-field>
+                </div>
+                <div class="toggles-row">
+                  <mat-checkbox [(ngModel)]="lcPlanOnly">Plan-only budget dry run (0 API calls)</mat-checkbox>
+                </div>
               </div>
 
               <div class="toggles-row">
@@ -444,6 +526,212 @@
               <pre *ngIf="showReportMarkdown && detail.markdown" class="log-viewer mono">{{ detail.markdown }}</pre>
 
               <ng-container *ngIf="!showReportMarkdown">
+                <!-- Long-Context Economics, Pareto Frontiers & Live What-If Calculator -->
+                <div *ngIf="detail.economics as econ" class="economics-panel" data-testid="long-context-economics-report">
+                  <div class="kpi-strip" *ngIf="econ.armEconomics?.length">
+                    <div class="kpi-pill" *ngFor="let a of econ.armEconomics">
+                      <span class="kpi-label mono">{{ a.arm }}</span>
+                      <span class="kpi-value">{{ formatPercent(a.qualityAtMaxContext) }}</span>
+                      <span class="badge" [class.floor-pass]="a.meetsQualityFloorAtMaxContext"
+                            [class.floor-fail]="!a.meetsQualityFloorAtMaxContext">
+                        {{ a.meetsQualityFloorAtMaxContext ? 'Floor PASS' : 'Floor FAIL' }}
+                      </span>
+                      <span class="small mono">{{ formatUsd(a.bestCostPer1MValidSlaTokensUsd) }}/1M</span>
+                      <span class="small muted">{{ a.peakValidGoodputTokPerSec.toFixed(1) }} tok/s</span>
+                    </div>
+                  </div>
+
+                  <div class="charts-grid">
+                    <!-- Chart 1: Quality Degradation vs. Context Length -->
+                    <div class="chart-card" *ngIf="econ.qualityByContext?.length">
+                      <div class="chart-head">
+                        <h4>Quality Degradation vs. Context Length</h4>
+                        <span class="small muted">Floor: {{ (econ.qualityFloorRatio * 100).toFixed(0) }}% of {{ econ.baselineArm }}</span>
+                      </div>
+                      <svg viewBox="0 0 500 200" class="eval-svg" role="img" aria-label="Quality vs Context Length">
+                        <line x1="50" y1="30" x2="50" y2="170" class="axis-line" />
+                        <line x1="50" y1="170" x2="480" y2="170" class="axis-line" />
+                        <line x1="50" [attr.y1]="qualityFloorLineY(econ)" x2="480" [attr.y2]="qualityFloorLineY(econ)" class="floor-line" />
+                        <text x="8" y="34" class="axis-text">100%</text>
+                        <text x="14" y="102" class="axis-text">50%</text>
+                        <text x="20" y="172" class="axis-text">0%</text>
+                        <ng-container *ngFor="let b of econ.contextBuckets; let bi = index">
+                          <text [attr.x]="econ.contextBuckets.length <= 1 ? 260 : 50 + (bi / (econ.contextBuckets.length - 1)) * 420"
+                                y="188" text-anchor="middle" class="axis-text">{{ formatContextK(b) }}</text>
+                        </ng-container>
+                        <ng-container *ngFor="let series of qualityCurveSeries(econ)">
+                          <polyline [attr.points]="series.points" fill="none" [attr.stroke]="series.color" stroke-width="2.5" />
+                          <circle *ngFor="let d of series.dots" [attr.cx]="d.cx" [attr.cy]="d.cy" r="4.5" [attr.fill]="series.color">
+                            <title>{{ d.label }}</title>
+                          </circle>
+                        </ng-container>
+                      </svg>
+                      <div class="chart-legend">
+                        <span *ngFor="let s of qualityCurveSeries(econ)" class="legend-item">
+                          <span class="legend-swatch" [style.background]="s.color"></span>{{ s.arm }}
+                        </span>
+                      </div>
+                    </div>
+
+                    <!-- Chart 2: Pareto Frontier (Artificial Analysis / InferenceX) -->
+                    <div class="chart-card" *ngIf="econ.paretoQualityCost?.length || econ.paretoInteractivityCost?.length">
+                      <div class="chart-head">
+                        <h4>Pareto Frontier</h4>
+                        <div class="row-actions">
+                          <button mat-stroked-button type="button" class="mini-btn"
+                                  [color]="paretoMode === 'quality' ? 'primary' : undefined"
+                                  (click)="paretoMode = 'quality'">Quality vs $/1M</button>
+                          <button mat-stroked-button type="button" class="mini-btn"
+                                  [color]="paretoMode === 'interactivity' ? 'primary' : undefined"
+                                  (click)="paretoMode = 'interactivity'">Interactivity vs $/1M</button>
+                        </div>
+                      </div>
+                      <ng-container *ngIf="paretoChartPoints(econ) as pc">
+                        <svg viewBox="0 0 500 200" class="eval-svg" role="img" aria-label="Pareto Frontier">
+                          <line x1="50" y1="30" x2="50" y2="170" class="axis-line" />
+                          <line x1="50" y1="170" x2="480" y2="170" class="axis-line" />
+                          <text x="6" y="34" class="axis-text">{{ paretoMode === 'quality' ? '100%' : pc.maxY.toFixed(0) + ' t/s' }}</text>
+                          <text x="20" y="172" class="axis-text">0</text>
+                          <text x="52" y="188" class="axis-text">$0</text>
+                          <text x="476" y="188" text-anchor="end" class="axis-text">${{ pc.maxCost.toFixed(3) }}/1M</text>
+                          <polyline *ngIf="pc.frontierPolyline" [attr.points]="pc.frontierPolyline"
+                                    fill="none" class="frontier-line" />
+                          <circle *ngFor="let d of pc.dots"
+                                  [attr.cx]="d.cx" [attr.cy]="d.cy"
+                                  [attr.r]="d.optimal ? 6 : 4"
+                                  [attr.fill]="d.color"
+                                  [attr.opacity]="d.floorPass ? 1 : 0.4"
+                                  [attr.stroke]="d.optimal ? '#111827' : 'none'"
+                                  stroke-width="1.5">
+                            <title>{{ d.tooltip }}</title>
+                          </circle>
+                        </svg>
+                      </ng-container>
+                    </div>
+                  </div>
+
+                  <!-- Goodput & SLA Collapse Matrix -->
+                  <div *ngIf="econ.goodputMatrix?.length" class="paired-block">
+                    <h3>Serving Goodput &amp; SLA Collapse Matrix (TTFT ≤ {{ econ.sloTtftMs }}ms, TPOT ≤ {{ econ.sloTpotMs }}ms)</h3>
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>Arm</th>
+                          <th>Context</th>
+                          <th>Conc.</th>
+                          <th>TTFT p95</th>
+                          <th>TPOT p95</th>
+                          <th>Interactivity</th>
+                          <th>Valid Goodput</th>
+                          <th>SLA / Qual</th>
+                          <th>KV Quant / Util</th>
+                          <th>$/1M Valid Tok</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr *ngFor="let g of econ.goodputMatrix">
+                          <td class="mono small">{{ g.arm }}</td>
+                          <td class="mono small">{{ formatContextK(g.contextTokens) }}</td>
+                          <td class="small">{{ g.concurrency }}</td>
+                          <td class="small">{{ g.ttftP95Ms.toFixed(0) }}ms</td>
+                          <td class="small">{{ g.tpotP95Ms.toFixed(1) }}ms</td>
+                          <td class="small">{{ g.interactivityTokPerSec.toFixed(1) }} t/s</td>
+                          <td class="small"><strong>{{ g.validSlaGoodputTokPerSec.toFixed(1) }} t/s</strong></td>
+                          <td class="small">{{ (g.slaPassRate * 100).toFixed(0) }}% / {{ (g.qualityPassRate * 100).toFixed(0) }}%</td>
+                          <td class="mono small">{{ g.kvCacheQuantFormat }} ({{ (g.peakKvPoolUtilization * 100).toFixed(0) }}%)</td>
+                          <td class="mono small">{{ formatUsd(g.costPer1MValidSlaTokensUsd) }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <!-- Live TCO & Gross Margin What-If Calculator -->
+                  <div class="whatif-box" *ngIf="econ.armEconomics?.length" data-testid="tco-whatif-calculator">
+                    <div class="chart-head">
+                      <h3>Live Profit Margin &amp; TCO What-If Calculator</h3>
+                      <div class="row-actions" *ngIf="tcoPresets.length > 0">
+                        <button *ngFor="let p of tcoPresets" mat-stroked-button type="button" class="mini-btn"
+                                (click)="applyWhatIfPreset(p.id)">{{ p.id }}</button>
+                      </div>
+                    </div>
+                    <div class="form-grid" *ngIf="!econ.tcoConfig?.remoteApiMode">
+                      <mat-form-field appearance="outline">
+                        <mat-label>GPU Server CapEx ($)</mat-label>
+                        <input matInput type="number" [(ngModel)]="whatIfGpuCapex" />
+                      </mat-form-field>
+                      <mat-form-field appearance="outline">
+                        <mat-label>KV Chassis CapEx ($)</mat-label>
+                        <input matInput type="number" [(ngModel)]="whatIfKvCapex" />
+                      </mat-form-field>
+                      <mat-form-field appearance="outline">
+                        <mat-label>GPU Power (kW)</mat-label>
+                        <input matInput type="number" step="0.5" [(ngModel)]="whatIfGpuPowerKw" />
+                      </mat-form-field>
+                      <mat-form-field appearance="outline">
+                        <mat-label>KV Power Drag (kW)</mat-label>
+                        <input matInput type="number" step="0.2" [(ngModel)]="whatIfKvPowerKw" />
+                      </mat-form-field>
+                      <mat-form-field appearance="outline">
+                        <mat-label>Power Rate ($/kWh)</mat-label>
+                        <input matInput type="number" step="0.02" [(ngModel)]="whatIfElectricityKwh" />
+                      </mat-form-field>
+                      <mat-form-field appearance="outline">
+                        <mat-label>Colo $/U-month</mat-label>
+                        <input matInput type="number" step="10" [(ngModel)]="whatIfColoUMonth" />
+                      </mat-form-field>
+                      <mat-form-field appearance="outline">
+                        <mat-label>Utilization (0.1–1.0)</mat-label>
+                        <input matInput type="number" step="0.05" min="0.1" max="1" [(ngModel)]="whatIfUtilization" />
+                      </mat-form-field>
+                      <mat-form-field appearance="outline">
+                        <mat-label>Sell Price $/1M (Floor Pass)</mat-label>
+                        <input matInput type="number" step="0.25" [(ngModel)]="whatIfSellPricePer1M" />
+                      </mat-form-field>
+                    </div>
+                    <div class="meta-line small muted" *ngIf="!econ.tcoConfig?.remoteApiMode">
+                      <span>Hourly TCO: <strong>${{ whatIfHourlyBreakdown.total.toFixed(2) }}/hr</strong></span>
+                      <span>CapEx: ${{ whatIfHourlyBreakdown.capex.toFixed(2) }}/hr</span>
+                      <span>Power: ${{ whatIfHourlyBreakdown.power.toFixed(2) }}/hr</span>
+                      <span>Colo: ${{ whatIfHourlyBreakdown.colo.toFixed(2) }}/hr</span>
+                      <span>KV Chassis Drag: ${{ whatIfHourlyBreakdown.kvDrag.toFixed(2) }}/hr</span>
+                    </div>
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>Arm</th>
+                          <th>Quality Floor</th>
+                          <th>Valid Goodput</th>
+                          <th>$/1M Valid SLA Tok</th>
+                          <th>Sell $/1M</th>
+                          <th>Gross Margin $/1M</th>
+                          <th>Margin %</th>
+                          <th>ROI vs Base</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr *ngFor="let w of whatIfArmRows(econ)">
+                          <td class="mono">{{ w.arm }}</td>
+                          <td>
+                            <span class="badge" [class.floor-pass]="w.meetsFloor" [class.floor-fail]="!w.meetsFloor">
+                              {{ w.meetsFloor ? 'PASS' : 'FAIL' }}
+                            </span>
+                          </td>
+                          <td>{{ w.peakGoodputTokSec.toFixed(1) }} tok/s</td>
+                          <td class="mono"><strong>{{ formatUsd(w.costPer1M) }}</strong></td>
+                          <td class="mono">${{ w.sellPrice.toFixed(2) }}</td>
+                          <td class="mono" [class.delta-pos]="w.marginUsd > 0" [class.delta-neg]="w.marginUsd <= 0">
+                            {{ formatUsd(w.marginUsd) }}
+                          </td>
+                          <td [class.delta-pos]="w.marginPct > 0" [class.delta-neg]="w.marginPct <= 0">
+                            {{ w.marginPct > -999999 ? w.marginPct.toFixed(1) + '%' : 'N/A' }}
+                          </td>
+                          <td class="mono"><strong>{{ w.roiVsBase.toFixed(2) }}x</strong></td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
                 <table class="data-table" *ngIf="detail.report.arms?.length">
                   <thead>
                     <tr>

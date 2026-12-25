@@ -56,8 +56,18 @@ fi
 # Optional local-runtime companion (ND4J, dense embeddings, graph reasoning, local crawl).
 # When installed alongside a slim CLI jar, append it to the classpath so local tools,
 # embeddings, and local models light up automatically with zero UX change.
+# Skip when CLI_JAR is already a full fat uber JAR (>= 400 MiB) that embeds the local runtime,
+# avoiding a duplicate multi-GB classpath entry on every CLI/MCP launch.
+CLI_JAR_BYTES=0
+if [ -f "${CLI_JAR}" ]; then
+    CLI_JAR_BYTES="$(stat -c%s "${CLI_JAR}" 2>/dev/null || stat -f%z "${CLI_JAR}" 2>/dev/null || echo 0)"
+fi
+HAS_EMBEDDED_LOCAL_RUNTIME=false
+if [ "${CLI_JAR_BYTES:-0}" -ge 419430400 ] 2>/dev/null; then
+    HAS_EMBEDDED_LOCAL_RUNTIME=true
+fi
 LOCAL_RUNTIME_JAR=""
-if [ "${IS_REMOTE_ONLY_JAR}" = "false" ] && [ "${KOMPILE_CLI_REMOTE_ONLY:-}" = "" ]; then
+if [ "${IS_REMOTE_ONLY_JAR}" = "false" ] && [ "${HAS_EMBEDDED_LOCAL_RUNTIME}" = "false" ] && [ "${KOMPILE_CLI_REMOTE_ONLY:-}" = "" ]; then
     if [ -f "${DIST_HOME}/lib/kompile-local-runtime.jar" ]; then
         LOCAL_RUNTIME_JAR="${DIST_HOME}/lib/kompile-local-runtime.jar"
     elif [ -f "${KOMPILE_HOME_DIR}/lib/kompile-local-runtime.jar" ]; then

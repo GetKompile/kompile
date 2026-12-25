@@ -1539,6 +1539,7 @@ public final class KompileAcpServer implements AutoCloseable {
                     request.onTextChunk().accept(response);
                 }
                 history.logAgentResponse(currentMode, response == null ? "" : response,
+                        llmClient.consumeTurnThinking(),
                         Math.max(0L, System.currentTimeMillis() - startMs));
                 String stopReason = cancelSignal.get() ? AcpProtocol.STOP_CANCELLED : AcpProtocol.STOP_END_TURN;
                 return new TurnOutcome(stopReason, response == null ? "" : response,
@@ -1654,8 +1655,15 @@ public final class KompileAcpServer implements AutoCloseable {
             super(config, mapper, workingDirectory);
         }
 
+        private final StringBuilder capturedThinking = new StringBuilder();
+        private boolean thinkingBoundary;
+
         void setSinks(Consumer<String> textSink, Consumer<String> thoughtSink) {
             this.streamedAny.set(false);
+            synchronized (capturedThinking) {
+                capturedThinking.setLength(0);
+                thinkingBoundary = false;
+            }
             this.textSink = textSink;
             this.thoughtSink = thoughtSink;
         }
@@ -1663,6 +1671,15 @@ public final class KompileAcpServer implements AutoCloseable {
         void clearSinks() {
             this.textSink = null;
             this.thoughtSink = null;
+        }
+
+        String consumeTurnThinking() {
+            synchronized (capturedThinking) {
+                String trimmed = capturedThinking.toString().trim();
+                capturedThinking.setLength(0);
+                thinkingBoundary = false;
+                return trimmed.isEmpty() ? null : trimmed;
+            }
         }
 
         boolean didStreamText() {
@@ -1673,6 +1690,9 @@ public final class KompileAcpServer implements AutoCloseable {
         protected void printStreamingChunk(String chunk) {
             if (chunk == null || chunk.isEmpty()) return;
             streamedAny.set(true);
+            synchronized (capturedThinking) {
+                if (!capturedThinking.isEmpty()) thinkingBoundary = true;
+            }
             Consumer<String> sink = textSink;
             if (sink != null) sink.accept(chunk);
         }
@@ -1680,6 +1700,11 @@ public final class KompileAcpServer implements AutoCloseable {
         @Override
         protected void printThinkingChunk(String chunk) {
             if (chunk == null || chunk.isEmpty()) return;
+            synchronized (capturedThinking) {
+                if (thinkingBoundary && !capturedThinking.isEmpty()) capturedThinking.append("\n\n");
+                thinkingBoundary = false;
+                capturedThinking.append(chunk);
+            }
             Consumer<String> sink = thoughtSink;
             if (sink != null) sink.accept(chunk);
         }

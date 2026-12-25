@@ -222,10 +222,43 @@ class DirectLlmClientToolReplayTest {
     }
 
     @Test
-    void legacyRoutesStillUseThePortableTextForm() throws Exception {
-        // kompile-local resolves to the flattened KOMPILE_LOCAL route (TEXT).
-        // OpenAI-compatible providers such as custom endpoints are envelope-capable.
+    void kompileLocalRouteReplaysToolCallsAsStructuredServingEnvelopes() {
+        // kompile-local supports native structured toolCalls + role:tool history in
+        // buildKompileServingMessages(); replaying prose "[Tool call ...]" teaches
+        // local models (e.g. Gemma-4) to echo tool calls as text on resume.
         DirectLlmClient client = clientForProvider("kompile-local");
+        assertTrue(client.supportsPortableToolReplay(null),
+                "kompile-local must advertise structured tool replay");
+        client.addReplayedToolCall("memory", "call_0",
+                "{\"action\":\"recall\",\"query\":\"disk space cleanup\",\"top_k\":5}");
+        client.addReplayedToolResult("memory", "call_0", "recalled summary");
+
+        ArrayNode messages = client.buildKompileServingMessages("next", null, null, List.of());
+        JsonNode assistant = messages.get(0);
+        assertEquals("assistant", assistant.path("role").asText());
+        assertEquals("", assistant.path("content").asText());
+        assertFalse(assistant.path("content").asText().contains("[Tool call"));
+        assertEquals(1, assistant.path("toolCalls").size());
+        JsonNode call = assistant.path("toolCalls").get(0);
+        assertEquals("call_0", call.path("id").asText());
+        assertEquals("memory", call.path("name").asText());
+        assertTrue(call.path("arguments").isObject(),
+                "serving toolCalls arguments must be a structured JSON object");
+        assertEquals("recall", call.path("arguments").path("action").asText());
+        assertEquals(5, call.path("arguments").path("top_k").asInt());
+
+        JsonNode tool = messages.get(1);
+        assertEquals("tool", tool.path("role").asText());
+        assertEquals("call_0", tool.path("toolCallId").asText());
+        assertEquals("memory", tool.path("name").asText());
+        assertEquals("recalled summary", tool.path("content").asText());
+    }
+
+    @Test
+    void legacyRoutesStillUseThePortableTextForm() throws Exception {
+        // Provider-CLI / non-envelope routes (e.g. opencode) still use the portable TEXT form.
+        DirectLlmClient client = clientForProvider("opencode");
+        assertFalse(client.supportsPortableToolReplay(null));
         client.addReplayedToolCall("glob", "call_2", "{\"pattern\":\"*.md\"}");
         client.addReplayedToolResult("glob", "call_2", "README.md");
 

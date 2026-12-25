@@ -18,12 +18,14 @@ class ResumeToolViewportTest {
     void largeListFitsShortTerminalAndNumbersOnlyResolveVisibleRows() throws Exception {
         try (Fixture fixture = new Fixture(80, 20, 60)) {
             fixture.render();
-            assertEquals(1, fixture.invoke("pageSize"));
-            assertEquals(60, fixture.invoke("pageCount"));
-            assertTrue(fixture.screen().contains("Page 1 of 60 (60 conversations)"));
-            assertFalse(fixture.screen().contains("Conversation 2"));
+            assertEquals(3, fixture.invoke("pageSize"));
+            assertEquals(20, fixture.invoke("pageCount"));
+            assertTrue(fixture.screen().contains("Page 1 of 20 (60 conversations)"));
+            assertTrue(fixture.screen().contains("Conversation 3"));
+            assertFalse(fixture.screen().contains("Conversation 4"));
             assertNotNull(fixture.invoke("resolveSessionId", "1"));
-            assertNull(fixture.invoke("resolveSessionId", "2"));
+            assertNotNull(fixture.invoke("resolveSessionId", "3"));
+            assertNull(fixture.invoke("resolveSessionId", "4"));
             fixture.assertFits();
         }
     }
@@ -32,18 +34,18 @@ class ResumeToolViewportTest {
     void lastPageAndResizeKeepPageInRange() throws Exception {
         try (Fixture fixture = new Fixture(120, 24, 61)) {
             fixture.render();
-            fixture.invoke("goToPage", "31");
+            fixture.invoke("goToPage", "13");
             fixture.render();
-            assertTrue(fixture.screen().contains("Page 31 of 31 (61 conversations)"));
+            assertTrue(fixture.screen().contains("Page 13 of 13 (61 conversations)"));
             assertNotNull(fixture.invoke("resolveSessionId", "1"));
             assertNull(fixture.invoke("resolveSessionId", "2"));
             fixture.terminal.setSize(new Size(40, 18));
             fixture.render();
-            assertTrue(fixture.screen().contains("Page 61 of 61"));
+            assertTrue(fixture.screen().contains("Page 31 of 31"));
             fixture.assertFits();
             fixture.terminal.setSize(new Size(120, 50));
             fixture.render();
-            assertTrue(fixture.screen().contains("Showing 61-61 of 61 conversations"));
+            assertTrue(fixture.screen().contains("Page 5 of 5 (61 conversations)"));
             fixture.assertFits();
         }
     }
@@ -54,21 +56,21 @@ class ResumeToolViewportTest {
             fixture.render();
             fixture.invoke("nextPage");
             fixture.render();
-            assertEquals("00000000-0000-0000-0000-000000000002",
+            assertEquals("00000000-0000-0000-0000-000000000004",
                     fixture.invoke("resolveSessionId", "1"));
 
             fixture.terminal.setSize(new Size(120, 50));
             fixture.invoke("nextPage");
             fixture.render();
-            assertTrue(fixture.screen().contains("Showing 3-11 of 60 conversations"));
-            assertEquals("00000000-0000-0000-0000-000000000003",
+            assertTrue(fixture.screen().contains("Showing 7-21 of 60 conversations"));
+            assertEquals("00000000-0000-0000-0000-000000000007",
                     fixture.invoke("resolveSessionId", "1"));
 
             fixture.terminal.setSize(new Size(40, 18));
             fixture.invoke("nextPage");
             fixture.render();
-            assertTrue(fixture.screen().contains("Page 12 of 60"));
-            assertEquals("00000000-0000-0000-0000-000000000012",
+            assertTrue(fixture.screen().contains("Showing 22-22 of 60 conversations"));
+            assertEquals("00000000-0000-0000-0000-000000000022",
                     fixture.invoke("resolveSessionId", "1"));
             fixture.assertFits();
         }
@@ -83,10 +85,12 @@ class ResumeToolViewportTest {
             fixture.terminal.setSize(new Size(120, 50));
             fixture.invoke("prevPage");
             fixture.render();
-            assertTrue(fixture.screen().contains("Showing 1-1 of 60 conversations"));
+            assertTrue(fixture.screen().contains("Showing 1-3 of 60 conversations"));
             assertEquals("00000000-0000-0000-0000-000000000001",
                     fixture.invoke("resolveSessionId", "1"));
-            assertNull(fixture.invoke("resolveSessionId", "2"));
+            assertEquals("00000000-0000-0000-0000-000000000003",
+                    fixture.invoke("resolveSessionId", "3"));
+            assertNull(fixture.invoke("resolveSessionId", "4"));
             fixture.assertFits();
         }
 
@@ -97,8 +101,8 @@ class ResumeToolViewportTest {
             fixture.terminal.setSize(new Size(40, 18));
             fixture.invoke("prevPage");
             fixture.render();
-            assertTrue(fixture.screen().contains("Page 9 of 60"));
-            assertEquals("00000000-0000-0000-0000-000000000009",
+            assertTrue(fixture.screen().contains("Showing 15-15 of 60 conversations"));
+            assertEquals("00000000-0000-0000-0000-000000000015",
                     fixture.invoke("resolveSessionId", "1"));
             assertNull(fixture.invoke("resolveSessionId", "2"));
             fixture.assertFits();
@@ -112,14 +116,14 @@ class ResumeToolViewportTest {
             fixture.invoke("nextPage");
             fixture.invoke("nextPage");
             fixture.render();
-            assertTrue(fixture.screen().contains("Page 3 of 60 (60 conversations)"));
-            assertEquals("00000000-0000-0000-0000-000000000003",
+            assertTrue(fixture.screen().contains("Page 3 of 20 (60 conversations)"));
+            assertEquals("00000000-0000-0000-0000-000000000007",
                     fixture.invoke("resolveSessionId", "1"));
 
             fixture.invoke("prevPage");
             fixture.invoke("prevPage");
             fixture.render();
-            assertTrue(fixture.screen().contains("Page 1 of 60 (60 conversations)"));
+            assertTrue(fixture.screen().contains("Page 1 of 20 (60 conversations)"));
             assertEquals("00000000-0000-0000-0000-000000000001",
                     fixture.invoke("resolveSessionId", "1"));
         }

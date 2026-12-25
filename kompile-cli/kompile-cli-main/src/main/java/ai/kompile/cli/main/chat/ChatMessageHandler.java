@@ -1903,7 +1903,7 @@ public class ChatMessageHandler {
             repl.stopGeneratingSpinner();
             long turnDuration = System.currentTimeMillis() - turnStart;
             emitLine("");
-            chatHistory.logAgentResponse(repl.getLocalAgentName(), response, turnDuration);
+            chatHistory.logAgentResponse(repl.getLocalAgentName(), response, agenticLoop.consumeTurnThinking(), turnDuration);
             appendFinalTaskOutput(task, response);
             sessionMetrics.recordAssistantTurn(response, turnDuration);
             lastAssistantResponse.set(response);
@@ -1914,10 +1914,11 @@ public class ChatMessageHandler {
             } else {
                 repl.stopGeneratingSpinner();
                 String partial = agenticLoop.consumePartialTurnResponse();
-                if (partial != null && !partial.isBlank()) {
+                String partialThinking = agenticLoop.consumeTurnThinking();
+                if ((partial != null && !partial.isBlank()) || (partialThinking != null && !partialThinking.isBlank())) {
                     try {
-                        chatHistory.logAgentResponse(repl.getLocalAgentName(), partial,
-                                System.currentTimeMillis() - turnStart);
+                        chatHistory.logAgentResponse(repl.getLocalAgentName(), partial == null ? "" : partial,
+                                partialThinking, System.currentTimeMillis() - turnStart);
                     } catch (Exception ignored) {
                         // Best-effort: preserve assistant text if transcript is still writable.
                     }

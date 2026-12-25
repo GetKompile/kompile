@@ -32,6 +32,27 @@ public final class PromptInjectionBudget {
                     + "Only call tools when needed to inspect or edit files, run commands, or search code; "
                     + "read files before editing and keep changes minimal.";
 
+    /**
+     * Compact 1-2 line tool-navigation hint appended for {@link Profile#COMPACT_SMALL} models when
+     * AGENTS.md/KompileToolGuidance is omitted so tiny models still know how to use core memory
+     * and load additional tool groups via {@code activate_tools}.
+     */
+    public static String compactToolNavigationHint(
+            boolean hasMemory, boolean hasActivateTools, List<String> availableGroups) {
+        StringBuilder sb = new StringBuilder();
+        if (hasMemory) {
+            sb.append("Use memory(action='recall', query='<topic>') to check saved context and "
+                    + "memory(action='save', ...) for durable facts.");
+        }
+        if (hasActivateTools && availableGroups != null && !availableGroups.isEmpty()) {
+            if (!sb.isEmpty()) sb.append(" ");
+            sb.append("Need more tools (e.g. build, lsp, web)? Call activate_tools(action='activate', group='")
+                    .append(String.join("|", availableGroups))
+                    .append("') or pass a tool name.");
+        }
+        return sb.toString();
+    }
+
     public static final int SMALL_LOCAL_MEMORY_CONTEXT_CHARS = 800;
     public static final int MEDIUM_LOCAL_MEMORY_CONTEXT_CHARS = 2_000;
     public static final int MEDIUM_LOCAL_PROJECT_CONTEXT_CHARS = 4_000;

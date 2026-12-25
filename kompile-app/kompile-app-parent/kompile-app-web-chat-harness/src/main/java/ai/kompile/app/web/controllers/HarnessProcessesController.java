@@ -187,6 +187,21 @@ public class HarnessProcessesController {
         return invoke(() -> service.saveSubagentConfig(draft));
     }
 
+    @GetMapping("/enforcers")
+    public ObjectNode getEnforcers() {
+        return invoke(service::getEnforcers);
+    }
+
+    @PutMapping("/enforcers/process")
+    public ObjectNode saveProcessEnforcer(@RequestBody JsonNode draft) {
+        return invoke(() -> service.saveProcessEnforcer(draft));
+    }
+
+    @PutMapping("/enforcers/build")
+    public ObjectNode saveBuildEnforcer(@RequestBody JsonNode draft) {
+        return invoke(() -> service.saveBuildEnforcer(draft));
+    }
+
     @ExceptionHandler(ResponseStatusException.class)
     public ResponseEntity<ObjectNode> handleStatusException(ResponseStatusException ex) {
         String reason = ex.getReason() != null && !ex.getReason().isBlank()

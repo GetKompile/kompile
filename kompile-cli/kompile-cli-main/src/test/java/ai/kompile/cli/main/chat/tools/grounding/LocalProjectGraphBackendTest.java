@@ -1296,6 +1296,128 @@ class LocalProjectGraphBackendTest {
     }
 
     @Test
+    void hybridGraphSearchDoesNotLeakUnrelatedEntitiesThroughContainerHubsOrStopwordSubstrings() throws Exception {
+        Path graphPath = projectRoot.resolve("data/crawls/hub-isolation/graph.kgraph");
+        Files.createDirectories(graphPath.getParent());
+        UnifiedGraph graph = new UnifiedGraph().graphId("local:test:hub-isolation");
+        graph.addEntity(GraphEntity.builder("kb:main").type("KNOWLEDGE_BASE").label("hub-isolation-knowledge").build());
+        graph.addEntity(GraphEntity.builder("doc:1").type("DOCUMENT").label("ptolemy.txt").build());
+        graph.addEntity(GraphEntity.builder("doc:2").type("DOCUMENT").label("berlin_festival.txt").build());
+        graph.addEntity(GraphEntity.builder("e:ptolemy").type("PERSON").label("Ptolemy IX Lathyros").build());
+        graph.addEntity(GraphEntity.builder("e:cleopatra").type("PERSON").label("Cleopatra III").build());
+        graph.addEntity(GraphEntity.builder("e:ptolemy8").type("PERSON").label("Ptolemy VIII Physcon").build());
+        graph.addEntity(GraphEntity.builder("e:berlin").type("EVENT").label("35th Berlin International Film Festival").build());
+        graph.addEntity(GraphEntity.builder("e:marion").type("ORGANIZATION").label("North Marion High School").build());
+
+        // Structural hub edges that previously leaked unrelated entities across documents
+        graph.addRelation("r:kb-d1", "kb:main", "doc:1", "HAS_DOCUMENT", 1.0);
+        graph.addRelation("r:kb-d2", "kb:main", "doc:2", "HAS_DOCUMENT", 1.0);
+        graph.addRelation("r:p-d1", "e:ptolemy", "doc:1", "MENTIONED_IN", 1.0);
+        graph.addRelation("r:b-d2", "e:berlin", "doc:2", "MENTIONED_IN", 1.0);
+        graph.addRelation("r:m-d2", "e:marion", "doc:2", "MENTIONED_IN", 1.0);
+        // Real semantic multi-hop edges
+        graph.addRelation("r:p-c", "e:ptolemy", "e:cleopatra", "CHILD_OF", 0.95);
+        graph.addRelation("r:p-p8", "e:ptolemy", "e:ptolemy8", "SON_OF", 0.95);
+        graph.save(graphPath);
+
+        ObjectNode request = mapper.createObjectNode()
+                .put("query", "Who was in the family of Ptolemy IX Lathyros on record?")
+                .put("search_type", "hybrid")
+                .put("knowledgeBase", "hub-isolation")
+                .put("max_results", 6);
+        ToolResult toolResult = new LocalProjectGraphBackend(mapper)
+                .executeOfflineTool("graph_search", request, context);
+        assertFalse(toolResult.isError(), toolResult.getOutput());
+        JsonNode result = mapper.readTree(toolResult.getOutput());
+
+        List<String> ids = result.path("entities").findValuesAsText("id");
+        assertTrue(ids.contains("e:ptolemy"), "Expected matched seed Ptolemy: " + result);
+        assertTrue(ids.contains("e:ptolemy8") && ids.contains("e:cleopatra"),
+                "Expected semantic neighbors instead of structural hubs: " + result);
+        assertFalse(ids.contains("kb:main") || ids.contains("doc:1") || ids.contains("doc:2"),
+                "Structural container hubs must not pollute semantic hybrid search: " + result);
+        assertFalse(ids.contains("e:berlin") || ids.contains("e:marion"),
+                "Stopwords ('in','on') and hub links must not leak Berlin/Marion into Ptolemy query: " + result);
+    }
+
+    @Test
+    void semanticGraphSearchDoesNotLeakThroughKnowledgeBaseSuperHubWhenNoSemanticSeedMatches() throws Exception {
+        Path graphPath = projectRoot.resolve("data/crawls/hub-fallback/graph.kgraph");
+        Files.createDirectories(graphPath.getParent());
+        UnifiedGraph graph = new UnifiedGraph().graphId("local:test:hub-fallback");
+        graph.addEntity(GraphEntity.builder("kb:main").type("KNOWLEDGE_BASE")
+                .label("musique hard knowledge base").build());
+        graph.addEntity(GraphEntity.builder("doc:yuma").type("DOCUMENT").label("Yuma, Colorado").build());
+        graph.addEntity(GraphEntity.builder("doc:warner").type("DOCUMENT").label("Warner Music Group").build());
+        graph.addEntity(GraphEntity.builder("e:yuma").type("CITY").label("City of Yuma").build());
+        graph.addEntity(GraphEntity.builder("e:oakland").type("LOCATION").label("Oakland, California").build());
+        graph.addEntity(GraphEntity.builder("e:warner").type("ORGANIZATION").label("Warner Music").build());
+
+        graph.addRelation("r:kb-d1", "kb:main", "doc:yuma", "HAS_DOCUMENT", 1.0);
+        graph.addRelation("r:kb-d2", "kb:main", "doc:warner", "HAS_DOCUMENT", 1.0);
+        graph.addRelation("r:kb-yuma", "kb:main", "e:yuma", "CONTAINS", 1.0);
+        graph.addRelation("r:kb-oakland", "kb:main", "e:oakland", "CONTAINS", 1.0);
+        graph.addRelation("r:d1-yuma", "doc:yuma", "e:yuma", "MENTIONS", 1.0);
+        graph.addRelation("r:d2-warner", "doc:warner", "e:warner", "MENTIONS", 1.0);
+        graph.save(graphPath);
+
+        // Query mentions a token from KNOWLEDGE_BASE label ("musique") and stopwords ("of", "in", "for"),
+        // plus "group" which matches doc:warner but not e:yuma/e:oakland.
+        ObjectNode request = mapper.createObjectNode()
+                .put("query", "What group in the musique knowledge base?")
+                .put("search_type", "hybrid")
+                .put("knowledgeBase", "hub-fallback")
+                .put("max_results", 8);
+        ToolResult toolResult = new LocalProjectGraphBackend(mapper)
+                .executeOfflineTool("graph_search", request, context);
+        assertFalse(toolResult.isError(), toolResult.getOutput());
+        JsonNode result = mapper.readTree(toolResult.getOutput());
+
+        List<String> ids = result.path("entities").findValuesAsText("id");
+        assertTrue(ids.contains("e:warner"), "Expected matched doc:warner's semantic entity: " + result);
+        assertFalse(ids.contains("kb:main") || ids.contains("e:yuma") || ids.contains("e:oakland"),
+                "Corpus KNOWLEDGE_BASE super-hub must never leak unrelated entities into fallback search: " + result);
+    }
+
+    @Test
+    void hybridGraphSearchUsesCorpusIdfAndPrunesWeakCommonWordSeeds() throws Exception {
+        Path graphPath = projectRoot.resolve("data/crawls/idf-seed-prune/graph.kgraph");
+        Files.createDirectories(graphPath.getParent());
+        UnifiedGraph graph = new UnifiedGraph().graphId("local:test:idf-seed-prune");
+        // Many entities mentioning "United States" / "city" in attributes, plus a rare target chain.
+        for (int i = 1; i <= 6; i++) {
+            graph.addEntity(GraphEntity.builder("e:city" + i).type("CITY")
+                    .label("City Example " + i)
+                    .attribute("description", "A city in the United States").build());
+        }
+        graph.addEntity(GraphEntity.builder("e:yuma").type("CITY").label("City of Yuma")
+                .attribute("description", "City in Arizona, United States").build());
+        graph.addEntity(GraphEntity.builder("e:yuma_county").type("COUNTY").label("Yuma County").build());
+        graph.addEntity(GraphEntity.builder("e:seal").type("MILITARY_UNIT").label("Navy SEALs")
+                .attribute("description", "Special operations force of the United States Navy").build());
+        graph.addEntity(GraphEntity.builder("e:acronym").type("CONCEPT").label("Sea, Air, and Land").build());
+        graph.addRelation("r:yuma-county", "e:yuma", "e:yuma_county", "LOCATED_IN", 1.0);
+        graph.addRelation("r:seal-acronym", "e:seal", "e:acronym", "STANDS_FOR", 1.0);
+        graph.save(graphPath);
+
+        ObjectNode request = mapper.createObjectNode()
+                .put("query", "What does the United States Navy SEAL acronym stand for?")
+                .put("search_type", "hybrid")
+                .put("knowledgeBase", "idf-seed-prune")
+                .put("max_results", 8);
+        ToolResult toolResult = new LocalProjectGraphBackend(mapper)
+                .executeOfflineTool("graph_search", request, context);
+        assertFalse(toolResult.isError(), toolResult.getOutput());
+        JsonNode result = mapper.readTree(toolResult.getOutput());
+
+        List<String> ids = result.path("entities").findValuesAsText("id");
+        assertTrue(ids.contains("e:seal"), "Expected target seed Navy SEALs: " + result);
+        assertTrue(ids.contains("e:acronym"), "Expected 1-hop neighbor Sea, Air, and Land: " + result);
+        assertFalse(ids.contains("e:yuma_county"),
+                "Weak single-common-word city match must not hijack HYBRID seed expansion: " + result);
+    }
+
+    @Test
     void localListEdgesHonorsManagedNodeIdContract() throws Exception {
         Path graphPath = projectRoot.resolve("data/crawls/edge-filter/graph.kgraph");
         Files.createDirectories(graphPath.getParent());

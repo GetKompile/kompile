@@ -94,6 +94,7 @@ public class ChatHistory {
     private boolean writeFailureReported;
     private final List<String> harvestedSourceIds = new ArrayList<>();
     private ClaudeTranscriptLink claudeTranscriptLink;
+    private volatile Runnable onChatMessageAdded;
 
     public ChatHistory(String sessionId) {
         this(sessionId, KompileHome.homeDirectory().toPath());
@@ -105,6 +106,26 @@ public class ChatHistory {
                 .toAbsolutePath().normalize();
         this.conversationsDir = this.kompileHome.resolve("conversations");
         this.transcriptFile = conversationsDir.resolve(sessionId + ".txt");
+    }
+
+    /**
+     * Register a callback invoked whenever a live chat message (user or assistant turn)
+     * is appended to this transcript. Non-message metadata ({@code [system]}, {@code [title]},
+     * {@code [resumed ...]}) and historical replay/carryover writes do not invoke it.
+     */
+    public void setOnChatMessageAdded(Runnable listener) {
+        this.onChatMessageAdded = listener;
+    }
+
+    private void notifyChatMessageAdded() {
+        Runnable listener = this.onChatMessageAdded;
+        if (listener != null) {
+            try {
+                listener.run();
+            } catch (Exception ignored) {
+                // Best-effort — activity notification must never break transcript persistence.
+            }
+        }
     }
 
     public record OffloadResult(
@@ -196,59 +217,134 @@ public class ChatHistory {
     }
 
     /**
-     * Logs a user message.
+     * Logs a live user message and notifies the chat-message activity listener.
      */
-    public synchronized void logUserMessage(String message) {
-        ensureWriter();
-        if (writer != null) {
-            KompileTranscriptFormat.writeTurn(writer, "user", message);
+    public void logUserMessage(String message) {
+        boolean written;
+        synchronized (this) {
+            ensureWriter();
+            written = writer != null;
+            if (written) {
+                KompileTranscriptFormat.writeTurn(writer, "user", message);
+            }
+        }
+        if (written) {
+            notifyChatMessageAdded();
         }
     }
 
     /**
-     * Logs an assistant response from inline RAG chat.
+     * Logs a historical/carried-over user message preserving its original timestamp
+     * (never fabricating {@code Instant.now()} and never firing live message activity).
      */
-    public synchronized void logAssistantMessage(String answer, int docsRetrieved, long timeMs) {
+    public synchronized void logHistoricalUserMessage(String message, Instant timestamp) {
         ensureWriter();
         if (writer != null) {
-            KompileTranscriptFormat.writeTurn(writer, "assistant", answer);
-            if (docsRetrieved > 0) {
-                writer.printf("  [%d docs retrieved, %dms]%n%n", docsRetrieved, timeMs);
+            KompileTranscriptFormat.writeTurn(writer, "user", message, null, timestamp);
+        }
+    }
+
+    /**
+     * Logs a live assistant response from inline RAG chat.
+     */
+    public void logAssistantMessage(String answer, int docsRetrieved, long timeMs) {
+        boolean written;
+        synchronized (this) {
+            ensureWriter();
+            written = writer != null;
+            if (written) {
+                KompileTranscriptFormat.writeTurn(writer, "assistant", answer);
+                if (docsRetrieved > 0) {
+                    writer.printf("  [%d docs retrieved, %dms]%n%n", docsRetrieved, timeMs);
+                }
             }
+        }
+        if (written) {
+            notifyChatMessageAdded();
+        }
+    }
+
+    /**
+     * Logs a historical/carried-over assistant message preserving its original timestamp
+     * (never fabricating {@code Instant.now()} and never firing live message activity).
+     */
+    public synchronized void logHistoricalAssistantMessage(String answer, Instant timestamp) {
+        ensureWriter();
+        if (writer != null) {
+            KompileTranscriptFormat.writeTurn(writer, "assistant", answer, null, timestamp);
         }
     }
 
     /**
      * Logs an agent streaming response (from /ask).
      */
-    public synchronized void logAgentResponse(String agentName, String fullResponse, long durationMs) {
+    public void logAgentResponse(String agentName, String fullResponse, long durationMs) {
+        logAgentResponse(agentName, fullResponse, null, durationMs);
+    }
+
+    /**
+     * Logs an agent streaming response with optional model reasoning/thinking retained per turn.
+     */
+    public void logAgentResponse(String agentName, String fullResponse, String thinking, long durationMs) {
+        boolean written;
+        synchronized (this) {
+            ensureWriter();
+            written = writer != null;
+            if (written) {
+                writer.println("[agent:" + agentName + "]");
+                KompileTranscriptFormat.writeTurn(writer, "assistant", fullResponse, thinking, Instant.now());
+                if (durationMs > 0) {
+                    writer.printf("  [completed in %dms]%n%n", durationMs);
+                }
+            }
+        }
+        if (written) {
+            notifyChatMessageAdded();
+        }
+    }
+
+    /**
+     * Logs a historical/replayed agent response preserving its original timestamp
+     * (never fabricating {@code Instant.now()} and never firing live message activity).
+     */
+    public synchronized void logHistoricalAgentResponse(String agentName, String fullResponse, Instant timestamp) {
         ensureWriter();
         if (writer != null) {
             writer.println("[agent:" + agentName + "]");
-            KompileTranscriptFormat.writeTurn(writer, "assistant", fullResponse);
-            if (durationMs > 0) {
-                writer.printf("  [completed in %dms]%n%n", durationMs);
-            }
+            KompileTranscriptFormat.writeTurn(writer, "assistant", fullResponse, null, timestamp);
         }
     }
 
     /** Display metadata shares the existing assistant record and writer lock, never model history. */
-    public synchronized void logProductAgentResponse(String agentName, String fullResponse, long durationMs,
+    public void logProductAgentResponse(String agentName, String fullResponse, long durationMs,
             String productTurnId, List<ai.kompile.cli.common.chat.sources.ProductDisplayTurn.ToolPresentation> presentations) {
-        ensureWriter();
-        if (writer == null) return;
-        // Validate before writing any metadata. A display failure cannot fail or resubmit a tool action.
-        com.fasterxml.jackson.databind.node.ObjectNode display = null;
-        try {
-            display = ai.kompile.cli.common.chat.sources.ProductDisplayTurn.metadata(sessionId, productTurnId, presentations);
-        } catch (RuntimeException ignored) { /* Text transcript remains available. */ }
-        writer.println("[agent:" + agentName + "]");
-        if (display != null) writer.println(KompileTranscriptFormat.PRODUCT_DISPLAY_PREFIX + display);
-        KompileTranscriptFormat.writeTurn(writer, "assistant", fullResponse);
-        if (durationMs > 0) writer.printf("  [completed in %dms]%n%n", durationMs);
-        if (writer.checkError() && !writeFailureReported) {
-            System.err.println("Warning: Product display transcript unavailable; do not resubmit completed actions.");
-            writeFailureReported = true;
+        logProductAgentResponse(agentName, fullResponse, null, durationMs, productTurnId, presentations);
+    }
+
+    /** Display metadata and optional reasoning share the assistant record and writer lock, never model history. */
+    public void logProductAgentResponse(String agentName, String fullResponse, String thinking, long durationMs,
+            String productTurnId, List<ai.kompile.cli.common.chat.sources.ProductDisplayTurn.ToolPresentation> presentations) {
+        boolean written;
+        synchronized (this) {
+            ensureWriter();
+            if (writer == null) return;
+            // Validate before writing any metadata. A display failure cannot fail or resubmit a tool action.
+            com.fasterxml.jackson.databind.node.ObjectNode display = null;
+            try {
+                display = ai.kompile.cli.common.chat.sources.ProductDisplayTurn.metadata(sessionId, productTurnId, presentations);
+            } catch (RuntimeException ignored) { /* Text transcript remains available. */ }
+            writer.println("[agent:" + agentName + "]");
+            if (display != null) writer.println(KompileTranscriptFormat.PRODUCT_DISPLAY_PREFIX + display);
+            KompileTranscriptFormat.writeTurn(writer, "assistant", fullResponse, thinking, Instant.now());
+            if (durationMs > 0) writer.printf("  [completed in %dms]%n%n", durationMs);
+            if (writer.checkError() && !writeFailureReported) {
+                System.err.println("Warning: Product display transcript unavailable; do not resubmit completed actions.");
+                writeFailureReported = true;
+            }
+            written = true;
+        }
+        if (written) {
+            notifyChatMessageAdded();
         }
     }
 

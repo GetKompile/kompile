@@ -75,6 +75,74 @@ class GraphQueryEngineTest {
     }
 
     @Test
+    void searchIgnoresStopwordSubstringsAndQueryPunctuation() {
+        ReasoningGraph graph = retrievalOnlyGraph(
+                GraphEntity.builder("e:yuma").type("CITY").label("City of Yuma").build(),
+                GraphEntity.builder("e:oakland").type("LOCATION").label("Oakland, California").build(),
+                GraphEntity.builder("e:cardinals").type("TEAM").label("St. Louis Cardinals").build(),
+                GraphEntity.builder("e:rose").type("PERSON").label("Pete Rose").build());
+
+        // Stopwords ('for', 'of', 'in', 'is', 'a') must not match substrings inside California/Cardinals/Yuma,
+        // and trailing punctuation ('Rose?') must not break matching Pete Rose.
+        GraphQueryEngine.Result result = engine.query(
+                graph,
+                GraphQueryEngine.Query.search("Who is a teammate of Pete Rose?"));
+
+        assertEquals(GraphQueryEngine.Status.OK, result.status());
+        assertEquals(1, result.entities().size(), "Only Pete Rose should match: " + result.entities());
+        assertEquals("e:rose", result.entities().get(0).id());
+    }
+
+    @Test
+    void searchWeightsRareDiscriminativeTermsHigherThanCorpusFrequentTerms() {
+        ReasoningGraph graph = retrievalOnlyGraph(
+                GraphEntity.builder("e:yuma").type("CITY").label("City of Yuma")
+                        .attribute("description", "City in Arizona, United States").build(),
+                GraphEntity.builder("e:phoenix").type("CITY").label("City of Phoenix")
+                        .attribute("description", "City in Arizona, United States").build(),
+                GraphEntity.builder("e:denver").type("CITY").label("City of Denver")
+                        .attribute("description", "City in Colorado, United States").build(),
+                GraphEntity.builder("e:austin").type("CITY").label("City of Austin")
+                        .attribute("description", "City in Texas, United States").build(),
+                GraphEntity.builder("e:us_congress").type("ORG").label("United States Congress")
+                        .attribute("description", "Legislature of the United States").build(),
+                GraphEntity.builder("e:us_senate").type("ORG").label("United States Senate")
+                        .attribute("description", "Upper chamber in the United States").build(),
+                GraphEntity.builder("e:seal").type("MILITARY_UNIT").label("Navy SEALs")
+                        .attribute("description", "Special operations force of the United States Navy").build());
+
+        // "United States" appears in every entity in the graph, while "SEAL" is rare/discriminative.
+        // IDF weighting must rank Navy SEALs strictly ahead of generic United States orgs and cities.
+        GraphQueryEngine.Result result = engine.query(
+                graph,
+                GraphQueryEngine.Query.search("United States SEAL"));
+
+        assertEquals(GraphQueryEngine.Status.OK, result.status());
+        assertFalse(result.entities().isEmpty());
+        assertEquals("e:seal", result.entities().get(0).id(),
+                "Rare discriminative term 'SEAL' should outrank corpus-frequent 'United States': " + result.entities());
+        assertTrue(result.entities().get(0).score() > result.entities().get(1).score(),
+                "Top match score should strictly beat runner-up: " + result.entities());
+    }
+
+    @Test
+    void searchSupportsMultilingualUnicodeAndSpacelessScripts() {
+        ReasoningGraph graph = retrievalOnlyGraph(
+                GraphEntity.builder("e:paris_ja").type("CITY").label("パリ")
+                        .attribute("description", "フランス共和国の首都").build(),
+                GraphEntity.builder("e:ayutthaya_th").type("PROVINCE").label("จังหวัดพระนครศรีอยุธยา")
+                        .attribute("description", "ประกอบด้วย 16 อำเภอ").build(),
+                GraphEntity.builder("e:uruguay_ar").type("COUNTRY").label("الأوروغواي")
+                        .attribute("description", "فازت الأوروغواي ببطولة كأس العالم مرتين").build(),
+                GraphEntity.builder("e:bronte").type("PERSON").label("Charlotte Brontë").build());
+
+        assertEquals("e:paris_ja", engine.query(graph, GraphQueryEngine.Query.search("フランスの首都パリ")).entities().get(0).id());
+        assertEquals("e:ayutthaya_th", engine.query(graph, GraphQueryEngine.Query.search("อยุธยามีกี่อำเภอ")).entities().get(0).id());
+        assertEquals("e:uruguay_ar", engine.query(graph, GraphQueryEngine.Query.search("كم عدد مرات فوز الأوروغواي")).entities().get(0).id());
+        assertEquals("e:bronte", engine.query(graph, GraphQueryEngine.Query.search("Brontë")).entities().get(0).id());
+    }
+
+    @Test
     void searchesWithRetrievalOnlyScoresAndDeterministicPriority() {
         ReasoningGraph graph = retrievalOnlyGraph(
                 GraphEntity.builder("alpha").type("PACKAGE").label("Package Alpha")

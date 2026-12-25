@@ -865,6 +865,38 @@ class ChatWorkspaceControllerTest {
         controller.shutdownLiveStreamExecutor();
     }
 
+    @Test void kompileChatRichTranscriptRetainsPersistedThinkingAcrossMultipleTurns() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("local-thinking-project"));
+        Path conversations = Files.createDirectories(temp.resolve("conversations-local-thinking"));
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace-local-thinking.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of()));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+        var created = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Local thinking"));
+
+        Path transcript = conversations.resolve(created.id() + ".txt");
+        try (var writer = new java.io.PrintWriter(Files.newBufferedWriter(transcript, java.nio.charset.StandardCharsets.UTF_8))) {
+            writer.println("CWD: " + root.toRealPath());
+            writer.println();
+            KompileTranscriptFormat.writeTurn(writer, "user", "First local question");
+            writer.println("[agent:coder]");
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "First local answer",
+                    "Reasoning for turn 1", java.time.Instant.parse("2026-12-20T12:00:00Z"));
+            KompileTranscriptFormat.writeTurn(writer, "user", "Second local question");
+            writer.println("[agent:coder]");
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "Second local answer",
+                    "Reasoning for turn 2", java.time.Instant.parse("2026-12-20T12:01:00Z"));
+        }
+
+        var rich = controller.richTranscript(root.toString(), created.id(), 50, null);
+        assertEquals(4, rich.turns().size());
+        assertEquals("First local answer", rich.turns().get(1).content());
+        assertEquals("Reasoning for turn 1", rich.turns().get(1).thinking());
+        assertEquals("Second local answer", rich.turns().get(3).content());
+        assertEquals("Reasoning for turn 2", rich.turns().get(3).thinking());
+    }
+
     @Test void nativeVendorChatsSurfaceThinkingAndConversationMetadataOnOpenAndRichPoll() throws Exception {
         Path root = Files.createDirectory(temp.resolve("vendor-meta-project"));
         Path conversations = Files.createDirectories(temp.resolve("conversations-meta"));

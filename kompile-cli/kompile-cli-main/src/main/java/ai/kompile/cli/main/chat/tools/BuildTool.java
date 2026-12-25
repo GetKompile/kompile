@@ -364,6 +364,10 @@ public final class BuildTool implements CliTool {
                     + new TreeSet<>(BuildEnforcerPolicy.BUILD_TOOL_HEADS)
                     + " — e.g. command=\"mvn -pl :module install\"";
         }
+        String patternBan = BuildEnforcerPolicy.patternViolation(command);
+        if (patternBan != null) {
+            return patternBan;
+        }
         return null;
     }
 

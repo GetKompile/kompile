@@ -126,6 +126,51 @@ describe('EvalsPageComponent', () => {
     httpMock.expectOne('/api/agents/chat/evals/catalog').flush(mockCatalog);
     httpMock.expectOne('/api/agents/chat/evals/jobs?status=all').flush(emptyJobs);
     httpMock.expectOne('/api/agents/chat/evals/reports?limit=150').flush(mockReports);
+    httpMock.expectOne('/api/agents/chat/evals/models').flush({
+      ok: true,
+      localModels: [
+        {
+          id: 'qwen2.5-7b-local',
+          label: 'qwen2.5-7b-local (running local)',
+          kind: 'local',
+          provider: 'kompile-serving',
+          runner: 'kompile-serving',
+          running: true,
+          apiBase: 'http://127.0.0.1:8080/v1',
+          kvCacheQuantFormat: 'FP8_E4M3'
+        }
+      ],
+      remoteModels: [
+        {
+          id: 'opus',
+          label: 'Claude Opus (Anthropic)',
+          kind: 'remote',
+          provider: 'anthropic',
+          auth: 'oauth',
+          inputPricePer1M: 15.0,
+          outputPricePer1M: 75.0
+        }
+      ],
+      tcoPresets: [
+        {
+          id: 'b300-8x-kv100-lowpower',
+          label: '8x B300 + 4x KV100',
+          remoteApiMode: false,
+          gpuServerCapexUsd: 320000,
+          kvOffloadCapexUsd: 96000,
+          amortizationMonths: 36,
+          gpuPowerKw: 12.0,
+          kvOffloadPowerKw: 2.4,
+          pue: 1.25,
+          electricityUsdPerKwh: 0.08,
+          gpuRackU: 8,
+          kvOffloadRackU: 8,
+          coloUsdPerUMonth: 90,
+          utilization: 0.70,
+          premiumSellPricePer1M: 3.0
+        }
+      ]
+    });
     fixture.detectChanges();
   });
 
@@ -212,5 +257,116 @@ describe('EvalsPageComponent', () => {
     });
     expect(component.activeTabIndex).toBe(2);
     expect(component.selectedReport?.markdown).toContain('HotpotQA Report');
+  });
+
+  it('picks local or remote models and builds long-context economics extraArgs', () => {
+    component.selectedSuiteId = 'long-context-economics';
+    expect(component.isLongContextSuite).toBeTrue();
+
+    component.onPickModel(component.modelOptionKey(component.localModels[0]));
+    expect(component.model).toBe('qwen2.5-7b-local');
+    expect(component.provider).toBe('kompile-serving');
+    expect(component.apiBase).toBe('http://127.0.0.1:8080/v1');
+
+    const req = component.buildRunRequest(true);
+    expect(req.extraArgs).toContain('--context-buckets');
+    expect(req.extraArgs).toContain('--slo-ttft-ms');
+    expect(req.extraArgs).toContain('--quality-floor');
+    expect(req.extraArgs).toContain('--tco-preset');
+
+    component.onPickModel(component.modelOptionKey(component.remoteModels[0]));
+    expect(component.model).toBe('opus');
+    expect(component.provider).toBe('anthropic');
+    expect(component.lcTcoPreset).toBe('remote-api');
+  });
+
+  it('computes live what-if TCO, margin, and Pareto points for long-context economics reports', () => {
+    component.openReport('lc-smoke');
+    httpMock.expectOne('/api/agents/chat/evals/reports/lc-smoke').flush({
+      ok: true,
+      reportId: 'lc-smoke',
+      jsonPath: '/repo/evals/long-context/runs/lc-smoke-compare.json',
+      modifiedAt: '2026-12-22T00:00:00Z',
+      report: { track: 'long-context-economics', arms: [] },
+      economics: {
+        schema: 'kompile-long-context-economics/1',
+        suite: 'long-context-economics',
+        generatedAt: '2026-12-22T00:00:00Z',
+        baselineArm: 'bf16-baseline',
+        targetModel: 'qwen2.5-7b-local',
+        targetProvider: 'kompile-serving',
+        targetRunner: 'kompile-serving',
+        contextBuckets: [4096, 32768],
+        concurrencyLevels: [1, 4],
+        sloTtftMs: 2500,
+        sloTpotMs: 50,
+        qualityFloorRatio: 0.98,
+        tcoConfig: {
+          id: 'b300-8x-kv100-lowpower',
+          label: '8x B300 + 4x KV100',
+          remoteApiMode: false,
+          gpuServerCapexUsd: 320000,
+          kvOffloadCapexUsd: 96000,
+          amortizationMonths: 36,
+          gpuPowerKw: 12,
+          kvOffloadPowerKw: 2.4,
+          pue: 1.25,
+          electricityUsdPerKwh: 0.08,
+          gpuRackU: 8,
+          kvOffloadRackU: 8,
+          coloUsdPerUMonth: 90,
+          utilization: 0.7,
+          premiumSellPricePer1M: 3.0
+        },
+        qualityByContext: [
+          {
+            arm: 'bf16-baseline', contextTokens: 4096, rulerNiahScore: 1, rulerVtScore: 1,
+            mrcrScore: 1, longBenchV2Score: 1, compositeQuality: 1, klAvailable: true,
+            meanKlDivergence: 0, p95KlDivergence: 0, perplexityDriftPct: 0, top1AgreementRate: 1,
+            meetsQualityFloor: true, evaluatedCases: 4, errors: 0
+          },
+          {
+            arm: 'bf16-baseline', contextTokens: 32768, rulerNiahScore: 0.99, rulerVtScore: 0.99,
+            mrcrScore: 0.99, longBenchV2Score: 0.99, compositeQuality: 0.99, klAvailable: true,
+            meanKlDivergence: 0, p95KlDivergence: 0, perplexityDriftPct: 0, top1AgreementRate: 1,
+            meetsQualityFloor: true, evaluatedCases: 4, errors: 0
+          }
+        ],
+        goodputMatrix: [],
+        armEconomics: [
+          {
+            arm: 'bf16-baseline', maxContextTokens: 32768, qualityAtMaxContext: 0.99,
+            meanQualityAcrossBuckets: 0.995, meetsQualityFloorAtMaxContext: true,
+            peakValidGoodputTokPerSec: 12000, peakInteractivityTokPerSec: 80,
+            meanKlDivergence: 0, perplexityDriftPct: 0, bestCostPer1MValidSlaTokensUsd: 0.62,
+            grossMarginUsdPer1M: 2.38, grossMarginPct: 79.3, roiMultipleVsBaseline: 1.0,
+            capexPerHourUsd: 15.8, powerOpexPerHourUsd: 1.44, coloOpexPerHourUsd: 1.97,
+            kvChassisDragPerHourUsd: 4.88, totalHourlyCostUsd: 19.21,
+            kvCacheQuantFormat: 'NONE', hostSwapEnabled: false, peakKvPoolUtilization: 0.45
+          }
+        ],
+        paretoQualityCost: [
+          {
+            id: 'bf16@32K/c4', arm: 'bf16-baseline', contextTokens: 32768, concurrency: 4,
+            qualityScore: 0.99, interactivityTokPerSec: 80, costPer1MValidSlaTokensUsd: 0.62,
+            meetsQualityFloor: true, paretoOptimal: true
+          }
+        ],
+        paretoInteractivityCost: [
+          {
+            id: 'bf16@32K/c4', arm: 'bf16-baseline', contextTokens: 32768, concurrency: 4,
+            qualityScore: 0.99, interactivityTokPerSec: 80, costPer1MValidSlaTokensUsd: 0.62,
+            meetsQualityFloor: true, paretoOptimal: true
+          }
+        ]
+      }
+    });
+    fixture.detectChanges();
+    const econ = component.selectedReport!.economics!;
+    expect(component.qualityCurveSeries(econ).length).toBe(1);
+    expect(component.paretoChartPoints(econ).dots.length).toBe(1);
+    const rows = component.whatIfArmRows(econ);
+    expect(rows.length).toBe(1);
+    expect(rows[0].marginPct).toBeGreaterThan(50);
   });
 });

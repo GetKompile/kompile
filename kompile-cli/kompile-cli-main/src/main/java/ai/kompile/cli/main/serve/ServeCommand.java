@@ -168,6 +168,7 @@ public class ServeCommand implements Callable<Integer> {
             System.err.println("[MCP] Standard MCP HTTP server listening");
             System.err.println("[MCP]   Streamable HTTP: " + server.mcpUrl());
             System.err.println("[MCP]   Legacy SSE:      " + server.sseUrl());
+            System.err.println("[MCP]   Harness SDK API: " + server.harnessApiUrl());
             System.err.println("[MCP]   Health:          " + server.healthUrl());
             System.err.println("[MCP]   Workspace:       " + resolvedWorkDir);
             System.err.println("[MCP]   Profile:         " + profile + " (schema=" + schemaLevel + ")");

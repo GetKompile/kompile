@@ -27,6 +27,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -173,6 +174,8 @@ public class EditPatchTool implements CliTool {
         int filesPatched = 0;
         int filesFailed = 0;
         boolean halted = false;
+        List<String> succeededFiles = new ArrayList<>();
+        Map<String, String> failedFiles = new LinkedHashMap<>();
 
         for (Map.Entry<Path, List<ApplyPatchFormat.Hunk>> entry : perFile.entrySet()) {
             if (halted) {
@@ -182,11 +185,13 @@ public class EditPatchTool implements CliTool {
             String error = patchFile(context, entry.getKey(), entry.getValue(), guard);
             if (error == null) {
                 filesPatched++;
+                succeededFiles.add(entry.getKey().toAbsolutePath().normalize().toString());
                 out.append("+ ").append(display(context, entry.getKey()))
                         .append(" (").append(entry.getValue().size())
                         .append(entry.getValue().size() == 1 ? " hunk" : " hunks").append(")\n");
             } else {
                 filesFailed++;
+                failedFiles.put(entry.getKey().toAbsolutePath().normalize().toString(), error);
                 out.append("! ").append(display(context, entry.getKey()))
                         .append(" FAILED (file unchanged) — ").append(error).append('\n');
                 if (stopOnError) halted = true;
@@ -198,7 +203,9 @@ public class EditPatchTool implements CliTool {
         String output = summary + "\n" + out.toString().stripTrailing();
         Map<String, Object> metadata = Map.of(
                 "filesPatched", filesPatched,
-                "filesFailed", filesFailed);
+                "filesFailed", filesFailed,
+                "succeededFiles", List.copyOf(succeededFiles),
+                "failedFiles", Map.copyOf(failedFiles));
 
         if (filesPatched == 0 && filesFailed > 0) {
             return ToolResult.error(output);

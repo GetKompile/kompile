@@ -313,7 +313,10 @@ public final class ToolSchemaOptimizer {
     }
 
     private static boolean preserveLargeEnum(String propertyName) {
-        return "action".equals(propertyName) || "fn".equals(propertyName) || "operation".equals(propertyName);
+        return "action".equals(propertyName)
+                || "fn".equals(propertyName)
+                || "operation".equals(propertyName)
+                || "group".equals(propertyName);
     }
 
     /**

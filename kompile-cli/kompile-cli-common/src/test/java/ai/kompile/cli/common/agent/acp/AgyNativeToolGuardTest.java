@@ -53,16 +53,38 @@ class AgyNativeToolGuardTest {
         assertEquals("edit", AgyNativeToolGuard.REDIRECTS.get("replace_file_content"));
         assertEquals("write", AgyNativeToolGuard.REDIRECTS.get("write_to_file"));
         assertEquals("grep", AgyNativeToolGuard.REDIRECTS.get("grep_search"));
+        // Hidden polling, background-task, delegation, swarm/workflow, messaging and checklist tools
+        // are redirected to Kompile's host-monitored equivalents.
+        assertEquals("process", AgyNativeToolGuard.REDIRECTS.get("schedule"));
+        assertEquals("process", AgyNativeToolGuard.REDIRECTS.get("manage_task"));
+        assertEquals("task", AgyNativeToolGuard.REDIRECTS.get("invoke_subagent"));
+        assertEquals("task", AgyNativeToolGuard.REDIRECTS.get("define_subagent"));
+        assertEquals("poll", AgyNativeToolGuard.REDIRECTS.get("manage_subagents"));
+        assertEquals("multi_task", AgyNativeToolGuard.REDIRECTS.get("run_workflow"));
+        assertEquals("multi_task", AgyNativeToolGuard.REDIRECTS.get("swarm"));
+        assertEquals("edit_coordinator", AgyNativeToolGuard.REDIRECTS.get("send_message"));
+        assertEquals("browser", AgyNativeToolGuard.REDIRECTS.get("browser_subagent"));
+        assertEquals("todowrite", AgyNativeToolGuard.REDIRECTS.get("update_steps"));
         assertEquals(List.of("read", "bash", "process", "write", "edit", "list", "glob", "grep", "websearch",
-                "webfetch"), AgyNativeToolGuard.kompileTools());
+                "webfetch", "task", "poll", "multi_task", "edit_coordinator", "browser", "todowrite"),
+                AgyNativeToolGuard.kompileTools());
 
         String run = AgyNativeToolGuard.reason("run_command");
         assertTrue(run.startsWith("BLOCKED: agy's run_command is disabled in Kompile"), run);
         assertTrue(run.contains("mcp_kompile_bash") && run.contains("ToolName \"bash\"")
                 && run.contains("`process`"), run);
+        String schedule = AgyNativeToolGuard.reason("schedule");
+        assertTrue(schedule.startsWith("BLOCKED: agy's schedule is disabled in Kompile"), schedule);
+        assertTrue(schedule.contains("mcp_kompile_process") && schedule.contains("action=\"monitor\"")
+                && schedule.contains("end your turn"), schedule);
+        assertTrue(AgyNativeToolGuard.reason("manage_task").contains("mcp_kompile_process"));
+        assertTrue(AgyNativeToolGuard.reason("invoke_subagent").contains("mcp_kompile_task"));
+        assertTrue(AgyNativeToolGuard.reason("send_message").contains("mcp_kompile_edit_coordinator"));
         assertTrue(AgyNativeToolGuard.reason("view_file").contains("mcp_kompile_read"));
         assertNull(AgyNativeToolGuard.reason("ask_question"), "tools Kompile has no counterpart for stay agy's");
         assertNull(AgyNativeToolGuard.reason("call_mcp_tool"), "the way to Kompile's lazy tools stays open");
+        assertNull(AgyNativeToolGuard.reason("list_resources"), "MCP resource plumbing stays open");
+        assertNull(AgyNativeToolGuard.reason("read_resource"), "MCP resource plumbing stays open");
     }
 
     @Test
@@ -150,12 +172,13 @@ class AgyNativeToolGuardTest {
         assertTrue(deniedJson.path("reason").asText().contains("MEMORY MANDATE"), deniedRead);
 
         String deniedBuiltin = runHook(agentsDir, command, gateFile,
-                "{\"toolCall\":{\"name\":\"update_steps\",\"arguments\":{}}}");
+                "{\"toolCall\":{\"name\":\"ask_question\",\"arguments\":{}}}");
         assertEquals("deny", json.readTree(deniedBuiltin).path("decision").asText());
 
         // Closed gate → exempts memory, activate_tools, edit_coordinator, call_mcp_tool, and redirected native tools
         for (String allowed : List.of("memory", "mcp_kompile_memory", "activate_tools", "mcp_kompile_activate_tools",
-                "edit_coordinator", "mcp_kompile_edit_coordinator", "call_mcp_tool", "read_file", "run_command")) {
+                "edit_coordinator", "mcp_kompile_edit_coordinator", "call_mcp_tool", "read_file", "run_command",
+                "schedule", "manage_task", "update_steps")) {
             assertEquals("", runHook(agentsDir, command, gateFile,
                     "{\"toolCall\":{\"name\":\"" + allowed + "\",\"arguments\":{}}}"), allowed);
         }

@@ -586,19 +586,26 @@ public final class HeadlessAgentRunner {
 
         // ── Mode-specific raw-text sink (writes to the REAL stdout) ─────────
         final StreamingTextCapture streamedText = new StreamingTextCapture();
+        final TurnThinkingCapture turnThinking = new TurnThinkingCapture();
+        final Path liveConversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
+        final boolean recordLiveThinking = opts.sessionId() != null && !opts.sessionId().isBlank()
+                && !ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.isSubagent();
         final Consumer<String> textSink = switch (opts.outputMode()) {
             case TEXT -> chunk -> {
+                turnThinking.markBoundary();
                 if (events.isClosed()) return;
                 streamedText.append(chunk);
                 events.publish(HeadlessRunEvent.assistantDelta(opts.sessionId(), chunk));
                 realOut.print(chunk);
             };
             case JSON -> chunk -> {
+                turnThinking.markBoundary();
                 if (events.isClosed()) return;
                 streamedText.append(chunk);
                 events.publish(HeadlessRunEvent.assistantDelta(opts.sessionId(), chunk));
             };
             case QUIET -> chunk -> {
+                turnThinking.markBoundary();
                 if (events.isClosed()) return;
                 streamedText.append(chunk);
                 events.publish(HeadlessRunEvent.assistantDelta(opts.sessionId(), chunk));
@@ -606,8 +613,14 @@ public final class HeadlessAgentRunner {
         };
 
         // Thinking deltas are events only (never stdout) so TEXT/QUIET pipe
-        // consumers keep receiving answer text exclusively.
+        // consumers keep receiving answer text exclusively, while retaining
+        // reasoning in the turn transcript and live event log.
         final Consumer<String> thinkingSink = chunk -> {
+            turnThinking.append(chunk);
+            if (recordLiveThinking && chunk != null && !chunk.isEmpty()) {
+                ai.kompile.cli.common.chat.sources.CliLiveEventLog.thinking(
+                        liveConversationsDir, opts.sessionId(), chunk);
+            }
             if (events.isClosed()) return;
             events.publish(HeadlessRunEvent.thinkingDelta(opts.sessionId(), chunk));
         };
@@ -717,6 +730,7 @@ public final class HeadlessAgentRunner {
         loop.setToolActivityListener(new AgenticChatLoop.ToolActivityListener() {
             @Override
             public void onToolStart(String callId, String toolName, String rawInput) {
+                turnThinking.markBoundary();
                 ChatRepl.TimelineLifecycle timeline = webTimeline.get();
                 if (timeline != null) timeline.toolStarted(callId, toolName);
                 String key = callId == null ? "" : callId;
@@ -997,6 +1011,7 @@ public final class HeadlessAgentRunner {
                         metrics.beginUsageTurn(prompt);
                         String turnId = productSession.currentTurnId();
                         synchronized (productPresentations) { productPresentations.clear(); }
+                        turnThinking.reset();
                         long turnStart = System.currentTimeMillis();
                         String text = "";
                         try {
@@ -1004,13 +1019,14 @@ public final class HeadlessAgentRunner {
                             return text;
                         } finally {
                             long elapsed = System.currentTimeMillis() - turnStart;
+                            String thinking = turnThinking.consume();
                             List<ai.kompile.cli.common.chat.sources.ProductDisplayTurn.ToolPresentation> presentations;
                             synchronized (productPresentations) {
                                 presentations = List.copyOf(productPresentations.values());
                                 productPresentations.clear();
                             }
                             // Completed tool actions stay completed even if display storage is unavailable.
-                            try { history.logProductAgentResponse(effectiveAgent, text, elapsed, turnId, presentations); }
+                            try { history.logProductAgentResponse(effectiveAgent, text, thinking, elapsed, turnId, presentations); }
                             catch (RuntimeException unavailable) {
                                 realErr.println("Warning: Product display history unavailable; do not resubmit completed actions.");
                             }
@@ -1025,6 +1041,7 @@ public final class HeadlessAgentRunner {
                         String outbound = reminderManager.decorateUserTurn(prompt);
                         if (!firstLiveTurn.getAndSet(false)) history.logUserMessage(outbound);
                         metrics.beginUsageTurn(prompt);
+                        turnThinking.reset();
                         long turnStart = System.currentTimeMillis();
                         ChatRepl.TimelineLifecycle timeline = webTimeline.get();
                         String timelineTurn = timeline == null ? null : timeline.turnStarted("web-run-owner");
@@ -1035,7 +1052,7 @@ public final class HeadlessAgentRunner {
                             if (timelineTurn != null) timeline.turnFinished(timelineTurn);
                         }
                         long turnDuration = System.currentTimeMillis() - turnStart;
-                        history.logAgentResponse(effectiveAgent, text, turnDuration);
+                        history.logAgentResponse(effectiveAgent, text, turnThinking.consume(), turnDuration);
                         metrics.recordAssistantTurn(text, turnDuration);
                         return text;
                     },
@@ -1100,7 +1117,9 @@ public final class HeadlessAgentRunner {
         long durationMs = System.currentTimeMillis() - start;
 
         try {
-            if (webControls == null && productSession == null) history.logAgentResponse(effectiveAgent, response, durationMs);
+            if (webControls == null && productSession == null) {
+                history.logAgentResponse(effectiveAgent, response, turnThinking.consume(), durationMs);
+            }
         } catch (Exception ignored) {
             // best-effort
         }
@@ -1696,6 +1715,39 @@ public final class HeadlessAgentRunner {
 
         synchronized String captured() {
             return text.toString();
+        }
+    }
+
+    /** Thread-safe per-turn reasoning capture for persisting thinking in the transcript. */
+    static final class TurnThinkingCapture {
+        private final StringBuilder text = new StringBuilder();
+        private boolean boundary;
+
+        synchronized void append(String chunk) {
+            if (chunk == null || chunk.isEmpty()) return;
+            if (boundary && !text.isEmpty()) {
+                text.append("\n\n");
+            }
+            boundary = false;
+            text.append(chunk);
+        }
+
+        synchronized void markBoundary() {
+            if (!text.isEmpty()) {
+                boundary = true;
+            }
+        }
+
+        synchronized void reset() {
+            text.setLength(0);
+            boundary = false;
+        }
+
+        synchronized String consume() {
+            String trimmed = text.toString().trim();
+            text.setLength(0);
+            boundary = false;
+            return trimmed.isEmpty() ? null : trimmed;
         }
     }
 

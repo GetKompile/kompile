@@ -59,33 +59,61 @@ public class DynamicToolManager {
     private static final Set<String> CORE_TOOLS =
             Collections.unmodifiableSet(new LinkedHashSet<>(CORE_TOOL_ORDER));
 
-    /** Group name aliases so models requesting intuitive names resolve to canonical groups. */
+    /**
+     * Backward-compatible group name aliases (legacy 17-group vocabulary and common synonyms
+     * mapped onto the consolidated group names so older prompts, tests, and models never
+     * fail with an avoidable "Unknown group" error).
+     */
     private static final Map<String, String> GROUP_ALIASES = Map.ofEntries(
+            Map.entry("files", "code"),
+            Map.entry("file", "code"),
+            Map.entry("search", "code"),
+            Map.entry("process", "build"),
+            Map.entry("processes", "build"),
+            Map.entry("scripts", "build"),
+            Map.entry("script", "build"),
+            Map.entry("exec", "build"),
+            Map.entry("network", "web"),
+            Map.entry("browse", "web"),
             Map.entry("gui", "computer"),
             Map.entry("desktop", "computer"),
             Map.entry("screen", "computer"),
             Map.entry("mouse", "computer"),
             Map.entry("phone", "computer"),
-            Map.entry("mobile", "computer"));
+            Map.entry("mobile", "computer"),
+            Map.entry("memory", "knowledge"),
+            Map.entry("history", "knowledge"),
+            Map.entry("rag", "knowledge"),
+            Map.entry("agents", "delegation"),
+            Map.entry("subagents", "delegation"),
+            Map.entry("todo", "workflow"),
+            Map.entry("todos", "workflow"),
+            Map.entry("evaluation", "workflow"),
+            Map.entry("eval", "workflow"),
+            Map.entry("peers", "integrations"),
+            Map.entry("channels", "integrations"),
+            Map.entry("model", "models"),
+            Map.entry("graph_query", "graph"),
+            Map.entry("graph_analysis", "graph"),
+            Map.entry("graph_write", "graph"),
+            Map.entry("tools", "all"));
 
-    /** Tool group definitions: group name → set of tool IDs. */
+    /** Tool group definitions: consolidated group name → set of tool IDs. */
     private static final Map<String, ToolGroup> GROUPS = new LinkedHashMap<>();
 
     static {
-        GROUPS.put("files", new ToolGroup("files",
-                "Batch file reads, searches, edits, patches, and file activity",
-                Set.of("read_batch", "edit_batch", "edit_patch", "patch", "draft", "draft_batch", "grep_batch",
-                        "explore", "file_activity", "file_note")));
-
         GROUPS.put("code", new ToolGroup("code",
-                "Semantic code search, indexes, dependency graphs, language-server queries, and edit history",
-                Set.of("code_search", "code_graph", "local_code_index", "lsp", "diff_index",
+                "Batch file ops, patches, semantic code search, LSP, code index, and edit history",
+                Set.of("read_batch", "edit_batch", "edit_patch", "patch", "draft", "draft_batch", "grep_batch",
+                        "explore", "file_activity", "file_note",
+                        "code_search", "code_graph", "local_code_index", "lsp", "diff_index",
                         "graph_search", "graph_reasoning_query")));
 
-        GROUPS.put("workflow", new ToolGroup("workflow",
-                "Todo tracking, hooks, onboarding/harness setup, project/enforcer/policy-audit configuration, archives, side panels, and ambient capture",
-                Set.of("todowrite", "todoread", "todo_apply_batch", "onboarding", "harness_manager", "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
-                        "config_archive", "side_panel", "dictation", "ambient_garden", "incident")));
+        GROUPS.put("build", new ToolGroup("build",
+                "Build systems (build), registered scripts (script_manager/script), background processes, and agent coordination",
+                Set.of("build", "build_provenance", "script_manager", "script",
+                        "process", "process_log", "process_notify", "subprocess_watchdog",
+                        "server_mode", "process_mining", "edit_coordinator", "sessions")));
 
         GROUPS.put("web", new ToolGroup("web",
                 "Web search, page retrieval, and interactive browsing",
@@ -95,60 +123,48 @@ public class DynamicToolManager {
                 "Desktop mouse/keyboard/screen automation (computer), mobile phone GUI control (phone), and interactive browser (browser)",
                 Set.of("computer", "phone", "browser")));
 
-        GROUPS.put("integrations", new ToolGroup("integrations",
-                "External integration status/setup, provider login, channel delivery, harness detection/install, onboarding, unified harness sources (peers + blob stores), encrypted CLI peer sync, federated search, and agent messaging",
-                Set.of("integrations", "channel", "peer", "sources", "blob_store", "harness_manager", "onboarding")));
-
-        GROUPS.put("process", new ToolGroup("process",
-                "Background processes, subprocess memory watchdog, result polling, server control, process mining, and agent coordination",
-                Set.of("process", "process_log", "subprocess_watchdog", "poll", "server_mode", "process_mining",
-                        "edit_coordinator", "sessions")));
+        GROUPS.put("knowledge", new ToolGroup("knowledge",
+                "Semantic/RAG/knowledge-base search, conversation history, unified sources, incidents, and insights (core `memory` is already active)",
+                Set.of("semantic_memory", "rag_search", "knowledge_search", "knowledge_status",
+                        "transcript_search", "conversation_import", "resume",
+                        "sources", "blob_store", "tool_call_catalog", "insights", "incident")));
 
         GROUPS.put("delegation", new ToolGroup("delegation",
-                "Subagents, parallel/quorum tasks, their live transcripts, roles, and skills",
-                Set.of("task", "multi_task", "quorum_task", "subagent_resume", "task_transcript", "resolve_model", "role_manager", "skill_manager")));
+                "Subagents, parallel/quorum tasks, live transcripts, roles, and skills",
+                Set.of("task", "multi_task", "quorum_task", "subagent_resume", "task_transcript",
+                        "resolve_model", "role_manager", "skill_manager")));
 
-        GROUPS.put("history", new ToolGroup("history",
-                "Conversation search, import/resume, unified transcript sources, prior tool-call lookup, and judge/tool/test/crawl/graph insights",
-                Set.of("transcript_search", "conversation_import", "sources", "blob_store", "resume", "tool_call_catalog",
-                        "insights")));
+        GROUPS.put("workflow", new ToolGroup("workflow",
+                "Todo tracking, questions, hooks, project/enforcer/judge config, evals/benchmarks, cost, and maintenance",
+                Set.of("todowrite", "todoread", "todo_apply_batch", "question",
+                        "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
+                        "config_archive", "side_panel", "dictation", "ambient_garden",
+                        "test_milestone", "performance_harness", "eval", "builtin_eval",
+                        "cost", "gc", "spin")));
 
-        GROUPS.put("memory", new ToolGroup("memory",
-                "Persistent memory plus unified memory sources, semantic, RAG, and knowledge-base search",
-                Set.of("memory", "sources", "incident", "semantic_memory", "rag_search", "knowledge_search")));
-
-        GROUPS.put("crawl", new ToolGroup("crawl",
-                "Build and maintain pipelines, then run and inspect folder-local model-backed crawls",
-                Set.of("crawl_discover", "model_runtime", "pipeline", "crawl_documents", "crawl_source",
-                        "crawl_control", "crawl_result", "knowledge_status", "insights")));
+        GROUPS.put("integrations", new ToolGroup("integrations",
+                "External integrations, provider accounts, channels, encrypted CLI peers, and harness onboarding",
+                Set.of("integrations", "channel", "peer", "provider_accounts",
+                        "harness_manager", "onboarding")));
 
         GROUPS.put("models", new ToolGroup("models",
-                "Local model library, runtime conversion/optimization, and model adaptation/evaluation workflows (finetune, abliterate, align, distill, PEFT, optimize, pretrain, evaluate)",
-                Set.of("model_library", "model_workflow", "model_runtime", "pipeline")));
+                "Local model library, runtime conversion/optimization, and finetune/align/distill/eval workflows",
+                Set.of("model_library", "model_workflow", "model_runtime", "vlm_model_definition", "pipeline")));
 
-        GROUPS.put("graph_query", new ToolGroup("graph_query",
-                "Search and reason over the knowledge graph without mutating it",
+        GROUPS.put("crawl", new ToolGroup("crawl",
+                "Build pipelines and run or inspect folder-local model-backed crawls",
+                Set.of("crawl_discover", "crawl_documents", "crawl_source", "crawl_control", "crawl_result",
+                        "knowledge_status", "model_runtime", "pipeline")));
+
+        GROUPS.put("graph", new ToolGroup("graph",
+                "Knowledge graph search, verification, reasoning, analysis, extraction, and import/export",
                 Set.of("knowledge_graph", "graph_search", "graph_reason", "graph_reasoning_query",
                         "ask_graph_query", "ask_graph_verify", "ask_graph_explain",
-                        "ask_graph_explain_fused", "ask_graph_synthesize", "ask_graph_claim", "insights")));
-
-        GROUPS.put("graph_analysis", new ToolGroup("graph_analysis",
-                "Graph aggregation, embeddings, centrality, simulation, forecasting, PSL, and Bayesian analysis",
-                Set.of("graph_aggregate", "graph_bayes", "graph_centrality", "graph_embeddings",
-                        "graph_forecast", "graph_psl", "graph_simulate", "ask_graph_mebn")));
-
-        GROUPS.put("graph_write", new ToolGroup("graph_write",
-                "Assert, retract, subscribe, import, export, or configure/run graph extraction",
-                Set.of("ask_graph_assert", "ask_graph_retract", "ask_graph_subscribe",
+                        "ask_graph_explain_fused", "ask_graph_synthesize", "ask_graph_claim",
+                        "graph_aggregate", "graph_bayes", "graph_centrality", "graph_embeddings",
+                        "graph_forecast", "graph_psl", "graph_simulate", "ask_graph_mebn",
+                        "ask_graph_assert", "ask_graph_retract", "ask_graph_subscribe",
                         "graph_import", "graph_export", "graph_extraction")));
-
-        GROUPS.put("evaluation", new ToolGroup("evaluation",
-                "Test milestones and their trends, performance harnesses, agent evaluation, and built-in benchmark suites",
-                Set.of("test_milestone", "insights", "performance_harness", "eval", "builtin_eval")));
-
-        GROUPS.put("other", new ToolGroup("other",
-                "Everything else: garbage collection of Kompile home stores (gc) and miscellany",
-                Set.of("gc")));
 
         // Custom tools loaded from ~/.kompile/tools/ and .kompile/tools/ — inactive by default.
         // Group is populated dynamically at startup; tool IDs follow the "custom_<name>" convention.
@@ -262,7 +278,7 @@ public class DynamicToolManager {
         return active;
     }
 
-    /** Resolve a canonical group name from a caller-supplied group or alias. */
+    /** Resolve a canonical group name from a caller-supplied group or historical alias. */
     public static String resolveGroupName(String groupName) {
         if (groupName == null) return "";
         String normalized = groupName.trim().toLowerCase(Locale.ROOT);
@@ -273,7 +289,7 @@ public class DynamicToolManager {
     /**
      * Activate a tool group, making its tools visible in subsequent tools/list calls.
      *
-     * @param groupName the group to activate
+     * @param groupName the group to activate (canonical name or legacy alias)
      * @return list of tool IDs that were added, or empty if group unknown
      */
     public List<String> activateGroup(String groupName) {
@@ -295,6 +311,16 @@ public class DynamicToolManager {
         return added;
     }
 
+    /** Whether a tool ID is registered in this manager's catalog (active or inactive). */
+    public boolean isToolRegistered(String toolId) {
+        return toolId != null && allTools.containsKey(toolId);
+    }
+
+    /** All registered tool IDs in catalog order. */
+    public Set<String> allToolIds() {
+        return Collections.unmodifiableSet(allTools.keySet());
+    }
+
     /** Canonical group names containing {@code toolId} (or {@code ["other"]} if registered but ungrouped). */
     public List<String> findGroupsForTool(String toolId) {
         if (toolId == null || toolId.isBlank()) return List.of();
@@ -309,6 +335,49 @@ public class DynamicToolManager {
             matches.add("other");
         }
         return matches;
+    }
+
+    /**
+     * Activate a single registered tool by ID and report whether anything changed.
+     * Allows smaller models that ask for a specific tool (e.g. {@code build} or {@code lsp})
+     * to succeed immediately without having to guess the containing group name.
+     */
+    public ActivationResult activateToolWithStatus(String toolId) {
+        if (toolId == null || toolId.isBlank() || !allTools.containsKey(toolId)) {
+            return new ActivationResult(ActivationStatus.UNKNOWN, toolId == null ? "" : toolId, List.of());
+        }
+        if (!dynamicMode || isActive(toolId)) {
+            return new ActivationResult(ActivationStatus.ALREADY_ACTIVE, toolId, List.of());
+        }
+        activatedTools.add(toolId);
+        return new ActivationResult(ActivationStatus.ACTIVATED, toolId, List.of(toolId));
+    }
+
+    /**
+     * Actionable hint when a model invokes an unknown tool name: suggests close registered
+     * tool matches (or groups) and reminds it of {@code activate_tools} when available.
+     */
+    public String unknownToolHint(String unknownName) {
+        StringBuilder sb = new StringBuilder("Unknown tool: ").append(unknownName);
+        if (unknownName != null && !unknownName.isBlank()) {
+            String lower = unknownName.trim().toLowerCase(Locale.ROOT);
+            List<String> close = allTools.keySet().stream()
+                    .filter(id -> id.contains(lower) || lower.contains(id))
+                    .limit(5)
+                    .toList();
+            if (!close.isEmpty()) {
+                sb.append(". Similar tools: ").append(String.join(", ", close));
+            }
+        }
+        if (allTools.containsKey("activate_tools")) {
+            List<String> groups = availableGroupNames();
+            if (!groups.isEmpty()) {
+                sb.append(". To load extra tools, call activate_tools with action='activate' and group=")
+                        .append(String.join("|", groups))
+                        .append(" (or pass tool='<name>').");
+            }
+        }
+        return sb.toString();
     }
 
     /**
@@ -373,7 +442,7 @@ public class DynamicToolManager {
     public ActivationResult activateGroupWithStatus(String groupName) {
         String canonical = resolveGroupName(groupName);
         if (!isGroupKnown(canonical)) {
-            return new ActivationResult(ActivationStatus.UNKNOWN, groupName, List.of());
+            return new ActivationResult(ActivationStatus.UNKNOWN, canonical, List.of());
         }
         boolean wasActive = activatedGroups.contains(canonical);
         List<String> added = activateGroup(canonical);
@@ -505,7 +574,8 @@ public class DynamicToolManager {
         }
 
         if (!unavailableRuntimeGroups.isEmpty()) {
-            boolean hasGraphGroup = unavailableRuntimeGroups.stream().anyMatch(g -> g.startsWith("graph_"));
+            boolean hasGraphGroup = unavailableRuntimeGroups.stream()
+                    .anyMatch(g -> "graph".equals(g) || g.startsWith("graph_"));
             sb.append("\nInactive optional runtime groups (require ");
             if (hasGraphGroup) {
                 sb.append(OptionalToolAvailability.CONTEXTUAL_INTELLIGENCE_INSTALL_HINT)
@@ -519,7 +589,7 @@ public class DynamicToolManager {
         if (!anyAvailable) {
             sb.append("\nAll groups are already activated.\n");
         } else {
-            sb.append("\nCall activate_tools with action=activate and one group name. ");
+            sb.append("\nCall activate_tools with action=activate and one group name (or a specific tool name). ");
             sb.append("Activated tools appear on the next model step.\n");
         }
 
@@ -530,16 +600,17 @@ public class DynamicToolManager {
      * Describe the tools in a specific group.
      */
     public String describeGroup(String groupName) {
-        if ("other".equals(groupName)) {
-            return describeTools(groupName,
+        String canonical = resolveGroupName(groupName);
+        if ("other".equals(canonical)) {
+            return describeTools(canonical,
                     "Newly registered or uncategorized tools", ungroupedToolIds());
         }
-        ToolGroup group = GROUPS.get(groupName);
+        ToolGroup group = GROUPS.get(canonical);
         if (group == null) {
             return "Unknown group: " + groupName + ". " + describeAvailableGroups();
         }
 
-        return describeTools(groupName, group.description, group.toolIds);
+        return describeTools(canonical, group.description, group.toolIds);
     }
 
     private String describeTools(String groupName, String description, Collection<String> toolIds) {

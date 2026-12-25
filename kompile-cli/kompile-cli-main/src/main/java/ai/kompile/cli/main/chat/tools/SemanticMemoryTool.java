@@ -53,8 +53,8 @@ public class SemanticMemoryTool implements CliTool {
     @Override
     public String description() {
         return "Search the semantic memory index for memories related to a query. "
-             + "Uses kompile's SameDiff encoder (bge-base-en-v1.5, 768-dim dense embeddings) "
-             + "when available, with TF-IDF cosine fallback. Searches across all indexed "
+             + "Uses kompile's configured local SameDiff embedding model when available, "
+             + "with TF-IDF cosine fallback. Searches across all indexed "
              + "memories (memory files, session turns, knowledge graph entries). "
              + "Use this for targeted recall when you need specific information "
              + "from past interactions or stored knowledge. "
@@ -164,7 +164,7 @@ public class SemanticMemoryTool implements CliTool {
                 if (!engine.isDenseRuntimeAvailable()) {
                     return ToolResult.error("Dense embeddings are unavailable in this session ("
                             + engine.getEncoderMode() + "). Retrieval continues to work using TF-IDF. "
-                            + "To enable bge-base-en-v1.5 dense embeddings, run '"
+                            + "To enable local dense embeddings, run '"
                             + ai.kompile.cli.main.extensions.OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT
                             + "' (or unset KOMPILE_CLI_REMOTE_ONLY).");
                 }

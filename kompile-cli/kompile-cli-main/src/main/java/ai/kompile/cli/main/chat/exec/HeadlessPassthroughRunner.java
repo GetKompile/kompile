@@ -213,6 +213,8 @@ public final class HeadlessPassthroughRunner {
                                ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usage) { }
             Map<String, ArrayDeque<PendingTool>> pendingTools = new HashMap<>();
             PendingTool[] activeTool = {null};
+            StringBuilder turnThinking = new StringBuilder();
+            boolean[] thinkingBoundary = {false};
             var result = runner.runHeadless(prompt, opts.timeoutMs(), event -> {
                 if (event instanceof PassthroughStreamParser.SessionInit init) {
                     try { saveNativeId(opts.sessionId(), cwd, pinnedFramework, init.sessionId()); }
@@ -220,11 +222,18 @@ public final class HeadlessPassthroughRunner {
                 } else if (event instanceof PassthroughStreamParser.TextChunk text) {
                     if (answer.length() + text.text().length() > 8_388_608)
                         throw new IllegalStateException("Native answer exceeds 8 MiB");
+                    if (!turnThinking.isEmpty()) thinkingBoundary[0] = true;
                     answer.append(text.text());
                     events.accept(HeadlessRunEvent.assistantDelta(opts.sessionId(), text.text()));
                 } else if (event instanceof PassthroughStreamParser.ThinkingChunk thinking) {
+                    if (thinking.text() != null && !thinking.text().isEmpty()) {
+                        if (thinkingBoundary[0] && !turnThinking.isEmpty()) turnThinking.append("\n\n");
+                        thinkingBoundary[0] = false;
+                        turnThinking.append(thinking.text());
+                    }
                     events.accept(HeadlessRunEvent.thinkingDelta(opts.sessionId(), thinking.text()));
                 } else if (event instanceof PassthroughStreamParser.ToolUse use) {
+                    if (!turnThinking.isEmpty()) thinkingBoundary[0] = true;
                     String id = "native-" + (++toolCount[0]);
                     ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usageInv =
                             ai.kompile.cli.main.chat.ToolUsageAccounting.isKompileMcpTool(use.name())
@@ -315,7 +324,11 @@ public final class HeadlessPassthroughRunner {
                     events.accept(HeadlessRunEvent.stats(opts.sessionId(), stats.toString()));
                 }
             });
-            if (!answer.isEmpty()) history.logAgentResponse(framework, answer.toString(), 0);
+            String recordedThinking = turnThinking.toString().trim();
+            if (!answer.isEmpty() || !recordedThinking.isEmpty()) {
+                history.logAgentResponse(framework, answer.toString(),
+                        recordedThinking.isEmpty() ? null : recordedThinking, 0);
+            }
             if (result.exitCode() != 0) throw new NativeFailure(result.exitCode(), result.error());
             if (result.nativeSessionId() == null || result.nativeSessionId().isBlank())
                 throw new IllegalStateException("Native adapter returned no session id; this session cannot be resumed exactly");
@@ -411,8 +424,11 @@ public final class HeadlessPassthroughRunner {
             history.open(null, null, false, folder);
             history.logSystem(KompileTranscriptFormat.carriedOverEvent(source, nativeId));
             for (ChatTurn turn : turns) {
-                if ("user".equalsIgnoreCase(turn.role())) history.logUserMessage(turn.content());
-                else if ("assistant".equalsIgnoreCase(turn.role())) history.logAssistantMessage(turn.content(), 0, 0);
+                if ("user".equalsIgnoreCase(turn.role())) {
+                    history.logHistoricalUserMessage(turn.content(), turn.timestamp());
+                } else if ("assistant".equalsIgnoreCase(turn.role())) {
+                    history.logHistoricalAssistantMessage(turn.content(), turn.timestamp());
+                }
             }
         } finally {
             history.close();

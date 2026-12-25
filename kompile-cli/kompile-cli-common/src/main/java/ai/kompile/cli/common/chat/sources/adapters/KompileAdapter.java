@@ -167,7 +167,13 @@ public class KompileAdapter implements ChatSourceAdapter {
 
     @Override
     public List<RichTurn> readRichTurns(String sessionId) throws IOException {
-        List<RichTurn> turns = new ArrayList<>(readTurns(sessionId).stream()
+        String safe = ChatAdapterSupport.safeSessionId(sessionId)
+                .orElseThrow(() -> new IOException("Invalid session id: " + sessionId));
+        Path file = conversationsDir().resolve(safe + ".txt");
+        List<RichTurn> persisted = Files.isRegularFile(file)
+                ? KompileTranscriptFormat.readRichTurns(file)
+                : Collections.emptyList();
+        List<RichTurn> turns = new ArrayList<>(persisted.stream()
                 .map(KompileAdapter::toDisplayRichTurn)
                 .toList());
         boolean liveOwner = ChatTranscriptRetention.isLiveCliSession(conversationsDirectory, sessionId);
@@ -197,10 +203,13 @@ public class KompileAdapter implements ChatSourceAdapter {
                 && (liveAssistant.thinking() != null || !liveAssistant.toolUses().isEmpty())) {
             // Enrich the just-completed final assistant turn with its preserved thinking & tool cards.
             RichTurn last = turns.get(turns.size() - 1);
+            String thinking = (last.thinking() != null && !last.thinking().isBlank())
+                    ? last.thinking()
+                    : liveAssistant.thinking();
             turns.set(turns.size() - 1, new RichTurn(
                     last.role(),
                     last.content(),
-                    liveAssistant.thinking(),
+                    thinking,
                     liveAssistant.toolUses(),
                     last.timestamp(),
                     false));
@@ -208,15 +217,15 @@ public class KompileAdapter implements ChatSourceAdapter {
         return turns;
     }
 
-    private static RichTurn toDisplayRichTurn(ChatTurn turn) {
+    private static RichTurn toDisplayRichTurn(RichTurn turn) {
         if (turn == null || !"user".equalsIgnoreCase(turn.role())) {
-            return RichTurn.fromChatTurn(turn);
+            return turn;
         }
         String cleaned = CliLiveEventLog.stripPromptWrappers(turn.content());
         if (cleaned == null || cleaned.equals(turn.content())) {
-            return RichTurn.fromChatTurn(turn);
+            return turn;
         }
-        return new RichTurn(turn.role(), cleaned, null, List.of(), turn.timestamp(), false);
+        return new RichTurn(turn.role(), cleaned, turn.thinking(), turn.toolUses(), turn.timestamp(), turn.streaming());
     }
 
     @Override

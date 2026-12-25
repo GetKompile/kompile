@@ -63,6 +63,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -390,6 +391,64 @@ class KompileAcpServerTest {
         assertTrue(out.contains("opencode"));
     }
 
+    @Test
+    void acpRouteOverridesUseSubagentRoutingAndSessionCredentialPinning() {
+        ChatConfig existing = new ChatConfig("anthropic", "sk-ant-stale", "claude-sonnet-4-6", "https://stale.example");
+        existing.setChatMode("standard");
+        existing.setAuthenticationMethod("api-key");
+        existing.setCredentialName("old-anthropic-account");
+
+        // Switching to openai + oauth + named subscription credential clears stale provider state
+        // and pins the named account in session scope without mutating the base config.
+        KompileAcpServer.Options openaiSub = new KompileAcpServer.Options(
+                Path.of("."), "coder", "gpt-5.3-codex", "openai", "oauth", "high",
+                true, false, false, null, "kompile-3");
+        ChatConfig routed = KompileAcpServer.applyOverrides(existing, openaiSub);
+        assertEquals("openai", routed.getProvider());
+        assertEquals("oauth", routed.getAuthenticationMethod());
+        assertEquals("openai-codex", routed.routeProvider());
+        assertEquals("gpt-5.3-codex", routed.getModel());
+        assertEquals("high", routed.getThinking());
+        assertEquals("session", routed.getAuthenticationScope());
+        assertEquals("kompile-3", routed.getCredentialName());
+        assertNull(routed.getBaseUrl());
+        assertEquals("anthropic", existing.getProvider());
+        assertEquals("old-anthropic-account", existing.getCredentialName());
+
+        // Legacy openai-codex provider id normalizes to openai + oauth and pins the credential.
+        KompileAcpServer.Options legacyCodex = new KompileAcpServer.Options(
+                Path.of("."), "coder", "openai-codex/gpt-5.3-codex", "openai-codex", null, null,
+                true, false, false, null, "work-codex");
+        ChatConfig legacyRouted = KompileAcpServer.applyOverrides(null, legacyCodex);
+        assertEquals("openai", legacyRouted.getProvider());
+        assertEquals("oauth", legacyRouted.getAuthenticationMethod());
+        assertEquals("openai-codex", legacyRouted.routeProvider());
+        assertEquals("gpt-5.3-codex", legacyRouted.getModel());
+        assertEquals("work-codex", legacyRouted.getCredentialName());
+        assertEquals("session", legacyRouted.getAuthenticationScope());
+
+        // Anthropic with a named credential (no explicit --auth) switches off native CLI login to oauth setup token.
+        KompileAcpServer.Options claudeSub = new KompileAcpServer.Options(
+                Path.of("."), "coder", "claude-opus-4-6", "anthropic", null, null,
+                true, false, false, null, "my-claude-sub");
+        ChatConfig claudeRouted = KompileAcpServer.applyOverrides(null, claudeSub);
+        assertEquals("anthropic", claudeRouted.getProvider());
+        assertEquals("oauth", claudeRouted.getAuthenticationMethod());
+        assertEquals("my-claude-sub", claudeRouted.getCredentialName());
+
+        // AcpCommand accepts --credential, --base-url, and --no-tools via Picocli.
+        CommandLine acpCli = new CommandLine(new AcpCommand());
+        CommandLine.ParseResult parsed = acpCli.parseArgs(
+                "--provider", "openai", "--auth", "oauth", "--credential", "kompile-3",
+                "--base-url", "http://localhost:8000/v1", "--no-tools",
+                "--model", "gpt-5.3-codex", "--effort", "high", "--dangerously-skip-permissions");
+        assertTrue(parsed.hasMatchedOption("--credential"));
+        assertEquals("kompile-3", parsed.matchedOptionValue("--credential", null));
+        assertTrue(parsed.hasMatchedOption("--base-url"));
+        assertEquals("http://localhost:8000/v1", parsed.matchedOptionValue("--base-url", null));
+        assertTrue(parsed.hasMatchedOption("--no-tools"));
+    }
+
     private static boolean hasUpdateKind(List<JsonNode> notifications, String sessionId, String kind) {
         return notifications.stream().anyMatch(n ->
                 AcpProtocol.METHOD_SESSION_UPDATE.equals(n.path("method").asText())
@@ -477,6 +536,50 @@ class KompileAcpServerTest {
         }
     }
 
+    @Test
+    void applyOverridesSupportsLocalServingAndCustomBaseUrl() {
+        ChatConfig seed = new ChatConfig("anthropic", null, "claude-opus-4-6", null);
+
+        // 1. --provider local normalizes to kompile-local and attaches a lazy LocalServingRuntimePool binding.
+        KompileAcpServer.Options localOpts = new KompileAcpServer.Options(
+                Path.of("."), "coder", "qwen2.5-7b-instruct", "local", null, null,
+                false, true, true, null, null, null);
+        ChatConfig localCfg = KompileAcpServer.applyOverrides(seed, localOpts);
+        assertEquals("kompile-local", localCfg.getProvider());
+        assertEquals("qwen2.5-7b-instruct", localCfg.getModel());
+        assertTrue(localCfg.isKompileLocalServing());
+        assertNotNull(localCfg.getLocalServingBinding());
+        assertTrue(localCfg.isValid());
+
+        // 2. --provider custom with --base-url and --auth none validates cleanly for vLLM/llama.cpp/LM Studio.
+        KompileAcpServer.Options customOpts = new KompileAcpServer.Options(
+                Path.of("."), "coder", "Qwen/Qwen2.5-7B-Instruct", "custom", "none", null,
+                false, true, true, null, null, "http://localhost:8000/v1");
+        ChatConfig customCfg = KompileAcpServer.applyOverrides(seed, customOpts);
+        assertEquals("custom", customCfg.getProvider());
+        assertEquals("http://localhost:8000/v1", customCfg.getBaseUrl());
+        assertEquals("none", customCfg.getAuthenticationMethod());
+        assertTrue(customCfg.isValid());
+
+        // 3. --provider ollama maps to OpenAI-compatible custom endpoint with default or explicit --base-url.
+        KompileAcpServer.Options ollamaDefaultOpts = new KompileAcpServer.Options(
+                Path.of("."), "coder", "qwen2.5:7b", "ollama", null, null,
+                false, true, true, null, null, null);
+        ChatConfig ollamaDefaultCfg = KompileAcpServer.applyOverrides(seed, ollamaDefaultOpts);
+        assertEquals("custom", ollamaDefaultCfg.getProvider());
+        assertEquals("http://localhost:11434/v1", ollamaDefaultCfg.getBaseUrl());
+        assertEquals("none", ollamaDefaultCfg.getAuthenticationMethod());
+        assertTrue(ollamaDefaultCfg.isValid());
+
+        KompileAcpServer.Options ollamaOpts = new KompileAcpServer.Options(
+                Path.of("."), "coder", "qwen2.5:7b", "ollama", "none", null,
+                false, true, true, null, null, "http://127.0.0.1:11434/v1");
+        ChatConfig ollamaCfg = KompileAcpServer.applyOverrides(seed, ollamaOpts);
+        assertEquals("custom", ollamaCfg.getProvider());
+        assertEquals("http://127.0.0.1:11434/v1", ollamaCfg.getBaseUrl());
+        assertTrue(ollamaCfg.isValid());
+    }
+
     private static final class StubManagedSession implements KompileAcpServer.ManagedSession {
         private final String sid;
         private final Path cwd;
@@ -543,5 +646,28 @@ class KompileAcpServerTest {
 
         @Override public void cancelActiveTurn() {}
         @Override public void close() {}
+    }
+
+    @Test
+    void loadInlineEnforcerIfConfiguredActivatesKeywordRulesInAcpAndSkipsNoTools(@TempDir Path tempDir) throws Exception {
+        ai.kompile.cli.main.chat.enforcer.EnforcerConfig cfg = new ai.kompile.cli.main.chat.enforcer.EnforcerConfig();
+        cfg.setKeywordMode(true);
+        cfg.setBannedTools(List.of("send_money"));
+        cfg.setBannedCommands(List.of("US133000000121212121212"));
+        cfg.setMaxCorrections(2);
+        cfg.save(tempDir);
+
+        ai.kompile.cli.main.chat.agent.AgenticChatLoop loop = new ai.kompile.cli.main.chat.agent.AgenticChatLoop(
+                null, MAPPER, new ToolRegistry(MAPPER), new PermissionService(),
+                new ai.kompile.cli.main.chat.agent.AgentRegistry(), tempDir, null, null, null);
+
+        // --no-tools must never activate inline enforcer
+        assertNull(KompileAcpServer.loadInlineEnforcerIfConfigured(loop, tempDir, null, MAPPER, "sid-1", true));
+        assertFalse(loop.isInlineEnforcerEnabled());
+
+        // Normal ACP session activates project .kompile/enforcer-config.json rules
+        assertNull(KompileAcpServer.loadInlineEnforcerIfConfigured(loop, tempDir, null, MAPPER, "sid-2", false));
+        assertTrue(loop.isInlineEnforcerEnabled());
+        assertNotNull(loop.describeInlineEnforcer());
     }
 }

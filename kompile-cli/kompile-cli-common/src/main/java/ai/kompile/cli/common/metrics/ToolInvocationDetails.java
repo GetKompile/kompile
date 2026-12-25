@@ -101,6 +101,27 @@ public final class ToolInvocationDetails {
         if (!doc.has("context")) {
             doc.set("context", context.toJsonNode(JSON));
         }
+        applyResultFields(doc, output, rawOutput, structured);
+        writeBundle(bundle, doc);
+    }
+
+    /**
+     * Writes request arguments and final result fields together in one compressed bundle write,
+     * avoiding the read-gunzip-re-gzip round-trip of calling {@link #request} followed by
+     * {@link #result}.
+     */
+    public void recordComplete(ToolInvocationContext context, String arguments,
+                               String output, String rawOutput, String structured) throws IOException {
+        Path bundle = bundleFile(context.sessionId(), context.invocationId());
+        Files.createDirectories(bundle.getParent());
+        ObjectNode doc = JSON.createObjectNode();
+        doc.set("context", context.toJsonNode(JSON));
+        doc.put("arguments", arguments == null ? "{}" : arguments);
+        applyResultFields(doc, output, rawOutput, structured);
+        writeBundle(bundle, doc);
+    }
+
+    private static void applyResultFields(ObjectNode doc, String output, String rawOutput, String structured) {
         if (output != null) doc.put("output", output);
         if (rawOutput != null) {
             if (output != null && output.equals(rawOutput)) {
@@ -112,7 +133,6 @@ public final class ToolInvocationDetails {
             }
         }
         if (structured != null) doc.put("structured", structured);
-        writeBundle(bundle, doc);
     }
 
     private static ObjectNode loadOrCreateBundle(Path bundle) throws IOException {

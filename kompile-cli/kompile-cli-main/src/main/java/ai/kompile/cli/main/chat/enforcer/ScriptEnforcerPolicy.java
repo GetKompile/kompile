@@ -118,16 +118,20 @@ public final class ScriptEnforcerPolicy {
         String normalized = head.toLowerCase(Locale.ROOT);
         if (BANNED_INTERPRETER_HEADS.contains(normalized)) {
             return "Programming-language execution is banned in shell commands by the script enforcer"
-                    + " (`" + normalized + "`). Register reusable work with the `script_manager` tool"
-                    + " and run it with the `script` tool; tests, git, and system commands"
-                    + " remain available through bash, and builds go through the `build` tool";
+                    + " (`" + normalized + "`). Register the work with the `script_manager` tool"
+                    + " (`create_script` or `update_script`) and run it with the `script` tool"
+                    + " (do not pass `" + normalized + "` to `build` — `build` is only for build"
+                    + " systems like mvn/gradle/make/cargo/npm, and do not bypass with ad-hoc `.sh`"
+                    + " wrappers; git and system commands remain available through bash)";
         }
         int dot = normalized.lastIndexOf('.');
         if (dot >= 0 && BANNED_SCRIPT_EXTENSIONS.contains(normalized.substring(dot + 1))) {
             return "Direct execution of a script file is banned by the script enforcer"
-                    + " (`" + normalized + "`). Register reusable work with the `script_manager` tool"
-                    + " and run it with the `script` tool; tests, git, and system commands"
-                    + " remain available through bash, and builds go through the `build` tool";
+                    + " (`" + normalized + "`). Register the work with the `script_manager` tool"
+                    + " (`create_script` or `update_script`) and run it with the `script` tool"
+                    + " (do not pass direct scripts to `build` — `build` is only for build systems"
+                    + " like mvn/gradle/make/cargo/npm; git and system commands remain available"
+                    + " through bash)";
         }
         return null;
     }

@@ -144,6 +144,38 @@ class ProjectCommandKnowledgeCrawlTest {
         assertEquals("# pages.pdf\n\n" + loaded.text(), chunk.path("text").asText());
     }
 
+    @Test
+    void splitMarkdownTableContinuationChunkPreservesHeadingTableHeaderAndCleanRowBoundary(@TempDir Path tempDir)
+            throws Exception {
+        Path project = tempDir.resolve("wtq-table-project");
+        Path mdFile = tempDir.resolve("sky_track_cycling.md");
+        StringBuilder table = new StringBuilder();
+        table.append("# Sky Track Cycling (csv/204-csv/272.csv)\n\n");
+        table.append("| Date | Competition | Location | Event | Placing | Rider |\n");
+        table.append("|---|---|---|---|---|---|\n");
+        for (int i = 1; i <= 35; i++) {
+            table.append("| 01 November 2009 | 2009-10 World Cup Manchester | United Kingdom | Sprint Event ")
+                    .append(i).append(" | 1 | Victoria Pendleton GBR |\n");
+        }
+        Files.writeString(mdFile, table.toString());
+        assertEquals(0, execute("project", "create", "--root", project.toString(),
+                "--name", "wtq-table-project", "--backend", "local"));
+        assertEquals(0, execute("project", "crawl-add", "--root", project.toString(),
+                "--id", "tables", "--source", mdFile.toString(), "--type", "file",
+                "--loader", "text", "--chunker", "recursive-character"));
+
+        assertEquals(0, execute("project", "crawl", "--root", project.toString(), "--id", "tables"));
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var lines = Files.readAllLines(project.resolve("data/crawls/tables/chunks.jsonl"));
+        assertTrue(lines.size() >= 2, "Expected long Markdown table to split across at least 2 chunks");
+        String chunk1 = mapper.readTree(lines.get(1)).path("text").asText();
+        assertTrue(chunk1.contains("# Sky Track Cycling (csv/204-csv/272.csv)"),
+                "Continuation chunk must retain the active section heading for BM25/semantic retrieval: " + chunk1);
+        assertTrue(chunk1.contains("| Date | Competition | Location | Event | Placing | Rider |\n|---|---|---|---|---|---|"),
+                "Continuation chunk must retain the active Markdown table column header: " + chunk1);
+        assertFalse(chunk1.contains("\nr 2009"), "Continuation chunk must not start mid-row: " + chunk1);
+    }
+
     private static int execute(String... args) {
         CommandLine commandLine = new CommandLine(new MainCommand());
         commandLine.setOut(new PrintWriter(new StringWriter()));

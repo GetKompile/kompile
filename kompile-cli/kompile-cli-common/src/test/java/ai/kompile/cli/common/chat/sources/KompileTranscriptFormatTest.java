@@ -259,4 +259,69 @@ class KompileTranscriptFormatTest {
         assertEquals(assistantTime, turns.get(1).timestamp());
         assertEquals("Check the build", KompileTranscriptFormat.readHeader(transcript).title());
     }
+
+    @Test
+    void roundTripsPerTurnThinkingWithoutPollutingModelFacingReadTurnsOrSummary() throws Exception {
+        Path transcript = tempDir.resolve("thinking.txt");
+        java.time.Instant t1 = java.time.Instant.parse("2026-12-20T09:00:00Z");
+        java.time.Instant t2 = java.time.Instant.parse("2026-12-20T09:01:00Z");
+        java.time.Instant t3 = java.time.Instant.parse("2026-12-20T09:02:00Z");
+        java.time.Instant t4 = java.time.Instant.parse("2026-12-20T09:03:00Z");
+        try (PrintWriter writer = new PrintWriter(Files.newBufferedWriter(
+                transcript, StandardCharsets.UTF_8))) {
+            writer.println("──── Conversation: thinking ────");
+            writer.println("Started: 2026-12-20 09:00:00");
+            writer.println("Agent:   coder");
+            writer.println("CWD:     /tmp/repo");
+            writer.println();
+            writer.println("──────────────────────────────────");
+            writer.println();
+            KompileTranscriptFormat.writeTurn(writer, "user", "Explain local serving", t1);
+            writer.println("[agent:coder]");
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "Local serving runs in-process.",
+                    "Step 1: check config\n\nStep 2: verify transport", t2);
+            KompileTranscriptFormat.writeTurn(writer, "user", "Second question", t3);
+            writer.println("[agent:coder]");
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "Second answer", "Second reasoning", t4);
+        }
+
+        // Model-facing readTurns must NOT include thinking text.
+        List<ChatTurn> plainTurns = KompileTranscriptFormat.readTurns(transcript);
+        assertEquals(4, plainTurns.size());
+        assertEquals("Local serving runs in-process.", plainTurns.get(1).content());
+        assertEquals("Second answer", plainTurns.get(3).content());
+
+        // Rich turns retain per-turn thinking on every assistant turn.
+        List<ChatSourceAdapter.RichTurn> richTurns = KompileTranscriptFormat.readRichTurns(transcript);
+        assertEquals(4, richTurns.size());
+        assertEquals(null, richTurns.get(0).thinking());
+        assertEquals("Local serving runs in-process.", richTurns.get(1).content());
+        assertEquals("Step 1: check config\n\nStep 2: verify transport", richTurns.get(1).thinking());
+        assertEquals(t2, richTurns.get(1).timestamp());
+        assertEquals("Second answer", richTurns.get(3).content());
+        assertEquals("Second reasoning", richTurns.get(3).thinking());
+        assertEquals(t4, richTurns.get(3).timestamp());
+
+        // Summary metadata and header stay accurate and unaffected by [thinking] lines.
+        KompileTranscriptFormat.SummaryMetadata summary = KompileTranscriptFormat.readSummaryMetadata(transcript);
+        assertEquals("Explain local serving", summary.header().title());
+        assertEquals(4, summary.turnCount());
+    }
+
+    @Test
+    void roundTripsThinkingOnlyAssistantTurnInRichTurnsOnly() throws Exception {
+        Path transcript = tempDir.resolve("thinking-only.txt");
+        try (PrintWriter writer = new PrintWriter(Files.newBufferedWriter(
+                transcript, StandardCharsets.UTF_8))) {
+            KompileTranscriptFormat.writeTurn(writer, "user", "Inspect", java.time.Instant.parse("2026-12-20T09:00:00Z"));
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "", "Only thought before stop",
+                    java.time.Instant.parse("2026-12-20T09:00:05Z"));
+        }
+
+        assertEquals(1, KompileTranscriptFormat.readTurns(transcript).size());
+        List<ChatSourceAdapter.RichTurn> rich = KompileTranscriptFormat.readRichTurns(transcript);
+        assertEquals(2, rich.size());
+        assertEquals("", rich.get(1).content());
+        assertEquals("Only thought before stop", rich.get(1).thinking());
+    }
 }

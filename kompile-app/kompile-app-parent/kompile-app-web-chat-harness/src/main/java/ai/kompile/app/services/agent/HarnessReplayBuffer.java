@@ -30,7 +30,7 @@ final class HarnessReplayBuffer implements KompileCliHarnessClient.HarnessEventS
     private Thread heartbeatThread;
     final long createdAt = System.currentTimeMillis();
 
-    HarnessReplayBuffer(ObjectMapper mapper) { this(mapper, 1_048_576, 2000); }
+    HarnessReplayBuffer(ObjectMapper mapper) { this(mapper, 4_194_304, 2000); }
     HarnessReplayBuffer(ObjectMapper mapper, int maxBytes, int maxEvents) {
         this(mapper, maxBytes, maxEvents, 15_000);
     }

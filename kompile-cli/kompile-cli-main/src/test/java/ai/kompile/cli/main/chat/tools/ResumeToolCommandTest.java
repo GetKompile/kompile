@@ -18,7 +18,10 @@ package ai.kompile.cli.main.chat.tools;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.ChatUiSession;
+import ai.kompile.cli.main.chat.TranscriptLogScope;
+import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.format.ConversationExporter;
+import ai.kompile.cli.main.chat.format.ConversationFormatter;
 import ai.kompile.cli.main.chat.format.ConversationReader;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -27,16 +30,29 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.jline.reader.LineReader;
 import org.jline.terminal.Terminal;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -369,10 +385,12 @@ class ResumeToolCommandTest {
 
         List<String> tabs = ResumeTool.agentTabs(providerConversations);
 
-        assertEquals(9, tabs.size());
+        assertEquals(10, tabs.size());
+        assertEquals("all", tabs.get(0));
+        assertEquals("All", ResumeTool.agentTabLabel("all"));
         assertTrue(tabs.contains("kompile"));
         assertEquals("Kompile Chat", ResumeTool.agentTabLabel("kompile"));
-        assertEquals(List.of("kompile"), ResumeTool.agentTabs(List.of()));
+        assertEquals(List.of("all", "kompile"), ResumeTool.agentTabs(List.of()));
     }
 
     @Test
@@ -736,6 +754,99 @@ class ResumeToolCommandTest {
                 List.of(kompileConversation, nativeConversation), Map.of());
 
         assertEquals(List.of(kompileConversation, nativeConversation), deduplicated);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    @ResourceLock("SYSTEM_ERR")
+    @Timeout(10)
+    void liveStandardChatIsBadgedAndBlockedInPickerWithoutClosingTerminal() throws Exception {
+        String previousHome = System.getProperty("user.home");
+        String previousDir = System.getProperty("user.dir");
+        ChatSourceRegistry previousSources = ChatSourceRegistry.getInstance();
+        Path home = tempDir.resolve("live-picker-home");
+        Path project = tempDir.resolve("live-picker-project");
+        Files.createDirectories(project);
+        System.setProperty("user.home", home.toString());
+        System.setProperty("user.dir", project.toString());
+        ChatSourceRegistry.setInstance(ChatSourceRegistry.of(List.of()));
+        try {
+            String id = "b51a5315-7b40-4882-9e93-48b5b901f248";
+            ChatHistory history = new ChatHistory(id);
+            history.open("(local)", "coder", false, project);
+            history.logUserMessage("live session prompt");
+            history.logAgentResponse("coder", "live reply", 5);
+            history.close();
+            ChatConfig config = new ChatConfig();
+            config.setChatMode("standard");
+            config.setProvider("openai");
+            config.setModel("gpt-5.4");
+            config.bindSession(id);
+
+            try (TranscriptLogScope ignoredScope = TranscriptLogScope.open(id, project, false)) {
+                StringWriter output = new StringWriter();
+                Terminal terminal = mock(Terminal.class);
+                when(terminal.writer()).thenReturn(new PrintWriter(output, true));
+                when(terminal.getWidth()).thenReturn(120);
+                when(terminal.getHeight()).thenReturn(30);
+                AtomicInteger closed = new AtomicInteger();
+                doAnswer(call -> { closed.incrementAndGet(); return null; }).when(terminal).close();
+                ArrayDeque<String> answers = new ArrayDeque<>(List.of("r 1", "1", "", "q"));
+                LineReader input = mock(LineReader.class, call -> {
+                    if (!call.getMethod().getName().equals("readLine")) return null;
+                    assertEquals(0, closed.get(), "Active-lock rejection must not close the picker terminal");
+                    assertFalse(answers.isEmpty(), "Unexpected extra prompt");
+                    return answers.removeFirst();
+                });
+
+                ResumeTool tool = new ResumeTool(terminal, input, null, new ConversationImportTool(),
+                        new ConversationFormatter(), new ConversationReader());
+                ToolResult result = tool.runInteractiveBrowser();
+                assertFalse(result.isError(), result.getOutput());
+                assertTrue(answers.isEmpty());
+                assertEquals(1, closed.get(), "Only explicit quit closes the terminal");
+                String rendered = output.toString();
+                assertTrue(rendered.contains("[running: this terminal]"), rendered);
+                assertTrue(rendered.contains("already open in this terminal"), rendered);
+                assertTrue(rendered.contains("Error resuming standard chat:"), rendered);
+            }
+        } finally {
+            ChatSourceRegistry.setInstance(previousSources);
+            if (previousHome == null) System.clearProperty("user.home");
+            else System.setProperty("user.home", previousHome);
+            if (previousDir == null) System.clearProperty("user.dir");
+            else System.setProperty("user.dir", previousDir);
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    @ResourceLock("SYSTEM_ERR")
+    void executeWithCapturedStderrSurfacesNestedFailureUnderOuterNoticeSink() throws Exception {
+        String previousHome = System.getProperty("user.home");
+        Path home = tempDir.resolve("captured-stderr-home");
+        System.setProperty("user.home", home.toString());
+        try (TranscriptLogScope parent = TranscriptLogScope.open("outer-repl", tempDir, false)) {
+            List<String> tuiNotices = new ArrayList<>();
+            Runnable cleanup = TranscriptLogScope.installTerminalNoticeSink(tuiNotices::add);
+            try {
+                ByteArrayOutputStream captured = new ByteArrayOutputStream();
+                int exitCode = ResumeTool.executeWithCapturedStderr(captured, () -> {
+                    System.err.println("Cannot start chat: Chat session target-id is already running in another harness (PID 3805, pts/1). Close it before resuming.");
+                    return 1;
+                });
+                assertEquals(1, exitCode);
+                String formatted = ResumeTool.formatCapturedResumeFailure(captured.toString(StandardCharsets.UTF_8));
+                assertTrue(formatted.contains("already running in another harness (PID 3805, pts/1)"), formatted);
+                assertTrue(Files.readString(parent.logFile()).contains("PID 3805, pts/1"),
+                        "Captured stderr must still tee through to cli.log");
+            } finally {
+                cleanup.run();
+            }
+        } finally {
+            if (previousHome == null) System.clearProperty("user.home");
+            else System.setProperty("user.home", previousHome);
+        }
     }
 
     private static ResumeTool.ConversationSummary conversation(

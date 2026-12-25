@@ -441,6 +441,29 @@ class McpStdioCommandTest {
     }
 
     @Test
+    void bookkeepingRunsOffCallerThreadAndFlushesCleanly() throws Exception {
+        McpStdioCommand command = new McpStdioCommand();
+        java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> workerThread = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicInteger completed = new java.util.concurrent.atomic.AtomicInteger();
+
+        long startNanos = System.nanoTime();
+        command.submitBookkeeping(() -> {
+            workerThread.set(Thread.currentThread().getName());
+            try { gate.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            completed.incrementAndGet();
+        });
+        long submitMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertTrue(submitMs < 500, "submitBookkeeping must not block the response thread: " + submitMs + "ms");
+
+        gate.countDown();
+        command.flushBookkeepingForTest(5_000);
+        assertEquals(1, completed.get());
+        assertEquals("mcp-bookkeeping", workerThread.get());
+    }
+
+    @Test
     void toolsListExposesParallelDelegationAndCallableSubtasksAtEverySchemaLevel(@TempDir Path workDir)
             throws Exception {
         ObjectMapper mapper = JsonUtils.standardMapper();

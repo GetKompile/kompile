@@ -23,6 +23,10 @@ class WebHarnessSettingsTest {
         // TemporaryUserHome is class-scoped; individual cases must not share saved policy.
         Files.deleteIfExists(SubagentConfig.path());
         Files.deleteIfExists(SessionModelLadder.sessionPath(SESSION));
+        Files.deleteIfExists(ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig.buildPath());
+        Files.deleteIfExists(ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig.processPath());
+        ai.kompile.cli.main.chat.enforcer.BuildEnforcerPolicy.resetCache();
+        ai.kompile.cli.main.chat.enforcer.ProcessEnforcerPolicy.resetCache();
     }
 
     private static final String SESSION = "web-harness-settings";
@@ -186,5 +190,43 @@ class WebHarnessSettingsTest {
     @Test void writesRequireSessionButReadingDoesNotCreateOne() {
         assertEquals(INTERACTION_REQUIRED, WebHarnessSettings.ladder("", null, project, false).status());
         assertEquals(INVALID, WebHarnessSettings.ladder("off", null, project, false).status());
+    }
+
+    @Test void buildAndProcessEnforcersSupportMenuBanAndAtomicJsonSave() throws Exception {
+        // Bare /process-enforcer and /build-enforcer load menus
+        var procMenu = resolve("/process-enforcer");
+        assertEquals(INTERACTION_REQUIRED, procMenu.status());
+        assertEquals("process-enforcer", procMenu.data().path("menu").asText());
+        assertTrue(procMenu.data().path("enabled").asBoolean());
+
+        var buildMenu = resolve("/build-enforcer");
+        assertEquals(INTERACTION_REQUIRED, buildMenu.status());
+        assertEquals("build-enforcer", buildMenu.data().path("menu").asText());
+        assertTrue(buildMenu.data().path("builtInBuildTools").isArray());
+        assertTrue(buildMenu.data().path("builtInBuildTools").size() > 0);
+
+        // Save valid regex bans via JSON
+        var savedProc = resolve("/process-enforcer save {\"enabled\":true,\"bannedPatterns\":[\"pkill\\\\s+-9\",\"rm\\\\s+-rf\"]}");
+        assertEquals(COMPLETED, savedProc.status(), savedProc.text());
+        assertEquals(2, savedProc.data().path("bannedPatterns").size());
+
+        var savedBuild = resolve("/build-enforcer save {\"enabled\":false,\"bannedPatterns\":[\"mvn.*deploy\"]}");
+        assertEquals(COMPLETED, savedBuild.status(), savedBuild.text());
+        assertFalse(savedBuild.data().path("enabled").asBoolean());
+        assertEquals("mvn.*deploy", savedBuild.data().path("bannedPatterns").get(0).asText());
+
+        // Invalid regex is rejected without clobbering saved config
+        var badRegex = resolve("/process-enforcer save {\"enabled\":true,\"bannedPatterns\":[\"[unclosed\"]}");
+        assertEquals(INVALID, badRegex.status());
+        assertTrue(badRegex.text().contains("Invalid regex pattern"), badRegex.text());
+        assertEquals(2, ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig.loadProcess().bannedPatterns().size());
+
+        // Inline ban/unban/clear-bans commands work over web input
+        var banned = resolve("/build-enforcer ban gradle.*publish");
+        assertEquals(COMPLETED, banned.status());
+        assertEquals(2, banned.data().path("bannedPatterns").size());
+        var unbanned = resolve("/build-enforcer unban mvn.*deploy");
+        assertEquals(COMPLETED, unbanned.status());
+        assertEquals(1, unbanned.data().path("bannedPatterns").size());
     }
 }

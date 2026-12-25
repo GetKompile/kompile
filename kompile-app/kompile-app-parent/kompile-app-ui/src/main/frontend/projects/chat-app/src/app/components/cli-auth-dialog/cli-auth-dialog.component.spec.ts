@@ -315,4 +315,33 @@ describe('CliAuthDialogComponent', () => {
     pathResetReq.flush({ ok: true, vendor: 'claude-code', reset: true });
     http.expectOne(backendUrl + '/agents/chat/auth/status?refresh=true').flush(statusPayload);
   });
+
+  it('shows loading state while fetching status and offers inline Retry after failure or timeout', () => {
+    component.providers = [];
+    component.selected = null;
+    component.error = '';
+    component.loadStatus(undefined, true);
+    fixture.detectChanges();
+
+    const loadingEl = fixture.nativeElement.querySelector('[data-testid="auth-loading-state"]') as HTMLElement | null;
+    expect(loadingEl?.textContent).toContain('Loading provider accounts');
+
+    const failedReq = http.expectOne(backendUrl + '/agents/chat/auth/status?refresh=true');
+    failedReq.flush({ message: 'Kompile CLI auth status timed out' }, { status: 503, statusText: 'Service Unavailable' });
+    fixture.detectChanges();
+
+    expect(component.loadingStatus).toBeFalse();
+    expect(component.error).toContain('timed out');
+    const retryBtn = fixture.nativeElement.querySelector('[data-testid="auth-retry-btn"]') as HTMLButtonElement | null;
+    expect(retryBtn).toBeTruthy();
+
+    retryBtn!.click();
+    fixture.detectChanges();
+    http.expectOne(backendUrl + '/agents/chat/auth/status?refresh=true').flush(statusPayload);
+    fixture.detectChanges();
+
+    expect(component.error).toBe('');
+    expect(component.providers.length).toBe(2);
+    expect((component as any).errorMessage({ name: 'TimeoutError' }, 'fallback')).toContain('Timed out');
+  });
 });

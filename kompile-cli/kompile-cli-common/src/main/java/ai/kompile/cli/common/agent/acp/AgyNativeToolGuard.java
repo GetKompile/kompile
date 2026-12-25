@@ -66,13 +66,16 @@ public final class AgyNativeToolGuard {
 
     private static Map<String, String> redirects() {
         Map<String, String> map = new LinkedHashMap<>();
-        // agy declares different built-ins per mode: read_file/write_file/edit_file over ACP,
-        // view_file/write_to_file/replace_file_content and the rest in print mode.
+        // agy declares different built-ins per mode: read_file/write_file/edit_file/manage_task/
+        // schedule/invoke_subagent/run_workflow/swarm/update_steps over ACP, and
+        // view_file/write_to_file/replace_file_content/send_command_input/command_status in print mode.
         map.put("view_file", "read");
         map.put("read_file", "read");
         map.put("run_command", "bash");
         map.put("send_command_input", "process");
         map.put("command_status", "process");
+        map.put("manage_task", "process");
+        map.put("schedule", "process");
         map.put("write_to_file", "write");
         map.put("write_file", "write");
         map.put("replace_file_content", "edit");
@@ -84,6 +87,14 @@ public final class AgyNativeToolGuard {
         map.put("grep_search", "grep");
         map.put("search_web", "websearch");
         map.put("read_url_content", "webfetch");
+        map.put("invoke_subagent", "task");
+        map.put("define_subagent", "task");
+        map.put("manage_subagents", "poll");
+        map.put("run_workflow", "multi_task");
+        map.put("swarm", "multi_task");
+        map.put("send_message", "edit_coordinator");
+        map.put("browser_subagent", "browser");
+        map.put("update_steps", "todowrite");
         return Collections.unmodifiableMap(map);
     }
 
@@ -96,9 +107,29 @@ public final class AgyNativeToolGuard {
     public static String reason(String nativeTool) {
         String kompile = REDIRECTS.get(nativeTool);
         if (kompile == null) return null;
+        if ("schedule".equals(nativeTool)) {
+            return "BLOCKED: agy's schedule is disabled in Kompile (native timer/cron polling holds the turn open "
+                    + "and bypasses Kompile's host monitors). Never poll on timers or sleep. Use Kompile's `process` "
+                    + "tool instead: mcp_kompile_process, or if that name is not loaded, call_mcp_tool with "
+                    + "ServerName \"kompile\" and ToolName \"process\". Launch long-running commands or external-job "
+                    + "watchers (e.g. `gh run watch <id>`) with action=\"launch\" (which automatically installs a "
+                    + "host completion monitor), or attach with action=\"monitor\" / action=\"notify\" (or `poll` "
+                    + "action=\"monitor\" for background subagents), then end your turn so Kompile wakes you when it finishes.";
+        }
         String also = switch (kompile) {
-            case "bash" -> " Long-running or background commands go through Kompile's `process` tool.";
-            case "process" -> " Start, watch and stop commands with Kompile's `process` tool.";
+            case "bash" -> " Long-running or background commands go through Kompile's `process` tool "
+                    + "(action=\"launch\", auto-monitored so Kompile wakes you on exit).";
+            case "process" -> " Start, list, watch (action=\"monitor\"), inspect, and stop commands with "
+                    + "Kompile's `process` tool — wait with completion monitors, never poll.";
+            case "task" -> " Native agy subagents run outside Kompile's harness with no panel row, monitor, "
+                    + "or usage tracking; delegate through Kompile's `task`, `multi_task`, or `quorum_task` tools instead.";
+            case "multi_task" -> " Native agy workflows and swarms run outside Kompile's harness; fan out or "
+                    + "coordinate agents through Kompile's `multi_task`, `quorum_task`, or `task` tools instead.";
+            case "poll" -> " Inspect or monitor Kompile subagents with `poll` (action=\"list\" or action=\"monitor\"); "
+                    + "never poll in loops.";
+            case "edit_coordinator" -> " Send cross-agent messages through Kompile's `edit_coordinator` "
+                    + "(action=\"send_message\", \"read_messages\", \"query_agents\").";
+            case "todowrite" -> " Track multi-step checklists in Kompile with `todowrite` / `todoread`.";
             default -> "";
         };
         return "BLOCKED: agy's " + nativeTool + " is disabled in Kompile. Use Kompile's `" + kompile
@@ -107,8 +138,9 @@ public final class AgyNativeToolGuard {
     }
 
     /**
-     * The guard workspace's {@code AGENTS.md}: agy's own tools for files, commands, search and
-     * the web are refused, and the Kompile tool to call instead for each.
+     * The guard workspace's {@code AGENTS.md}: agy's own tools for files, commands, search, web,
+     * timers/polling, subagents/swarms/workflows, messaging and checklists are refused, and the
+     * Kompile tool to call instead for each.
      */
     public static String routingNote() {
         Map<String, List<String>> nativesByKompile = new LinkedHashMap<>();
@@ -117,7 +149,8 @@ public final class AgyNativeToolGuard {
         StringBuilder note = new StringBuilder("""
                 # Kompile tool routing
 
-                This session runs inside Kompile. agy's own tools for files, commands, search and the web
+                This session runs inside Kompile. agy's own tools for files, commands, search, web,
+                timers/polling, background tasks, subagents, workflows, swarms, messaging and checklists
                 are disabled here, and every call to one of them is refused. Use the Kompile MCP server's
                 tools from the start. Call each one as mcp_kompile_<tool>, or, when that name is not
                 loaded, through call_mcp_tool with ServerName "kompile" and ToolName "<tool>".
@@ -125,8 +158,22 @@ public final class AgyNativeToolGuard {
                 """);
         nativesByKompile.forEach((kompile, natives) -> note.append("- `").append(kompile)
                 .append("` instead of ").append(String.join(", ", natives)).append('\n'));
-        note.append("\nLong-running or background commands go through Kompile's `process` tool.\n");
         note.append("""
+
+                # Background work and process monitors (do not poll)
+
+                Long-running or background commands go through Kompile's `process` tool (`mcp_kompile_process`).
+                NEVER use `schedule`, `manage_task`, shell `sleep`/loops, or repeated status polling to wait.
+
+                - Launch builds, tests, or external-job watchers (for example `gh run watch <run-id>`) with
+                  `mcp_kompile_process` (`action="launch"`). Every launch detaches immediately and installs a
+                  host completion monitor.
+                - Attach to an already-running local or shared process (or OS PID) with `mcp_kompile_process`
+                  (`action="monitor"` or `action="notify"`).
+                - Monitor background Kompile subagents (`task`, `multi_task`, `quorum_task`) with
+                  `mcp_kompile_poll` (`action="monitor"`).
+                - After starting or monitoring background work, END YOUR TURN — Kompile's host monitor wakes
+                  you automatically when the process or task finishes.
 
                 # Persistent memory (do not read Antigravity's brain)
 

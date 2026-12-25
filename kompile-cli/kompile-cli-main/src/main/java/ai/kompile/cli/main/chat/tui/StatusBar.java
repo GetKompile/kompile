@@ -1218,11 +1218,12 @@ public class StatusBar {
     // Helpers
     // ========================================================================
 
-    private boolean hasActiveItems() {
+    boolean hasActiveItems() {
         CodeIndexState idx = safeCodeIndexState();
         return (uiSession.getActivity() != null && !uiSession.isActivityTerminal())
                 || processManager.listRunning().stream()
-                        .anyMatch(p -> p.getKind() != BackgroundProcessManager.ProcessKind.MCP)
+                        .anyMatch(p -> p.getKind() != BackgroundProcessManager.ProcessKind.MCP
+                                && p.getKind() != BackgroundProcessManager.ProcessKind.SHARED)
                 || !taskManager.getActiveTasks().isEmpty()
                 || activeSubagents.stream().anyMatch(sa -> !isIdleStatus(sa.getStatus()))
                 || (idx != null && idx.isActive());

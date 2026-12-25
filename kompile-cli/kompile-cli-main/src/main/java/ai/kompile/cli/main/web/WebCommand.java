@@ -59,9 +59,9 @@ import java.util.zip.ZipFile;
  * {@code kompile info}.</p>
  */
 @Command(name = "web",
-        description = "Launch a Kompile web application.%n%n" +
+        description = "Launch a Kompile web application from the installed distribution.%n%n" +
                 "Supported --app targets:%n" +
-                "  auto                    (default) Project JAR if in a Kompile project, else global server (or slim chat-harness)%n" +
+                "  auto                    (default) Installed Web Chat Harness (:8081); project mode only when --project-dir/--build is given%n" +
                 "  chat-harness            Web Chat Harness: chat, /channels, /integrations, /sources (default port 8081)%n" +
                 "  crawl-manager           Crawl Manager: crawls, ingest/indexing, document & index browser (default port 8082)%n" +
                 "  contextual-intelligence Contextual Intelligence: Graph Explorer, .kgraph, Fact Sheets, reasoning (default port 8083)%n" +
@@ -69,7 +69,9 @@ import java.util.zip.ZipFile;
                 "  model-staging           Model Staging: HuggingFace downloads, model conversion, OpenAI /v1 serving (default port 8090)%n" +
                 "  admin                   Admin Console: kompile-app-main / kompile-server (default port 8080)%n%n" +
                 "Examples:%n" +
-                "  kompile web                                      # start (auto-detect mode)%n" +
+                "  kompile web start                                # start installed Web Chat Harness on :8081%n" +
+                "  kompile web start --daemon                       # start detached in background (survives SSH exit)%n" +
+                "  kompile web                                      # same as `kompile web start`%n" +
                 "  kompile web --app chat-harness                   # Web Chat Harness on :8081%n" +
                 "  kompile web --app crawl-manager                  # Crawl Manager on :8082%n" +
                 "  kompile web --app contextual-intelligence        # Contextual Intelligence on :8083%n" +
@@ -84,6 +86,7 @@ import java.util.zip.ZipFile;
                 "  kompile web status [--all | --app <name>]        # check running web apps%n" +
                 "  kompile web stop [--all | --app <name>]          # stop running web apps%n",
         subcommands = {
+                WebCommand.StartCommand.class,
                 WebCommand.StopCommand.class,
                 WebCommand.StatusCommand.class
         },
@@ -92,6 +95,7 @@ public class WebCommand implements Callable<Integer> {
 
     private static final int DEFAULT_PORT = 8080;
     private static final int STAGING_STARTUP_TIMEOUT_SECONDS = 60;
+    private static final int DAEMON_STARTUP_TIMEOUT_SECONDS = 60;
     private static final String TYPE_APP = ComponentRegistry.KOMPILE_APP_MAIN;
     private static final String TYPE_STAGING = ComponentRegistry.KOMPILE_MODEL_STAGING;
     static final String GLOBAL_INSTANCE_NAME = "kompile-web-global";
@@ -275,6 +279,11 @@ public class WebCommand implements Callable<Integer> {
             defaultValue = "false")
     private boolean noOpenBrowser;
 
+    @Option(names = {"--daemon", "-D"},
+            description = "Run detached in the background (survives terminal/SSH close) with logs under ~/.kompile/logs/components/",
+            defaultValue = "false")
+    private boolean daemon;
+
     @Option(names = {"--jvm-args"},
             description = "Additional JVM arguments for the web application (comma-separated)",
             split = ",")
@@ -307,9 +316,8 @@ public class WebCommand implements Callable<Integer> {
         }
         if (isProjectMode()) {
             return runProjectMode();
-        } else {
-            return runGlobalMode(false);
         }
+        return runCompanionAppMode(WebAppTarget.CHAT_HARNESS);
     }
 
     private Integer runCompanionAppMode(WebAppTarget target) throws Exception {
@@ -365,6 +373,19 @@ public class WebCommand implements Callable<Integer> {
             System.out.println("  Runtime: " + loaderPath);
         }
 
+        if (daemon) {
+            return launchDaemon(
+                    instanceName,
+                    resolvedType,
+                    appJar,
+                    effectivePort,
+                    homeDir,
+                    effectiveJvmArgs,
+                    appArgs,
+                    ServiceManager.defaultComponentLogDir(),
+                    "kompile web stop --app " + target.canonicalName());
+        }
+
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             System.out.println("\nShutting down...");
             try {
@@ -394,6 +415,88 @@ public class WebCommand implements Callable<Integer> {
         int exitCode = appProcess.waitFor();
         InstanceRegistry.unregister(instanceName);
         return exitCode;
+    }
+
+    boolean isDaemon() {
+        return daemon;
+    }
+
+    @FunctionalInterface
+    interface DaemonHealthWaiter {
+        boolean waitUntilReady(int port, int timeoutSeconds, Process process);
+    }
+
+    @FunctionalInterface
+    interface InstanceUnregistrar {
+        void unregister(String instanceName);
+    }
+
+    private int launchDaemon(String instanceName,
+                             String type,
+                             File appJar,
+                             int port,
+                             File workDir,
+                             List<String> effectiveJvmArgs,
+                             List<String> appArgs,
+                             File logDir,
+                             String stopHint) throws IOException {
+        System.out.println("\nStarting " + type + " in background on port " + port + "...");
+        Process appProcess = serviceManager.startProjectComponent(
+                instanceName,
+                type,
+                appJar,
+                port,
+                workDir,
+                effectiveJvmArgs,
+                appArgs,
+                logDir,
+                false);
+        System.out.println("  PID:  " + appProcess.pid());
+        System.out.println("  Logs: " + new File(logDir, instanceName + ".out.log").getAbsolutePath());
+        int exit = waitForDaemonReady(
+                instanceName,
+                port,
+                logDir,
+                stopHint,
+                appProcess,
+                serviceManager::waitForHealth,
+                name -> {
+                    try {
+                        InstanceRegistry.unregister(name);
+                    } catch (Exception ignored) { }
+                });
+        if (exit == 0 && !noOpenBrowser) {
+            openBrowser("http://localhost:" + port);
+        }
+        return exit;
+    }
+
+    static int waitForDaemonReady(String instanceName,
+                                  int port,
+                                  File logDir,
+                                  String stopHint,
+                                  Process appProcess,
+                                  DaemonHealthWaiter waiter,
+                                  InstanceUnregistrar unregistrar) {
+        System.out.println("  Waiting for service to become ready (timeout: " + DAEMON_STARTUP_TIMEOUT_SECONDS + "s)...");
+        boolean healthy = waiter.waitUntilReady(port, DAEMON_STARTUP_TIMEOUT_SECONDS, appProcess);
+        String url = "http://localhost:" + port;
+        if (healthy) {
+            System.out.println("  ✓ " + instanceName + " is running in background at " + url);
+            System.out.println("  Stop with: " + stopHint);
+            return 0;
+        }
+        if (!appProcess.isAlive()) {
+            unregistrar.unregister(instanceName);
+            System.err.println("  ✗ " + instanceName + " exited during startup (exit code " + appProcess.exitValue() + ").");
+        } else {
+            System.err.println("  ✗ " + instanceName + " did not become healthy within "
+                    + DAEMON_STARTUP_TIMEOUT_SECONDS + "s (PID " + appProcess.pid() + " is still running).");
+        }
+        System.err.println("  Check logs:");
+        System.err.println("    " + new File(logDir, instanceName + ".out.log").getAbsolutePath());
+        System.err.println("    " + new File(logDir, instanceName + ".err.log").getAbsolutePath());
+        return 1;
     }
 
     private List<String> buildAppArgsForTarget(WebAppTarget target, File homeDir) {
@@ -503,19 +606,20 @@ public class WebCommand implements Callable<Integer> {
     // ─── Mode detection ────────────────────────────────────────────────────────
 
     /**
-     * Determine whether we're in a kompile project directory.
-     * Returns true if --project-dir is set, or cwd has a pom.xml referencing ai.kompile.
+     * Determine whether explicit project mode was requested.
+     *
+     * <p>Default {@code kompile web} / {@code kompile web start} always launches
+     * the installed web harness from {@code ~/.kompile/lib} without inspecting the
+     * current directory for a Maven checkout or requiring a build. Project mode is
+     * entered only when {@code --project-dir} or {@code --build} is explicitly
+     * passed.</p>
      */
     private boolean isProjectMode() {
-        if (projectDir != null) return true;
-        File cwd = new File(System.getProperty("user.dir"));
-        File pom = new File(cwd, "pom.xml");
-        if (!pom.exists()) return false;
-        try {
-            return Files.readString(pom.toPath()).contains("ai.kompile");
-        } catch (IOException e) {
-            return false;
-        }
+        return isExplicitProjectMode(projectDir, rebuild);
+    }
+
+    static boolean isExplicitProjectMode(File projectDir, boolean rebuild) {
+        return projectDir != null || rebuild;
     }
 
     // ─── Global mode ───────────────────────────────────────────────────────────
@@ -596,6 +700,19 @@ public class WebCommand implements Callable<Integer> {
         // 5. Build app args with absolute paths for global mode
         List<String> appArgs = harnessChatFallback ? List.of() : buildGlobalAppArgs(homeDir);
         String launchType = harnessChatFallback ? ComponentRegistry.KOMPILE_APP_CHAT_HARNESS : TYPE_APP;
+
+        if (daemon) {
+            return launchDaemon(
+                    GLOBAL_INSTANCE_NAME,
+                    launchType,
+                    appJar,
+                    effectivePort,
+                    homeDir,
+                    jvmArgs,
+                    appArgs,
+                    ServiceManager.defaultComponentLogDir(),
+                    "kompile web stop --app admin");
+        }
 
         // 6. Register shutdown hook
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -846,6 +963,26 @@ public class WebCommand implements Callable<Integer> {
                     ServiceEndpointsConfigManager.STAGING_URL_KEY,
                     "http://localhost:" + stagingPort));
             appArgs.add("--kompile.staging.port=" + stagingPort);
+        }
+
+        if (daemon) {
+            int exit = launchDaemon(
+                    webInstanceName,
+                    TYPE_APP,
+                    appJar,
+                    effectivePort,
+                    projDir,
+                    jvmArgs,
+                    appArgs,
+                    logDir,
+                    "kompile web stop --project-dir " + projDir.getAbsolutePath());
+            if (exit != 0 && stagingProcess != null) {
+                InstanceRegistry.unregister(stagingInstanceName);
+                if (stagingProcess.isAlive()) {
+                    stagingProcess.destroy();
+                }
+            }
+            return exit;
         }
 
         // 7. Start main application (foreground, blocks until Ctrl+C)
@@ -1205,6 +1342,94 @@ public class WebCommand implements Callable<Integer> {
     // ─── Subcommands ────────────────────────────────────────────────────────────
 
     /**
+     * Explicit {@code kompile web start} subcommand. Launches the installed Web Chat
+     * Harness on its stable default port (8081) without requiring a build or checkout,
+     * or a specific {@code --app} / {@code --project-dir} when requested.
+     */
+    @Command(name = "start",
+            description = "Start the installed Kompile web harness (default: chat-harness on :8081) or a specific --app.",
+            mixinStandardHelpOptions = true)
+    public static class StartCommand implements Callable<Integer> {
+
+        @Option(names = {"--project-dir", "-d"},
+                description = "Path to a kompile project directory. Forces project mode.")
+        private File projectDir;
+
+        @Option(names = {"--app"},
+                description = "Web application to launch: auto (default, chat-harness :8081), chat-harness (:8081), " +
+                        "crawl-manager (:8082), contextual-intelligence (:8083), coding-tools (:8084), " +
+                        "model-staging (:8090), admin (:8080).",
+                defaultValue = "auto")
+        private String appPersona;
+
+        @Option(names = {"--port", "-p"},
+                description = "Port for the web application. Defaults to the selected app's port " +
+                        "(8081 default/chat-harness, 8082 crawl-manager, 8083 contextual-intelligence, " +
+                        "8084 coding-tools, 8090 model-staging, 8080 admin).")
+        private Integer appPort;
+
+        @Option(names = {"--staging-port"},
+                description = "Port for the model staging server in project mode. Default: 8090",
+                defaultValue = "8090")
+        private int stagingPort;
+
+        @Option(names = {"--no-staging"},
+                description = "Skip starting the model staging server",
+                defaultValue = "false")
+        private boolean noStaging;
+
+        @Option(names = {"--build", "-b"},
+                description = "Rebuild the project before starting (project mode only)",
+                defaultValue = "false")
+        private boolean rebuild;
+
+        @Option(names = {"--no-open"},
+                description = "Do not automatically open the browser",
+                defaultValue = "false")
+        private boolean noOpenBrowser;
+
+        @Option(names = {"--daemon", "-D"},
+                description = "Run detached in the background (survives terminal/SSH close) with logs under ~/.kompile/logs/components/",
+                defaultValue = "false")
+        private boolean daemon;
+
+        @Option(names = {"--jvm-args"},
+                description = "Additional JVM arguments for the web application (comma-separated)",
+                split = ",")
+        private List<String> jvmArgs;
+
+        @Option(names = {"--javacppPlatform"},
+                description = "JavaCPP platform (e.g., linux-x86_64)",
+                defaultValue = "linux-x86_64")
+        private String javacppPlatform;
+
+        @Option(names = {"--mavenHome"},
+                description = "Path to Maven installation")
+        private File mavenHome;
+
+        boolean isDaemon() {
+            return daemon;
+        }
+
+        @Override
+        public Integer call() throws Exception {
+            WebCommand delegate = new WebCommand();
+            delegate.projectDir = this.projectDir;
+            delegate.appPersona = this.appPersona;
+            delegate.appPort = this.appPort;
+            delegate.stagingPort = this.stagingPort;
+            delegate.noStaging = this.noStaging;
+            delegate.rebuild = this.rebuild;
+            delegate.noOpenBrowser = this.noOpenBrowser;
+            delegate.daemon = this.daemon;
+            delegate.jvmArgs = this.jvmArgs;
+            delegate.javacppPlatform = this.javacppPlatform;
+            delegate.mavenHome = this.mavenHome;
+            return delegate.call();
+        }
+    }
+
+    /**
      * Stop running kompile web instances for a project or the global instance.
      */
     @Command(name = "stop",
@@ -1213,7 +1438,7 @@ public class WebCommand implements Callable<Integer> {
     public static class StopCommand implements Callable<Integer> {
 
         @Option(names = {"--project-dir", "-d"},
-                description = "Path to the kompile project directory. Default: current directory")
+                description = "Path to the kompile project directory.")
         private File projectDir;
 
         @Option(names = {"--app"},
@@ -1245,22 +1470,9 @@ public class WebCommand implements Callable<Integer> {
                 return stopAllWebInstances(manager);
             }
 
-            File dir = projectDir != null ? projectDir : new File(System.getProperty("user.dir"));
-
-            // Check if we're in a project directory
-            File pomFile = new File(dir, "pom.xml");
-            boolean inProjectDir = pomFile.exists();
-            if (inProjectDir) {
-                try {
-                    inProjectDir = Files.readString(pomFile.toPath()).contains("ai.kompile");
-                } catch (IOException e) {
-                    inProjectDir = false;
-                }
-            }
-
-            if (inProjectDir) {
-                // Project mode: stop by project dir or name
-                String projPath = dir.getAbsolutePath();
+            if (projectDir != null) {
+                // Explicit project mode: stop by project dir or name
+                String projPath = projectDir.getAbsolutePath();
                 List<InstanceInfo> projectInstances = InstanceRegistry.findByProjectDir(projPath);
 
                 if (!projectInstances.isEmpty()) {
@@ -1275,20 +1487,31 @@ public class WebCommand implements Callable<Integer> {
 
                 // Fallback: try name-based lookup
                 boolean stoppedAny = false;
-                stoppedAny |= tryStopByName(manager, instanceName(dir, "web"), "Web application");
-                stoppedAny |= tryStopByName(manager, instanceName(dir, "staging"), "Staging server");
+                stoppedAny |= tryStopByName(manager, instanceName(projectDir, "web"), "Web application");
+                stoppedAny |= tryStopByName(manager, instanceName(projectDir, "staging"), "Staging server");
 
                 if (!stoppedAny) {
-                    System.out.println("No running kompile web instances found for project: " + dir.getAbsolutePath());
+                    System.out.println("No running kompile web instances found for project: " + projectDir.getAbsolutePath());
                     System.out.println("Check all instances with: kompile manage list");
                     System.out.println("Or stop all web instances with: kompile web stop --all");
                 }
             } else {
-                // Global mode: stop the global instance
-                boolean stopped = tryStopByName(manager, GLOBAL_INSTANCE_NAME, "Global web application");
-                if (!stopped) {
-                    System.out.println("No running global kompile web instance found.");
-                    System.out.println("To stop a companion app, pass --app <name> or --all.");
+                // Default installed mode: stop running chat-harness (and global admin if running)
+                boolean stoppedAny = false;
+                for (InstanceInfo info : InstanceRegistry.listAll()) {
+                    if (WebAppTarget.CHAT_HARNESS.matchesInstanceType(info.getType())
+                            || GLOBAL_INSTANCE_NAME.equals(info.getName())) {
+                        ProcessResult result = manager.stopByName(info.getName());
+                        if (!result.hasError()) {
+                            stoppedAny = true;
+                        } else {
+                            System.err.println("  " + result.getMessage());
+                        }
+                    }
+                }
+                if (!stoppedAny) {
+                    System.out.println("No running kompile web harness instance found.");
+                    System.out.println("To stop another companion app, pass --app <name> or --all.");
                     System.out.println("Check all instances with: kompile web status --all");
                 }
             }
@@ -1391,45 +1614,37 @@ public class WebCommand implements Callable<Integer> {
                 return showAllWebInstances(manager);
             }
 
-            File dir = projectDir != null ? projectDir : new File(System.getProperty("user.dir"));
-
-            // Check if we're in a project directory
-            File pomFile = new File(dir, "pom.xml");
-            boolean inProjectDir = pomFile.exists();
-            if (inProjectDir) {
-                try {
-                    inProjectDir = Files.readString(pomFile.toPath()).contains("ai.kompile");
-                } catch (IOException e) {
-                    inProjectDir = false;
-                }
-            }
-
             System.out.println("Kompile Web Status");
             System.out.println("==================");
 
-            if (inProjectDir) {
+            if (projectDir != null) {
                 System.out.println("  Mode:    project");
-                System.out.println("  Project: " + dir.getAbsolutePath());
+                System.out.println("  Project: " + projectDir.getAbsolutePath());
                 System.out.println();
 
-                List<InstanceInfo> projectInstances = InstanceRegistry.findByProjectDir(dir.getAbsolutePath());
+                List<InstanceInfo> projectInstances = InstanceRegistry.findByProjectDir(projectDir.getAbsolutePath());
 
                 if (!projectInstances.isEmpty()) {
                     for (InstanceInfo info : projectInstances) {
                         printStatus(manager, info.getName(), info.getType());
                     }
                 } else {
-                    printStatus(manager, instanceName(dir, "web"), "Web Application");
-                    printStatus(manager, instanceName(dir, "staging"), "Staging Server");
+                    printStatus(manager, instanceName(projectDir, "web"), "Web Application");
+                    printStatus(manager, instanceName(projectDir, "staging"), "Staging Server");
                 }
             } else {
-                System.out.println("  Mode:    global (~/.kompile)");
+                System.out.println("  Mode:    installed (~/.kompile)");
                 System.out.println();
-                printStatus(manager, GLOBAL_INSTANCE_NAME, "Global Web App");
+                boolean found = false;
                 for (InstanceInfo info : InstanceRegistry.listAll()) {
-                    if (isWebInstanceType(info.getType()) && !GLOBAL_INSTANCE_NAME.equals(info.getName())) {
+                    if (isWebInstanceType(info.getType())) {
+                        found = true;
                         printStatus(manager, info.getName(), info.getName());
                     }
+                }
+                if (!found) {
+                    System.out.println("  chat-harness: not running (default port "
+                            + WebAppTarget.CHAT_HARNESS.defaultPort() + ")");
                 }
             }
 

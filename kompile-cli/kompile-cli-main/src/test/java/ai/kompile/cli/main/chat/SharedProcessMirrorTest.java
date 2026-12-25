@@ -628,6 +628,24 @@ class SharedProcessMirrorTest {
     }
 
     @Test
+    void pollCoalescesMultipleSharedProcessUpdatesIntoOneChangeNotification() {
+        java.util.concurrent.atomic.AtomicInteger notifications = new java.util.concurrent.atomic.AtomicInteger();
+        processes.addChangeListener(notifications::incrementAndGet);
+        publish("mcp-batch", "proc-1", "cmd1", "Build 1", "RUNNING", 0);
+        publish("mcp-batch", "proc-2", "cmd2", "Build 2", "RUNNING", 0);
+        publish("mcp-batch", "proc-3", "cmd3", "Build 3", "RUNNING", 0);
+
+        mirror.pollOnce();
+        assertEquals(1, notifications.get(),
+                "a single poll adding three shared processes must fire changeListeners once");
+
+        // Second poll with no changes must fire zero notifications.
+        mirror.pollOnce();
+        assertEquals(1, notifications.get(),
+                "unchanged poll pass must not trigger redundant redraw notifications");
+    }
+
+    @Test
     void ownerHonorsStopRequestsOnlyFromItsParentChat() throws Exception {
         var owner = childOwner("mcp-guarded", "local-chat");
         List<String> stoppedIds = new CopyOnWriteArrayList<>();

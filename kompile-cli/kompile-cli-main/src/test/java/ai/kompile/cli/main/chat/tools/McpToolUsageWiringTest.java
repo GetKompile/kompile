@@ -76,6 +76,35 @@ class McpToolUsageWiringTest {
     }
 
     @Test
+    void asyncDetailsExecutorDefersWriteUntilFinalizeAndWritesCompleteBundleOnce(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+        RecordingRecorder recorder = new RecordingRecorder();
+        var store = new ai.kompile.cli.common.metrics.ToolInvocationDetails(temp);
+        List<Runnable> pending = new java.util.ArrayList<>();
+        var accounting = new StdioInvocationAccounting(M, recorder).withDetails(store, pending::add);
+
+        var context = accounting.begin("session-async", null, "read", "read", "agy", "mcp-stdio",
+                M.readTree("{\"file_path\":\"Fast.java\"}"), "rpc-async");
+        // begin() must not touch disk or queue a write when async executor is configured
+        assertTrue(pending.isEmpty(), "begin() should defer detail persistence until finalize");
+        assertFalse(store.read("session-async", context.invocationId()).path("available").asBoolean());
+
+        accounting.finalizeCall(context, ToolResult.success(null, "short"),
+                ToolResult.success(null, "full body"), ToolCallUsage.ExecutionOutcome.EXECUTED,
+                ToolCallUsage.ResponseDisposition.DELIVERED, false, System.currentTimeMillis());
+        // Exactly one combined write task queued off the request thread
+        assertEquals(1, pending.size());
+        assertFalse(store.read("session-async", context.invocationId()).path("available").asBoolean());
+
+        pending.get(0).run();
+        var recorded = store.read("session-async", context.invocationId());
+        assertTrue(recorded.path("available").asBoolean());
+        assertEquals("rpc-async", recorded.path("context").path("clientRequestId").asText());
+        assertTrue(recorded.path("arguments").path("text").asText().contains("Fast.java"));
+        assertEquals("short", recorded.path("output").path("text").asText());
+        assertEquals("full body", recorded.path("rawOutput").path("text").asText());
+    }
+
+    @Test
     @DisplayName("legacy serializer shape unchanged when usage is null (no _meta)")
     void legacyShapeUnchanged() {
         ToolResult result = ToolResult.success("title", "output body");

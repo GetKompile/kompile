@@ -10,6 +10,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { ActivatedRoute } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
@@ -22,6 +23,7 @@ import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTabsModule } from '@angular/material/tabs';
 import { MatTooltipModule } from '@angular/material/tooltip';
+import { Subscription } from 'rxjs';
 import { finalize } from 'rxjs/operators';
 import {
   EvalCatalogResponse,
@@ -31,8 +33,13 @@ import {
   EvalReportDetailResponse,
   EvalReportSummary,
   EvalRunRequest,
+  EvalSelectableModel,
   EvalSuiteSpec,
-  HarnessEvalsService
+  EvalTcoPreset,
+  HarnessEvalsService,
+  LongContextArmEconomics,
+  LongContextEconomicsReport,
+  LongContextParetoPoint
 } from './evals-page.service';
 
 @Component({
@@ -76,6 +83,46 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
   presets: EvalQuickPreset[] = [];
   ragbenchDomains: string[] = [];
   providers: string[] = [];
+
+  // Unified Remote + Local Model Picker & TCO Presets
+  localModels: EvalSelectableModel[] = [];
+  remoteModels: EvalSelectableModel[] = [];
+  tcoPresets: EvalTcoPreset[] = [];
+  selectedModelKey = '';
+
+  // Long-Context Quality, Goodput & Cost/Token options
+  lcContextBuckets = '4K,16K,32K';
+  lcConcurrencyCsv = '1,2,4';
+  lcTasksCsv = 'ruler-niah,ruler-vt,mrcr,longbench-v2,kl-probe';
+  lcSloTtftMs = 2500;
+  lcSloTpotMs = 50;
+  lcQualityFloorPct = 98;
+  lcTcoPreset = 'workstation-1x-gpu';
+  lcInputPricePer1M = 1.0;
+  lcOutputPricePer1M = 3.0;
+  lcSellPricePer1M = 3.0;
+  lcMaxCostUsd: number | null = 2.0;
+  lcPlanOnly = false;
+  lcArmApiBaseCsv = '';
+
+  // Interactive Report Charts & Live What-If TCO State
+  paretoMode: 'quality' | 'interactivity' = 'quality';
+  whatIfGpuCapex = 320000;
+  whatIfKvCapex = 96000;
+  whatIfAmortMonths = 36;
+  whatIfGpuPowerKw = 12.0;
+  whatIfKvPowerKw = 2.4;
+  whatIfPue = 1.3;
+  whatIfElectricityKwh = 0.12;
+  whatIfGpuRackU = 8;
+  whatIfKvRackU = 8;
+  whatIfColoUMonth = 120;
+  whatIfUtilization = 0.7;
+  whatIfSellPricePer1M = 3.0;
+  whatIfDegradedSellPricePer1M = 0.8;
+
+  private pendingSuiteFromRoute = '';
+  private routeSub?: Subscription;
 
   // Run form state
   selectedFamily = 'all';
@@ -129,16 +176,51 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
 
   constructor(
     private readonly evalsService: HarnessEvalsService,
-    @Optional() private readonly snackBar?: MatSnackBar
+    @Optional() private readonly snackBar?: MatSnackBar,
+    @Optional() private readonly route?: ActivatedRoute
   ) {}
 
   ngOnInit(): void {
+    if (this.route?.queryParamMap) {
+      this.routeSub = this.route.queryParamMap.subscribe(params => {
+        const suite = params.get('suite');
+        const family = params.get('family');
+        const report = params.get('report');
+        const model = params.get('model');
+        const provider = params.get('provider');
+        if (family) {
+          this.selectedFamily = family;
+        }
+        if (suite) {
+          this.pendingSuiteFromRoute = suite;
+          this.selectSuite(suite);
+        }
+        if (provider) {
+          this.provider = provider;
+        }
+        if (model) {
+          this.model = model;
+        }
+        if (report) {
+          this.openReport(report);
+        }
+      });
+    }
     this.refreshAll();
+    this.loadSelectableModels();
     this.startPolling();
   }
 
   ngOnDestroy(): void {
+    this.routeSub?.unsubscribe();
     this.stopPolling();
+  }
+
+  get isLongContextSuite(): boolean {
+    const fam = this.selectedSuite?.family;
+    return fam === 'long-context'
+      || this.selectedSuiteId.startsWith('long-context')
+      || this.selectedSuiteId === 'kv-quant-drift';
   }
 
   get filteredSuites(): EvalSuiteSpec[] {
@@ -181,7 +263,17 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
           this.presets = res.presets || [];
           this.ragbenchDomains = res.ragbenchDomains || [];
           this.providers = res.providers || [];
-          if (!this.selectedSuite && this.allSuites.length > 0) {
+          if (this.pendingSuiteFromRoute) {
+            const match = this.allSuites.find(
+              s => s.id === this.pendingSuiteFromRoute || s.aliases.includes(this.pendingSuiteFromRoute)
+            );
+            if (match) {
+              this.selectedSuiteId = match.id;
+              this.selectedFamily = match.family;
+              this.syncSuiteDefaults(match);
+            }
+            this.pendingSuiteFromRoute = '';
+          } else if (!this.selectedSuite && this.allSuites.length > 0) {
             this.selectSuite(this.allSuites[0].id);
           } else if (this.selectedSuite) {
             this.syncSuiteDefaults(this.selectedSuite);
@@ -191,6 +283,55 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
           this.error = this.describeError(err, 'Failed to load built-in eval catalog');
         }
       });
+  }
+
+  loadSelectableModels(): void {
+    this.evalsService.models().subscribe({
+      next: res => {
+        this.localModels = res.localModels || [];
+        this.remoteModels = res.remoteModels || [];
+        this.tcoPresets = res.tcoPresets || [];
+      },
+      error: () => {
+        // Optional discovery endpoint; manual provider/model fields remain usable
+      }
+    });
+  }
+
+  onPickModel(key: string): void {
+    this.selectedModelKey = key;
+    if (!key) return;
+    const all = [...this.localModels, ...this.remoteModels];
+    const found = all.find(m => this.modelOptionKey(m) === key);
+    if (!found) return;
+    this.model = found.id;
+    this.provider = found.provider || '';
+    if (found.kind === 'local') {
+      this.runner = found.runner || (found.apiBase ? 'kompile-serving' : '');
+      this.apiBase = found.apiBase || '';
+      this.auth = '';
+      if (this.lcTcoPreset === 'remote-api') {
+        this.lcTcoPreset = 'workstation-1x-gpu';
+      }
+      if (this.isLongContextSuite) {
+        this.selectedArms = found.apiBase ? ['kompile-serving'] : ['kompile-chat'];
+      }
+    } else {
+      this.runner = '';
+      this.apiBase = '';
+      this.auth = found.auth || 'oauth';
+      if (found.inputPricePer1M !== undefined) this.lcInputPricePer1M = found.inputPricePer1M;
+      if (found.outputPricePer1M !== undefined) this.lcOutputPricePer1M = found.outputPricePer1M;
+      this.lcTcoPreset = 'remote-api';
+      if (this.isLongContextSuite) {
+        this.selectedArms = ['kompile-chat'];
+      }
+    }
+    this.dryRunCommand = '';
+  }
+
+  modelOptionKey(m: EvalSelectableModel): string {
+    return `${m.kind}:${m.provider}:${m.id}`;
   }
 
   selectSuite(suiteId: string): void {
@@ -279,6 +420,27 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
       if (this.model.trim()) req.model = this.model.trim();
       if (this.effort.trim()) req.effort = this.effort.trim();
       if (this.apiBase.trim()) req.apiBase = this.apiBase.trim();
+    }
+    if (this.isLongContextSuite) {
+      const extra: string[] = [];
+      if (this.lcContextBuckets.trim()) extra.push('--context-buckets', this.lcContextBuckets.trim());
+      if (this.lcConcurrencyCsv.trim()) extra.push('--concurrency', this.lcConcurrencyCsv.trim());
+      if (this.lcTasksCsv.trim()) extra.push('--tasks', this.lcTasksCsv.trim());
+      if (this.lcSloTtftMs > 0) extra.push('--slo-ttft-ms', String(this.lcSloTtftMs));
+      if (this.lcSloTpotMs > 0) extra.push('--slo-tpot-ms', String(this.lcSloTpotMs));
+      if (this.lcQualityFloorPct > 0) extra.push('--quality-floor', String(this.lcQualityFloorPct));
+      if (this.lcTcoPreset.trim()) extra.push('--tco-preset', this.lcTcoPreset.trim());
+      if (this.lcTcoPreset === 'remote-api') {
+        extra.push('--input-price-per-1m', String(this.lcInputPricePer1M));
+        extra.push('--output-price-per-1m', String(this.lcOutputPricePer1M));
+      }
+      if (this.lcSellPricePer1M > 0) extra.push('--sell-price-per-1m', String(this.lcSellPricePer1M));
+      if (this.lcMaxCostUsd !== null && this.lcMaxCostUsd > 0) extra.push('--max-cost-usd', String(this.lcMaxCostUsd));
+      if (this.lcPlanOnly) extra.push('--plan-only', 'true');
+      if (this.lcArmApiBaseCsv.trim()) extra.push('--arm-api-base', this.lcArmApiBaseCsv.trim());
+      if (extra.length > 0) {
+        req.extraArgs = extra;
+      }
     }
     return req;
   }
@@ -395,6 +557,9 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
       .subscribe({
         next: res => {
           this.selectedReport = res;
+          if (res.economics?.tcoConfig) {
+            this.syncWhatIfFromReport(res.economics);
+          }
         },
         error: err => {
           this.error = this.describeError(err, `Failed to load report ${reportId}`);
@@ -429,6 +594,185 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
           : val.toFixed(2);
       return { key, value: formatted };
     });
+  }
+
+  private readonly chartPalette = ['#2563eb', '#16a34a', '#d97706', '#dc2626', '#7c3aed', '#0891b2'];
+
+  armColor(index: number): string {
+    return this.chartPalette[index % this.chartPalette.length];
+  }
+
+  formatContextK(tokens?: number | null): string {
+    if (!tokens || tokens <= 0) return '—';
+    if (tokens >= 1_048_576 && tokens % 1_048_576 === 0) return `${tokens / 1_048_576}M`;
+    if (tokens >= 1024 && tokens % 1024 === 0) return `${tokens / 1024}K`;
+    return `${tokens}`;
+  }
+
+  formatUsd(val?: number | null): string {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '∞';
+    return `$${val.toFixed(4)}`;
+  }
+
+  syncWhatIfFromReport(econ: LongContextEconomicsReport): void {
+    const c = econ.tcoConfig;
+    if (!c) return;
+    this.whatIfGpuCapex = c.gpuServerCapexUsd ?? 320000;
+    this.whatIfKvCapex = c.kvOffloadCapexUsd ?? 0;
+    this.whatIfAmortMonths = c.amortizationMonths ?? 36;
+    this.whatIfGpuPowerKw = c.gpuPowerKw ?? 12.0;
+    this.whatIfKvPowerKw = c.kvOffloadPowerKw ?? 0;
+    this.whatIfPue = c.pue ?? 1.3;
+    this.whatIfElectricityKwh = c.electricityUsdPerKwh ?? 0.12;
+    this.whatIfGpuRackU = c.gpuRackU ?? 8;
+    this.whatIfKvRackU = c.kvOffloadRackU ?? 0;
+    this.whatIfColoUMonth = c.coloUsdPerUMonth ?? 120;
+    this.whatIfUtilization = c.utilization ?? 0.7;
+    this.whatIfSellPricePer1M = c.premiumSellPricePer1M ?? 3.0;
+    this.whatIfDegradedSellPricePer1M = c.degradedSellPricePer1M ?? 0.8;
+  }
+
+  applyWhatIfPreset(presetId: string): void {
+    const p = this.tcoPresets.find(x => x.id === presetId);
+    if (!p) return;
+    this.whatIfGpuCapex = p.gpuServerCapexUsd;
+    this.whatIfKvCapex = p.kvOffloadCapexUsd;
+    this.whatIfAmortMonths = p.amortizationMonths;
+    this.whatIfGpuPowerKw = p.gpuPowerKw;
+    this.whatIfKvPowerKw = p.kvOffloadPowerKw;
+    this.whatIfPue = p.pue;
+    this.whatIfElectricityKwh = p.electricityUsdPerKwh;
+    this.whatIfGpuRackU = p.gpuRackU;
+    this.whatIfKvRackU = p.kvOffloadRackU;
+    this.whatIfColoUMonth = p.coloUsdPerUMonth;
+    this.whatIfUtilization = p.utilization;
+    this.whatIfSellPricePer1M = p.premiumSellPricePer1M;
+  }
+
+  get whatIfHourlyBreakdown(): { capex: number; power: number; colo: number; kvDrag: number; total: number } {
+    const hours = Math.max(1, this.whatIfAmortMonths) * 730;
+    const capex = (Math.max(0, this.whatIfGpuCapex) + Math.max(0, this.whatIfKvCapex)) / hours;
+    const kvCapex = Math.max(0, this.whatIfKvCapex) / hours;
+    const power = (Math.max(0, this.whatIfGpuPowerKw) + Math.max(0, this.whatIfKvPowerKw))
+      * Math.max(1, this.whatIfPue) * Math.max(0, this.whatIfElectricityKwh);
+    const kvPower = Math.max(0, this.whatIfKvPowerKw)
+      * Math.max(1, this.whatIfPue) * Math.max(0, this.whatIfElectricityKwh);
+    const colo = ((Math.max(0, this.whatIfGpuRackU) + Math.max(0, this.whatIfKvRackU))
+      * Math.max(0, this.whatIfColoUMonth)) / 730;
+    const kvColo = (Math.max(0, this.whatIfKvRackU) * Math.max(0, this.whatIfColoUMonth)) / 730;
+    return { capex, power, colo, kvDrag: kvCapex + kvPower + kvColo, total: capex + power + colo };
+  }
+
+  whatIfArmRows(econ: LongContextEconomicsReport): Array<{
+    arm: string;
+    meetsFloor: boolean;
+    peakGoodputTokSec: number;
+    costPer1M: number;
+    sellPrice: number;
+    marginUsd: number;
+    marginPct: number;
+    roiVsBase: number;
+  }> {
+    const hourly = this.whatIfHourlyBreakdown.total;
+    const util = Math.max(0.05, Math.min(1, this.whatIfUtilization));
+    const isRemote = Boolean(econ.tcoConfig?.remoteApiMode);
+    let baseCost = Number.POSITIVE_INFINITY;
+    return (econ.armEconomics || []).map((a: LongContextArmEconomics, idx: number) => {
+      const effTokHr = Math.max(0, a.peakValidGoodputTokPerSec) * 3600 * util;
+      const costPer1M = isRemote
+        ? a.bestCostPer1MValidSlaTokensUsd
+        : (effTokHr > 0 ? (hourly / effTokHr) * 1_000_000 : Number.POSITIVE_INFINITY);
+      if (idx === 0) baseCost = costPer1M;
+      const sell = a.meetsQualityFloorAtMaxContext ? this.whatIfSellPricePer1M : this.whatIfDegradedSellPricePer1M;
+      const marginUsd = Number.isFinite(costPer1M) ? sell - costPer1M : Number.NEGATIVE_INFINITY;
+      const marginPct = sell > 0 && Number.isFinite(marginUsd) ? (marginUsd / sell) * 100 : -1_000_000;
+      const roiVsBase = Number.isFinite(baseCost) && Number.isFinite(costPer1M) && costPer1M > 0 ? baseCost / costPer1M : 1;
+      return {
+        arm: a.arm,
+        meetsFloor: a.meetsQualityFloorAtMaxContext,
+        peakGoodputTokSec: a.peakValidGoodputTokPerSec,
+        costPer1M,
+        sellPrice: sell,
+        marginUsd,
+        marginPct,
+        roiVsBase
+      };
+    });
+  }
+
+  qualityCurveSeries(econ: LongContextEconomicsReport): Array<{
+    arm: string;
+    color: string;
+    points: string;
+    dots: Array<{ cx: number; cy: number; label: string }>;
+  }> {
+    const buckets = econ.contextBuckets?.length ? econ.contextBuckets : [4096];
+    const armNames = Array.from(new Set((econ.qualityByContext || []).map(r => r.arm)));
+    const xFor = (idx: number) => buckets.length <= 1 ? 260 : 50 + (idx / (buckets.length - 1)) * 420;
+    const yFor = (score: number) => 170 - Math.max(0, Math.min(1, score)) * 140;
+    return armNames.map((arm, ai) => {
+      const dots: Array<{ cx: number; cy: number; label: string }> = [];
+      buckets.forEach((b, bi) => {
+        const row = econ.qualityByContext.find(r => r.arm === arm && r.contextTokens === b);
+        if (row) {
+          dots.push({
+            cx: xFor(bi),
+            cy: yFor(row.compositeQuality),
+            label: `${arm} @ ${this.formatContextK(b)}: ${(row.compositeQuality * 100).toFixed(1)}%`
+          });
+        }
+      });
+      return {
+        arm,
+        color: this.armColor(ai),
+        points: dots.map(d => `${d.cx},${d.cy}`).join(' '),
+        dots
+      };
+    });
+  }
+
+  qualityFloorLineY(econ: LongContextEconomicsReport): number {
+    const ratio = econ.qualityFloorRatio || 0.98;
+    const baseMax = (econ.qualityByContext || [])
+      .filter(r => r.arm === econ.baselineArm)
+      .reduce((acc, r) => Math.max(acc, r.compositeQuality), 1.0);
+    return 170 - Math.max(0, Math.min(1, ratio * baseMax)) * 140;
+  }
+
+  paretoChartPoints(econ: LongContextEconomicsReport): {
+    frontierPolyline: string;
+    dots: Array<{ cx: number; cy: number; color: string; optimal: boolean; floorPass: boolean; tooltip: string }>;
+    maxCost: number;
+    maxY: number;
+  } {
+    const raw: LongContextParetoPoint[] = this.paretoMode === 'quality'
+      ? (econ.paretoQualityCost || [])
+      : (econ.paretoInteractivityCost || []);
+    const finite = raw.filter(p => Number.isFinite(p.costPer1MValidSlaTokensUsd) && p.costPer1MValidSlaTokensUsd >= 0);
+    const maxCost = Math.max(0.0001, ...finite.map(p => p.costPer1MValidSlaTokensUsd));
+    const maxY = this.paretoMode === 'quality'
+      ? 1.0
+      : Math.max(1.0, ...finite.map(p => p.interactivityTokPerSec));
+    const armNames = Array.from(new Set(finite.map(p => p.arm)));
+    const dots = finite.map(p => {
+      const cx = 50 + (p.costPer1MValidSlaTokensUsd / maxCost) * 420;
+      const yVal = this.paretoMode === 'quality' ? p.qualityScore : p.interactivityTokPerSec;
+      const cy = 170 - Math.max(0, Math.min(1, yVal / maxY)) * 140;
+      const color = this.armColor(Math.max(0, armNames.indexOf(p.arm)));
+      const yText = this.paretoMode === 'quality'
+        ? `${(p.qualityScore * 100).toFixed(1)}% quality`
+        : `${p.interactivityTokPerSec.toFixed(1)} tok/s/user`;
+      return {
+        cx,
+        cy,
+        color,
+        optimal: p.paretoOptimal,
+        floorPass: p.meetsQualityFloor,
+        tooltip: `${p.id}: $${p.costPer1MValidSlaTokensUsd.toFixed(4)}/1M, ${yText}${p.paretoOptimal ? ' (Pareto optimal)' : ''}`
+      };
+    });
+    const frontierPolyline = dots.filter(d => d.optimal).map(d => `${d.cx},${d.cy}`).join(' ');
+    return { frontierPolyline, dots, maxCost, maxY };
   }
 
   private startPolling(): void {

@@ -624,6 +624,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                     enforcerExtraEnv != null ? enforcerExtraEnv.get("KOMPILE_ENFORCER_SESSION_ID") : null);
             String reminderSourceSessionId = resumeSessionId;
             ChatHistory history = new ChatHistory(sessionId);
+            history.setOnChatMessageAdded(this::touchManagedSessionActivity);
             this.sessionHistory = history;
             this.activityProjectRoot = Path.of(workingDir).toAbsolutePath().normalize();
             this.conversationActivityIdentity = ActivityIdentity.conversation(sessionId,
@@ -881,13 +882,36 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 // Stop the realtime enforcer JSONL tap (WP9) before tearing down the process.
                 stopEnforcerRealtimeTail();
 
-                // Kill persistent TUI process if running
+                // Kill persistent TUI process if running. On an idle /clear the JVM stays alive
+                // and the old PTY never inherits host stdio, so escalate process termination
+                // asynchronously instead of stalling the fresh prompt for 800-1800ms.
+                boolean idleClear = newConversationRequested
+                        && (providerDispatchThread == null || !providerDispatchThread.isAlive())
+                        && (isolatedDispatchThread == null || !isolatedDispatchThread.isAlive());
                 if (tuiProcess != null && tuiProcess.isAlive()) {
                     if (detachedProviderBusy.get()) cancelSignal.set(true);
-                    killProcess(tuiProcess);
+                    Process dyingTui = tuiProcess;
                     tuiProcess = null;
+                    if (idleClear) {
+                        ChatRepl.submitAsyncClearTeardown(() -> killProcess(dyingTui));
+                    } else {
+                        killProcess(dyingTui);
+                    }
                 }
-                cleanupIsolatedConversationRunner();
+                if (idleClear) {
+                    SubprocessAgentRunner dyingRunner;
+                    synchronized (this) {
+                        dyingRunner = isolatedConversationRunner;
+                        isolatedConversationRunner = null;
+                        isolatedDispatchReserved.set(false);
+                        backgroundCompletionMessages.clear();
+                    }
+                    if (dyingRunner != null) {
+                        ChatRepl.submitAsyncClearTeardown(dyingRunner::cleanup);
+                    }
+                } else {
+                    cleanupIsolatedConversationRunner();
+                }
                 awaitDispatchThreads();
                 // Unregister persistent subprocess from status bar
                 if (tuiSubagentId != null && tui != null) {
@@ -4292,7 +4316,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                     String content = turn.content();
                     if (content != null && !content.isBlank() && !isReplayNoise(content)) {
                         replayTextTurn("user", content, timestamp, buf);
-                        if (importTarget != null) importTarget.logUserMessage(content);
+                        if (importTarget != null) importTarget.logHistoricalUserMessage(content, timestamp);
                     }
                 }
             } else {
@@ -4344,13 +4368,13 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                     String text = block.has("text") ? block.get("text").asText() : "";
                     if (!text.isBlank() && !isReplayNoise(text)) {
                         replayTextTurn("user", text, timestamp, buf);
-                        if (history != null) history.logUserMessage(text);
+                        if (history != null) history.logHistoricalUserMessage(text, timestamp);
                     }
                 }
                 default -> {
                     if (block.isTextual() && !block.asText().isBlank() && !isReplayNoise(block.asText())) {
                         replayTextTurn("user", block.asText(), timestamp, buf);
-                        if (history != null) history.logUserMessage(block.asText());
+                        if (history != null) history.logHistoricalUserMessage(block.asText(), timestamp);
                     }
                 }
             }
@@ -4394,7 +4418,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         }
 
         if (history != null && fullText.length() > 0) {
-            history.logAgentResponse(agent, fullText.toString(), 0);
+            history.logHistoricalAgentResponse(agent, fullText.toString(), timestamp);
         }
         buf.add("");
     }
@@ -4403,7 +4427,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     private void replayAssistantText(String content, Instant timestamp, ChatHistory history, List<String> buf) {
         if (isReplayNoise(content)) return;
         replayTextTurn("assistant", content, timestamp, buf);
-        if (history != null) history.logAgentResponse(agent, content, 0);
+        if (history != null) history.logHistoricalAgentResponse(agent, content, timestamp);
     }
 
     private void replayTextTurn(String role, String content, Instant timestamp, List<String> buf) {
@@ -6429,6 +6453,25 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                     ProcessHandle.current().pid());
         } catch (Exception e) {
             System.err.println("Warning: Could not track managed session: " + e.getMessage());
+        }
+    }
+
+    private static final long MANAGED_ACTIVITY_TOUCH_INTERVAL_MILLIS = 1_000L;
+    private volatile long lastManagedActivityTouchMillis;
+
+    void touchManagedSessionActivity() {
+        if (sessionIdentity == null) return;
+        String sessionId = sessionIdentity.kompileSessionId();
+        if (sessionId == null || sessionId.isBlank()) return;
+        long now = System.currentTimeMillis();
+        if (now - lastManagedActivityTouchMillis < MANAGED_ACTIVITY_TOUCH_INTERVAL_MILLIS) {
+            return;
+        }
+        lastManagedActivityTouchMillis = now;
+        try {
+            SessionRegistry.load().touchActivity(sessionId, ProcessHandle.current().pid());
+        } catch (Exception ignored) {
+            // Best-effort registry heartbeat must never disrupt agent turns.
         }
     }
 

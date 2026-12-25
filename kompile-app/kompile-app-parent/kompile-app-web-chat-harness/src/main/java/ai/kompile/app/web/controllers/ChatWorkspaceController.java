@@ -1692,12 +1692,26 @@ public class ChatWorkspaceController {
         if (!local.isEmpty() || sourcesWebService == null) {
             return local;
         }
-        List<ChatTurn> fallback = readTurnsWithRemoteFallback(id);
-        List<RichTurn> rich = new ArrayList<>(fallback.size());
-        for (ChatTurn turn : fallback) {
-            rich.add(RichTurn.fromChatTurn(turn));
+        try {
+            String remoteSource = resolveRemoteTranscriptSource();
+            if (remoteSource.isEmpty()) {
+                return local;
+            }
+            var item = sourcesWebService.readItem(remoteSource, "transcripts", id + ".txt", 1, 20000);
+            String content = item.path("content").asText("");
+            if (content.isEmpty()) {
+                return local;
+            }
+            Path tmp = java.nio.file.Files.createTempFile("kompile-remote-transcript-", ".txt");
+            try {
+                java.nio.file.Files.writeString(tmp, content);
+                return ai.kompile.cli.common.chat.sources.KompileTranscriptFormat.readRichTurns(tmp);
+            } finally {
+                java.nio.file.Files.deleteIfExists(tmp);
+            }
+        } catch (Exception ignored) {
+            return local;
         }
-        return rich;
     }
 
     private static Transcript paginateTranscript(String sessionId, List<ChatTurn> allTurns,

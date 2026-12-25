@@ -25,9 +25,11 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * A single tracked agent session entry.
@@ -38,6 +40,9 @@ import java.util.Map;
 @AllArgsConstructor
 public class SessionEntry {
 
+    public static final String PROCESS_STARTED_AT_KEY = "processStartedAt";
+    public static final String RESUMED_AT_KEY = "resumedAt";
+
     private static final ObjectMapper MAPPER = JsonUtils.newStandardMapper()
             .enable(SerializationFeature.INDENT_OUTPUT);
 
@@ -47,6 +52,7 @@ public class SessionEntry {
     private String projectDirectory;
     private String launchMode;
     private String startedAt;
+    private String lastActiveAt;
     private String endedAt;
     private String status;
     private long pid;
@@ -55,11 +61,41 @@ public class SessionEntry {
 
     /**
      * Check if the process that ran this session is still alive.
+     * Guards against OS PID reuse after crashes/reboots by comparing the live
+     * process start instant against {@code extra.processStartedAt} (when recorded)
+     * or the session registration time (for legacy entries).
      */
     public boolean isProcessAlive() {
         if (pid <= 0) return false;
         try {
-            return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+            Optional<ProcessHandle> handle = ProcessHandle.of(pid);
+            if (handle.isEmpty() || !handle.get().isAlive()) {
+                return false;
+            }
+            Instant actualStart = handle.get().info().startInstant().orElse(null);
+            if (actualStart != null) {
+                String recordedProcessStart = extra != null ? extra.get(PROCESS_STARTED_AT_KEY) : null;
+                if (recordedProcessStart != null && !recordedProcessStart.isBlank()) {
+                    try {
+                        Instant expected = Instant.parse(recordedProcessStart);
+                        return Math.abs(Duration.between(expected, actualStart).toMillis()) <= 2_000L;
+                    } catch (Exception ignored) {
+                        // Fall through to registration-time check.
+                    }
+                }
+                if (pid != ProcessHandle.current().pid()
+                        && startedAt != null && !startedAt.isBlank()) {
+                    try {
+                        Instant registered = Instant.parse(startedAt);
+                        if (actualStart.isAfter(registered.plusSeconds(60))) {
+                            return false;
+                        }
+                    } catch (Exception ignored) {
+                        // Legacy malformed timestamp — keep ProcessHandle liveness verdict.
+                    }
+                }
+            }
+            return true;
         } catch (Exception e) {
             return false;
         }
@@ -73,6 +109,9 @@ public class SessionEntry {
         node.put("projectDirectory", projectDirectory);
         node.put("launchMode", launchMode);
         node.put("startedAt", startedAt);
+        if (lastActiveAt != null && !lastActiveAt.isBlank()) {
+            node.put("lastActiveAt", lastActiveAt);
+        }
         node.put("endedAt", endedAt != null ? endedAt : "");
         node.put("status", status);
         node.put("pid", pid);
@@ -92,6 +131,7 @@ public class SessionEntry {
         e.projectDirectory = node.path("projectDirectory").asText("");
         e.launchMode = node.path("launchMode").asText("");
         e.startedAt = node.path("startedAt").asText("");
+        e.lastActiveAt = node.path("lastActiveAt").asText("");
         e.endedAt = node.path("endedAt").asText("");
         e.status = node.path("status").asText("unknown");
         e.pid = node.path("pid").asLong(0);

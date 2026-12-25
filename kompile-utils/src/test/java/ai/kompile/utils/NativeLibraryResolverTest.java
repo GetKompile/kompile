@@ -757,6 +757,136 @@ class NativeLibraryResolverTest {
                 NativeLibraryResolver.validateSideLoadedRuntime(List.of(lib)));
     }
 
+    @Test
+    void resolveFromClasspathFastPathIndexReusesCacheAndRecoversWhenExtractedLibOrJarChanges() throws Exception {
+        Path jar = temporaryDirectory.resolve("runtime.jar");
+        Path dataDir = Files.createDirectories(temporaryDirectory.resolve("data"));
+        String platform = NativeLibraryResolver.currentPlatform();
+        String libName = platform.startsWith("windows") ? "fastpath.dll"
+                : platform.startsWith("macosx") ? "libfastpath.dylib" : "libfastpath.so";
+
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + libName));
+            out.write("payload-v1".getBytes());
+            out.closeEntry();
+        }
+
+        String previousCp = System.getProperty("java.class.path");
+        String previousLoaderPath = System.getProperty("loader.path");
+        String previousDataDir = System.getProperty("kompile.data.dir");
+        List<Path> first = List.of();
+        List<Path> second = List.of();
+        List<Path> third = List.of();
+        List<Path> fourth = List.of();
+        try {
+            System.setProperty("java.class.path", jar.toString());
+            System.clearProperty("loader.path");
+            System.setProperty("kompile.data.dir", dataDir.toString());
+
+            first = NativeLibraryResolver.resolveFromClasspath();
+            assertEquals(1, first.size());
+            Path cacheDir = first.get(0);
+            assertEquals("payload-v1", Files.readString(cacheDir.resolve(libName)));
+
+            // Index file must have been written next to classpath-* directories.
+            long indexCount;
+            try (var stream = Files.list(cacheDir.getParent())) {
+                indexCount = stream.filter(p -> p.getFileName().toString().startsWith(".classpath-index-v1-")).count();
+            }
+            assertEquals(1L, indexCount, "expected one fast-path classpath index file");
+
+            // Second call hits the fast-path index and returns the exact same directory.
+            second = NativeLibraryResolver.resolveFromClasspath();
+            assertEquals(first, second);
+
+            // Deleting an extracted native lib must invalidate the fast path and re-extract.
+            Files.delete(cacheDir.resolve(libName));
+            third = NativeLibraryResolver.resolveFromClasspath();
+            assertEquals(first, third);
+            assertEquals("payload-v1", Files.readString(cacheDir.resolve(libName)));
+
+            // Replacing the JAR with new native content must invalidate and extract the new payload.
+            try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+                out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + libName));
+                out.write("payload-v2-changed".getBytes());
+                out.closeEntry();
+            }
+            fourth = NativeLibraryResolver.resolveFromClasspath();
+            assertEquals(1, fourth.size());
+            assertNotEquals(cacheDir, fourth.get(0));
+            assertEquals("payload-v2-changed", Files.readString(fourth.get(0).resolve(libName)));
+        } finally {
+            for (List<Path> dirs : List.of(first, second, third, fourth)) {
+                for (Path dir : dirs) {
+                    NativeLibraryResolver.releaseCacheInUseLock(dir);
+                }
+            }
+            restoreProperty("java.class.path", previousCp);
+            restoreProperty("loader.path", previousLoaderPath);
+            restoreProperty("kompile.data.dir", previousDataDir);
+        }
+    }
+
+    @Test
+    void resolveFromClasspathDuplicateNativeLibAcrossJarsUsesFirstOnClasspathAndHitsFastPath() throws Exception {
+        Path primaryJar = temporaryDirectory.resolve("primary.jar");
+        Path companionJar = temporaryDirectory.resolve("companion.jar");
+        Path dataDir = Files.createDirectories(temporaryDirectory.resolve("data-dup"));
+        String platform = NativeLibraryResolver.currentPlatform();
+        String sharedLib = platform.startsWith("windows") ? "nd4jshared.dll"
+                : platform.startsWith("macosx") ? "libnd4jshared.dylib" : "libnd4jshared.so";
+        String companionOnlyLib = platform.startsWith("windows") ? "companiononly.dll"
+                : platform.startsWith("macosx") ? "libcompaniononly.dylib" : "libcompaniononly.so";
+
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(primaryJar))) {
+            out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + sharedLib));
+            out.write("primary-jar-newer-payload-longer".getBytes());
+            out.closeEntry();
+        }
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(companionJar))) {
+            out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + sharedLib));
+            out.write("older-shorter".getBytes());
+            out.closeEntry();
+            out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + companionOnlyLib));
+            out.write("companion-extra".getBytes());
+            out.closeEntry();
+        }
+
+        String previousCp = System.getProperty("java.class.path");
+        String previousLoaderPath = System.getProperty("loader.path");
+        String previousDataDir = System.getProperty("kompile.data.dir");
+        List<Path> first = List.of();
+        List<Path> second = List.of();
+        try {
+            System.setProperty("java.class.path", primaryJar + java.io.File.pathSeparator + companionJar);
+            System.clearProperty("loader.path");
+            System.setProperty("kompile.data.dir", dataDir.toString());
+
+            first = NativeLibraryResolver.resolveFromClasspath();
+            assertEquals(1, first.size());
+            Path cacheDir = first.get(0);
+            // First JAR on classpath must win and NOT be overwritten by companionJar's different-sized copy.
+            assertEquals("primary-jar-newer-payload-longer", Files.readString(cacheDir.resolve(sharedLib)));
+            assertEquals("companion-extra", Files.readString(cacheDir.resolve(companionOnlyLib)));
+
+            long mtimeBefore = Files.getLastModifiedTime(cacheDir.resolve(sharedLib)).toMillis();
+            second = NativeLibraryResolver.resolveFromClasspath();
+            assertEquals(first, second);
+            // Warm call must hit the fast-path index without re-extracting or altering the winning library.
+            assertEquals("primary-jar-newer-payload-longer", Files.readString(cacheDir.resolve(sharedLib)));
+            assertEquals(mtimeBefore, Files.getLastModifiedTime(cacheDir.resolve(sharedLib)).toMillis());
+        } finally {
+            for (List<Path> dirs : List.of(first, second)) {
+                for (Path dir : dirs) {
+                    NativeLibraryResolver.releaseCacheInUseLock(dir);
+                }
+            }
+            restoreProperty("java.class.path", previousCp);
+            restoreProperty("loader.path", previousLoaderPath);
+            restoreProperty("kompile.data.dir", previousDataDir);
+        }
+    }
+
     private void validateRuntimeManifest() {
         NativeLibraryResolver.validateSideLoadedRuntime(List.of(temporaryDirectory));
     }

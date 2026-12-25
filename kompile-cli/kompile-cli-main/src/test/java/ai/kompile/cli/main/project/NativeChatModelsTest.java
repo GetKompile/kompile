@@ -144,6 +144,13 @@ class NativeChatModelsTest {
         assertDoesNotThrow(() -> custom.requireSupported("image"));
         assertThrows(IOException.class, () -> NativeChatModels.resolve(root, "claude", "model").requireSupported("json_schema"));
         assertDoesNotThrow(() -> NativeChatModels.resolve(root, "codex", "model").requireSupported("json_schema"));
+        // Claude Code CLI native route (oauth) supports --json-schema natively.
+        Files.writeString(Files.createDirectories(root.resolve(".kompile")).resolve("chat-config.json"),
+                "{\"provider\":\"anthropic\",\"authenticationMethod\":\"oauth\",\"model\":\"opus\"}");
+        NativeChatModels.Selection claudeCli = NativeChatModels.resolve(root, "anthropic", "opus");
+        assertEquals("CLAUDE_CLI", claudeCli.protocol());
+        assertDoesNotThrow(() -> claudeCli.requireSupported("json_schema"));
+        configure("custom", "http://127.0.0.1:1/v1");
         assertThrows(IOException.class, () -> NativeChatModels.resolve(root, "not-a-provider", "model"));
         assertThrows(IOException.class, () -> NativeChatModels.resolve(root, "opencode", "model"));
     }

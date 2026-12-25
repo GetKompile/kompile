@@ -120,4 +120,48 @@ class MemorySearchIndexTest {
         write("x.md", "project", "unrelated", minutesAgo(1));
         assertTrue(search("nonexistenttoken", null, 5).isEmpty());
     }
+
+    @Test
+    void naturalLanguageQuestionMatchesInflectedVerbsAndIgnoresStopwords() throws Exception {
+        // Reproduces LoCoMo cat1 miss: "What did Caroline research?" must match "researching"
+        // and not get swamped by stopwords ("what", "did") in unrelated sessions.
+        write("noise.md", "project", "What did Caroline do today? Caroline talked about what she did.", minutesAgo(1));
+        write("target.md", "project", "Caroline has been researching adoption agencies since June.", minutesAgo(10));
+
+        List<String> files = files(search("What did Caroline research?", null, 2));
+        assertEquals("target.md", files.get(0),
+                "Inflected 'researching' must outrank stopword-heavy noise session");
+    }
+
+    @Test
+    void searchTypesQueriesAllowedTypesInOnePassAndExcludesUntypedDocs() throws Exception {
+        write("proj.md", "project", "Startup latency analysis for chat.", minutesAgo(10));
+        write("fb.md", "feedback", "Startup latency rule for chat.", minutesAgo(5));
+        Files.writeString(memDir.resolve("MEMORY.md"), "# Index\nStartup latency note.\n", StandardCharsets.UTF_8);
+
+        List<Map<String, Object>> matches;
+        try (MemorySearchIndex index = new MemorySearchIndex(memDir)) {
+            index.open();
+            matches = index.searchTypes("startup latency", List.of("user", "feedback", "project", "reference"), 10);
+        }
+        List<String> files = files(matches);
+        assertTrue(files.contains("proj.md"), files.toString());
+        assertTrue(files.contains("fb.md"), files.toString());
+        assertTrue(!files.contains("MEMORY.md"), "untyped MEMORY.md must be excluded: " + files);
+    }
+
+    @Test
+    void openWithoutSyncRecordsUsageCountersWithoutRescanning() throws Exception {
+        write("tracked.md", "project", "Tracked recall entry.", minutesAgo(5));
+        try (MemorySearchIndex index = new MemorySearchIndex(memDir)) {
+            index.open();
+        }
+        try (MemorySearchIndex index = new MemorySearchIndex(memDir)) {
+            index.openWithoutSync();
+            index.recordRecalled(List.of("tracked.md"));
+        }
+        List<Map<String, Object>> after = search("tracked recall", "project", 5);
+        assertEquals(1, after.size());
+        assertEquals(1, ((Number) after.get(0).get("times_recalled")).intValue());
+    }
 }

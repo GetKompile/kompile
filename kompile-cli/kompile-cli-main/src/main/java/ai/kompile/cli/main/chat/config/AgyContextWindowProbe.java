@@ -173,8 +173,10 @@ final class AgyContextWindowProbe {
         }
         long prevUsage = session.usageUpdateSequence();
         long prevCmd = session.availableCommandsSequence();
+        long selectBudget = remainingMs(deadlineNanos);
+        if (selectBudget <= 0) return currentWindow;
         try {
-            session.selectOption("model", target);
+            session.selectOption("model", target, selectBudget);
         } catch (AgyAcpSession.NotStartedException ignored) {
             return currentWindow;
         }

@@ -118,8 +118,8 @@ class ActivateToolsLoopGuardTest {
 
         assertTrue(result.isError());
         assertTrue(result.getOutput().contains("Unknown group: warp_drive"));
-        assertTrue(result.getOutput().contains("files"),
-                "the error must list valid group names so the next attempt can succeed");
+        assertTrue(result.getOutput().contains("code"),
+                "the error must list valid consolidated group names so the next attempt can succeed");
     }
 
     @Test
@@ -127,12 +127,38 @@ class ActivateToolsLoopGuardTest {
         DynamicToolManager manager = dynamicManager();
         ActivateToolsTool tool = tool(manager);
 
-        // 'search' and 'network' are legacy names seen in production logs.
-        ToolResult network = tool.execute(activate("activate", "network"), context("s5"));
-        assertFalse(network.isError(), "legacy group name must map, not error");
+        // Legacy names from the older 17-group vocabulary map onto consolidated groups.
+        for (String legacy : List.of("network", "search", "files", "process", "memory",
+                "history", "evaluation", "graph_query", "graph_analysis", "graph_write")) {
+            ToolResult res = tool.execute(activate("activate", legacy), context("legacy-" + legacy));
+            assertFalse(res.isError(), "legacy group name must map, not error: " + legacy);
+        }
+    }
 
-        ToolResult search = tool.execute(activate("activate", "search"), context("s5b"));
-        assertFalse(search.isError(), "legacy group name must map, not error");
+    @Test
+    void singleToolActivationWorksByToolParamAndForgivingGroupFallback() throws Exception {
+        DynamicToolManager manager = new DynamicToolManager();
+        manager.register("read", "read tool", om.createObjectNode().put("type", "object"));
+        manager.register("lsp", "lsp tool", om.createObjectNode().put("type", "object"));
+        manager.register("websearch", "web search", om.createObjectNode().put("type", "object"));
+        ActivateToolsTool tool = tool(manager);
+
+        // Passing tool name directly in `tool` parameter activates just that tool.
+        var byTool = om.createObjectNode().put("action", "activate").put("tool", "lsp");
+        ToolResult res1 = tool.execute(byTool, context("single-1"));
+        assertFalse(res1.isError(), res1.getOutput());
+        assertTrue(manager.isActive("lsp"));
+        assertFalse(manager.isActive("websearch"));
+
+        // Passing a registered tool name in `group` falls back to activating that tool instead of erroring.
+        ToolResult res2 = tool.execute(activate("activate", "websearch"), context("single-2"));
+        assertFalse(res2.isError(), res2.getOutput());
+        assertTrue(manager.isActive("websearch"));
+
+        // Already-active core tool reports honestly without erroring.
+        ToolResult res3 = tool.execute(activate("activate", "read"), context("single-3"));
+        assertFalse(res3.isError(), res3.getOutput());
+        assertTrue(res3.getOutput().contains("already active"), res3.getOutput());
     }
 
     @Test

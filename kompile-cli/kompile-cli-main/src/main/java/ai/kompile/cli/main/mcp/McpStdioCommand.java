@@ -50,20 +50,19 @@ import ai.kompile.cli.main.chat.tools.AmbientMemoryGardener;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.BashTool;
 import ai.kompile.cli.main.chat.tools.BrowserTool;
-import ai.kompile.cli.main.chat.tools.BuiltinEvalTool;
 import ai.kompile.cli.main.chat.tools.ChannelTool;
 import ai.kompile.cli.main.chat.tools.CliTool;
-import ai.kompile.cli.main.chat.tools.ComputerTool;
 import ai.kompile.cli.main.chat.tools.ConfigArchiveTool;
-import ai.kompile.cli.main.chat.tools.PhoneTool;
 import ai.kompile.cli.main.chat.tools.ConversationImportTool;
 import ai.kompile.cli.main.chat.tools.DictationTool;
 import ai.kompile.cli.main.chat.tools.CostTool;
 import ai.kompile.cli.main.chat.tools.DiffIndexTool;
+import ai.kompile.cli.main.chat.tools.ComputerTool;
 import ai.kompile.cli.main.chat.tools.DynamicToolManager;
 import ai.kompile.cli.main.chat.tools.EditCoordinatorTool;
 import ai.kompile.cli.main.chat.tools.EditBatchTool;
 import ai.kompile.cli.main.chat.tools.EditPatchTool;
+import ai.kompile.cli.main.chat.tools.BuiltinEvalTool;
 import ai.kompile.cli.main.chat.tools.EvalTool;
 import ai.kompile.cli.main.chat.tools.DraftBatchTool;
 import ai.kompile.cli.main.chat.tools.DraftTool;
@@ -95,6 +94,7 @@ import ai.kompile.cli.main.chat.tools.McpToolResultSerializer;
 import ai.kompile.cli.main.chat.tools.ModelLibraryTool;
 import ai.kompile.cli.main.chat.tools.ModelWorkflowTool;
 import ai.kompile.cli.main.chat.tools.PatchTool;
+import ai.kompile.cli.main.chat.tools.PhoneTool;
 import ai.kompile.cli.main.chat.tools.ProcessLogTool;
 import ai.kompile.cli.main.chat.tools.ProcessManagementTool;
 import ai.kompile.cli.main.chat.tools.ProcessNotificationHub;
@@ -299,6 +299,9 @@ public class McpStdioCommand implements Callable<Integer> {
 
     /** Enforcer tool call guard — blocks tool calls that violate active enforcer policy. */
     private volatile EnforcerToolCallGuard enforcerGuard;
+    /** Deterministic failed-edit gate: blocks unrelated operations until every failed edit succeeds. */
+    private final ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker failedEditTracker =
+            new ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker();
     private ai.kompile.cli.main.chat.enforcer.JudgeControl mcpJudgeControl;
 
     private synchronized ai.kompile.cli.main.chat.enforcer.JudgeControl mcpJudgeControl() {
@@ -360,6 +363,59 @@ public class McpStdioCommand implements Callable<Integer> {
                 t.setDaemon(true);
                 return t;
             });
+
+    /**
+     * Bounded single-thread writer for cross-process file-locked audit/usage journal appends
+     * ({@code all-tool-calls.jsonl} and {@code tool-usage.jsonl}). Running these off the
+     * JSON-RPC response path prevents 250 MiB journal trim/lock contention from stalling
+     * completed tool responses for tens of seconds. Drained on {@link #stopEngine()}.
+     */
+    private final ExecutorService bookkeepingExecutor =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.LinkedBlockingQueue<>(2048),
+                    r -> {
+                        Thread t = new Thread(r, "mcp-bookkeeping");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+
+    void submitBookkeeping(Runnable task) {
+        if (task == null) return;
+        try {
+            bookkeepingExecutor.execute(() -> {
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    System.err.println("[MCP] Async bookkeeping failure: " + t.getMessage());
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // Engine is shutting down; drop late bookkeeping rather than failing a response.
+        }
+    }
+
+    private void recordAuditAsync(String toolName,
+                                  Map<String, Object> originalArguments,
+                                  Map<String, Object> effectiveArguments,
+                                  String decision,
+                                  String reason,
+                                  boolean isError,
+                                  long durationMs) {
+        McpToolAuditLogger logger = auditLogger;
+        if (logger == null) return;
+        Map<String, Object> origCopy = originalArguments == null ? null : new LinkedHashMap<>(originalArguments);
+        Map<String, Object> effCopy = effectiveArguments == null ? null : new LinkedHashMap<>(effectiveArguments);
+        submitBookkeeping(() -> logger.recordDecision(
+                toolName, origCopy, effCopy, decision, reason, isError, durationMs));
+    }
+
+    void flushBookkeepingForTest(long timeoutMs) throws InterruptedException {
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        submitBookkeeping(latch::countDown);
+        latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
 
     /** In-flight tools/call requests by JSON-RPC id. notifications/cancelled aborts the
      *  matching call, and after a cancel no progress notification or response may be
@@ -691,7 +747,8 @@ public class McpStdioCommand implements Callable<Integer> {
                 new ai.kompile.cli.common.metrics.ToolUsageRecorder() {
                     @Override
                     public void record(ai.kompile.cli.common.metrics.ToolCallUsage usage) {
-                        ai.kompile.cli.main.chat.ToolCallIndex.getInstance().recordUsageDirect(usage);
+                        submitBookkeeping(() ->
+                                ai.kompile.cli.main.chat.ToolCallIndex.getInstance().recordUsageDirect(usage));
                     }
 
                     @Override
@@ -700,7 +757,8 @@ public class McpStdioCommand implements Callable<Integer> {
                         return null;
                     }
                 }).withDetails(new ai.kompile.cli.common.metrics.ToolInvocationDetails(
-                        ai.kompile.cli.common.KompileHome.homeDirectory().toPath().resolve("conversations/tool-calls")));
+                        ai.kompile.cli.common.KompileHome.homeDirectory().toPath().resolve("conversations/tool-calls")),
+                        this::submitBookkeeping);
 
         // Load enforcer tool call guard from environment (if enforcer mode is active)
         enforcerGuard = EnforcerToolCallGuard.fromEnvironment(om, wd);
@@ -833,12 +891,14 @@ public class McpStdioCommand implements Callable<Integer> {
             final InFlightCall inFlight = new InFlightCall();
             if (callKey != null) inFlightCalls.put(callKey, inFlight);
             toolExecutor.submit(() -> SessionEnvironment.run(overlay, () -> {
+                boolean responseSent = false;
                 try {
                     CURRENT_CALL.set(inFlight);
                     int listedBefore = growsOnActivation() ? dynamicToolManager.getActiveToolIds().size() : -1;
                     JsonNode response = handleMessage(msg, tools, om);
                     try {
                         sendResponse(response, inFlight);
+                        responseSent = true;
                     } finally {
                         // An activation grew a worker's list: the host re-reads it (OpenCode
                         // handles list_changed) after the call's response is out.
@@ -846,8 +906,22 @@ public class McpStdioCommand implements Callable<Integer> {
                             sendToolsListChanged();
                         }
                     }
-                } catch (Exception e) {
-                    System.err.println("[MCP] Error executing tool: " + e.getMessage());
+                } catch (Throwable t) {
+                    String errMsg = t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
+                    System.err.println("[MCP] Error executing tool: " + errMsg);
+                    if (!responseSent && msg.has("id") && !msg.get("id").isNull()) {
+                        try {
+                            ObjectNode errResp = om.createObjectNode();
+                            errResp.put("jsonrpc", "2.0");
+                            errResp.set("id", msg.get("id"));
+                            ObjectNode errObj = errResp.putObject("error");
+                            errObj.put("code", -32603);
+                            errObj.put("message", errMsg);
+                            sendResponse(errResp, inFlight);
+                        } catch (Throwable sendFailure) {
+                            System.err.println("[MCP] Failed to send error response: " + sendFailure.getMessage());
+                        }
+                    }
                 } finally {
                     if (callKey != null) inFlightCalls.remove(callKey);
                     CURRENT_CALL.remove();
@@ -926,6 +1000,15 @@ public class McpStdioCommand implements Callable<Integer> {
     /** Stops this engine taking work and ends its session tracking and coordination. */
     private void stopEngine() {
         toolExecutor.shutdownNow();
+        bookkeepingExecutor.shutdown();
+        try {
+            if (!bookkeepingExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                bookkeepingExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            bookkeepingExecutor.shutdownNow();
+        }
         if (sessionTracker != null) sessionTracker.shutdown();
         if (coordinator != null) coordinator.shutdown();
         if (customMcpTools != null) customMcpTools.close();
@@ -1261,7 +1344,7 @@ public class McpStdioCommand implements Callable<Integer> {
                         result.set("result", callResult);
                         if (sessionTracker != null) sessionTracker.recordToolCall(toolName, true, 0);
                         if (auditLogger != null) {
-                            auditLogger.recordDecision(toolName, originalArgMap, null,
+                            recordAuditAsync(toolName, originalArgMap, null,
                                     "subagent_delegation_blocked", "nested delegation", true, 0);
                         }
                         if (usageAccounting != null && usageCtx != null) {
@@ -1284,7 +1367,7 @@ public class McpStdioCommand implements Callable<Integer> {
                         if (sessionTracker != null) sessionTracker.recordToolCall(toolName, true, 0);
                         if (progressLogger != null) progressLogger.toolError("unknown", toolName, 0, errorText);
                         if (auditLogger != null) {
-                            auditLogger.recordDecision(toolName, originalArgMap, null,
+                            recordAuditAsync(toolName, originalArgMap, null,
                                     reasonCode, errorText, true, 0);
                         }
                         if (usageAccounting != null && usageCtx != null) {
@@ -1314,7 +1397,7 @@ public class McpStdioCommand implements Callable<Integer> {
                                     progressLogger.toolError("gateway-blocked", toolName, 0, gatewayDecision.reason);
                                 }
                                 if (auditLogger != null) {
-                                    auditLogger.recordDecision(toolName, originalArgMap, effectiveArgMap,
+                                    recordAuditAsync(toolName, originalArgMap, effectiveArgMap,
                                             "gateway_blocked", gatewayDecision.reason, true, 0);
                                 }
                                 if (usageAccounting != null && usageCtx != null) {
@@ -1350,7 +1433,7 @@ public class McpStdioCommand implements Callable<Integer> {
                                 if (sessionTracker != null) sessionTracker.recordToolCall(toolName, true, 0);
                                 if (progressLogger != null) progressLogger.toolError("memory-mandate-blocked", toolName, 0, memoryGateRefusal);
                                 if (auditLogger != null) {
-                                    auditLogger.recordDecision(toolName, originalArgMap, effectiveArgMap,
+                                    recordAuditAsync(toolName, originalArgMap, effectiveArgMap,
                                             "memory_mandate_blocked", memoryGateRefusal, true, 0);
                                 }
                                 if (usageAccounting != null && usageCtx != null) {
@@ -1366,9 +1449,12 @@ public class McpStdioCommand implements Callable<Integer> {
                         }
 
                         // Enforcer gate: check the final tool call against policy BEFORE execution.
+                        Path effectiveWorkDir = workDir != null
+                                ? Paths.get(workDir) : Paths.get(System.getProperty("user.dir"));
                         {
                             var guardDecision = EnforcerToolCallGuard.evaluateSession(
-                                    enforcerGuard, coordinator, toolName, effectiveArgMap, mcpJudgeControl(), om);
+                                    enforcerGuard, coordinator, failedEditTracker, effectiveWorkDir,
+                                    toolName, effectiveArgMap, mcpJudgeControl(), om);
                             if (!guardDecision.isAllowed()) {
                                 ObjectNode callResult = om.createObjectNode();
                                 String blockMsg = "BLOCKED by enforcer: " + guardDecision.blockMessage();
@@ -1381,7 +1467,7 @@ public class McpStdioCommand implements Callable<Integer> {
                                 if (sessionTracker != null) sessionTracker.recordToolCall(toolName, true, 0);
                                 if (progressLogger != null) progressLogger.toolError("enforcer-blocked", toolName, 0, guardDecision.blockMessage());
                                 if (auditLogger != null) {
-                                    auditLogger.recordDecision(toolName, originalArgMap, effectiveArgMap,
+                                    recordAuditAsync(toolName, originalArgMap, effectiveArgMap,
                                             "enforcer_blocked", guardDecision.blockMessage(), true, 0);
                                 }
                                 if (usageAccounting != null && usageCtx != null) {
@@ -1451,7 +1537,7 @@ public class McpStdioCommand implements Callable<Integer> {
                                                 backgroundModelEvents);
                                     }
                                     if (auditLogger != null) {
-                                        auditLogger.recordDecision(toolName, auditOriginal, auditEffective,
+                                        recordAuditAsync(toolName, auditOriginal, auditEffective,
                                                 backgroundAuditDecision, backgroundAuditReason,
                                                 tr.isError(), backgroundDuration);
                                     }
@@ -1471,7 +1557,7 @@ public class McpStdioCommand implements Callable<Integer> {
                                                 backgroundModelEvents);
                                     }
                                     if (auditLogger != null) {
-                                        auditLogger.recordDecision(toolName, auditOriginal, auditEffective,
+                                        recordAuditAsync(toolName, auditOriginal, auditEffective,
                                                 backgroundAuditDecision, appendAuditReason(backgroundAuditReason, e.getMessage()),
                                                 true, backgroundDuration);
                                     }
@@ -1518,7 +1604,7 @@ public class McpStdioCommand implements Callable<Integer> {
                             long callDuration = System.currentTimeMillis() - callStart;
                             if (sessionTracker != null) sessionTracker.recordToolCall(toolName, tr.isError(), callDuration);
                             if (auditLogger != null) {
-                                auditLogger.recordDecision(toolName, originalArgMap, argMap,
+                                recordAuditAsync(toolName, originalArgMap, argMap,
                                         auditDecision, auditReason, tr.isError(), callDuration);
                             }
                             ToolResult rawResult = tr;
@@ -1576,6 +1662,7 @@ public class McpStdioCommand implements Callable<Integer> {
                                     toolName,
                                     om.valueToTree(argMap).toString(),
                                     !tr.isError());
+                            failedEditTracker.observeToolResult(toolName, argMap, tr, effectiveWorkDir);
 
                             // Log completion
                             if (progressLogger != null && callId != null) {
@@ -1590,7 +1677,7 @@ public class McpStdioCommand implements Callable<Integer> {
 
                             if (sessionTracker != null) sessionTracker.recordToolCall(toolName, tr.isError(), callDuration);
                             if (auditLogger != null) {
-                                auditLogger.recordDecision(toolName, originalArgMap, argMap,
+                                recordAuditAsync(toolName, originalArgMap, argMap,
                                         auditDecision, auditReason, tr.isError(), callDuration);
                             }
 
@@ -1727,13 +1814,15 @@ public class McpStdioCommand implements Callable<Integer> {
                 }
             }
             return result;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             ObjectNode errResp = om.createObjectNode();
             errResp.put("jsonrpc", "2.0");
             if (idNode != null) errResp.set("id", idNode);
             ObjectNode error = errResp.putObject("error");
             error.put("code", -32603);
-            error.put("message", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            error.put("message", e.getMessage() != null
+                    ? e.getClass().getSimpleName() + ": " + e.getMessage()
+                    : e.getClass().getSimpleName());
             return errResp;
         }
     }
@@ -2276,9 +2365,6 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new ComputerTool(), om, wd);
         registerCliTool(tools, new PhoneTool(), om, wd);
 
-        // ── Built-in pure-Java benchmark evaluations ──────────────────────
-        registerCliTool(tools, new BuiltinEvalTool(), om, wd);
-
         // ── Ambient memory gardening ──────────────────────────────────────
         Path memoryDir = MemoryTool.memoryDirectory("project", wd);
         ambientGardener = new AmbientMemoryGardener(memoryDir);
@@ -2341,6 +2427,12 @@ public class McpStdioCommand implements Callable<Integer> {
         tools.put(evalTool.id(), new ToolDef(evalTool.id(), evalTool.description(), evalTool.parameterSchema(),
             evalTool.mcpAnnotations(),
             args -> { try { return evalTool.execute(om.valueToTree(args), ctx(wd)); } catch (Exception e) { return ToolResult.error(e.getMessage()); } }));
+
+        // ── Built-in pure-Java benchmark evaluations (evals/run.sh) ──────
+        var builtinEvalTool = new BuiltinEvalTool();
+        tools.put(builtinEvalTool.id(), new ToolDef(builtinEvalTool.id(), builtinEvalTool.description(), builtinEvalTool.parameterSchema(),
+            builtinEvalTool.mcpAnnotations(),
+            args -> { try { return builtinEvalTool.execute(om.valueToTree(args), ctx(wd)); } catch (Exception e) { return ToolResult.error(e.getMessage()); } }));
 
         // Wire session tracker into subagent runner for post-completion evaluation
         subagentRunner.setSessionTracker(sessionTracker);

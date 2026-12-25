@@ -1555,6 +1555,15 @@ public class CoordinationStateManager {
     }
 
     /**
+     * Read-only agent snapshot for passive observers (activity dashboard).
+     * Agent files are published atomically via rename, so lock-free stat+cache reads
+     * avoid contending on the global coordinator lock across concurrent chats.
+     */
+    public List<AgentEntry> snapshotAgents() {
+        return readJsonFilesReadOnly(agentsDir, "*.agent.json", AgentEntry.class, agentSnapshotCache);
+    }
+
+    /**
      * Query agent sessions, optionally including stale entries.
      */
     public List<AgentEntry> queryAgents(boolean includeStale) {
@@ -2859,20 +2868,19 @@ public class CoordinationStateManager {
      */
     public List<ProcessCoordEntry> snapshotProcesses() {
         try {
-            return withCoordinatorLock(() -> {
-                List<ProcessCoordEntry> all = readProcessEntries();
-                List<ProcessCoordEntry> active = new ArrayList<>();
-                for (ProcessCoordEntry entry : all) {
-                    if (!hasSafeProcessIdentity(entry) || entry.isStale()) {
-                        continue;
-                    }
-                    active.add(entry);
+            List<ProcessCoordEntry> all = readJsonFilesReadOnly(
+                    processesDir, "*.proc.json", ProcessCoordEntry.class, processSnapshotCache);
+            List<ProcessCoordEntry> active = new ArrayList<>();
+            for (ProcessCoordEntry entry : all) {
+                if (!hasSafeProcessIdentity(entry) || entry.isStale()) {
+                    continue;
                 }
-                return active;
-            });
+                active.add(entry);
+            }
+            return active;
         } catch (Exception e) {
             // Transient failures return null rather than an empty list: a passive
-            // observer must never mistake a lost lock race for mass eviction.
+            // observer must never mistake a transient I/O race for mass eviction.
             return null;
         }
     }
@@ -3288,6 +3296,51 @@ public class CoordinationStateManager {
 
     private List<ProcessCoordEntry> readProcessEntries() {
         return readJsonFiles(processesDir, "*.proc.json", ProcessCoordEntry.class);
+    }
+
+    private record CachedCoordEntry<T>(long modifiedMillis, long size, T value) {}
+    private final ConcurrentHashMap<Path, CachedCoordEntry<ProcessCoordEntry>> processSnapshotCache =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Path, CachedCoordEntry<AgentEntry>> agentSnapshotCache =
+            new ConcurrentHashMap<>();
+
+    private <T> List<T> readJsonFilesReadOnly(Path dir, String glob, Class<T> type,
+                                              ConcurrentHashMap<Path, CachedCoordEntry<T>> cache) {
+        List<T> result = new ArrayList<>();
+        if (!Files.isDirectory(dir)) {
+            cache.clear();
+            return result;
+        }
+        Set<Path> seen = new HashSet<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, glob)) {
+            for (Path file : stream) {
+                seen.add(file);
+                try {
+                    java.nio.file.attribute.BasicFileAttributes attrs = Files.readAttributes(
+                            file, java.nio.file.attribute.BasicFileAttributes.class);
+                    long mtime = attrs.lastModifiedTime().toMillis();
+                    long size = attrs.size();
+                    CachedCoordEntry<T> cached = cache.get(file);
+                    if (cached != null && cached.modifiedMillis() == mtime && cached.size() == size) {
+                        result.add(cached.value());
+                        continue;
+                    }
+                    T entry = mapper.readValue(file.toFile(), type);
+                    if (!hasRequiredIdentity(entry)) {
+                        cache.remove(file);
+                        continue;
+                    }
+                    cache.put(file, new CachedCoordEntry<>(mtime, size, entry));
+                    result.add(entry);
+                } catch (IOException ignored) {
+                    // Passive observer: skip vanished or mid-transition files without mutating/quarantining.
+                }
+            }
+        } catch (IOException ignored) {
+            // Transient listing failure — preserve cache for next pass.
+        }
+        cache.keySet().retainAll(seen);
+        return result;
     }
 
     private <T> List<T> readJsonFiles(Path dir, String glob, Class<T> type) {

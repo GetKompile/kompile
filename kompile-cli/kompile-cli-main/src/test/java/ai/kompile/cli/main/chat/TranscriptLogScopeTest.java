@@ -588,7 +588,13 @@ class TranscriptLogScopeTest {
                 assertEquals("READY", ready.get(10, TimeUnit.SECONDS));
                 java.io.IOException busy = assertThrows(java.io.IOException.class,
                         () -> TranscriptLogScope.open("shared", tempDir, true));
-                assertTrue(busy.getMessage().contains("already running"));
+                assertTrue(busy.getMessage().contains("already running"), busy.getMessage());
+                assertTrue(busy.getMessage().contains("PID " + owner.pid()), busy.getMessage());
+                var externalOwner = TranscriptLogScope.findActiveOwner("shared");
+                assertTrue(externalOwner.isPresent(), "live external lock holder must be detected");
+                assertEquals(owner.pid(), externalOwner.get().pid());
+                assertFalse(externalOwner.get().ownedByCurrentProcess());
+                assertTrue(externalOwner.get().badge().contains("PID " + owner.pid()));
                 assertSame(env.terminal, System.err);
                 assertEquals("configured-root", TranscriptLogScope.currentTranscriptId());
                 // Different chats remain independent even while that transcript is owned.
@@ -600,8 +606,22 @@ class TranscriptLogScopeTest {
                 owner.getOutputStream().close();
                 assertTrue(owner.waitFor(10, TimeUnit.SECONDS));
                 assertEquals(0, owner.exitValue());
+                assertTrue(TranscriptLogScope.findActiveOwner("shared").isEmpty(),
+                        "exited process must no longer be reported as active owner");
                 try (TranscriptLogScope resumed = TranscriptLogScope.open("shared", tempDir, true)) {
                     assertEquals("shared", TranscriptLogScope.currentTranscriptId());
+                    var selfOwner = TranscriptLogScope.findActiveOwner("shared");
+                    assertTrue(selfOwner.isPresent());
+                    assertTrue(selfOwner.get().ownedByCurrentProcess());
+                    assertEquals("[running: this terminal]", selfOwner.get().badge());
+                    // Querying findActiveOwner for our own session must never drop the POSIX lock.
+                    assertThrows(java.nio.channels.OverlappingFileLockException.class, () -> {
+                        try (var channel = java.nio.channels.FileChannel.open(
+                                resumed.logFile().resolveSibling("writer.lock"),
+                                java.nio.file.StandardOpenOption.WRITE)) {
+                            try (var ignored = channel.tryLock()) { }
+                        }
+                    });
                 }
             } finally {
                 owner.destroyForcibly();

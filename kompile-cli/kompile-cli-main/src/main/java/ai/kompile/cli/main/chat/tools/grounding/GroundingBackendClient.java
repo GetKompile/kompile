@@ -251,9 +251,9 @@ public class GroundingBackendClient {
 
     private static final class JdkHttpTransport implements Transport {
 
-        private final HttpClient sharedClient = HttpClient.newBuilder()
-                .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
-                .build();
+        private HttpClient client(Duration connectTimeout) {
+            return ai.kompile.cli.common.http.KompileHttpClient.sharedHttpClient(connectTimeout);
+        }
 
         @Override
         public GroundingResponse postJson(String url, String jsonBody, Duration readTimeout) {
@@ -337,7 +337,7 @@ public class GroundingBackendClient {
                     .GET()
                     .build();
             try {
-                HttpResponse<byte[]> resp = sharedClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                HttpResponse<byte[]> resp = client(DEFAULT_CONNECT_TIMEOUT).send(request, HttpResponse.BodyHandlers.ofByteArray());
                 return new BinaryResponse(resp.statusCode(), resp.body() != null ? resp.body() : new byte[0]);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -348,9 +348,10 @@ public class GroundingBackendClient {
         }
 
         private GroundingResponse sendString(HttpRequest request, Duration readTimeout) {
-            HttpClient client = readTimeout.compareTo(DEFAULT_CONNECT_TIMEOUT) < 0
-                    ? HttpClient.newBuilder().connectTimeout(readTimeout).build()
-                    : sharedClient;
+            Duration connectTimeout = readTimeout.compareTo(DEFAULT_CONNECT_TIMEOUT) < 0
+                    ? readTimeout
+                    : DEFAULT_CONNECT_TIMEOUT;
+            HttpClient client = client(connectTimeout);
             try {
                 HttpResponse<String> resp = client.send(
                         request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));

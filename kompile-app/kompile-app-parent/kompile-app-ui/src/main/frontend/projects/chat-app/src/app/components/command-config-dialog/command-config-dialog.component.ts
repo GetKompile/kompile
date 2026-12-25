@@ -36,6 +36,8 @@ import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/
 interface RouteUpdate { ok?: boolean; status?: string; framework?: string; model?: string; }
 type FailoverTarget = 'lead' | 'child';
 interface FailoverDraft extends ModelFailoverPolicy { target: FailoverTarget; }
+type CommandEnforcerTarget = 'process' | 'build';
+interface CommandEnforcerDraft { target: CommandEnforcerTarget; enabled: boolean; bannedPatterns: string; }
 /** One subagent route being edited; every field is a reference (credential NAME), never a secret. */
 interface SubagentRouteDraft {
   role: string; provider: string; model: string; authenticationMethod: string; credentialName: string; thinking: string;
@@ -266,6 +268,69 @@ export interface CommandConfigDialogData {
                 [(ngModel)]="route.thinking"></label>
             </fieldset>
           </ng-template>
+        </section>
+
+        <!-- Process Enforcer (/process-enforcer) -->
+        <section class="cc-section" data-testid="process-enforcer-config">
+          <header class="cc-section-header">
+            <span class="cc-title">Process enforcer</span>
+            <span class="cc-meta" *ngIf="processEnforcer">{{ processEnforcer.enabled !== false ? 'on' : 'off' }}</span>
+          </header>
+          <p class="cc-hint">Deterministically blocks shell and background process commands matching regex ban patterns (<code>/process-enforcer</code>).</p>
+          <ng-container *ngIf="processEnforcer; else processEnforcerUnavailable">
+            <p data-testid="process-enforcer-persisted">
+              Saved: {{ processEnforcer.enabled !== false ? 'ON' : 'OFF' }}.
+              Banned patterns: {{ processEnforcer.bannedPatterns?.join(', ') || 'None' }}
+            </p>
+            <p class="cc-error" *ngIf="processEnforcer.error">{{ processEnforcer.error }}</p>
+            <button mat-button type="button" data-testid="process-enforcer-edit" [disabled]="policyLocked()"
+              *ngIf="enforcerDraft?.target !== 'process'" (click)="editCommandEnforcer('process')">Edit process enforcer</button>
+            <fieldset *ngIf="enforcerDraft?.target === 'process' && enforcerDraft as draft" [disabled]="busy() || !!policySaving">
+              <legend>Draft process enforcer</legend>
+              <label><input type="checkbox" name="processEnforcerEnabled" data-testid="process-enforcer-enabled"
+                [(ngModel)]="draft.enabled"> Enable process enforcer</label>
+              <label>Banned process patterns (one case-insensitive regex per line)
+                <textarea class="cc-input" name="processEnforcerBans" rows="3" data-testid="process-enforcer-bans"
+                  placeholder="e.g. pkill\s+-9" [(ngModel)]="draft.bannedPatterns"></textarea></label>
+              <button mat-flat-button type="button" data-testid="process-enforcer-save" [disabled]="busy() || !!policySaving"
+                (click)="saveCommandEnforcer()">{{ policySaving === 'process-enforcer' ? 'Saving…' : 'Save' }}</button>
+              <button mat-button type="button" data-testid="process-enforcer-cancel" (click)="cancelPolicy()">Cancel</button>
+            </fieldset>
+          </ng-container>
+          <ng-template #processEnforcerUnavailable><p class="cc-empty">Process enforcer policy is unavailable from the CLI.</p></ng-template>
+        </section>
+
+        <!-- Build Enforcer (/build-enforcer) -->
+        <section class="cc-section" data-testid="build-enforcer-config">
+          <header class="cc-section-header">
+            <span class="cc-title">Build enforcer</span>
+            <span class="cc-meta" *ngIf="buildEnforcer">{{ buildEnforcer.enabled !== false ? 'on' : 'off' }}</span>
+          </header>
+          <p class="cc-hint">Redirects raw-shell build tools to <code>build</code> and blocks build commands matching regex ban patterns (<code>/build-enforcer</code>).</p>
+          <ng-container *ngIf="buildEnforcer; else buildEnforcerUnavailable">
+            <p data-testid="build-enforcer-persisted">
+              Saved: {{ buildEnforcer.enabled !== false ? 'ON' : 'OFF' }}.
+              Banned patterns: {{ buildEnforcer.bannedPatterns?.join(', ') || 'None' }}
+            </p>
+            <p class="cc-hint" *ngIf="buildEnforcer.builtInBuildTools?.length">
+              Built-in redirected tools: {{ buildEnforcer.builtInBuildTools?.join(', ') }}
+            </p>
+            <p class="cc-error" *ngIf="buildEnforcer.error">{{ buildEnforcer.error }}</p>
+            <button mat-button type="button" data-testid="build-enforcer-edit" [disabled]="policyLocked()"
+              *ngIf="enforcerDraft?.target !== 'build'" (click)="editCommandEnforcer('build')">Edit build enforcer</button>
+            <fieldset *ngIf="enforcerDraft?.target === 'build' && enforcerDraft as draft" [disabled]="busy() || !!policySaving">
+              <legend>Draft build enforcer</legend>
+              <label><input type="checkbox" name="buildEnforcerEnabled" data-testid="build-enforcer-enabled"
+                [(ngModel)]="draft.enabled"> Enable build enforcer</label>
+              <label>Banned build command patterns (one case-insensitive regex per line)
+                <textarea class="cc-input" name="buildEnforcerBans" rows="3" data-testid="build-enforcer-bans"
+                  placeholder="e.g. mvn.*deploy" [(ngModel)]="draft.bannedPatterns"></textarea></label>
+              <button mat-flat-button type="button" data-testid="build-enforcer-save" [disabled]="busy() || !!policySaving"
+                (click)="saveCommandEnforcer()">{{ policySaving === 'build-enforcer' ? 'Saving…' : 'Save' }}</button>
+              <button mat-button type="button" data-testid="build-enforcer-cancel" (click)="cancelPolicy()">Cancel</button>
+            </fieldset>
+          </ng-container>
+          <ng-template #buildEnforcerUnavailable><p class="cc-empty">Build enforcer policy is unavailable from the CLI.</p></ng-template>
         </section>
 
         <ng-container *ngTemplateOutlet="ladder; context: {$implicit: 'lead'}"></ng-container>
@@ -782,10 +847,13 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   continueMenu: CommandEventData | null;
   judgeMenu: CommandEventData | null;
   subagents: CommandEventData | null = null;
+  processEnforcer: CommandEventData | null = null;
+  buildEnforcer: CommandEventData | null = null;
   failover: CommandEventData | null = null;
   subagentDraft: SubagentDraft | null = null;
+  enforcerDraft: CommandEnforcerDraft | null = null;
   failoverDraft: FailoverDraft | null = null;
-  policySaving: 'subagents' | FailoverTarget | null = null;
+  policySaving: 'subagents' | 'process-enforcer' | 'build-enforcer' | FailoverTarget | null = null;
   policyError: string | null = null;
   durableMenu: DurableSubagentsMenu | null = null;
   durableOutcome: DurableSubagentsOutcome | null = null;
@@ -881,6 +949,8 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
           this.continueMenu = snapshot?.continue ?? this.continueMenu;
           this.judgeMenu = snapshot?.judge ?? this.judgeMenu;
           this.subagents = snapshot?.subagents ?? this.subagents;
+          this.processEnforcer = snapshot?.processEnforcer ?? this.processEnforcer;
+          this.buildEnforcer = snapshot?.buildEnforcer ?? this.buildEnforcer;
           this.failover = snapshot?.failover ?? this.failover;
           const children: SessionConfigSnapshot & { durableSubagents?: unknown } = snapshot;
           this.durableMenu = durableSubagentsMenu(children?.durableSubagents) ?? this.durableMenu;
@@ -1009,7 +1079,28 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   }
 
   policyLocked(): boolean {
-    return this.busy() || this.refreshing || !!this.policySaving || !!this.subagentDraft || !!this.failoverDraft;
+    return this.busy() || this.refreshing || !!this.policySaving || !!this.subagentDraft || !!this.enforcerDraft || !!this.failoverDraft;
+  }
+
+  editCommandEnforcer(target: CommandEnforcerTarget): void {
+    const current = target === 'process' ? this.processEnforcer : this.buildEnforcer;
+    if (this.policyLocked() || !current) return;
+    this.policyError = null;
+    this.enforcerDraft = {
+      target,
+      enabled: current.enabled !== false,
+      bannedPatterns: (current.bannedPatterns || []).join('\n')
+    };
+  }
+
+  saveCommandEnforcer(): void {
+    if (this.busy() || this.policySaving || !this.enforcerDraft) return;
+    const draft = this.enforcerDraft;
+    const bannedPatterns = [...new Set(draft.bannedPatterns.split('\n').map(line => line.trim()).filter(Boolean))];
+    const cmd = draft.target === 'process' ? '/process-enforcer' : '/build-enforcer';
+    this.policySaving = draft.target === 'process' ? 'process-enforcer' : 'build-enforcer';
+    this.policyError = null;
+    this.data.dispatch(cmd + ' save ' + JSON.stringify({ enabled: draft.enabled, bannedPatterns }));
   }
 
   editSubagents(): void {
@@ -1124,6 +1215,7 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   cancelPolicy(): void {
     if (this.policySaving) return;
     this.subagentDraft = null;
+    this.enforcerDraft = null;
     this.failoverDraft = null;
     this.fallbackCatalog = undefined;
     this.fallbackRoute = {};
@@ -1382,6 +1474,8 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   private applyOutcome(outcome: CommandOutcome): void {
     const data = outcome?.data;
     if (data?.menu === 'subagent-config' && data.maxConcurrent !== undefined) this.subagents = data;
+    if (data?.menu === 'process-enforcer') this.processEnforcer = data;
+    if (data?.menu === 'build-enforcer') this.buildEnforcer = data;
     if (data?.menu === 'failover') {
       if (data.scope === 'subagent') {
         if (this.subagents) this.subagents = { ...this.subagents,
@@ -1414,7 +1508,11 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
       if (children) this.durableMenu = children;
       this.durableOutcome = { ok: outcome.ok, text: outcome.text || '', data: children };
     }
-    if (this.policySaving && command === (this.policySaving === 'lead' ? 'model' : 'subagent-config')) {
+    const expectedPolicyCommand = this.policySaving === 'lead' ? 'model'
+      : this.policySaving === 'process-enforcer' ? 'process-enforcer'
+        : this.policySaving === 'build-enforcer' ? 'build-enforcer'
+          : 'subagent-config';
+    if (this.policySaving && command === expectedPolicyCommand) {
       this.policySaving = null;
       if (outcome.ok) { this.cancelPolicy(); this.loadSnapshot(); }
       else this.policyError = outcome.text || outcome.status || 'The policy was not saved.';

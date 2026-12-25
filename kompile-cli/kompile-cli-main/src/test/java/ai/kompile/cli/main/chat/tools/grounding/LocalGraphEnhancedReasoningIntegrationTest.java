@@ -575,4 +575,78 @@ class LocalGraphEnhancedReasoningIntegrationTest {
         assertEquals(PermissionService.PermissionResult.ALLOWED,
                 perms.check(null, "graph_psl", "PSL MAP inference"));
     }
+
+    @Test
+    void enhancedVerifySurfacesMultiHopPathsObservedFactsAndBlocksVPivots() throws Exception {
+        // Build an open-schema crawled graph (hashed semantic IDs, human-readable labels, no hand-authored rules).
+        UnifiedGraph openGraph = new UnifiedGraph().graphId("open-schema");
+        openGraph.addEntity(GraphEntity.builder("ent:alice").type("PERSON").label("Alice").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:bob").type("PERSON").label("Bob").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:acmenyc").type("ORG").label("AcmeNYC").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:acme").type("ORG").label("Acme Corporation").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:nyc").type("LOCATION").label("NYC").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:secops").type("TEAM").label("SecOps").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:vault").type("SYSTEM").label("AuditVault").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:globex").type("ORG").label("Globex").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:ceeu").type("CERT").label("CE-EU").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:nordic").type("ORG").label("NordicFab").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("ent:act").type("PRODUCT").label("ActuatorZ9").confidence(0.95).build());
+        openGraph.addEntity(GraphEntity.builder("chunk:1").type("CHUNK").label("Chunk 1").confidence(1.0).build());
+
+        // Valid multi-hop chains
+        openGraph.addRelation(GraphRelation.builder("r-w1", "ent:alice", "ent:acmenyc").type("WORKS_AT").confidence(0.95).build());
+        openGraph.addRelation(GraphRelation.builder("r-w2", "ent:bob", "ent:acmenyc").type("WORKS_AT").confidence(0.95).build());
+        openGraph.addRelation(GraphRelation.builder("r-sub", "ent:acme", "ent:acmenyc").type("HAS_SUBSIDIARY").confidence(0.95).build());
+        openGraph.addRelation(GraphRelation.builder("r-hq", "ent:acme", "ent:nyc").type("HEADQUARTERED_IN").confidence(0.95).build());
+        openGraph.addRelation(GraphRelation.builder("r-mem", "ent:alice", "ent:secops").type("MEMBER_OF").confidence(0.95).build());
+        openGraph.addRelation(GraphRelation.builder("r-acc", "ent:secops", "ent:vault").type("HAS_ACCESS_TO").confidence(0.95).build());
+        openGraph.addRelation(GraphRelation.builder("r-mfg", "ent:act", "ent:nordic").type("MANUFACTURED_BY").confidence(0.95).build());
+        openGraph.addRelation(GraphRelation.builder("r-cert", "ent:nordic", "ent:ceeu").type("CERTIFIED_UNDER").confidence(0.95).build());
+        // Structural container edges linking unrelated Alice & Globex through the same CHUNK
+        openGraph.addRelation(GraphRelation.builder("r-c1", "ent:alice", "chunk:1").type("MENTIONED_IN").confidence(1.0).build());
+        openGraph.addRelation(GraphRelation.builder("r-c2", "ent:globex", "chunk:1").type("MENTIONED_IN").confidence(1.0).build());
+        openGraph.save(graphPath);
+
+        AskGraphVerifyTool verifyTool = new AskGraphVerifyTool((String) null, mapper);
+
+        // 1. 2-hop compositional chain with inverse HAS_SUBSIDIARY: human-readable labels, verdict remains sound UNKNOWN
+        JsonNode emp = mapper.readTree(verifyTool.execute(
+                mapper.createObjectNode().put("atom", "isEmployedBy(Alice, Acme)"), context).getOutput());
+        assertEquals("UNKNOWN", emp.path("verdict").asText(), emp.toString());
+        assertEquals(2, emp.path("relatedPaths").get(0).path("hops").asInt(), emp.toString());
+        String empAtoms = emp.path("relatedPathAtoms").toString();
+        assertTrue(empAtoms.contains("WORKS_AT(Alice, AcmeNYC)"), empAtoms);
+        assertTrue(empAtoms.contains("HAS_SUBSIDIARY(Acme Corporation, AcmeNYC)"), empAtoms);
+
+        // 2. 3-hop chain: Alice -> AcmeNYC <- Acme Corporation -> NYC
+        JsonNode loc = mapper.readTree(verifyTool.execute(
+                mapper.createObjectNode().put("atom", "employerLocatedIn(Alice, NYC)"), context).getOutput());
+        assertEquals(3, loc.path("relatedPaths").get(0).path("hops").asInt(), loc.toString());
+        assertTrue(loc.path("relatedPathAtoms").toString().contains("HEADQUARTERED_IN(Acme Corporation, NYC)"), loc.toString());
+
+        // 3. Normalized identifier match: CE_EU resolves "CE-EU"
+        JsonNode cert = mapper.readTree(verifyTool.execute(
+                mapper.createObjectNode().put("atom", "eligibleForRegion(ActuatorZ9, CE_EU)"), context).getOutput());
+        assertEquals(2, cert.path("relatedPaths").get(0).path("hops").asInt(), cert.toString());
+        assertTrue(cert.path("relatedPathAtoms").toString().contains("CERTIFIED_UNDER(NordicFab, CE-EU)"), cert.toString());
+
+        // 4. Same-predicate V-pivot guard: Bob --WORKS_AT--> AcmeNYC <--WORKS_AT-- Alice --MEMBER_OF--> SecOps must NOT leak
+        JsonNode vPivot = mapper.readTree(verifyTool.execute(
+                mapper.createObjectNode().put("atom", "memberOf(Bob, SecOps)"), context).getOutput());
+        assertEquals("UNKNOWN", vPivot.path("verdict").asText(), vPivot.toString());
+        assertTrue(vPivot.path("relatedPaths").isMissingNode() || vPivot.path("relatedPaths").isEmpty(),
+                "V-pivot must not connect co-workers across identical WORKS_AT edges: " + vPivot);
+
+        // 5. Structural container exclusion: Alice & Globex share chunk:1 via MENTIONED_IN -> must NOT connect
+        JsonNode container = mapper.readTree(verifyTool.execute(
+                mapper.createObjectNode().put("atom", "isEmployedBy(Alice, Globex)"), context).getOutput());
+        assertTrue(container.path("relatedPaths").isMissingNode() || container.path("relatedPaths").isEmpty(),
+                "Container CHUNK/MENTIONED_IN edges must not connect unrelated entities: " + container);
+
+        // 6. Observed same-predicate fact surfacing: headquarteredIn(Acme, London) surfaces HEADQUARTERED_IN(Acme, NYC)
+        JsonNode hq = mapper.readTree(verifyTool.execute(
+                mapper.createObjectNode().put("atom", "headquarteredIn(Acme, London)"), context).getOutput());
+        assertEquals("UNKNOWN", hq.path("verdict").asText(), hq.toString());
+        assertTrue(hq.path("observedSubjectFacts").toString().contains("HEADQUARTERED_IN(Acme Corporation, NYC)"), hq.toString());
+    }
 }

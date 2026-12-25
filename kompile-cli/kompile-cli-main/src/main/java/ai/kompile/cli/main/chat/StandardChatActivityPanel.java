@@ -494,15 +494,18 @@ final class StandardChatActivityPanel {
         // A tool reached through an MCP server ran in that server's JVM: its processes
         // reach this session only as coordination mirrors, and a local id that
         // happens to match belongs to a different process.
-        boolean viaMcp = toolName.startsWith("mcp__");
+        boolean viaMcp = toolName.startsWith("mcp__")
+                || toolName.startsWith("mcp_kompile_")
+                || toolName.startsWith("kompile_");
         if ("process".equals(name)) {
             String processId = linkedProcessId(activity, toolInput(activity));
             if (processId.isBlank()) return null;
             ProcessEntry local = viaMcp ? null : processManager.get(processId);
             return local != null ? local : sharedProcess(processId);
         }
-        if (("bash".equals(name) || "build".equals(name)) && viaMcp) {
-            return toolCallLog(activity, toolInput(activity).path("command").asText(""));
+        if ("bash".equals(name) || "build".equals(name)) {
+            ProcessEntry log = toolCallLog(activity, toolInput(activity).path("command").asText(""));
+            if (log != null) return log;
         }
         return null;
     }

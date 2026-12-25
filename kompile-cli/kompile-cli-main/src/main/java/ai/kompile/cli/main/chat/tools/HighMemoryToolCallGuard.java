@@ -49,7 +49,7 @@ public final class HighMemoryToolCallGuard {
     private static final Set<String> GUARDED_TOOL_IDS = Set.of(
             "bash", "build", "process", "crawl_source", "crawl_documents", "crawl_control",
             "crawl_result", "model_runtime", "model_workflow", "pipeline", "graph_embeddings",
-            "code_search", "code_graph", "local_code_index", "eval");
+            "code_search", "code_graph", "local_code_index", "eval", "builtin_eval");
     private static final Set<String> TERMINAL_STATES = Set.of(
             "COMPLETED", "FAILED", "CANCELLED", "CANCELED", "KILLED", "LOST", "NOT_FOUND");
 
@@ -210,6 +210,11 @@ public final class HighMemoryToolCallGuard {
             case "eval" -> "run".equals(action)
                     ? new HighMemoryCall(ActivityKind.TEST,
                     "evaluation " + action, false) : null;
+            case "builtin_eval" -> ("run".equals(action) || "start".equals(action))
+                    && !params.path("dry_run").asBoolean(false)
+                    ? new HighMemoryCall(ActivityKind.BENCHMARK,
+                    "builtin_eval " + params.path("suite").asText("run"),
+                    !params.path("wait").asBoolean(false)) : null;
             default -> null;
         };
     }

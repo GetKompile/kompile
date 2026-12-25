@@ -16,14 +16,17 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * CLI entrypoint for the SameDiff-native retrieval and graph/grounding benchmark runners.
@@ -66,6 +69,9 @@ public final class BenchmarkCli {
             case "tau2-retail", "tau2" -> runTau2Retail(opts);
             case "swebench-verified", "swebench" -> runSweBench(opts);
             case "binary-dense", "binary-formats", "dense-hybrid" -> runBinaryDense(opts);
+            case "chat-speed", "tok-s", "tps", "chat-tps", "chat-prefill", "chat-cache", "chat-concurrency" ->
+                    runChatThroughput(sub, opts);
+            case "gui-grounding", "screenspot-pro", "osworld-g" -> runGuiGrounding(sub, opts);
             case "officeqa", "officeqa-pro", "officeqa-full", "officeqa-pro-v2", "tatqa", "finqa", "convfinqa", "financebench", "wikitableqa", "wtq", "multihiertt", "tablebench", "docfinqa", "docmath", "hitab", "tabmwp", "bizbench-sec", "bizbench-codetatqa", "bizbench-codefinqa", "bizbench-convfinqa", "chartqa", "scitableqa" -> runOfficeQa(sub, opts);
             case "longmemeval", "locomo", "beam", "beam-100k", "beam-500k", "beam-1m", "beam-10m" -> runMemory(sub, opts);
             case "hotpotqa", "multihop-rag", "multihop", "musique", "musique-hard", "squadv2",
@@ -532,6 +538,35 @@ public final class BenchmarkCli {
         System.out.println("Reports written to: " + outDir.resolve(job + "-compare.{md,json}"));
     }
 
+    private static void runGuiGrounding(String sub, Map<String, String> opts) throws IOException {
+        GuiGroundingBenchmarkRunner.Config defaults = GuiGroundingBenchmarkRunner.Config.defaults(sub);
+        Path datasetPath = opts.containsKey("--dataset") ? Path.of(opts.get("--dataset")) : null;
+        Path fixtureDir = Path.of(opts.getOrDefault("--fixture-dir", defaults.fixtureDir().toString()));
+        Path runsDir = Path.of(opts.getOrDefault("--runs-dir", defaults.runsDir().toString()));
+        String job = opts.getOrDefault("--job", sub + "-" + TS.format(Instant.now()));
+        int limit = Integer.parseInt(opts.getOrDefault("--limit", Integer.toString(defaults.limit())));
+        String arm = opts.getOrDefault("--arm", opts.getOrDefault("--arms", defaults.arm()));
+        GuiGroundingBenchmarkRunner.CoordMode coordMode =
+                GuiGroundingBenchmarkRunner.CoordMode.parse(opts.getOrDefault("--coord-mode", "pixel"));
+        int maxEdgePx = Integer.parseInt(opts.getOrDefault("--max-edge-px", Integer.toString(defaults.maxEdgePx())));
+        int maxTiles = Integer.parseInt(opts.getOrDefault("--max-tiles", Integer.toString(defaults.maxTiles())));
+        int pxPerTile = Integer.parseInt(opts.getOrDefault("--px-per-tile", Integer.toString(defaults.pxPerTile())));
+        String provider = opts.getOrDefault("--provider", defaults.provider());
+        String model = opts.getOrDefault("--model", defaults.model());
+        String apiBase = opts.getOrDefault("--api-base", defaults.apiBase());
+        String credential = opts.getOrDefault("--credential", defaults.credentialName());
+        boolean planOnly = opts.containsKey("--plan-only");
+        double maxCostUsd = Double.parseDouble(opts.getOrDefault("--max-cost-usd", "0"));
+        double inPrice = Double.parseDouble(opts.getOrDefault("--input-price-per-1m", "0"));
+        double outPrice = Double.parseDouble(opts.getOrDefault("--output-price-per-1m", "0"));
+
+        GuiGroundingBenchmarkRunner.Config cfg = new GuiGroundingBenchmarkRunner.Config(
+                sub, datasetPath, fixtureDir, runsDir, job, limit, arm, coordMode,
+                maxEdgePx, maxTiles, pxPerTile, provider, model, apiBase, credential,
+                planOnly, maxCostUsd, inPrice, outPrice);
+        GuiGroundingBenchmarkRunner.run(cfg);
+    }
+
     private static void runBinaryDense(Map<String, String> opts) throws IOException {
         String track = opts.getOrDefault("--track", "both");
         int limit = Integer.parseInt(opts.getOrDefault("--limit", "0"));
@@ -561,6 +596,442 @@ public final class BenchmarkCli {
             System.out.println(BenchmarkComparisonReport.renderMarkdown(doc));
             System.out.println("Reports written to: " + outDir.resolve(job + "-compare.{md,json}"));
         }
+    }
+
+    private static void runChatThroughput(String sub, Map<String, String> opts) throws IOException {
+        ChatThroughputBenchmarkRunner.Config defaults = ChatThroughputBenchmarkRunner.Config.defaults(sub);
+        String suite = defaults.suite();
+        int limit = Integer.parseInt(opts.getOrDefault("--limit", Integer.toString(defaults.limit())));
+        int warmup = Integer.parseInt(opts.getOrDefault("--warmup", Integer.toString(defaults.warmup())));
+        int maxTokens = Integer.parseInt(opts.getOrDefault("--max-tokens", Integer.toString(defaults.maxTokens())));
+        List<Integer> promptBuckets = parseIntCsv(opts.get("--prompt-tokens"), defaults.promptTokenBuckets());
+        List<Integer> concurrencyLevels = parseIntCsv(opts.get("--concurrency"), defaults.concurrencyLevels());
+        int cacheWarmTurns = Integer.parseInt(
+                opts.getOrDefault("--cache-warm-turns", Integer.toString(defaults.cacheWarmTurns())));
+        double sloTtftMs = Double.parseDouble(
+                opts.getOrDefault("--slo-ttft-ms", Double.toString(defaults.sloTtftMs())));
+        double sloTpotMs = Double.parseDouble(
+                opts.getOrDefault("--slo-tpot-ms", Double.toString(defaults.sloTpotMs())));
+        double maxCostUsd = Double.parseDouble(
+                opts.getOrDefault("--max-cost-usd", Double.toString(defaults.maxCostUsd())));
+        double inputPricePer1M = Double.parseDouble(
+                opts.getOrDefault("--input-price-per-1m", Double.toString(defaults.inputPricePer1M())));
+        double outputPricePer1M = Double.parseDouble(
+                opts.getOrDefault("--output-price-per-1m", Double.toString(defaults.outputPricePer1M())));
+        boolean planOnly = "true".equalsIgnoreCase(opts.getOrDefault("--plan-only", "false"));
+
+        ChatThroughputBenchmarkRunner.Config cfg = new ChatThroughputBenchmarkRunner.Config(
+                suite, limit, warmup, maxTokens, promptBuckets, concurrencyLevels,
+                cacheWarmTurns, sloTtftMs, sloTpotMs, maxCostUsd,
+                inputPricePer1M, outputPricePer1M, planOnly);
+
+        String armsCsv = opts.getOrDefault("--arms", "kompile-chat");
+        Path outDir = Path.of(opts.getOrDefault("--runs-dir", "evals/throughput/runs"));
+        String job = opts.getOrDefault("--job", suite + "-" + TS.format(Instant.now()));
+        String baseline = opts.get("--baseline");
+        String model = opts.getOrDefault("--model", opts.get("--judge-model"));
+        String effort = opts.getOrDefault("--effort", opts.get("--thinking"));
+        int timeoutSeconds = Integer.parseInt(opts.getOrDefault("--timeout-seconds", "300"));
+        String apiBase = resolveLlmBaseUrl(opts, true);
+
+        Map<String, Supplier<ChatThroughputBenchmarkRunner.StreamingChatClient>> armFactories = new LinkedHashMap<>();
+        for (String raw : armsCsv.split(",")) {
+            String arm = raw.trim();
+            if (arm.isEmpty()) {
+                continue;
+            }
+            String lower = arm.toLowerCase(Locale.ROOT);
+            switch (lower) {
+                case "kompile-chat", "kompile", "acp" -> armFactories.put(arm, () ->
+                        ChatThroughputBenchmarkRunner.kompileAcpClient(
+                                opts.get("--kompile-bin"),
+                                opts.get("--provider"),
+                                model,
+                                opts.get("--auth"),
+                                opts.getOrDefault("--credential", opts.get("--credential-name")),
+                                effort,
+                                apiBase,
+                                opts.get("--agent"),
+                                false));
+                case "kompile-chat-tools", "kompile-agent" -> armFactories.put(arm, () ->
+                        ChatThroughputBenchmarkRunner.kompileAcpClient(
+                                opts.get("--kompile-bin"),
+                                opts.get("--provider"),
+                                model,
+                                opts.get("--auth"),
+                                opts.getOrDefault("--credential", opts.get("--credential-name")),
+                                effort,
+                                apiBase,
+                                opts.get("--agent"),
+                                true));
+                case "direct-api", "direct", "sse" -> armFactories.put(arm, () ->
+                        buildDirectStreamingClient(opts, model, apiBase, timeoutSeconds));
+                case "claude-code", "claude" -> armFactories.put(arm, () ->
+                        ChatThroughputBenchmarkRunner.claudeCodeStreamingClient(
+                                opts.get("--claude-bin"), model, effort));
+                default -> throw new IllegalArgumentException(
+                        "Unknown chat throughput arm: " + arm
+                                + " (expected: kompile-chat | kompile-chat-tools | direct-api | claude-code)");
+            }
+        }
+        if (armFactories.isEmpty()) {
+            throw new IllegalArgumentException("At least one arm is required via --arms");
+        }
+
+        if (planOnly) {
+            ChatThroughputBenchmarkRunner.BudgetPlan plan =
+                    ChatThroughputBenchmarkRunner.planBudget(cfg, armFactories.size());
+            System.out.println(plan.renderText());
+            return;
+        }
+
+        BenchmarkComparisonReport.ComparisonDocument doc = ChatThroughputBenchmarkRunner.run(
+                cfg, armFactories, baseline, outDir, job);
+        System.out.println(BenchmarkComparisonReport.renderMarkdown(doc));
+        System.out.println("Reports written to: " + outDir.resolve(job + "-compare.{md,json}"));
+    }
+
+    private static void runLongContextEconomics(String sub, Map<String, String> opts) throws IOException {
+        String suite = LongContextEconomicsBenchmarkRunner.normalizeSuite(sub);
+        String provider = opts.getOrDefault("--provider", "");
+        String runner = opts.getOrDefault("--runner", "");
+        String model = opts.getOrDefault("--model", opts.getOrDefault("--judge-model", ""));
+        String effort = opts.getOrDefault("--effort", opts.get("--thinking"));
+        String apiBase = resolveLlmBaseUrl(opts, true);
+        int timeoutSeconds = Integer.parseInt(opts.getOrDefault("--timeout-seconds", "300"));
+        boolean isLocal = isLocalTarget(provider, runner, apiBase);
+
+        LongContextEconomicsBenchmarkRunner.Config defaults =
+                LongContextEconomicsBenchmarkRunner.Config.defaults(suite, !isLocal);
+        List<Integer> contextBuckets = parseTokenSizeCsv(opts.get("--context-buckets"), defaults.contextBuckets());
+        List<Integer> concurrencyLevels = parseIntCsv(opts.get("--concurrency"), defaults.concurrencyLevels());
+        List<String> qualityTasks = parseStringCsv(opts.get("--tasks"), defaults.qualityTasks());
+        int casesPerBucket = Integer.parseInt(opts.getOrDefault("--cases-per-bucket",
+                opts.getOrDefault("--limit", Integer.toString(defaults.casesPerBucket()))));
+        int goodputReqs = Integer.parseInt(opts.getOrDefault("--goodput-requests",
+                Integer.toString(defaults.goodputRequestsPerCell())));
+        int topLogprobs = Integer.parseInt(opts.getOrDefault("--top-logprobs",
+                Integer.toString(defaults.topLogprobs())));
+        double sloTtftMs = Double.parseDouble(opts.getOrDefault("--slo-ttft-ms",
+                Double.toString(defaults.sloTtftMs())));
+        double sloTpotMs = Double.parseDouble(opts.getOrDefault("--slo-tpot-ms",
+                Double.toString(defaults.sloTpotMs())));
+        double maxCostUsd = Double.parseDouble(opts.getOrDefault("--max-cost-usd",
+                Double.toString(defaults.maxCostUsd())));
+        long seed = Long.parseLong(opts.getOrDefault("--seed", Long.toString(defaults.seed())));
+        boolean planOnly = "true".equalsIgnoreCase(opts.getOrDefault("--plan-only", "false"));
+
+        LongContextEconomicsModel.TcoConfig baseTco = LongContextEconomicsModel.presetOrDefault(
+                opts.get("--tco-preset"), !isLocal);
+        double qualityFloor = parseQualityFloor(opts.get("--quality-floor"), baseTco.qualityFloorRatio());
+        LongContextEconomicsModel.TcoConfig tco = new LongContextEconomicsModel.TcoConfig(
+                baseTco.presetId(),
+                baseTco.label(),
+                opts.containsKey("--remote-api-pricing")
+                        ? "true".equalsIgnoreCase(opts.get("--remote-api-pricing"))
+                        : baseTco.remoteApiMode(),
+                parseDoubleOpt(opts, "--gpu-capex", baseTco.gpuServerCapexUsd()),
+                parseDoubleOpt(opts, "--kv-capex", baseTco.kvOffloadCapexUsd()),
+                (int) Math.round(parseDoubleOpt(opts, "--amort-months", baseTco.amortizationMonths())),
+                parseDoubleOpt(opts, "--gpu-power-kw", baseTco.gpuPowerKw()),
+                parseDoubleOpt(opts, "--kv-power-kw", baseTco.kvOffloadPowerKw()),
+                parseDoubleOpt(opts, "--pue", baseTco.pue()),
+                parseDoubleOpt(opts, "--electricity-kwh", baseTco.electricityUsdPerKwh()),
+                (int) Math.round(parseDoubleOpt(opts, "--gpu-rack-u", baseTco.gpuRackU())),
+                (int) Math.round(parseDoubleOpt(opts, "--kv-rack-u", baseTco.kvOffloadRackU())),
+                parseDoubleOpt(opts, "--colo-u-month", baseTco.coloUsdPerUMonth()),
+                parseDoubleOpt(opts, "--utilization", baseTco.utilization()),
+                qualityFloor,
+                parseDoubleOpt(opts, "--sell-price-per-1m", baseTco.premiumSellPricePer1M()),
+                parseDoubleOpt(opts, "--degraded-sell-price-per-1m", baseTco.degradedSellPricePer1M()),
+                parseDoubleOpt(opts, "--input-price-per-1m", baseTco.inputPricePer1M()),
+                parseDoubleOpt(opts, "--output-price-per-1m", baseTco.outputPricePer1M()),
+                parseDoubleOpt(opts, "--cache-read-price-per-1m", baseTco.cacheReadPricePer1M()));
+
+        Path lbPath = opts.containsKey("--longbench-dataset")
+                ? Path.of(opts.get("--longbench-dataset"))
+                : Path.of("evals/multihop/datasets/longbench_v2_hf25.json");
+        Path mrcrPath = opts.containsKey("--mrcr-dataset") ? Path.of(opts.get("--mrcr-dataset")) : null;
+
+        LongContextEconomicsBenchmarkRunner.Config cfg = new LongContextEconomicsBenchmarkRunner.Config(
+                suite, contextBuckets, concurrencyLevels, qualityTasks,
+                Math.max(1, casesPerBucket), Math.max(1, goodputReqs), Math.max(0, topLogprobs),
+                sloTtftMs, sloTpotMs, maxCostUsd, seed, planOnly,
+                model, provider, runner, tco, lbPath, mrcrPath);
+
+        String defaultArms = "kv-quant-drift".equals(suite) ? "bf16-baseline,fp8-kv,int4-kv"
+                : (isLocal ? "kompile-serving" : "kompile-chat");
+        String armsCsv = opts.getOrDefault("--arms", defaultArms);
+        Map<String, String> armApiBases = parseKeyValueCsv(opts.get("--arm-api-base"));
+        Map<String, String> armModels = parseKeyValueCsv(opts.get("--arm-model"));
+
+        Map<String, Supplier<LongContextEconomicsBenchmarkRunner.LongContextClient>> armFactories = new LinkedHashMap<>();
+        for (String raw : armsCsv.split(",")) {
+            String arm = raw.trim();
+            if (arm.isEmpty()) {
+                continue;
+            }
+            String armBase = armApiBases.getOrDefault(arm, apiBase);
+            String armModel = armModels.getOrDefault(arm, model);
+            String lower = arm.toLowerCase(Locale.ROOT);
+            if ("kompile-chat".equals(lower) || "kompile-acp".equals(lower) || "acp".equals(lower)) {
+                armFactories.put(arm, () -> LongContextEconomicsBenchmarkRunner.fromStreamingChatClient(
+                        ChatThroughputBenchmarkRunner.kompileAcpClient(
+                                opts.get("--kompile-bin"),
+                                provider.isBlank() ? null : provider,
+                                armModel,
+                                opts.get("--auth"),
+                                opts.getOrDefault("--credential", opts.get("--credential-name")),
+                                effort,
+                                armBase,
+                                opts.get("--agent"),
+                                false)));
+            } else if ("direct-api".equals(lower) || "direct".equals(lower) || "sse".equals(lower)
+                    || "kompile-serving".equals(lower)
+                    || (armBase != null && !armBase.isBlank())
+                    || "kompile-serving".equalsIgnoreCase(runner)
+                    || "samediff-llm".equalsIgnoreCase(runner)
+                    || "openai-compat".equalsIgnoreCase(runner)) {
+                armFactories.put(arm, () -> buildLongContextHttpClient(opts, armModel, armBase, timeoutSeconds));
+            } else {
+                armFactories.put(arm, () -> LongContextEconomicsBenchmarkRunner.fromStreamingChatClient(
+                        ChatThroughputBenchmarkRunner.kompileAcpClient(
+                                opts.get("--kompile-bin"),
+                                provider.isBlank() ? "kompile-local" : provider,
+                                armModel,
+                                opts.get("--auth"),
+                                opts.getOrDefault("--credential", opts.get("--credential-name")),
+                                effort,
+                                armBase,
+                                opts.get("--agent"),
+                                false)));
+            }
+        }
+        if (armFactories.isEmpty()) {
+            throw new IllegalArgumentException("At least one arm is required via --arms");
+        }
+
+        if (planOnly) {
+            LongContextEconomicsBenchmarkRunner.BudgetPlan plan =
+                    LongContextEconomicsBenchmarkRunner.planBudget(cfg, armFactories.size());
+            System.out.println(plan.renderText(cfg));
+            return;
+        }
+
+        Path outDir = Path.of(opts.getOrDefault("--runs-dir", "evals/long-context/runs"));
+        String job = opts.getOrDefault("--job", suite + "-" + TS.format(Instant.now()));
+        String baseline = opts.get("--baseline");
+
+        LongContextEconomicsBenchmarkRunner.RunResult result =
+                LongContextEconomicsBenchmarkRunner.run(cfg, armFactories, baseline, outDir, job);
+        System.out.println(LongContextEconomicsBenchmarkRunner.renderMarkdown(result.comparison(), result.economics()));
+        System.out.println("Reports written to: " + outDir.resolve(job + "-compare.{md,json}")
+                + " and " + result.economicsJsonPath());
+    }
+
+    private static LongContextEconomicsBenchmarkRunner.LongContextClient buildLongContextHttpClient(
+            Map<String, String> opts, String model, String apiBase, int timeoutSeconds) {
+        String provider = opts.getOrDefault("--runner", opts.getOrDefault("--provider", "kompile-serving"));
+        String lower = provider == null ? "kompile-serving" : provider.trim().toLowerCase(Locale.ROOT);
+        if ("anthropic".equals(lower) && (apiBase == null || apiBase.isBlank())) {
+            return LongContextEconomicsBenchmarkRunner.fromStreamingChatClient(
+                    buildDirectStreamingClient(opts, model, apiBase, timeoutSeconds));
+        }
+        String keyEnv = opts.get("--key-env");
+        String credName = opts.getOrDefault("--credential", opts.get("--credential-name"));
+        String effectiveBase = (apiBase != null && !apiBase.isBlank())
+                ? apiBase
+                : switch (lower) {
+                    case "kompile-serving", "kompile-local", "local", "samediff-llm" -> "http://localhost:8080/v1";
+                    case "gemini" -> "https://generativelanguage.googleapis.com/v1beta/openai";
+                    default -> JudgeLlm.defaultOpenAiCompatibleBaseUrl(lower);
+                };
+        String apiKey = "";
+        if (keyEnv != null && !keyEnv.isBlank() && System.getenv(keyEnv) != null) {
+            apiKey = System.getenv(keyEnv).trim();
+        } else if (!isLocalTarget(lower, lower, effectiveBase)) {
+            String defaultEnv = switch (lower) {
+                case "openrouter" -> "OPENROUTER_API_KEY";
+                case "groq" -> "GROQ_API_KEY";
+                case "deepseek" -> "DEEPSEEK_API_KEY";
+                case "xai" -> "XAI_API_KEY";
+                case "gemini" -> "GEMINI_API_KEY";
+                default -> "OPENAI_API_KEY";
+            };
+            String credProvider = ("openai-compat".equals(lower) || "custom".equals(lower)) ? "openai" : lower;
+            try {
+                apiKey = KompileCredentialResolver.resolve(credProvider, defaultEnv, credName, false)
+                        .map(KompileCredentialResolver.ResolvedSecret::secret)
+                        .orElse("");
+            } catch (IOException ignored) {
+                apiKey = "";
+            }
+        }
+        return LongContextEconomicsBenchmarkRunner.openAiServingClient(
+                effectiveBase, apiKey, model, Duration.ofSeconds(Math.max(30, timeoutSeconds)));
+    }
+
+    private static boolean isLocalTarget(String provider, String runner, String apiBase) {
+        String p = provider == null ? "" : provider.trim().toLowerCase(Locale.ROOT);
+        String r = runner == null ? "" : runner.trim().toLowerCase(Locale.ROOT);
+        if (p.equals("kompile-local") || p.equals("local") || p.equals("kompile-serving")
+                || p.equals("samediff-llm") || p.equals("ollama") || p.equals("lmstudio")
+                || r.equals("kompile-serving") || r.equals("samediff-llm") || r.equals("kompile-local")) {
+            return true;
+        }
+        if (apiBase != null) {
+            String b = apiBase.toLowerCase(Locale.ROOT);
+            return b.contains("localhost") || b.contains("127.0.0.1") || b.contains("::1");
+        }
+        return false;
+    }
+
+    private static List<Integer> parseTokenSizeCsv(String raw, List<Integer> defaults) {
+        if (raw == null || raw.isBlank()) {
+            return defaults;
+        }
+        List<Integer> out = new ArrayList<>();
+        for (String tok : raw.split(",")) {
+            String t = tok.trim().toLowerCase(Locale.ROOT);
+            if (t.isEmpty()) {
+                continue;
+            }
+            if (t.endsWith("m")) {
+                out.add((int) Math.round(Double.parseDouble(t.substring(0, t.length() - 1)) * 1_048_576.0));
+            } else if (t.endsWith("k")) {
+                out.add((int) Math.round(Double.parseDouble(t.substring(0, t.length() - 1)) * 1024.0));
+            } else {
+                out.add(Integer.parseInt(t));
+            }
+        }
+        return out.isEmpty() ? defaults : out;
+    }
+
+    private static List<String> parseStringCsv(String raw, List<String> defaults) {
+        if (raw == null || raw.isBlank()) {
+            return defaults;
+        }
+        List<String> out = new ArrayList<>();
+        for (String tok : raw.split(",")) {
+            String t = tok.trim();
+            if (!t.isEmpty()) {
+                out.add(t);
+            }
+        }
+        return out.isEmpty() ? defaults : out;
+    }
+
+    private static Map<String, String> parseKeyValueCsv(String raw) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (raw == null || raw.isBlank()) {
+            return map;
+        }
+        for (String pair : raw.split(",")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && eq < pair.length() - 1) {
+                map.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
+            }
+        }
+        return map;
+    }
+
+    private static double parseQualityFloor(String raw, double fallback) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        double v = Double.parseDouble(raw.trim());
+        return v > 1.0 ? (v / 100.0) : v;
+    }
+
+    private static double parseDoubleOpt(Map<String, String> opts, String key, double fallback) {
+        String raw = opts.get(key);
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        return Double.parseDouble(raw.trim());
+    }
+
+    private static ChatThroughputBenchmarkRunner.StreamingChatClient buildDirectStreamingClient(
+            Map<String, String> opts, String model, String apiBase, int timeoutSeconds) {
+        String provider = opts.getOrDefault("--runner", opts.getOrDefault("--provider", "openai"));
+        String lower = provider == null ? "openai" : provider.trim().toLowerCase(Locale.ROOT);
+        String keyEnv = opts.get("--key-env");
+        String credName = opts.getOrDefault("--credential", opts.get("--credential-name"));
+        try {
+            return switch (lower) {
+                case "anthropic" -> {
+                    String envName = (keyEnv != null && !keyEnv.isBlank()) ? keyEnv : "ANTHROPIC_API_KEY";
+                    KompileCredentialResolver.ResolvedSecret secret = KompileCredentialResolver
+                            .resolve("anthropic", envName, credName, false)
+                            .orElseThrow(() -> new IllegalArgumentException(
+                                    "No Anthropic API key found in $" + envName
+                                            + " or Kompile auth.json (use --arms kompile-chat for Kompile OAuth/subscriptions)"));
+                    yield ChatThroughputBenchmarkRunner.anthropicStreamingClient(
+                            secret.secret(), model, apiBase, timeoutSeconds);
+                }
+                case "ollama", "vllm", "lmstudio", "samediff-llm", "local", "kompile-local" -> {
+                    String effectiveBase = (apiBase != null && !apiBase.isBlank())
+                            ? apiBase : JudgeLlm.defaultOpenAiCompatibleBaseUrl(lower);
+                    String key = (keyEnv != null && !keyEnv.isBlank() && System.getenv(keyEnv) != null)
+                            ? System.getenv(keyEnv).trim() : "";
+                    yield ChatThroughputBenchmarkRunner.openAiStreamingClient(
+                            key, model, effectiveBase, timeoutSeconds);
+                }
+                case "openai", "openai-compat", "custom", "openrouter", "groq", "deepseek",
+                        "xai", "together", "fireworks", "gemini" -> {
+                    String defaultEnv = switch (lower) {
+                        case "openrouter" -> "OPENROUTER_API_KEY";
+                        case "groq" -> "GROQ_API_KEY";
+                        case "deepseek" -> "DEEPSEEK_API_KEY";
+                        case "xai" -> "XAI_API_KEY";
+                        case "together" -> "TOGETHER_API_KEY";
+                        case "fireworks" -> "FIREWORKS_API_KEY";
+                        case "gemini" -> "GEMINI_API_KEY";
+                        default -> "OPENAI_API_KEY";
+                    };
+                    String envName = (keyEnv != null && !keyEnv.isBlank()) ? keyEnv : defaultEnv;
+                    String credProvider = lower.equals("openai-compat") || lower.equals("custom") ? "openai" : lower;
+                    String key = KompileCredentialResolver
+                            .resolve(credProvider, envName, credName, false)
+                            .map(KompileCredentialResolver.ResolvedSecret::secret)
+                            .orElse("");
+                    String effectiveBase = (apiBase != null && !apiBase.isBlank())
+                            ? apiBase
+                            : ("gemini".equals(lower)
+                                    ? "https://generativelanguage.googleapis.com/v1beta/openai"
+                                    : JudgeLlm.defaultOpenAiCompatibleBaseUrl(lower));
+                    yield ChatThroughputBenchmarkRunner.openAiStreamingClient(
+                            key, model, effectiveBase, timeoutSeconds);
+                }
+                default -> {
+                    if (apiBase != null && !apiBase.isBlank()) {
+                        String key = (keyEnv != null && !keyEnv.isBlank() && System.getenv(keyEnv) != null)
+                                ? System.getenv(keyEnv).trim() : "";
+                        yield ChatThroughputBenchmarkRunner.openAiStreamingClient(
+                                key, model, apiBase, timeoutSeconds);
+                    }
+                    throw new IllegalArgumentException(
+                            "Direct streaming SSE is not supported for provider '" + provider
+                                    + "' without --api-base; use --arms kompile-chat to benchmark through Kompile ACP.");
+                }
+            };
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to resolve credentials for direct-api provider " + provider, e);
+        }
+    }
+
+    private static List<Integer> parseIntCsv(String raw, List<Integer> defaults) {
+        if (raw == null || raw.isBlank()) {
+            return defaults;
+        }
+        List<Integer> out = new ArrayList<>();
+        for (String tok : raw.split(",")) {
+            String t = tok.trim();
+            if (!t.isEmpty()) {
+                out.add(Integer.parseInt(t));
+            }
+        }
+        return out.isEmpty() ? defaults : out;
     }
 
     private static void runOfficeQa(String sub, Map<String, String> opts) throws IOException {
@@ -1850,7 +2321,8 @@ public final class BenchmarkCli {
                 continue;
             }
             boolean isBoolFlag = tok.equals("--in-process") || tok.equals("--local-mcp")
-                    || tok.equals("--crawl-corpus") || tok.equals("--crawl-sessions") || tok.equals("--resume");
+                    || tok.equals("--crawl-corpus") || tok.equals("--crawl-sessions")
+                    || tok.equals("--resume") || tok.equals("--plan-only");
             if (isBoolFlag) {
                 if (i + 1 < args.length && ("true".equalsIgnoreCase(args[i + 1]) || "false".equalsIgnoreCase(args[i + 1]))) {
                     map.put(tok, args[++i].toLowerCase(Locale.ROOT));
@@ -1907,6 +2379,14 @@ public final class BenchmarkCli {
                             [--limit 20] [--project-dir <dir>] [--crawl-corpus] [--top-k 6]
                             [--distractors 24] [--arms no-kb,rag,graph-rag,kompile-agent,oracle-docs]
                             [--provider <id> --auth <oauth|native> --credential <name> --model <id> --effort <lvl>]
+
+                  chat-speed|chat-prefill|chat-cache|chat-concurrency
+                            [--arms kompile-chat,direct-api] [--limit 5] [--warmup 1] [--max-tokens 256]
+                            [--prompt-tokens 512,2048,8192] [--concurrency 1,2,4] [--cache-warm-turns 3]
+                            [--slo-ttft-ms 2000] [--slo-tpot-ms 50]
+                            [--plan-only] [--max-cost-usd <usd>] [--input-price-per-1m <usd>] [--output-price-per-1m <usd>]
+                            [--provider <id> --auth <oauth|native> --credential <name> --model <id> --effort <lvl>]
+                            [--api-base <url>] [--runs-dir evals/throughput/runs] [--job <prefix>]
                 """);
     }
 }

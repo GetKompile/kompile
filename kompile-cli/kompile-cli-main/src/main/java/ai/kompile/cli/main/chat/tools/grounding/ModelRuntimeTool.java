@@ -10,6 +10,7 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.models.LocalModelBootstrapService;
 import ai.kompile.cli.main.project.LocalProjectModelAcquisition;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -84,7 +85,15 @@ public final class ModelRuntimeTool implements CliTool {
         ACTIONS.stream().sorted().forEach(actions::add);
 
         properties.putObject("modelId").put("type", "string")
-                .put("description", "Manifest, catalog, or registry model id; omitted selects the project's LLM default.");
+                .put("description", "Manifest, catalog, or registry model id, or HuggingFace owner/model.");
+        properties.putObject("slot").put("type", "string")
+                .put("description", "Optional workspace preset slot name (e.g. embeddingEnglish, speech, reranker, visionOcr) for action=bootstrap.");
+        properties.putObject("all").put("type", "boolean").put("default", false)
+                .put("description", "For slot-based action=bootstrap: include optional preset slots.");
+        properties.putObject("scope").put("type", "string").put("default", "shared")
+                .put("description", "For slot-based action=bootstrap: shared (default) or workspace.");
+        properties.putObject("convert").put("type", "boolean").put("default", true)
+                .put("description", "For slot-based action=bootstrap: auto-convert ONNX/SafeTensors when local-runtime is installed.");
         properties.putObject("forceBootstrap").put("type", "boolean").put("default", false);
         properties.putObject("localPath").put("type", "string")
                 .put("description", "Existing local model file or directory. With import, this is consumed as the "
@@ -188,6 +197,7 @@ public final class ModelRuntimeTool implements CliTool {
                         ai.kompile.cli.main.chat.config.KompileLocalModels.discover().stream()
                                 .map(ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model::id)
                                 .toList()));
+                response.set("slotBootstrap", new LocalModelBootstrapService().status(projectRoot, null));
                 return ToolResult.success("model_runtime status", response.toPrettyString(),
                         Map.of("action", action, "projectRoot", projectRoot.toString()));
             }
@@ -249,6 +259,26 @@ public final class ModelRuntimeTool implements CliTool {
             }
 
             String modelId = text(params, "modelId");
+            String slot = text(params, "slot");
+            boolean bootstrapAllSlots = params.path("all").asBoolean(false);
+            if ("bootstrap".equals(action) && modelId == null && (slot != null || bootstrapAllSlots)) {
+                java.util.List<String> requestedSlots = slot != null ? java.util.List.of(slot) : java.util.List.of();
+                ObjectNode slotResult = new LocalModelBootstrapService().bootstrap(
+                        new LocalModelBootstrapService.BootstrapRequest(
+                                projectRoot,
+                                null,
+                                LocalModelBootstrapService.Scope.parse(text(params, "scope")),
+                                requestedSlots,
+                                bootstrapAllSlots,
+                                params.path("dryRun").asBoolean(false),
+                                forceAcquisition,
+                                params.path("convert").asBoolean(true),
+                                null));
+                response.set("slotBootstrap", slotResult);
+                return ToolResult.success("model_runtime bootstrap", response.toPrettyString(),
+                        Map.of("action", action, "projectRoot", projectRoot.toString(),
+                                "slot", slot == null ? "all" : slot));
+            }
             LocalProjectModelAcquisition.Result resolved = LocalProjectModelAcquisition.acquire(
                     projectRoot, modelId, options, forceAcquisition,
                     params.path("dryRun").asBoolean(false));

@@ -19,6 +19,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -560,6 +563,194 @@ class HarnessAuthWebServiceTest {
         // Second call short-circuits immediately without hitting the legacy worker again
         assertNull(service.runCliCommand(List.of("sources", "status", "--json"), 10));
         assertEquals(1, cliAttempts.get());
+    }
+
+    @Test
+    void prewarmOnStartupDoesNotDeadlockAndCoalescesConcurrentStatusRequests() throws Exception {
+        PipedOutputStream cliStdoutWriter = new PipedOutputStream();
+        PipedInputStream cliStdout = new PipedInputStream(cliStdoutWriter);
+        PipedOutputStream hostStdinWriter = new PipedOutputStream();
+        PipedInputStream cliStdin = new PipedInputStream(hostStdinWriter);
+
+        AtomicInteger statusCalls = new AtomicInteger();
+        FakeInteractiveProcess proc = new FakeInteractiveProcess(cliStdout, hostStdinWriter);
+        Thread fakeWorker = new Thread(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(cliStdin, StandardCharsets.UTF_8));
+                 PrintWriter out = new PrintWriter(cliStdoutWriter, true, StandardCharsets.UTF_8)) {
+                out.println("{\"type\":\"ready\"}");
+                String line;
+                while ((line = in.readLine()) != null) {
+                    var frame = JsonUtils.standardMapper().readTree(line);
+                    String id = frame.path("id").asText("");
+                    String op = frame.path("op").asText("");
+                    if ("shutdown".equals(op)) {
+                        out.println("{\"type\":\"bye\",\"ok\":true}");
+                        proc.finish(0);
+                        return;
+                    }
+                    if ("status".equals(op)) {
+                        int n = statusCalls.incrementAndGet();
+                        try {
+                            Thread.sleep(80);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                        out.println("{\"id\":\"" + id + "\",\"ok\":true,\"response\":{\"ok\":true,\"seq\":" + n + ",\"providers\":[]}}");
+                    }
+                }
+            } catch (IOException ignored) {
+                proc.finish(1);
+            }
+        }, "fake-auth-worker-prewarm");
+        fakeWorker.setDaemon(true);
+        fakeWorker.start();
+
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> proc,
+                true,
+                true);
+
+        long startNanos = System.nanoTime();
+        service.prewarmOnStartup();
+        var concurrentPool = Executors.newSingleThreadExecutor();
+        ObjectNode first;
+        ObjectNode second;
+        try {
+            Future<ObjectNode> concurrentForced = concurrentPool.submit(() -> service.status(true));
+            first = service.status(false);
+            second = concurrentForced.get(3, TimeUnit.SECONDS);
+        } finally {
+            concurrentPool.shutdownNow();
+        }
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+
+        assertTrue(first.path("ok").asBoolean());
+        assertTrue(second.path("ok").asBoolean());
+        assertEquals(1, statusCalls.get(), "Startup prewarm and concurrent status calls should coalesce onto one probe");
+        assertTrue(elapsedMs < 3_000L, "prewarmOnStartup() must not self-deadlock status(), took " + elapsedMs + "ms");
+    }
+
+    @Test
+    void slowCliCommandDoesNotBlockAuthStatus() throws Exception {
+        CountDownLatch cliInProgress = new CountDownLatch(1);
+        CountDownLatch releaseCli = new CountDownLatch(1);
+
+        // Two independent fake worker processes: one for cliWorkerSlot (slow), one for authWorkerSlot (fast).
+        AtomicInteger workerSpawns = new AtomicInteger();
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> {
+                    int spawn = workerSpawns.incrementAndGet();
+                    PipedOutputStream cliStdoutWriter = new PipedOutputStream();
+                    PipedInputStream cliStdout = new PipedInputStream(cliStdoutWriter);
+                    PipedOutputStream hostStdinWriter = new PipedOutputStream();
+                    PipedInputStream cliStdin = new PipedInputStream(hostStdinWriter);
+                    FakeInteractiveProcess proc = new FakeInteractiveProcess(cliStdout, hostStdinWriter);
+                    Thread t = new Thread(() -> {
+                        try (BufferedReader in = new BufferedReader(new InputStreamReader(cliStdin, StandardCharsets.UTF_8));
+                             PrintWriter out = new PrintWriter(cliStdoutWriter, true, StandardCharsets.UTF_8)) {
+                            out.println("{\"type\":\"ready\"}");
+                            String line;
+                            while ((line = in.readLine()) != null) {
+                                var frame = JsonUtils.standardMapper().readTree(line);
+                                String id = frame.path("id").asText("");
+                                String op = frame.path("op").asText("");
+                                if ("shutdown".equals(op)) {
+                                    out.println("{\"type\":\"bye\",\"ok\":true}");
+                                    proc.finish(0);
+                                    return;
+                                }
+                                if ("cli".equals(op)) {
+                                    cliInProgress.countDown();
+                                    try {
+                                        releaseCli.await(5, TimeUnit.SECONDS);
+                                    } catch (InterruptedException ignored) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                    out.println("{\"id\":\"" + id + "\",\"ok\":true,\"response\":{\"ok\":true,\"exitCode\":0,\"stdout\":\"{}\",\"stderr\":\"\"}}");
+                                } else if ("status".equals(op)) {
+                                    out.println("{\"id\":\"" + id + "\",\"ok\":true,\"response\":{\"ok\":true,\"providers\":[{\"id\":\"openai\",\"connected\":true}]}}");
+                                }
+                            }
+                        } catch (IOException ignored) {
+                            proc.finish(1);
+                        }
+                    }, "fake-worker-slot-" + spawn);
+                    t.setDaemon(true);
+                    t.start();
+                    return proc;
+                },
+                true,
+                true);
+
+        var exec = Executors.newSingleThreadExecutor();
+        try {
+            Future<HarnessAuthWebService.CliWorkerResult> slowCli = exec.submit(
+                    () -> service.runCliCommand(List.of("sources", "status", "--json"), 10));
+            assertTrue(cliInProgress.await(3, TimeUnit.SECONDS), "CLI command should enter the CLI worker");
+
+            long startNanos = System.nanoTime();
+            ObjectNode authStatus = service.status(true);
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+
+            assertTrue(authStatus.path("ok").asBoolean());
+            assertTrue(elapsedMs < 2_000L,
+                    "Auth status must not block behind a slow sources/processes CLI command, took " + elapsedMs + "ms");
+
+            releaseCli.countDown();
+            HarnessAuthWebService.CliWorkerResult cliResult = slowCli.get(3, TimeUnit.SECONDS);
+            assertNotNull(cliResult);
+            assertEquals(0, cliResult.exitCode());
+        } finally {
+            releaseCli.countDown();
+            exec.shutdownNow();
+        }
+    }
+
+    @Test
+    void timedOutStatusClearsInFlightFutureSoNextCallRecovers() throws Exception {
+        AtomicInteger callCount = new AtomicInteger();
+        CountDownLatch releaseHungFallback = new CountDownLatch(1);
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> {
+                    int n = callCount.incrementAndGet();
+                    if (n == 1) {
+                        // First status attempt hangs until released
+                        PipedOutputStream neverWritten = new PipedOutputStream();
+                        PipedInputStream hangingStdout = new PipedInputStream(neverWritten);
+                        return new Process() {
+                            @Override public OutputStream getOutputStream() { return OutputStream.nullOutputStream(); }
+                            @Override public InputStream getInputStream() { return hangingStdout; }
+                            @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+                            @Override public int waitFor() throws InterruptedException {
+                                releaseHungFallback.await(10, TimeUnit.SECONDS);
+                                return 1;
+                            }
+                            @Override public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+                                return releaseHungFallback.await(timeout, unit);
+                            }
+                            @Override public int exitValue() { return 1; }
+                            @Override public void destroy() { releaseHungFallback.countDown(); }
+                            @Override public boolean isAlive() { return releaseHungFallback.getCount() > 0; }
+                        };
+                    }
+                    return new FakeOneShotProcess("{\"ok\":true,\"providers\":[{\"id\":\"openai\",\"connected\":true}]}\n",
+                            new AtomicReference<>());
+                },
+                false,
+                true);
+        service.setStatusTimeoutsForTest(1, 1, 5);
+
+        IOException firstErr = assertThrows(IOException.class, () -> service.status());
+        assertTrue(firstErr.getMessage().contains("timed out"));
+
+        // Second call must NOT coalesce onto the timed-out future; it should start fresh and succeed.
+        ObjectNode recovered = service.status();
+        assertTrue(recovered.path("ok").asBoolean());
+        assertEquals("openai", recovered.path("providers").get(0).path("id").asText());
+        releaseHungFallback.countDown();
     }
 
     private static final class FakeFailingProcess extends Process {

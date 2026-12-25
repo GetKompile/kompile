@@ -367,11 +367,32 @@ public class ToolRegistry {
         return surface;
     }
 
+    /** Collect curated one-line compact hints for the given tools. */
+    public Map<String, String> compactHintsFor(Collection<CliTool> selectedTools) {
+        Map<String, String> hints = new LinkedHashMap<>();
+        if (selectedTools == null) return hints;
+        for (CliTool tool : selectedTools) {
+            if (tool == null) continue;
+            String hint = tool.compactHint();
+            if (hint != null && !hint.isBlank()) {
+                hints.put(tool.id(), hint);
+            }
+        }
+        return hints;
+    }
+
+    /** Collect curated one-line compact hints for all tools registered for {@code agent}. */
+    public Map<String, String> compactHintsForAgent(AgentConfig agent) {
+        return compactHintsFor(agent == null ? tools.values() : getToolsForAgent(agent));
+    }
+
     /** Provider-neutral definitions for a worker's own progressive surface. */
     public ArrayNode buildProgressiveDirectToolDefinitions(AgentConfig agent, DynamicToolManager surface) {
+        List<CliTool> selected = getProgressiveToolsForAgent(agent, surface);
         return ToolSchemaOptimizer.optimize(
-                buildDirectToolDefinitions(getProgressiveToolsForAgent(agent, surface)),
-                ToolSchemaOptimizer.OptimizationLevel.MODERATE);
+                buildDirectToolDefinitions(selected),
+                ToolSchemaOptimizer.OptimizationLevel.MODERATE,
+                compactHintsFor(selected));
     }
 
     /**
@@ -386,18 +407,15 @@ public class ToolRegistry {
             case "crawler", "crawl-worker" -> {
                 dynamicToolManager.activateGroup("crawl");
                 dynamicToolManager.activateGroup("code");
-                dynamicToolManager.activateGroup("graph_query");
-                dynamicToolManager.activateGroup("graph_analysis");
+                dynamicToolManager.activateGroup("graph");
             }
-            case "planner" -> dynamicToolManager.activateGroup("graph_query");
+            case "planner" -> dynamicToolManager.activateGroup("graph");
             case "researcher" -> {
                 dynamicToolManager.activateGroup("web");
-                dynamicToolManager.activateGroup("graph_query");
+                dynamicToolManager.activateGroup("graph");
             }
-            case "explore-quick", "explore-deep", "code-reviewer", "architect" -> {
-                dynamicToolManager.activateGroup("files");
-                dynamicToolManager.activateGroup("code");
-            }
+            case "explore-quick", "explore-deep", "code-reviewer", "architect" ->
+                    dynamicToolManager.activateGroup("code");
             default -> {
                 // The compact core plus activate_tools is intentional.
             }
@@ -414,9 +432,11 @@ public class ToolRegistry {
 
     /** Build OpenAI-compatible definitions for the progressive tool surface. */
     public ArrayNode buildProgressiveToolDefinitions(AgentConfig agent) {
+        List<CliTool> selected = getProgressiveToolsForAgent(agent);
         return ToolSchemaOptimizer.optimize(
-                buildToolDefinitions(getProgressiveToolsForAgent(agent)),
-                ToolSchemaOptimizer.OptimizationLevel.MODERATE);
+                buildToolDefinitions(selected),
+                ToolSchemaOptimizer.OptimizationLevel.MODERATE,
+                compactHintsFor(selected));
     }
 
     private ArrayNode buildToolDefinitions(List<CliTool> selectedTools) {
@@ -444,9 +464,11 @@ public class ToolRegistry {
 
     /** Build provider-neutral definitions for the progressive tool surface. */
     public ArrayNode buildProgressiveDirectToolDefinitions(AgentConfig agent) {
+        List<CliTool> selected = getProgressiveToolsForAgent(agent);
         return ToolSchemaOptimizer.optimize(
-                buildDirectToolDefinitions(getProgressiveToolsForAgent(agent)),
-                ToolSchemaOptimizer.OptimizationLevel.MODERATE);
+                buildDirectToolDefinitions(selected),
+                ToolSchemaOptimizer.OptimizationLevel.MODERATE,
+                compactHintsFor(selected));
     }
 
     private ArrayNode buildDirectToolDefinitions(List<CliTool> selectedTools) {

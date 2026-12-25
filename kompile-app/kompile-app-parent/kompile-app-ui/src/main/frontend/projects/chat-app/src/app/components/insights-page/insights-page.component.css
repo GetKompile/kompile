@@ -9,6 +9,50 @@
   font-size: 1.5em;
 }
 
+.insights-header-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.eval-shortcut-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.eval-kpi-banner {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.08);
+  font-size: 13px;
+}
+
+.eval-kpi-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.eval-kpi-title mat-icon {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+
+.eval-kpi-metric {
+  opacity: 0.9;
+}
+
 .insights-intro,
 .topic-about,
 .settings-about {

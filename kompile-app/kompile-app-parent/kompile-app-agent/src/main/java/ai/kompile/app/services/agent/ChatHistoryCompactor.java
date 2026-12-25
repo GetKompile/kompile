@@ -17,6 +17,8 @@
 package ai.kompile.app.services.agent;
 
 import ai.kompile.app.web.dto.AgentChatRequest.ChatHistoryEntry;
+import ai.kompile.cli.common.chat.vcc.VccRecord;
+import ai.kompile.cli.common.chat.vcc.ViewOrientedConversationCompiler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -65,16 +67,27 @@ public class ChatHistoryCompactor {
     /**
      * @param compacted    whether anything changed; when false, {@code history} is the input list
      * @param usedFallback true when the deterministic digest replaced a failed/absent LLM summary
+     * @param vccFullLines line count of the compiled VCC lossless full view for the compacted head
      */
     public record Result(boolean compacted,
                          String summary,
                          List<ChatHistoryEntry> history,
                          int tokensBefore,
                          int tokensAfter,
-                         boolean usedFallback) {
+                         boolean usedFallback,
+                         int vccFullLines) {
+
+        public Result(boolean compacted,
+                      String summary,
+                      List<ChatHistoryEntry> history,
+                      int tokensBefore,
+                      int tokensAfter,
+                      boolean usedFallback) {
+            this(compacted, summary, history, tokensBefore, tokensAfter, usedFallback, 0);
+        }
 
         static Result unchanged(List<ChatHistoryEntry> history, int tokens) {
-            return new Result(false, null, history, tokens, tokens, false);
+            return new Result(false, null, history, tokens, tokens, false, 0);
         }
     }
 
@@ -128,18 +141,19 @@ public class ChatHistoryCompactor {
         List<ChatHistoryEntry> head = history.subList(0, cutoff);
         List<ChatHistoryEntry> tail = new ArrayList<>(history.subList(cutoff, history.size()));
 
-        String transcript = renderTranscript(head, budget);
+        ViewOrientedConversationCompiler.CompiledConversation compiled = compileHead(head);
+        String transcript = renderVccTranscript(compiled, head, budget);
         String summary = null;
         boolean usedFallback = false;
         if (summarizer != null) {
             try {
                 summary = summarizer.summarize(transcript, focusInstruction);
             } catch (Exception e) {
-                log.warn("Chat history summarization failed, using deterministic digest: {}", e.getMessage());
+                log.warn("Chat history summarization failed, using deterministic VCC digest: {}", e.getMessage());
             }
         }
         if (summary == null || summary.isBlank()) {
-            summary = renderDigest(head);
+            summary = renderVccDigest(compiled, head);
             usedFallback = true;
         }
         if (summary.length() > SUMMARY_CAP_CHARS) {
@@ -153,10 +167,10 @@ public class ChatHistoryCompactor {
         compacted.addAll(tail);
 
         int tokensAfter = ChatContextBudgetService.estimateHistoryTokens(compacted);
-        log.info("Compacted chat history for agent={} model={}: {} → {} entries, ~{} → ~{} tokens{}",
+        log.info("Compacted chat history for agent={} model={}: {} → {} entries, ~{} → ~{} tokens (vcc_full_lines={}){}",
                 budget.agentName(), budget.model(), history.size(), compacted.size(),
-                tokensBefore, tokensAfter, usedFallback ? " (digest fallback)" : "");
-        return new Result(true, summary, compacted, tokensBefore, tokensAfter, usedFallback);
+                tokensBefore, tokensAfter, compiled.totalLines(), usedFallback ? " (VCC digest fallback)" : "");
+        return new Result(true, summary, compacted, tokensBefore, tokensAfter, usedFallback, compiled.totalLines());
     }
 
     /**
@@ -199,6 +213,69 @@ public class ChatHistoryCompactor {
             cutoff = i;
         }
         return cutoff;
+    }
+
+    /**
+     * Compile a web chat history slice through the View-oriented Conversation Compiler
+     * (VCC, arXiv:2603.29678) so full, UI, and adaptive views share one line coordinate system.
+     */
+    public ViewOrientedConversationCompiler.CompiledConversation compileHead(List<ChatHistoryEntry> head) {
+        if (head == null || head.isEmpty()) {
+            return ViewOrientedConversationCompiler.compile(List.of());
+        }
+        List<VccRecord> records = new ArrayList<>(head.size());
+        for (ChatHistoryEntry entry : head) {
+            if (entry == null || entry.getContent() == null || entry.getContent().isBlank()) continue;
+            String role = entry.getRole() == null ? "user" : entry.getRole().trim().toLowerCase(Locale.ROOT);
+            switch (role) {
+                case "user" -> records.add(VccRecord.user(entry.getContent()));
+                case "assistant" -> records.add(VccRecord.assistant(entry.getContent()));
+                case "system" -> records.add(VccRecord.system(entry.getContent()));
+                default -> records.add(VccRecord.user(entry.getContent()));
+            }
+        }
+        return ViewOrientedConversationCompiler.compile(records);
+    }
+
+    /**
+     * VCC UI View rendering of the compacted head, bounded to the summarizer's budget.
+     * Drops earliest lines first when exceeding budget so the newest pre-tail context survives.
+     */
+    private String renderVccTranscript(ViewOrientedConversationCompiler.CompiledConversation compiled,
+                                       List<ChatHistoryEntry> head,
+                                       ChatContextBudgetService.ContextBudget budget) {
+        String uiView = compiled.isEmpty() ? "" : compiled.uiView("vcc");
+        if (uiView.isBlank()) {
+            return renderTranscript(head, budget);
+        }
+        long capChars = Math.max(1_200L,
+                (long) (budget.inputBudgetTokens() * ChatContextBudgetService.CHARS_PER_TOKEN * 0.6));
+        String header = "[VCC UI View — full_lines=" + compiled.totalLines()
+                + "; roles: User: ([user]), Assistant: ([assistant]); pointers: (vcc:start-end)]\n";
+        long bodyCap = Math.max(400L, capChars - header.length());
+        String body = uiView.length() <= bodyCap
+                ? uiView
+                : "(earlier VCC UI view lines omitted)\n"
+                        + uiView.substring((int) Math.max(0L, uiView.length() - bodyCap));
+        return (header + body).strip();
+    }
+
+    /**
+     * Deterministic no-LLM fallback built from the VCC UI View, preserving role sections
+     * and line-range pointers while staying strictly under {@value DIGEST_CAP_CHARS}.
+     */
+    private String renderVccDigest(ViewOrientedConversationCompiler.CompiledConversation compiled,
+                                   List<ChatHistoryEntry> head) {
+        String uiView = compiled.isEmpty() ? "" : compiled.uiView("vcc", 64, 96);
+        if (uiView.isBlank()) {
+            return renderDigest(head);
+        }
+        if (uiView.length() <= DIGEST_CAP_CHARS) {
+            return uiView.strip();
+        }
+        String prefix = "(earliest VCC UI view lines omitted)\n";
+        int remain = Math.max(256, DIGEST_CAP_CHARS - prefix.length());
+        return (prefix + uiView.substring(uiView.length() - remain)).strip();
     }
 
     /**

@@ -100,8 +100,10 @@ public class ChatTemplateService {
     private String formatChatML(List<ChatMessage> messages) {
         StringBuilder sb = new StringBuilder();
         for (ChatMessage msg : messages) {
-            sb.append("<|im_start|>").append(msg.getRole()).append("\n");
-            sb.append(msg.getContent()).append("<|im_end|>\n");
+            if (msg == null) continue;
+            String role = normalizeRole(msg.getRole());
+            sb.append("<|im_start|>").append(role).append("\n");
+            sb.append(safeContent(msg.getContent())).append("<|im_end|>\n");
         }
         sb.append("<|im_start|>assistant\n");
         return sb.toString();
@@ -114,25 +116,27 @@ public class ChatTemplateService {
 
         // Extract system message
         for (ChatMessage msg : messages) {
-            if ("system".equals(msg.getRole())) {
-                systemPrompt = msg.getContent();
+            if (msg != null && "system".equals(normalizeRole(msg.getRole()))) {
+                systemPrompt = safeContent(msg.getContent());
                 break;
             }
         }
 
         boolean firstUser = true;
         for (ChatMessage msg : messages) {
-            if ("system".equals(msg.getRole())) continue;
+            if (msg == null) continue;
+            String role = normalizeRole(msg.getRole());
+            if ("system".equals(role)) continue;
 
-            if ("user".equals(msg.getRole())) {
+            if ("user".equals(role)) {
                 sb.append("[INST] ");
                 if (firstUser && systemPrompt != null) {
                     sb.append("<<SYS>>\n").append(systemPrompt).append("\n<</SYS>>\n\n");
                 }
-                sb.append(msg.getContent()).append(" [/INST] ");
+                sb.append(safeContent(msg.getContent())).append(" [/INST] ");
                 firstUser = false;
-            } else if ("assistant".equals(msg.getRole())) {
-                sb.append(msg.getContent()).append(" ");
+            } else if ("assistant".equals(role)) {
+                sb.append(safeContent(msg.getContent())).append(" ");
             }
         }
         return sb.toString();
@@ -142,15 +146,20 @@ public class ChatTemplateService {
     private String formatVicuna(List<ChatMessage> messages) {
         StringBuilder sb = new StringBuilder();
         for (ChatMessage msg : messages) {
-            switch (msg.getRole()) {
+            if (msg == null) continue;
+            String content = safeContent(msg.getContent());
+            switch (normalizeRole(msg.getRole())) {
                 case "system":
-                    sb.append(msg.getContent()).append("\n\n");
+                    sb.append(content).append("\n\n");
                     break;
                 case "user":
-                    sb.append("USER: ").append(msg.getContent()).append("\n");
+                    sb.append("USER: ").append(content).append("\n");
                     break;
                 case "assistant":
-                    sb.append("ASSISTANT: ").append(msg.getContent()).append("\n");
+                    sb.append("ASSISTANT: ").append(content).append("\n");
+                    break;
+                default:
+                    sb.append(normalizeRole(msg.getRole()).toUpperCase(Locale.ROOT)).append(": ").append(content).append("\n");
                     break;
             }
         }
@@ -162,15 +171,20 @@ public class ChatTemplateService {
     private String formatAlpaca(List<ChatMessage> messages) {
         StringBuilder sb = new StringBuilder();
         for (ChatMessage msg : messages) {
-            switch (msg.getRole()) {
+            if (msg == null) continue;
+            String content = safeContent(msg.getContent());
+            switch (normalizeRole(msg.getRole())) {
                 case "system":
-                    sb.append(msg.getContent()).append("\n\n");
+                    sb.append(content).append("\n\n");
                     break;
                 case "user":
-                    sb.append("### Instruction:\n").append(msg.getContent()).append("\n\n");
+                    sb.append("### Instruction:\n").append(content).append("\n\n");
                     break;
                 case "assistant":
-                    sb.append("### Response:\n").append(msg.getContent()).append("\n\n");
+                    sb.append("### Response:\n").append(content).append("\n\n");
+                    break;
+                default:
+                    sb.append("### ").append(capitalize(normalizeRole(msg.getRole()))).append(":\n").append(content).append("\n\n");
                     break;
             }
         }
@@ -182,10 +196,29 @@ public class ChatTemplateService {
     private String formatSimple(List<ChatMessage> messages) {
         StringBuilder sb = new StringBuilder();
         for (ChatMessage msg : messages) {
-            String role = msg.getRole().substring(0, 1).toUpperCase() + msg.getRole().substring(1);
-            sb.append(role).append(": ").append(msg.getContent()).append("\n");
+            if (msg == null) continue;
+            String role = capitalize(normalizeRole(msg.getRole()));
+            sb.append(role).append(": ").append(safeContent(msg.getContent())).append("\n");
         }
         sb.append("Assistant: ");
         return sb.toString();
+    }
+
+    private static String normalizeRole(String role) {
+        if (role == null || role.isBlank()) {
+            return "user";
+        }
+        return role.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String safeContent(String content) {
+        return content == null ? "" : content;
+    }
+
+    private static String capitalize(String value) {
+        if (value == null || value.isEmpty()) {
+            return "User";
+        }
+        return value.substring(0, 1).toUpperCase(Locale.ROOT) + value.substring(1);
     }
 }

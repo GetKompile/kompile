@@ -65,13 +65,58 @@ public class ServiceManager {
         return HardwareAutoConfigurator.appHeapForTier(tier);
     }
 
+    /** Default directory for detached component stdout/stderr logs ({@code ~/.kompile/logs/components}). */
+    public static File defaultComponentLogDir() {
+        return new File(LogPaths.logsDirectory(), "components");
+    }
+
     private static File[] componentLogFiles(String componentId) {
-        File dir = new File(LogPaths.logsDirectory(), "components");
+        File dir = defaultComponentLogDir();
         String safeName = safeFileName(componentId);
         return new File[] {
                 new File(dir, safeName + ".out.log"),
                 new File(dir, safeName + ".err.log")
         };
+    }
+
+    /**
+     * Detaches a background child command into its own POSIX session on Linux when
+     * {@code setsid} is available. Because a freshly spawned child is never a process
+     * group leader, {@code setsid} calls {@code setsid(2)} in-place and {@code exec}s
+     * the target without forking, preserving {@link Process#pid()} while insulating the
+     * service from SSH/terminal {@code SIGHUP}.
+     */
+    public static List<String> detachCommandIfSupported(List<String> command) {
+        if (command == null || command.isEmpty()) {
+            return command;
+        }
+        String os = System.getProperty("os.name", "").toLowerCase();
+        if (!os.contains("linux")) {
+            return command;
+        }
+        String setsid = resolveSetsidBinary();
+        if (setsid == null || setsid.equals(command.get(0))) {
+            return command;
+        }
+        List<String> detached = new ArrayList<>(command.size() + 1);
+        detached.add(setsid);
+        detached.addAll(command);
+        return detached;
+    }
+
+    static String resolveSetsidBinary() {
+        for (String candidate : new String[] { "/usr/bin/setsid", "/bin/setsid" }) {
+            File file = new File(candidate);
+            if (file.isFile() && file.canExecute()) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static File nullDevice() {
+        String os = System.getProperty("os.name", "").toLowerCase();
+        return new File(os.contains("win") ? "NUL" : "/dev/null");
     }
 
     private static String safeFileName(String value) {
@@ -431,7 +476,11 @@ public class ServiceManager {
             command.addAll(appArgs);
         }
 
-        ProcessBuilder pb = new ProcessBuilder(command);
+        List<String> launchCommand = (!foreground && logDir != null)
+                ? detachCommandIfSupported(command)
+                : command;
+
+        ProcessBuilder pb = new ProcessBuilder(launchCommand);
         pb.directory(workDir);
         // Non-Spring managed services (including the endpoint topology REST surface) use this
         // launch context to select <project>/config instead of the standalone ~/.kompile/config.
@@ -441,6 +490,10 @@ public class ServiceManager {
             pb.inheritIO();
         } else if (logDir != null) {
             logDir.mkdirs();
+            File devNull = nullDevice();
+            if (devNull.exists()) {
+                pb.redirectInput(ProcessBuilder.Redirect.from(devNull));
+            }
             pb.redirectOutput(new File(logDir, instanceName + ".out.log"));
             pb.redirectError(new File(logDir, instanceName + ".err.log"));
         } else {

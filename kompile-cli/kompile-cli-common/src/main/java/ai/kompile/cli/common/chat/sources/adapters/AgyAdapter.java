@@ -373,6 +373,7 @@ public class AgyAdapter implements ChatSourceAdapter {
             return Collections.emptyList();
         }
         Map<String, ChatSessionSummary> merged = new LinkedHashMap<>();
+        Set<String> excludedIds = new HashSet<>();
         Map<String, DesktopCatalogEntry> desktopCatalog = readDesktopStateVscdbSummaries();
 
         for (Path root : allStateRoots()) {
@@ -380,12 +381,16 @@ public class AgyAdapter implements ChatSourceAdapter {
                     root.getFileName() == null ? "" : root.getFileName().toString());
 
             // 1. Live SQLite catalog (most complete & freshest metadata, including workspace URIs).
-            for (ChatSessionSummary summary : readSummariesDb(root, desktopCatalog, workingDirectory, limit)) {
+            for (ChatSessionSummary summary : readSummariesDb(root, desktopCatalog, workingDirectory, limit, excludedIds)) {
                 merged.putIfAbsent(summary.sessionId(), summary);
             }
 
             // 2. Legacy metadata cache (fills in older sessions not present in SQLite).
             for (ChatSessionSummary summary : readLegacyMetadataSummaries(root)) {
+                if (excludedIds.contains(summary.sessionId())
+                        || isInternalKompileAgyWorkspace(summary.workingDirectory())) {
+                    continue;
+                }
                 if (workingDirectory != null && !matchesWorkspace(summary.workingDirectory(), workingDirectory)) {
                     continue;
                 }
@@ -399,13 +404,16 @@ public class AgyAdapter implements ChatSourceAdapter {
                 try (Stream<Path> dirs = Files.list(brain)) {
                     for (Path dir : dirs.filter(Files::isDirectory).toList()) {
                         String id = dir.getFileName().toString();
-                        if (merged.containsKey(id)) {
+                        if (merged.containsKey(id) || excludedIds.contains(id)) {
                             continue;
                         }
                         DesktopCatalogEntry desktop = desktopCatalog.get(id);
                         String workspace = firstNonBlankString(
                                 desktop == null ? null : desktop.workspacePath(),
                                 lastBySession.get(id));
+                        if (isInternalKompileAgyWorkspace(workspace)) {
+                            continue;
+                        }
                         if (workingDirectory != null && !matchesWorkspace(workspace, workingDirectory)) {
                             continue;
                         }
@@ -435,23 +443,27 @@ public class AgyAdapter implements ChatSourceAdapter {
                 }
             }
 
-            // 4. Antigravity Desktop / CLI raw conversation files (conversations/<uuid>.pb) not yet indexed.
+            // 4. Antigravity Desktop / CLI raw conversation files (conversations/<uuid>.pb|.db) not yet indexed.
             Path convDir = root.resolve("conversations");
             if (Files.isDirectory(convDir)) {
                 try (Stream<Path> files = Files.list(convDir)) {
                     for (Path file : files.filter(Files::isRegularFile).toList()) {
                         String fileName = file.getFileName().toString();
-                        if (!fileName.endsWith(".pb")) {
+                        String lower = fileName.toLowerCase(Locale.ROOT);
+                        if (!lower.endsWith(".pb") && !lower.endsWith(".db")) {
                             continue;
                         }
                         String id = fileName.substring(0, fileName.length() - 3);
-                        if (id.isBlank() || merged.containsKey(id)) {
+                        if (id.isBlank() || merged.containsKey(id) || excludedIds.contains(id)) {
                             continue;
                         }
                         DesktopCatalogEntry desktop = desktopCatalog.get(id);
                         String workspace = firstNonBlankString(
                                 desktop == null ? null : desktop.workspacePath(),
                                 lastBySession.get(id));
+                        if (isInternalKompileAgyWorkspace(workspace)) {
+                            continue;
+                        }
                         if (workingDirectory != null && !matchesWorkspace(workspace, workingDirectory)) {
                             continue;
                         }
@@ -485,7 +497,8 @@ public class AgyAdapter implements ChatSourceAdapter {
 
         // 5. Any Desktop trajectory present in Antigravity's state.vscdb catalog not already discovered above.
         for (DesktopCatalogEntry entry : desktopCatalog.values()) {
-            if (merged.containsKey(entry.id())) {
+            if (merged.containsKey(entry.id()) || excludedIds.contains(entry.id())
+                    || isInternalKompileAgyWorkspace(entry.workspacePath())) {
                 continue;
             }
             if (workingDirectory != null && !matchesWorkspace(entry.workspacePath(), workingDirectory)) {
@@ -1003,72 +1016,138 @@ public class AgyAdapter implements ChatSourceAdapter {
             Path root,
             Map<String, DesktopCatalogEntry> desktopCatalog,
             Path workingDirectory,
-            int limit) {
+            int limit,
+            Set<String> excludedIds) {
         Path db = root.resolve("conversation_summaries.db");
         if (!Files.isRegularFile(db)) {
             return Collections.emptyList();
         }
         List<ChatSessionSummary> out = new ArrayList<>();
-        try (Connection conn = openReadOnlySqlite(db);
-             Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(
-                     "SELECT conversation_id, title, preview, step_count, last_modified_time, "
-                             + "workspace_uris, parent_conversation_id, nesting_depth "
-                             + "FROM conversation_summaries "
-                             + "ORDER BY last_modified_time DESC")) {
-            while (rs.next()) {
-                String id = rs.getString("conversation_id");
-                if (id == null || id.isBlank()) {
-                    continue;
-                }
-                String parentId = rs.getString("parent_conversation_id");
-                int nestingDepth = rs.getInt("nesting_depth");
-                if ((parentId != null && !parentId.isBlank()) || nestingDepth > 0) {
-                    continue;
-                }
-                DesktopCatalogEntry desktop = desktopCatalog.get(id);
-                Path workspacePath = primaryWorkspaceFromJsonArray(rs.getString("workspace_uris"));
-                String workspaceText = workspacePath != null
-                        ? workspacePath.toString()
-                        : (desktop != null ? desktop.workspacePath() : null);
-                // Filter by workspace BEFORE touching brain/transcript files on disk.
-                if (workingDirectory != null && !matchesWorkspace(workspaceText, workingDirectory)) {
-                    continue;
-                }
-                String title = cleanTitle(rs.getString("title"));
-                if (title == null) {
-                    title = cleanTitle(rs.getString("preview"));
-                }
-                if (title == null && desktop != null) {
-                    title = cleanTitle(desktop.title());
-                }
-                if (title == null) {
-                    Path brainDir = root.resolve("brain").resolve(id);
-                    Path transcript = transcriptFile(brainDir);
-                    if (Files.isRegularFile(transcript)) {
-                        title = extractTitleFromTranscript(transcript);
+        try (Connection conn = openReadOnlySqlite(db)) {
+            boolean hasLastUserInputStepIndex = hasTableColumn(
+                    conn, "conversation_summaries", "last_user_input_step_index");
+            String sql = "SELECT conversation_id, title, preview, step_count, last_modified_time, "
+                    + "workspace_uris, parent_conversation_id, nesting_depth"
+                    + (hasLastUserInputStepIndex ? ", last_user_input_step_index" : "")
+                    + " FROM conversation_summaries "
+                    + "ORDER BY last_modified_time DESC";
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(sql)) {
+                while (rs.next()) {
+                    String id = rs.getString("conversation_id");
+                    if (id == null || id.isBlank()) {
+                        continue;
+                    }
+                    String parentId = rs.getString("parent_conversation_id");
+                    int nestingDepth = rs.getInt("nesting_depth");
+                    if ((parentId != null && !parentId.isBlank()) || nestingDepth > 0) {
+                        excludedIds.add(id);
+                        continue;
+                    }
+                    int steps = rs.getInt("step_count");
+                    if (steps <= 0) {
+                        excludedIds.add(id);
+                        continue;
+                    }
+                    if (hasLastUserInputStepIndex) {
+                        int lastUserInputStepIndex = rs.getInt("last_user_input_step_index");
+                        if (!rs.wasNull() && lastUserInputStepIndex < 0 && steps <= 4) {
+                            excludedIds.add(id);
+                            continue;
+                        }
+                    }
+                    String rawTitle = rs.getString("title");
+                    String rawPreview = rs.getString("preview");
+                    if (isInternalKompileAgyPrompt(rawTitle, rawPreview)) {
+                        excludedIds.add(id);
+                        continue;
+                    }
+                    DesktopCatalogEntry desktop = desktopCatalog.get(id);
+                    Path workspacePath = primaryWorkspaceFromJsonArray(rs.getString("workspace_uris"));
+                    String workspaceText = workspacePath != null
+                            ? workspacePath.toString()
+                            : (desktop != null ? desktop.workspacePath() : null);
+                    if (isInternalKompileAgyWorkspace(workspaceText)) {
+                        excludedIds.add(id);
+                        continue;
+                    }
+                    // Filter by workspace BEFORE touching brain/transcript files on disk.
+                    if (workingDirectory != null && !matchesWorkspace(workspaceText, workingDirectory)) {
+                        continue;
+                    }
+                    String title = cleanTitle(rawTitle);
+                    if (title == null) {
+                        title = cleanTitle(rawPreview);
+                    }
+                    if (title == null && desktop != null) {
+                        title = cleanTitle(desktop.title());
                     }
                     if (title == null) {
-                        title = extractTitleFromBrainArtifacts(brainDir);
+                        Path brainDir = root.resolve("brain").resolve(id);
+                        Path transcript = transcriptFile(brainDir);
+                        if (Files.isRegularFile(transcript)) {
+                            title = extractTitleFromTranscript(transcript);
+                        }
+                        if (title == null) {
+                            title = extractTitleFromBrainArtifacts(brainDir);
+                        }
                     }
-                }
-                if (title == null) {
-                    title = "(agy) " + id;
-                }
-                int steps = rs.getInt("step_count");
-                long updated = parseTimestampMillis(rs.getString("last_modified_time"));
-                if (updated == 0L) {
-                    updated = conversationModifiedFallback(root, id);
-                }
-                out.add(new ChatSessionSummary(id, id(), title, id(), steps, updated, workspaceText));
-                if (limit >= 0 && out.size() >= limit) {
-                    break;
+                    if (title == null) {
+                        title = "(agy) " + id;
+                    }
+                    long updated = parseTimestampMillis(rs.getString("last_modified_time"));
+                    if (updated <= 0L) {
+                        updated = conversationModifiedFallback(root, id);
+                    }
+                    out.add(new ChatSessionSummary(id, id(), title, id(), steps, updated, workspaceText));
+                    if (limit >= 0 && out.size() >= limit) {
+                        break;
+                    }
                 }
             }
         } catch (Exception ignored) {
             return Collections.emptyList();
         }
         return out;
+    }
+
+    private static boolean hasTableColumn(Connection conn, String table, String column) {
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) {
+                if (column.equalsIgnoreCase(rs.getString("name"))) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean isInternalKompileAgyWorkspace(String workspaceText) {
+        if (workspaceText == null || workspaceText.isBlank()) {
+            return false;
+        }
+        String normalized = workspaceText.replace('\\', '/').toLowerCase(Locale.ROOT);
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return normalized.endsWith("/.kompile/run/agy-probe")
+                || normalized.endsWith("/.kompile/run/agy-utility");
+    }
+
+    private static boolean isInternalKompileAgyPrompt(String rawTitle, String rawPreview) {
+        return startsWithInternalPromptMarker(rawTitle) || startsWithInternalPromptMarker(rawPreview);
+    }
+
+    private static boolean startsWithInternalPromptMarker(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        String trimmed = raw.trim();
+        return trimmed.startsWith("[ENFORCER RULES]")
+                || trimmed.startsWith("[DEFAULT TASK BOOKKEEPING]");
     }
 
     @Override

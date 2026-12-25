@@ -529,6 +529,9 @@ public class AgentChatController {
             body.put("model", budget.model());
             body.put("summary", result.summary());
             body.put("usedFallback", result.usedFallback());
+            if (result.vccFullLines() > 0) {
+                body.put("vccFullLines", result.vccFullLines());
+            }
             body.put("compactedHistory", result.history());
             return ResponseEntity.ok(body);
         } catch (Exception e) {

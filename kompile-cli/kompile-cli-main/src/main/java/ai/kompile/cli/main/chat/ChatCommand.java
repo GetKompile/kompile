@@ -544,7 +544,8 @@ public class ChatCommand implements Callable<Integer> {
                     dangerouslySkipPermissions,
                     true,
                     true,
-                    null), null);
+                    null,
+                    blankToNull(credentialName)), null);
         }
         if (multiSession) {
             String unsupported = multiSessionOptionError();

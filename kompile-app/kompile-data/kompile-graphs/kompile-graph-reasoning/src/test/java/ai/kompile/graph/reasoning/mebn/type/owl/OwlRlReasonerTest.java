@@ -600,4 +600,31 @@ class OwlRlReasonerTest {
         assertTrue(result.inconsistencies().isEmpty(),
                 "No OwlInconsistency entries must be present for a consistent graph");
     }
+
+    @Test
+    @DisplayName("scale regression (Fix #18): 10,000 table rows across 200 TABLE_ROW subclasses infer in O(V+E) without OOM")
+    void t11_largeTableHierarchyInfersWithoutQuadraticFolOom() {
+        String tableRowIri = OwlIri.classIri("TABLE_ROW");
+        OwlOntology.Builder ob = OwlOntology.anonymous()
+                .addClass(OwlClass.of(tableRowIri).build());
+        for (int t = 0; t < 200; t++) {
+            ob.addClass(OwlClass.of(OwlIri.classIri("SEC_SCHEDULE_" + t + "_ROW"))
+                    .subClassOf(tableRowIri).build());
+        }
+        OwlOntology ontology = ob.build();
+
+        MutableReasoningGraph graph = new MutableReasoningGraph();
+        for (int i = 0; i < 10_000; i++) {
+            graph.addEntity("row:" + i, "SEC_SCHEDULE_" + (i % 200) + "_ROW", "Row " + i);
+        }
+
+        long t0 = System.nanoTime();
+        OwlRlResult result = reasoner.reason(graph, ontology);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        assertEquals(10_000, result.inferredTypeCandidates().size(),
+                "Every table row must inherit TABLE_ROW via deterministic O(V+E) closure");
+        assertTrue(result.inferredTypeCandidates().get("row:9999").contains(tableRowIri));
+        assertTrue(elapsedMs < 5_000L, "10,000-row subclass closure should complete in <5s, took " + elapsedMs + "ms");
+    }
 }

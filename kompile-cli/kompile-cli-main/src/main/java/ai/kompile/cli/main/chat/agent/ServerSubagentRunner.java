@@ -90,6 +90,8 @@ public class ServerSubagentRunner implements SubagentRunner {
         private final AtomicReference<java.io.InputStream> responseBody = new AtomicReference<>();
         private final SubagentTelemetry telemetry =
                 new SubagentTelemetry();
+        private final ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker failedEditTracker =
+                new ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker();
         private volatile String remoteProcessId;
         private volatile Thread ownerThread;
         private volatile ReportWatch reportWatch;
@@ -684,6 +686,17 @@ public class ServerSubagentRunner implements SubagentRunner {
                 return refused;
             }
 
+            EnforcerToolCallDecision failedEditMandate = session.failedEditTracker.evaluate(
+                    toolName, rawInput, parentContext.getWorkingDirectory());
+            if (failedEditMandate != null) {
+                String refused = "Not executed: " + failedEditMandate.blockMessage()
+                        + "\n" + failedEditMandate.getCorrectionPrompt();
+                emitActivity(subagentId, callSummary + " ✗ pending failed edit must be applied first",
+                        renderer.renderSubagentToolCall(toolName, rawInput, ToolResult.error(refused)),
+                        parentContext);
+                return refused;
+            }
+
             ToolContext subContext = new ToolContext(
                     parentContext.getSessionId() + "-sub",
                     agent,
@@ -705,6 +718,8 @@ public class ServerSubagentRunner implements SubagentRunner {
             subContext.setOutputConsumer(parentContext.getOutputConsumer());
 
             ToolResult result = tool.execute(arguments, subContext);
+            session.failedEditTracker.observeToolResult(toolName, arguments, result,
+                    parentContext.getWorkingDirectory());
             if (watch != null && !result.isError() && SubagentReportGate.isReportPost(toolName, arguments)) {
                 watch.posted.set(true);
             }

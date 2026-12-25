@@ -699,4 +699,23 @@ class AgyAcpSessionTest {
                 "\n\u26A0 NOT_FOUND (code 404): Requested entity was not found.\n"));
         assertEquals("Normal reply", AgyAcpSession.stripTerminalWarningBanner("Normal reply"));
     }
+
+    @Test
+    void lateToolUpdatePropagatesNameAndStringifiedRawInputAndSettlesDeniedTools() throws Exception {
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            assertEquals("S1", session.open(launch("a"), null));
+            List<AcpEvent> events = new CopyOnWriteArrayList<>();
+            AgyAcpSession.TurnResult result = session.prompt("LATE_TOOL_UPDATE", events::add, () -> false, 10_000);
+            assertEquals("done", result.text());
+            String expectedInput = "{\"ServerName\":\"kompile\",\"ToolName\":\"process\","
+                    + "\"Arguments\":{\"action\":\"monitor\",\"process_id\":\"proc-1\"}}";
+            assertEquals(List.of(
+                    new AcpEvent.ToolStarted("tc-late", "tool", ""),
+                    new AcpEvent.ToolUpdated("tc-late", "call_mcp_tool", expectedInput),
+                    new AcpEvent.ToolFinished("tc-late", "call_mcp_tool", "monitoring proc-1", false),
+                    new AcpEvent.ToolStarted("tc-denied", "schedule", "{\"DurationSeconds\":300}"),
+                    new AcpEvent.ToolFinished("tc-denied", "schedule", "BLOCKED: schedule disabled", true),
+                    new AcpEvent.Text("done")), events.subList(0, 6));
+        }
+    }
 }

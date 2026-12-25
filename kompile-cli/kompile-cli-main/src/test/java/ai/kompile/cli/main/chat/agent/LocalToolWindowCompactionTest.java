@@ -71,6 +71,40 @@ class LocalToolWindowCompactionTest {
     }
 
     @Test
+    void compactToolDefinitionsTrimsDirectCamelCaseInputSchemaAndPreservesCuratedHints() {
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        ToolRegistry registry = new ToolRegistry(mapper);
+        registry.register(new ai.kompile.cli.main.chat.tools.MemoryTool());
+        registry.register(new ai.kompile.cli.main.chat.tools.ActivateToolsTool(registry.getDynamicToolManager()));
+        registry.register(new ai.kompile.cli.main.chat.tools.ReadTool());
+        registry.register(new ai.kompile.cli.main.chat.tools.BuildTool());
+
+        AgentConfig coder = new AgentRegistry().getDefault();
+        ArrayNode rawDirect = registry.buildProgressiveDirectToolDefinitions(coder);
+        var hints = registry.compactHintsForAgent(coder);
+
+        ArrayNode compacted = AgenticChatLoop.compactToolDefinitionsForTightWindow(rawDirect, 120, 64, hints);
+
+        var memoryDef = java.util.stream.StreamSupport.stream(compacted.spliterator(), false)
+                .filter(n -> "memory".equals(n.path("name").asText()))
+                .findFirst().orElseThrow();
+        // Curated compactHint keeps recall/save visible even under tight-window compaction
+        assertTrue(memoryDef.path("description").asText().contains("recall"), memoryDef.path("description").asText());
+        assertTrue(memoryDef.path("description").asText().contains("save"), memoryDef.path("description").asText());
+        // Direct camelCase inputSchema parameter descriptions must actually be trimmed (regression for input_schema bug)
+        String fileParamDesc = memoryDef.path("inputSchema").path("properties").path("file").path("description").asText();
+        assertTrue(fileParamDesc.length() <= 64, "inputSchema param description must be trimmed: " + fileParamDesc);
+
+        var activateDef = java.util.stream.StreamSupport.stream(compacted.spliterator(), false)
+                .filter(n -> "activate_tools".equals(n.path("name").asText()))
+                .findFirst().orElseThrow();
+        assertTrue(activateDef.path("description").asText().contains("build"),
+                "activate_tools hint must still list available groups: " + activateDef.path("description").asText());
+        assertTrue(activateDef.path("inputSchema").path("properties").path("group").has("enum"),
+                "activate_tools group enum must be preserved");
+    }
+
+    @Test
     void settledLiveUsageDoesNotTriggerTrailingZeroUsageRecord() {
         ObjectMapper mapper = JsonUtils.standardMapper();
         List<long[]> recordedCalls = new ArrayList<>();

@@ -304,15 +304,49 @@
   .sources-page button[mat-stroked-button] {
     min-height: 40px;
   }
+}
+
+/* Mobile & touch tab bar scrolling: Angular Material clips .mat-mdc-tab-label-container with
+   overflow: hidden and paginates via transform: translateX on .mat-mdc-tab-list. Move scrolling
+   onto .mat-mdc-tab-label-container and disable the translateX pagination so all tabs (including
+   Local & Peer Models at the far right) are reachable by horizontal touch/scroll. */
+@media (max-width: 960px), (pointer: coarse) {
+  :host ::ng-deep .mat-mdc-tab-header {
+    max-width: 100%;
+  }
+
+  :host ::ng-deep .mat-mdc-tab-label-container {
+    min-width: 0;
+    overflow-x: auto !important;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-inline: contain;
+    touch-action: pan-x pan-y;
+    scrollbar-width: thin;
+  }
 
   :host ::ng-deep .mat-mdc-tab-list {
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    flex: 0 0 auto;
+    width: max-content;
+    min-width: 100%;
+    transform: none !important;
+    overflow: visible;
+  }
+
+  :host ::ng-deep .mat-mdc-tab-labels {
+    width: max-content;
+    min-width: 100%;
   }
 
   :host ::ng-deep .mat-mdc-tab {
+    flex: 0 0 auto;
+    min-width: max-content;
     min-height: 44px;
     padding-inline: 12px;
+  }
+
+  :host ::ng-deep .mat-mdc-tab-header-pagination {
+    display: none !important;
   }
 }
 
@@ -499,4 +533,107 @@
 .hf-download-shard-bar {
   margin-top: 4px;
   opacity: 0.78;
+}
+
+.model-start-banner-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.model-start-progress {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  background: rgba(59, 130, 246, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-start-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.model-start-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.model-start-message {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.model-start-elapsed {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.model-start-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.model-start-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.model-start-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  color: rgba(128, 128, 128, 0.9);
+  background: rgba(128, 128, 128, 0.05);
+}
+
+.model-start-step .step-icon {
+  font-size: 13px;
+  width: 13px;
+  height: 13px;
+  line-height: 13px;
+}
+
+.model-start-step.step-done {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.model-start-step.step-active {
+  border-color: rgba(59, 130, 246, 0.55);
+  color: #3b82f6;
+  background: rgba(59, 130, 246, 0.12);
+  font-weight: 600;
+}
+
+.model-start-step.step-error {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.model-start-meta {
+  word-break: break-word;
+}
+
+.model-start-error {
+  color: #ef4444;
+  font-weight: 500;
 }

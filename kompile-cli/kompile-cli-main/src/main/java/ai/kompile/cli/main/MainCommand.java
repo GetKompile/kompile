@@ -111,8 +111,6 @@ import java.util.concurrent.Callable;
                 ManageComponents.class,
                 LocalModelsCommand.class,
                 AudioCommand.class,
-                ComputerCommand.class,
-                PhoneCommand.class,
                 SdkMain.class,
                 PipelineMain.class,
                 // Chat and agent commands
@@ -127,6 +125,8 @@ import java.util.concurrent.Callable;
                 ResumeAllCommand.class,
                 EnforcerCommand.class,
                 HarnessCommand.class,
+                ComputerCommand.class,
+                PhoneCommand.class,
                 EvalCommand.class,
                 SkillsCommand.class,
                 // App interaction commands
@@ -285,21 +285,24 @@ public class MainCommand implements Callable<Integer> {
         }
 
         // Native payloads are deliberately excluded from every Graal image and from the
-        // slim JVM cli-harness. Only resolve JavaCPP/ND4J native libraries when running in
-        // a native image or when the local-runtime companion is on the classpath.
-        if (ai.kompile.utils.NativeImageInfo.isRunningInNativeImage()
-                || InstalledCliExtensions.isLocalRuntimePresent()) {
+        // slim JVM cli-harness. In native images, side-loaded libraries live in lib/ and
+        // load quickly up front. On the JVM, eagerly extracting multi-GB native payloads
+        // from fat JARs under .extract.lock stalls interactive chat, mcp-stdio, and doctor
+        // for minutes after every redeploy even though those commands rarely (or never)
+        // touch in-process ND4J; they bootstrap lazily on first local-runtime use instead.
+        boolean nativeImage = ai.kompile.utils.NativeImageInfo.isRunningInNativeImage();
+        if (shouldBootstrapNativeLibraries(effectiveArgs, nativeImage)
+                && (nativeImage || InstalledCliExtensions.isLocalRuntimePresent())) {
             NativeLibraryResolver.bootstrapCoreOrThrow();
         }
 
-        // Automatic log retention for process output (agent/subprocess/crawl runs).
-        // Transcripts are intentionally excluded and handled separately. Bounded and
-        // best-effort: never throws, and rate-limited by an internal stamp file.
-        RetentionSweeper.runAtStartup();
-
-        // Per-session scratch (conversations/<id>/tmp) from the /tmp write-ban redirect:
-        // best-effort aged sweep, rate-limited like the log sweep above. Never throws.
-        ai.kompile.cli.common.gc.SessionTmpGcTarget.sweepAtStartup();
+        // Automatic log retention and session-tmp sweeps are best-effort and rate-limited
+        // by 12h stamp files, but when a stamp expires walking a large ~/.kompile/conversations
+        // tree synchronously stalls chat startup for tens of seconds. Run them off the main
+        // thread, and skip them entirely on protocol/metadata invocations (mcp-stdio, --version).
+        if (shouldRunStartupMaintenance(effectiveArgs)) {
+            startStartupMaintenanceAsync();
+        }
 
         // Non-blocking, cached startup update check for interactive CLI commands.
         // Skips non-TTY, JSON/protocol modes, and commands that handle notices in their own TUI.
@@ -350,6 +353,75 @@ public class MainCommand implements Callable<Integer> {
 
     static boolean isExtensionManagementRequest(String[] args) {
         return args != null && args.length > 0 && "extension".equals(args[0]);
+    }
+
+    static boolean isMetadataOnlyRequest(String[] args) {
+        if (args == null || args.length == 0) return false;
+        String first = args[0];
+        if ("--version".equals(first) || "-V".equals(first)
+                || "--help".equals(first) || "-h".equals(first)
+                || "help".equals(first)) {
+            return true;
+        }
+        // Subcommand help/version (e.g. "kompile gc --help"); stop at "--" and don't swallow
+        // trailing flags meant for wrapped binaries under passthrough/exec.
+        if ("passthrough".equals(first) || "exec".equals(first)) {
+            return args.length >= 2 && isHelpOrVersionFlag(args[1]);
+        }
+        for (int i = 1; i < args.length; i++) {
+            String arg = args[i];
+            if ("--".equals(arg)) break;
+            if (isHelpOrVersionFlag(arg)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isHelpOrVersionFlag(String arg) {
+        return "--help".equals(arg) || "-h".equals(arg)
+                || "--version".equals(arg) || "-V".equals(arg);
+    }
+
+    static boolean shouldBootstrapNativeLibraries(String[] args) {
+        return shouldBootstrapNativeLibraries(args, ai.kompile.utils.NativeImageInfo.isRunningInNativeImage());
+    }
+
+    static boolean shouldBootstrapNativeLibraries(String[] args, boolean nativeImage) {
+        if (isMetadataOnlyRequest(args)) return false;
+        if (args != null && args.length > 0) {
+            String first = args[0];
+            if ("gc".equals(first)) return false;
+            if (!nativeImage && ("chat".equals(first)
+                    || "mcp-stdio".equals(first)
+                    || "doctor".equals(first)
+                    || "passthrough".equals(first)
+                    || "resume".equals(first)
+                    || "resume-all".equals(first))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean shouldRunStartupMaintenance(String[] args) {
+        if (isMetadataOnlyRequest(args)) return false;
+        if (args != null && args.length > 0) {
+            String first = args[0];
+            if ("mcp-stdio".equals(first) || "serve".equals(first)
+                    || "daemon".equals(first) || "gc".equals(first)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void startStartupMaintenanceAsync() {
+        Thread sweepThread = new Thread(() -> {
+            RetentionSweeper.runAtStartup();
+            ai.kompile.cli.common.gc.SessionTmpGcTarget.sweepAtStartup();
+        }, "kompile-startup-maintenance");
+        sweepThread.setDaemon(true);
+        sweepThread.setPriority(Thread.MIN_PRIORITY);
+        sweepThread.start();
     }
 
     static boolean isEmbeddingSubprocessRequest(String[] args) {

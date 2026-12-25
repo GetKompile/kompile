@@ -30,6 +30,7 @@ import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.ModelContextResolver;
 import ai.kompile.cli.main.chat.context.ConversationBoundaryPlanner;
 import ai.kompile.cli.main.chat.context.ConversationLedger;
+import ai.kompile.cli.main.chat.context.VccCompactionSupport;
 import ai.kompile.cli.main.chat.render.CompactionService;
 import ai.kompile.cli.main.chat.render.ConversationSummarizer;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -68,6 +69,7 @@ final class DirectSubagentCompactor {
     private static final int ASSISTANT_CLIP_THRESHOLD = 2_000;
 
     private final CompactionService compactionService;
+    private final ObjectMapper objectMapper;
     private final ModelContextResolver contextResolver = new ModelContextResolver();
 
     /** Portable projection of the child's wire history, in commit order. */
@@ -83,6 +85,7 @@ final class DirectSubagentCompactor {
     private long lastReportedInputTokens;
 
     DirectSubagentCompactor(ObjectMapper objectMapper) {
+        this.objectMapper = objectMapper;
         this.compactionService = new CompactionService(objectMapper);
     }
 
@@ -256,14 +259,19 @@ final class DirectSubagentCompactor {
         List<CompactionService.ConversationEntry> tail =
                 new ArrayList<>(projection.subList(preserveIndex, projection.size()));
 
+        VccCompactionSupport.CompiledBundle vccBundle =
+                VccCompactionSupport.compile(prefix, objectMapper);
         String summary;
         ConversationSummarizer.SummaryResult summarized =
-                new ConversationSummarizer(client).summarize(prefix, focusInstruction, modelOverride);
+                new ConversationSummarizer(client).summarizeCompiled(vccBundle, focusInstruction, modelOverride);
         if (summarized.isSuccessful() && summarized.getSummary() != null
                 && !summarized.getSummary().isBlank()) {
             summary = summarized.getSummary();
         } else {
-            summary = compactionService.renderDigest(prefix);
+            summary = vccBundle.deterministicDigest();
+            if (summary.isBlank()) {
+                summary = compactionService.renderDigest(prefix);
+            }
         }
         if (summary.isBlank()) {
             return CommitResult.rejected("summarization produced no usable text");

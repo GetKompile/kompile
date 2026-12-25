@@ -18,12 +18,14 @@ package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.models.LocalModelBootstrapService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.*;
 
 /**
@@ -92,7 +94,7 @@ public class DictationTool implements CliTool {
 
         switch (action) {
             case "status": {
-                return checkSttAvailability(sttCmd);
+                return checkSttAvailability(sttCmd, context);
             }
 
             case "listen": {
@@ -120,8 +122,22 @@ public class DictationTool implements CliTool {
         }
     }
 
-    private ToolResult checkSttAvailability(String sttCmd) {
+    private ToolResult checkSttAvailability(String sttCmd, ToolContext context) {
         String baseCmd = sttCmd.split(" ")[0];
+        Optional<LocalModelBootstrapService.ResolvedSlot> speechSlot = resolveSpeechSlot(context);
+        StringBuilder slotInfo = new StringBuilder();
+        if (speechSlot.isPresent()) {
+            LocalModelBootstrapService.ResolvedSlot slot = speechSlot.get();
+            slotInfo.append("Configured speech model slot: ")
+                    .append(slot.selectedRef())
+                    .append(" [").append(slot.state()).append("]");
+            if (slot.localPath() != null) {
+                slotInfo.append(" (").append(slot.localPath()).append(")");
+            } else if (slot.remediation() != null) {
+                slotInfo.append(" — ").append(slot.remediation());
+            }
+            slotInfo.append("\n");
+        }
         try {
             Process proc = new ProcessBuilder("which", baseCmd)
                 .redirectErrorStream(true).start();
@@ -135,6 +151,7 @@ public class DictationTool implements CliTool {
                 boolean hasFfmpeg = checkCommand("ffmpeg");
 
                 StringBuilder sb = new StringBuilder();
+                if (!slotInfo.isEmpty()) sb.append(slotInfo);
                 sb.append("STT tool available: ").append(output).append("\n");
                 sb.append("Recording tools:\n");
                 sb.append("  arecord: ").append(hasArecord ? "available" : "not found").append("\n");
@@ -144,12 +161,19 @@ public class DictationTool implements CliTool {
                 return ToolResult.success("dictation: status", sb.toString());
             } else {
                 return ToolResult.success("dictation: status",
-                    "STT tool '" + baseCmd + "' not found. Install it or set KOMPILE_STT_COMMAND.\n"
-                    + "Recommended: pip install openai-whisper  OR  brew install whisper-cpp");
+                    slotInfo
+                    + "STT tool '" + baseCmd + "' not found. Install it, set KOMPILE_STT_COMMAND, "
+                    + "or bootstrap a local speech model with 'kompile local-models bootstrap --slot speech'.");
             }
         } catch (Exception e) {
             return ToolResult.error("Could not check STT availability: " + e.getMessage());
         }
+    }
+
+    private Optional<LocalModelBootstrapService.ResolvedSlot> resolveSpeechSlot(ToolContext context) {
+        Path workspace = context != null && context.getWorkingDirectory() != null
+                ? context.getWorkingDirectory() : null;
+        return new LocalModelBootstrapService().resolveActiveSlot(workspace, "speech", "audio", "stt");
     }
 
     private ToolResult recordAndTranscribe(String sttCmd, int durationSeconds, ToolContext context) {
@@ -199,8 +223,20 @@ public class DictationTool implements CliTool {
     private ToolResult transcribeFile(String sttCmd, String audioFile, ToolContext context) {
         Process proc = null;
         try {
+            String effectiveCmd = sttCmd;
+            Optional<LocalModelBootstrapService.ResolvedSlot> speechSlot = resolveSpeechSlot(context);
+            if (speechSlot.isPresent()
+                    && speechSlot.get().localPath() != null
+                    && !effectiveCmd.contains("--model")
+                    && !effectiveCmd.contains(" -m ")) {
+                String baseCmd = effectiveCmd.split("\\s+")[0].toLowerCase(Locale.ROOT);
+                if (baseCmd.contains("whisper")) {
+                    String modelArg = speechSlot.get().localPath().toString().replace("'", "'\"'\"'");
+                    effectiveCmd = effectiveCmd + " --model '" + modelArg + "'";
+                }
+            }
             // The command is configurable shell syntax; quote only the input path.
-            String fullCmd = sttCmd + " '" + audioFile.replace("'", "'\"'\"'") + "'";
+            String fullCmd = effectiveCmd + " '" + audioFile.replace("'", "'\"'\"'") + "'";
             proc = new ProcessBuilder("sh", "-c", fullCmd).start();
             boolean finished = proc.waitFor(DEFAULT_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
             if (!finished) {

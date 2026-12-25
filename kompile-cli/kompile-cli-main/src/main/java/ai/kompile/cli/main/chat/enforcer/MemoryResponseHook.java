@@ -54,22 +54,49 @@ public final class MemoryResponseHook {
 
     static int run(InputStream input, PrintStream error, String subagentDepth, Path stateDirectory) {
         try {
-            if (SubagentDelegationGuard.depth(subagentDepth) >= 1) return 0;
             JsonNode event = new ObjectMapper().readTree(input);
             if (event == null || !event.isObject()) return 0;
             Path cwd = Path.of(event.path("cwd").asText(System.getProperty("user.dir")));
-            MemoryResponseMandate.Settings settings = MemoryResponseMandate.Settings.load(cwd);
-            if (!settings.enabled()) return 0;
             String transcript = event.path("transcript_path").asText("");
             if (transcript.isBlank() || !Files.isRegularFile(Path.of(transcript))) return 0;
 
-            Path counter = stateDirectory.resolve(counterName(event.path("session_id").asText("")));
-            if (MemoryResponseMandate.transcriptSatisfiesMandate(Path.of(transcript), settings)) {
+            Path transcriptPath = Path.of(transcript);
+            String sessionKey = event.path("session_id").asText("");
+            boolean stopHookActive = event.path("stop_hook_active").asBoolean(false);
+
+            // Failed-edit mandate: hold the turn open when any failed edit remains unapplied
+            // (applies to subagents too — no agent may finish leaving a failed edit behind).
+            Path failedEditCounter = stateDirectory.resolve(counterName(sessionKey + ".failed-edit"));
+            java.util.List<FailedEditMandate.PendingFailure> unresolvedEdits =
+                    FailedEditMandate.pendingFromClaudeTranscript(transcriptPath, cwd);
+            if (unresolvedEdits.isEmpty()) {
+                Files.deleteIfExists(failedEditCounter);
+            } else {
+                FailedEditMandate.Settings editSettings = FailedEditMandate.Settings.load(cwd);
+                int editSent = stopHookActive ? readCount(failedEditCounter) : 0;
+                if (editSent < editSettings.maxCorrections()) {
+                    Files.createDirectories(stateDirectory);
+                    Files.writeString(failedEditCounter, Integer.toString(editSent + 1), StandardCharsets.UTF_8);
+                    error.println(FailedEditMandate.turnEndCorrectionPrompt(
+                            unresolvedEdits, editSent + 1, editSettings.maxCorrections()));
+                    return 2;
+                }
+                Files.deleteIfExists(failedEditCounter);
+                error.println("[kompile] " + FailedEditMandate.exhaustedNotice(
+                        editSettings.maxCorrections(), unresolvedEdits));
+            }
+
+            if (SubagentDelegationGuard.depth(subagentDepth) >= 1) return 0;
+            MemoryResponseMandate.Settings settings = MemoryResponseMandate.Settings.load(cwd);
+            if (!settings.enabled()) return 0;
+
+            Path counter = stateDirectory.resolve(counterName(sessionKey));
+            if (MemoryResponseMandate.transcriptSatisfiesMandate(transcriptPath, settings)) {
                 Files.deleteIfExists(counter);
                 return 0;
             }
             // stop_hook_active=false: this stop ends a turn the hook has not held yet.
-            int sent = event.path("stop_hook_active").asBoolean(false) ? readCount(counter) : 0;
+            int sent = stopHookActive ? readCount(counter) : 0;
             if (sent >= settings.maxCorrections()) {
                 Files.deleteIfExists(counter);
                 error.println("[kompile] " + MemoryResponseMandate.exhaustedNotice(settings.maxCorrections()));

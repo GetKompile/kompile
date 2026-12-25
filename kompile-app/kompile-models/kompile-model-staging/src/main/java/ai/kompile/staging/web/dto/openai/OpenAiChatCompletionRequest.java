@@ -36,4 +36,7 @@ public class OpenAiChatCompletionRequest {
     private Object think;
     @JsonProperty("chat_template_kwargs")
     private Map<String, Object> chatTemplateKwargs;
+    private List<Map<String, Object>> tools;
+    @JsonProperty("tool_choice")
+    private Object toolChoice;
 }

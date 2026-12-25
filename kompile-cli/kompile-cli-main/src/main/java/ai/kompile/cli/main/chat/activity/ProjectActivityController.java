@@ -31,7 +31,7 @@ import java.util.function.Supplier;
 public final class ProjectActivityController implements ProjectActivityView, AutoCloseable {
 
     static final long VISIBLE_REFRESH_MILLIS = 750L;
-    static final long HIDDEN_REFRESH_MILLIS = 2_000L;
+    static final long HIDDEN_REFRESH_MILLIS = 10_000L;
 
     private final Supplier<AgentActivitySnapshot> source;
     private final AgentActivityRenderer renderer;

@@ -5,6 +5,7 @@
 package ai.kompile.cli.main.project;
 
 import ai.kompile.cli.main.chat.config.AttachmentInput;
+import ai.kompile.cli.main.chat.config.ClaudeCliClient;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
 import ai.kompile.cli.main.chat.config.FailureKind;
 import ai.kompile.cli.main.chat.config.ProviderActivityListener;
@@ -508,6 +509,7 @@ public final class NativeChatModels {
                 // that declares support. Anthropic/custom chat routes without
                 // a declared contract still fall back to validated text.
                 case "json_schema" -> protocol == DirectLlmClient.WireProtocol.OPENAI_RESPONSES
+                        || protocol == DirectLlmClient.WireProtocol.CLAUDE_CLI
                         || (protocol == DirectLlmClient.WireProtocol.OPENAI_CHAT
                                 && ProviderStructuredOutputCapabilities.forProvider(provider())
                                         .supportsJsonSchema());
@@ -684,12 +686,22 @@ public final class NativeChatModels {
                 });
                 if (!selection.config.isValid()) throw new IOException(
                         "Native chat provider authentication/configuration is unavailable; configure this provider with kompile chat --setup");
-                DirectLlmClient.StreamResult response = schema == null
-                        ? client.streamChat(prompt, systemPrompt, null, null, selection.model(), attachments)
-                        : client.streamOneShotJson(prompt, systemPrompt, selection.model(), "pipeline_output",
-                                schema, true,
-                                ProviderStructuredOutputCapabilities.forProvider(selection.provider()).isJsonObjectOnly()
-                                        ? attachments : List.of());
+                DirectLlmClient.StreamResult response;
+                if (schema == null) {
+                    response = client.streamChat(prompt, systemPrompt, null, null, selection.model(), attachments);
+                } else {
+                    List<AttachmentInput> schemaAttachments = ProviderStructuredOutputCapabilities
+                            .forProvider(selection.provider()).isJsonObjectOnly()
+                            ? attachments : List.of();
+                    if (selection.protocol == DirectLlmClient.WireProtocol.CLAUDE_CLI) {
+                        response = ClaudeCliClient.withJsonSchema(schema.toString(),
+                                () -> client.streamOneShotJson(prompt, systemPrompt, selection.model(),
+                                        "pipeline_output", schema, true, schemaAttachments));
+                    } else {
+                        response = client.streamOneShotJson(prompt, systemPrompt, selection.model(),
+                                "pipeline_output", schema, true, schemaAttachments);
+                    }
+                }
                 capturedResponse = response;
                 if (streamedChars.get() > maxResponseChars) throw new IOException("CHAT_MODEL response exceeds maxResponseChars=" + maxResponseChars);
                 if (cancelled.get() || worker.isInterrupted() || owner.isInterrupted() || (response != null && response.cancelled)) {
@@ -720,7 +732,8 @@ public final class NativeChatModels {
                         throw new IOException("Native chat provider refused strict schema output"
                                 + strictSchemaFailureDetail(response, null, text));
                     }
-                    if (!response.isTerminalEventSeen()) {
+                    if (!response.isTerminalEventSeen()
+                            && selection.protocol != DirectLlmClient.WireProtocol.CLAUDE_CLI) {
                         throw new IOException("Native chat provider ended strict schema stream without a terminal event"
                                 + strictSchemaFailureDetail(response, null, text));
                     }

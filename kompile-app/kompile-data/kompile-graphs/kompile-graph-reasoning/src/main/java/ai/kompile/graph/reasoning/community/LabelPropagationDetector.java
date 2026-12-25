@@ -118,14 +118,15 @@ public final class LabelPropagationDetector implements CommunityDetector {
 
             for (int pos = 0; pos < n; pos++) {
                 int u = order[pos];
-                List<Integer> nbrs = view.neighbours(u);
-                if (nbrs.isEmpty()) continue;
+                int[] nbrs = view.neighborIds[u];
+                if (nbrs.length == 0) continue;
+                double[] nbrWeights = view.neighborWeights[u];
 
                 // Tally weighted votes for each label among neighbours
                 Map<Integer, Double> votes = new HashMap<>();
-                for (int v : nbrs) {
-                    int lbl = labels[v];
-                    votes.merge(lbl, view.adj[u][v], Double::sum);
+                for (int k = 0; k < nbrs.length; k++) {
+                    int lbl = labels[nbrs[k]];
+                    votes.merge(lbl, nbrWeights[k], Double::sum);
                 }
 
                 // Choose label with highest vote; break ties by smallest label id

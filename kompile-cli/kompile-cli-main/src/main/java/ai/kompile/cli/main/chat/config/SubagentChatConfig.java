@@ -29,6 +29,7 @@ public final class SubagentChatConfig {
         }
         String selected = present(provider) ? provider.trim().toLowerCase(Locale.ROOT) : child.getProvider();
         if (present(provider) && !provider.equalsIgnoreCase(parent.getProvider())
+                && !"custom".equalsIgnoreCase(selected)
                 && ChatProviderRegistry.find(selected) == null) {
             throw new IllegalArgumentException("Unknown provider '" + provider
                     + "'. Use resolve_model action=providers to select a registered provider.");

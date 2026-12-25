@@ -310,6 +310,15 @@ class ResumeCommandTest {
             assertFalse(output.contains("relative-cwd"));
             assertEquals(otherProject,
                     ChatHistory.resolveWorkingDirectory("other-project-session").orElseThrow());
+
+            captured.reset();
+            int allExit = new CommandLine(new ResumeCommand()).execute(
+                    "--list", "--all", "--filter-source", "kompile");
+            String allOutput = captured.toString(StandardCharsets.UTF_8);
+            assertEquals(0, allExit);
+            assertTrue(allOutput.contains("local-project-session"));
+            assertTrue(allOutput.contains("other-project-session"),
+                    "--list --all must include conversations from other projects: " + allOutput);
         } finally {
             System.setOut(originalOut);
             System.setProperty("user.home", originalHome);

@@ -45,15 +45,22 @@ public final class KompileTranscriptFormat {
     public static final String PRODUCT_DISPLAY_PREFIX = "[tool:product-display] ";
     /** Per-turn timestamp metadata line written immediately before role-prefixed content. */
     public static final String TIME_PREFIX = "[time:";
+    /** Per-turn assistant reasoning/thinking lines written immediately before answer lines. */
+    public static final String THINKING_PREFIX = "[thinking] ";
 
     private KompileTranscriptFormat() {
     }
 
     public static void writeTurn(PrintWriter writer, String role, String content) {
-        writeTurn(writer, role, content, Instant.now());
+        writeTurn(writer, role, content, null, Instant.now());
     }
 
     public static void writeTurn(PrintWriter writer, String role, String content, Instant timestamp) {
+        writeTurn(writer, role, content, null, timestamp);
+    }
+
+    public static void writeTurn(PrintWriter writer, String role, String content,
+                                 String thinking, Instant timestamp) {
         if (writer == null) {
             return;
         }
@@ -62,21 +69,46 @@ public final class KompileTranscriptFormat {
         String normalizedContent = content == null
                 ? ""
                 : content.replace("\r\n", "\n").replace('\r', '\n');
+        String normalizedThinking = ("assistant".equals(normalizedRole) && thinking != null && !thinking.isBlank())
+                ? thinking.replace("\r\n", "\n").replace('\r', '\n').trim()
+                : null;
 
         if (timestamp != null) {
             writer.println(TIME_PREFIX + timestamp.truncatedTo(ChronoUnit.SECONDS) + "]");
         }
-        for (String line : normalizedContent.split("\n", -1)) {
-            writer.println(prefix + line);
+        if (normalizedThinking != null) {
+            for (String line : normalizedThinking.split("\n", -1)) {
+                writer.println(THINKING_PREFIX + line);
+            }
+        }
+        if (!normalizedContent.isEmpty() || normalizedThinking == null) {
+            for (String line : normalizedContent.split("\n", -1)) {
+                writer.println(prefix + line);
+            }
         }
         writer.println();
     }
 
     public static List<ChatTurn> readTurns(Path file) throws IOException {
-        // Display metadata is never restored into model content or rawContentBlocks.
+        // Display metadata and thinking blocks are never restored into model-facing ChatTurn content.
         return parseTurns(file, null).stream()
                 .filter(turn -> turn.display().content() != null && !turn.display().content().isBlank())
                 .map(turn -> new ChatTurn(turn.display().role(), turn.display().content(), turn.timestamp()))
+                .toList();
+    }
+
+    /** Read turns with persisted per-turn thinking blocks for rich UI display. */
+    public static List<ChatSourceAdapter.RichTurn> readRichTurns(Path file) throws IOException {
+        return parseTurns(file, null).stream()
+                .filter(turn -> (turn.display().content() != null && !turn.display().content().isBlank())
+                        || (turn.thinking() != null && !turn.thinking().isBlank()))
+                .map(turn -> new ChatSourceAdapter.RichTurn(
+                        turn.display().role(),
+                        turn.display().content() == null ? "" : turn.display().content(),
+                        turn.thinking(),
+                        List.of(),
+                        turn.timestamp(),
+                        false))
                 .toList();
     }
 
@@ -105,6 +137,14 @@ public final class KompileTranscriptFormat {
                     state.recordTimestamp(parseTimestamp(line), turns);
                     continue;
                 }
+                if (isPrefixed(line, THINKING_PREFIX)) {
+                    if ("assistant".equals(state.role) && state.pendingBlankLines > 0) {
+                        state.flush(turns);
+                    }
+                    state.startRole("assistant", turns);
+                    state.appendThinkingLine(unprefix(line, THINKING_PREFIX));
+                    continue;
+                }
                 if (isNonMessageLine(line)) {
                     if (line.startsWith("[agent:")) {
                         state.startRole("assistant", turns);
@@ -130,7 +170,7 @@ public final class KompileTranscriptFormat {
                 if (line.isBlank()) {
                     if ("user".equals(state.role)) {
                         state.flush(turns);
-                    } else if ("assistant".equals(state.role) && state.lineCount > 0) {
+                    } else if ("assistant".equals(state.role) && (state.lineCount > 0 || state.thinkingLineCount > 0)) {
                         state.pendingBlankLines++;
                     }
                     continue;
@@ -301,7 +341,8 @@ public final class KompileTranscriptFormat {
 
                 // Turn counting (mirrors parseTurns without allocating turn body strings).
                 if (line.startsWith(PRODUCT_DISPLAY_PREFIX)
-                        || (line.startsWith(TIME_PREFIX) && line.endsWith("]"))) {
+                        || (line.startsWith(TIME_PREFIX) && line.endsWith("]"))
+                        || isPrefixed(line, THINKING_PREFIX)) {
                     continue;
                 }
                 if (isNonMessageLine(line)) {
@@ -378,6 +419,163 @@ public final class KompileTranscriptFormat {
                 turnCount);
     }
 
+    /**
+     * Summary of actual chat message turns (user/assistant messages) in a transcript,
+     * excluding non-message lifecycle lines ({@code [resumed ...]}, {@code [system]},
+     * {@code [title]}, headers, and tool/subagent/todo metadata).
+     */
+    public record ChatMessageActivity(
+            int messageCount,
+            Instant latestMessageTimestamp,
+            boolean hasUntimestampedTrailingMessage,
+            boolean hasTrailingNonMessageActivity) {
+        public static final ChatMessageActivity NONE = new ChatMessageActivity(0, null, false, false);
+    }
+
+    /**
+     * Scans a transcript in a single pass without retaining turn body strings and
+     * reports the count and latest timestamp of actual chat messages.
+     * <p>
+     * Non-message writes such as {@code [resumed ...]} or {@code [system] Session ended}
+     * never count as chat messages and never advance {@link ChatMessageActivity#latestMessageTimestamp()}.
+     */
+    public static ChatMessageActivity readChatMessageActivity(Path file) throws IOException {
+        if (file == null || !Files.isRegularFile(file)) {
+            return ChatMessageActivity.NONE;
+        }
+
+        ActivityScanState state = new ActivityScanState();
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith(PRODUCT_DISPLAY_PREFIX)) {
+                    if ("assistant".equals(state.role)
+                            && (state.lineCount > 0 || state.thinkingLineCount > 0)
+                            && state.pendingBlankLines > 0) {
+                        state.flush();
+                        state.role = "assistant";
+                    }
+                    if ("assistant".equals(state.role) && state.lineCount == 0) {
+                        state.hasProductDisplay = true;
+                    }
+                    continue;
+                }
+                if (line.startsWith(TIME_PREFIX) && line.endsWith("]")) {
+                    if (state.lineCount > 0 || state.thinkingLineCount > 0) {
+                        state.flush();
+                    }
+                    state.timestamp = parseTimestamp(line);
+                    continue;
+                }
+                if (isPrefixed(line, THINKING_PREFIX)) {
+                    if ("assistant".equals(state.role) && state.pendingBlankLines > 0) {
+                        state.flush();
+                    }
+                    state.startRole("assistant");
+                    state.thinkingLineCount++;
+                    continue;
+                }
+                if (isNonMessageLine(line)) {
+                    if (line.startsWith("[agent:")) {
+                        state.startRole("assistant");
+                    } else if (line.startsWith("[resumed") || line.startsWith("[system]")) {
+                        state.flush();
+                        if (state.messageCount > 0) {
+                            state.trailingNonMessageAfterLastMessage = true;
+                        }
+                    }
+                    continue;
+                }
+                if (isPrefixed(line, USER_PREFIX)) {
+                    state.startRole("user");
+                    if (!unprefix(line, USER_PREFIX).isBlank()) {
+                        state.hasNonBlank = true;
+                    }
+                    state.lineCount++;
+                    continue;
+                }
+                if (isPrefixed(line, ASSISTANT_PREFIX)) {
+                    if ("assistant".equals(state.role) && state.pendingBlankLines > 0) {
+                        state.flush();
+                    }
+                    state.startRole("assistant");
+                    if (!unprefix(line, ASSISTANT_PREFIX).isBlank()) {
+                        state.hasNonBlank = true;
+                    }
+                    state.lineCount++;
+                    continue;
+                }
+                if (line.isBlank()) {
+                    if ("user".equals(state.role)) {
+                        state.flush();
+                    } else if ("assistant".equals(state.role)
+                            && (state.lineCount > 0 || state.thinkingLineCount > 0)) {
+                        state.pendingBlankLines++;
+                    }
+                    continue;
+                }
+                if (state.role == null) {
+                    state.startRole("assistant");
+                }
+                state.pendingBlankLines = 0;
+                state.hasNonBlank = true;
+                state.lineCount++;
+            }
+        }
+        state.flush();
+        return new ChatMessageActivity(
+                state.messageCount,
+                state.latestMessageTimestamp,
+                state.messageCount > 0 && !state.lastMessageHadTimestamp,
+                state.trailingNonMessageAfterLastMessage);
+    }
+
+    private static final class ActivityScanState {
+        private int messageCount;
+        private Instant latestMessageTimestamp;
+        private boolean lastMessageHadTimestamp;
+        private boolean trailingNonMessageAfterLastMessage;
+
+        private String role;
+        private int lineCount;
+        private int thinkingLineCount;
+        private int pendingBlankLines;
+        private boolean hasNonBlank;
+        private boolean hasProductDisplay;
+        private Instant timestamp;
+
+        private void startRole(String nextRole) {
+            if (role != null && !role.equals(nextRole)) {
+                flush();
+            }
+            if (role == null) {
+                role = nextRole;
+            }
+        }
+
+        private void flush() {
+            if (role != null && (hasNonBlank || thinkingLineCount > 0 || hasProductDisplay)) {
+                messageCount++;
+                if (timestamp != null) {
+                    if (latestMessageTimestamp == null || timestamp.isAfter(latestMessageTimestamp)) {
+                        latestMessageTimestamp = timestamp;
+                    }
+                    lastMessageHadTimestamp = true;
+                } else {
+                    lastMessageHadTimestamp = false;
+                }
+                trailingNonMessageAfterLastMessage = false;
+            }
+            role = null;
+            lineCount = 0;
+            thinkingLineCount = 0;
+            pendingBlankLines = 0;
+            hasNonBlank = false;
+            hasProductDisplay = false;
+            timestamp = null;
+        }
+    }
+
     public static Header readHeader(Path file) throws IOException {
         return readHeaderAndHarvested(file).header();
     }
@@ -419,7 +617,7 @@ public final class KompileTranscriptFormat {
                     if (!explicit.isEmpty()) title = explicit;
                     continue;
                 }
-                if (line.startsWith(TIME_PREFIX)) {
+                if (line.startsWith(TIME_PREFIX) || isPrefixed(line, THINKING_PREFIX)) {
                     continue;
                 }
                 if (line.startsWith("> ")) {
@@ -513,11 +711,12 @@ public final class KompileTranscriptFormat {
                 || line.startsWith("[harvested:")
                 || line.startsWith("[title] ")
                 || line.startsWith(TIME_PREFIX)
+                || isPrefixed(line, THINKING_PREFIX)
                 || line.startsWith("  [") && (line.contains("docs retrieved")
                 || line.contains("completed in"));
     }
 
-    private record ParsedTurn(ProductDisplayTurn display, Instant timestamp) { }
+    private record ParsedTurn(ProductDisplayTurn display, Instant timestamp, String thinking) { }
 
     public record Header(String started, String agent, String workingDirectory, String title) {
         public Header(String started, String agent, String workingDirectory) {
@@ -529,6 +728,8 @@ public final class KompileTranscriptFormat {
         private String role;
         private final StringBuilder content = new StringBuilder();
         private int lineCount;
+        private final StringBuilder thinking = new StringBuilder();
+        private int thinkingLineCount;
         private int pendingBlankLines;
         private final String sessionId;
         private com.fasterxml.jackson.databind.JsonNode display;
@@ -538,7 +739,7 @@ public final class KompileTranscriptFormat {
         private ParserState(String sessionId) { this.sessionId = sessionId; }
 
         private void recordTimestamp(Instant parsed, List<ParsedTurn> turns) {
-            if (lineCount > 0) {
+            if (lineCount > 0 || thinkingLineCount > 0) {
                 flush(turns);
             }
             this.timestamp = parsed;
@@ -546,7 +747,7 @@ public final class KompileTranscriptFormat {
 
         private void displayMetadata(String json, List<ParsedTurn> turns) {
             if (!"assistant".equals(role)) return;
-            if (lineCount > 0 && pendingBlankLines > 0) {
+            if ((lineCount > 0 || thinkingLineCount > 0) && pendingBlankLines > 0) {
                 flush(turns);
                 role = "assistant";
             }
@@ -579,15 +780,31 @@ public final class KompileTranscriptFormat {
             lineCount++;
         }
 
+        private void appendThinkingLine(String line) {
+            if (thinkingLineCount > 0) {
+                thinking.append('\n');
+            }
+            thinking.append(line);
+            thinkingLineCount++;
+        }
+
         private void flush(List<ParsedTurn> turns) {
-            if (role != null && (lineCount > 0 && !content.toString().isBlank() || display != null)) {
+            String thinkingText = thinkingLineCount > 0 ? thinking.toString().trim() : null;
+            if (thinkingText != null && thinkingText.isEmpty()) {
+                thinkingText = null;
+            }
+            if (role != null && ((lineCount > 0 && !content.toString().isBlank())
+                    || display != null || thinkingText != null)) {
                 turns.add(new ParsedTurn(
                         ProductDisplayTurn.project(sessionId, role, content.toString(), display),
-                        timestamp));
+                        timestamp,
+                        thinkingText));
             }
             role = null;
             content.setLength(0);
             lineCount = 0;
+            thinking.setLength(0);
+            thinkingLineCount = 0;
             pendingBlankLines = 0;
             display = null;
             displaySeen = false;

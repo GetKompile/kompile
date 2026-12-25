@@ -243,6 +243,7 @@ public final class SharedProcessMirror implements AutoCloseable {
         Map<String, String> kept = new HashMap<>();
         List<Wake> due = new ArrayList<>();
         List<SessionProcess> running = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean anyChanged = new java.util.concurrent.atomic.AtomicBoolean(false);
         int owed = 0;
         for (ProcessCoordEntry entry : entries) {
             if (entry == null || entry.getProcessId() == null || entry.getProcessId().isBlank()) {
@@ -269,7 +270,8 @@ public final class SharedProcessMirror implements AutoCloseable {
                     entry.getExitCode(),
                     entry.getEndedAt(),
                     ownerOutputFile(entry),
-                    metadata(entry));
+                    metadata(entry),
+                    anyChanged);
             if (mirrored != null) {
                 // Work the owner runs for this chat (its MCP server's task, subagent and
                 // process calls) is this chat's to stop: Delete asks the owner to stop it.
@@ -342,7 +344,12 @@ public final class SharedProcessMirror implements AutoCloseable {
             if (lost == null) stillAwaited.put(key, waiting.getValue());
             else due.add(lost);
         }
-        processes.pruneShared(kept.keySet());
+        if (processes.pruneSharedEntries(kept.keySet())) {
+            anyChanged.set(true);
+        }
+        if (anyChanged.get()) {
+            processes.notifySharedChange();
+        }
         wakes.keySet().retainAll(kept.keySet());
         seeded = true;
         BackgroundProcessManager.MonitorCallback listener = monitorListener;

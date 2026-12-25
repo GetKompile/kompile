@@ -160,6 +160,18 @@ class LoopDetectorTest {
     }
 
     @Test
+    void agyPrefixedProcessStatusPollingNormalizesDurationAndStops() {
+        LoopDetector detector = new LoopDetector();
+        String argsJson = "{\"action\":\"status\",\"process_id\":\"proc-42\"}";
+        for (int i = 1; i <= 20; i++) {
+            String output = "Process: proc-42\n  State:       RUNNING\n  Duration:    " + i + "s\nRecent Output:\nstill building";
+            var verdict = detector.afterProviderToolResult("mcp_kompile_process", argsJson, output, false);
+            if (i == 12) assertEquals(LoopDetector.Action.WARN, verdict.action());
+            assertEquals(i == 20, verdict.shouldStopTurn());
+        }
+    }
+
+    @Test
     void varyingHarnessReceiptDoesNotHideIdenticalToolOutput() {
         LoopDetector detector = new LoopDetector();
         for (int i = 0; i < 5; i++) result(detector, "same contents\n[saved to: /results/" + i + ".txt]");

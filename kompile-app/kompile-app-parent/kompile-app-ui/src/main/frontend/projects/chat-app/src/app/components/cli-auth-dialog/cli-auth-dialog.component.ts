@@ -67,7 +67,13 @@ export interface CliAuthDialogResult {
       <mat-progress-bar *ngIf="loadingStatus || busy || (flow && !flow.done)" mode="indeterminate"></mat-progress-bar>
 
       <mat-dialog-content class="auth-body">
-        <p *ngIf="error" class="auth-alert" role="alert">{{ error }}</p>
+        <div *ngIf="error" class="auth-alert-row" role="alert">
+          <p class="auth-alert">{{ error }}</p>
+          <button *ngIf="!loadingStatus && !providers.length" mat-stroked-button type="button"
+            data-testid="auth-retry-btn" (click)="loadStatus(undefined, true)">
+            Retry
+          </button>
+        </div>
         <p *ngIf="notice" class="auth-notice" role="status">{{ notice }}</p>
 
         <nav class="auth-tabs" role="tablist" aria-label="Account categories">
@@ -753,6 +759,10 @@ export interface CliAuthDialogResult {
           </form>
         </section>
 
+        <p *ngIf="loadingStatus && !providers.length && !error" class="auth-loading-state" role="status" data-testid="auth-loading-state">
+          Loading provider accounts and sign-in status from Kompile CLI…
+        </p>
+
         <p *ngIf="!loadingStatus && !providers.length && !error && (activeTab === 'llm' || activeTab === 'integration')" role="status">
           No providers reported by Kompile CLI.
         </p>
@@ -769,7 +779,9 @@ export interface CliAuthDialogResult {
     .auth-header h2 { margin: 0; padding: 0; }
     .auth-subtitle { margin: 4px 0 0; font-size: 0.85rem; color: var(--text-secondary, #6c757d); }
     .auth-body { padding-top: 12px; max-height: 70vh; }
-    .auth-alert { color: var(--status-error-text, #c62828); margin: 0 0 12px; }
+    .auth-alert-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+    .auth-alert { color: var(--status-error-text, #c62828); margin: 0; }
+    .auth-loading-state { color: var(--text-secondary, #6c757d); margin: 16px 0; font-size: 0.9rem; }
     .auth-notice { color: var(--color-primary, #1976d2); margin: 0 0 12px; }
     .auth-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border-color, #dee2e6); padding-bottom: 8px; }
     .auth-tabs button { border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; padding: 6px 12px; font: inherit; font-size: 0.86rem; font-weight: 500; cursor: pointer; }
@@ -1797,6 +1809,9 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   }
 
   private errorMessage(err: any, fallback: string): string {
+    if (err?.name === 'TimeoutError') {
+      return 'Timed out loading authentication status from Kompile CLI. Click Retry or Refresh to try again.';
+    }
     return err?.error?.message || err?.error?.error || err?.message || fallback;
   }
 }

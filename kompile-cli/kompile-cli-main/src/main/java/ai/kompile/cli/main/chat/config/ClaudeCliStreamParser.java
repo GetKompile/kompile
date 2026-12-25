@@ -733,7 +733,13 @@ final class ClaudeCliStreamParser {
         if (error && errorMessage.isBlank()) errorMessage = errorsText(node.path("errors"));
         JsonNode turns = node.path("num_turns");
         boolean started = !turns.isNumber() || turns.asLong() > 0;
-        String result = node.path("result").asText("");
+        JsonNode structured = node.get("structured_output");
+        String result;
+        if (structured != null && !structured.isNull()) {
+            result = structured.isTextual() ? structured.asText() : structured.toString();
+        } else {
+            result = node.path("result").asText("");
+        }
         JsonNode modelUsage = node.path("modelUsage");
         JsonNode limits = mainModelUsage(modelUsage);
         int requests = turnRequests;

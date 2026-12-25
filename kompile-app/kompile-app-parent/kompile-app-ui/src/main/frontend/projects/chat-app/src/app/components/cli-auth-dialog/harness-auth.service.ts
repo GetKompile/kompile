@@ -6,7 +6,7 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
-import { tap } from 'rxjs/operators';
+import { tap, timeout } from 'rxjs/operators';
 import { BaseService } from '@shared/services/base.service';
 
 export interface AuthCredentialInfo {
@@ -253,9 +253,12 @@ export class HarnessAuthService extends BaseService {
     this.cachedStatus = null;
   }
 
+  static readonly STATUS_TIMEOUT_MS = 55_000;
+
   getStatus(refresh = false): Observable<AuthStatusResponse> {
     const endpoint = refresh ? `${this.url}/status?refresh=true` : `${this.url}/status`;
     return this.http.get<AuthStatusResponse>(endpoint).pipe(
+      timeout(HarnessAuthService.STATUS_TIMEOUT_MS),
       tap(res => {
         if (res?.ok) {
           this.cachedStatus = res;

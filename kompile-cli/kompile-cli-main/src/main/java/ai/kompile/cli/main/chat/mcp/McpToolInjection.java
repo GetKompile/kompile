@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat.mcp;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpProtocol;
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -1640,7 +1641,7 @@ public class McpToolInjection {
     }
 
     static Path agyMcpConfig() {
-        return Path.of(System.getProperty("user.home"), ".gemini", "config", "mcp_config.json");
+        return AgyAccountPolicy.geminiDir(System.getenv()).resolve("config").resolve("mcp_config.json");
     }
 
     private static boolean isAgyMcpConfig(Path settingsFile) {

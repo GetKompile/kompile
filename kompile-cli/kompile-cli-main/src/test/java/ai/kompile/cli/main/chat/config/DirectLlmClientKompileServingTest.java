@@ -574,6 +574,23 @@ class DirectLlmClientKompileServingTest {
         sink3.flushTail();
         assertEquals("Need memory.", thinking3.toString());
         assertEquals("", content3.toString());
+
+        // 4. Text-echoed "[Tool call ...]" mid-line (e.g. from older compacted transcripts)
+        // must be suppressed live across arbitrary chunk boundaries so it never leaks to the user.
+        String echoedTool = "<|channel>thought\nNeed memory.<channel|>"
+                + "Recalling relevant context before confirming."
+                + "[Tool call memory call_0] {\"action\":\"recall\",\"query\":\"disk space cleanup plan approval\",\"top_k\":5}";
+        StringBuilder thinking4 = new StringBuilder();
+        StringBuilder content4 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink4 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking4::append, content4::append, () -> false);
+        for (int i = 0; i < echoedTool.length(); i++) {
+            sink4.accept(echoedTool.substring(i, i + 1));
+        }
+        sink4.flushTail();
+        assertEquals("Need memory.", thinking4.toString());
+        assertEquals("Recalling relevant context before confirming.", content4.toString());
+        assertFalse(content4.toString().contains("[Tool call"));
     }
 
     private int countRole(JsonNode request, String role) {

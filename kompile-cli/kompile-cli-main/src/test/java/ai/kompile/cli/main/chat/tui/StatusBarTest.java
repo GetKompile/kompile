@@ -258,4 +258,23 @@ class StatusBarTest {
         assertEquals(" · in 5 · out 0", StatusBar.subagentUsage(Map.of(
                 "input_tokens", "5", "output_tokens", "n/a", "active_ms", "-3")));
     }
+
+    @Test
+    void sharedProcessesFromOtherChatsDoNotSpinIdleStatusBarAtFiveFps() {
+        BackgroundProcessManager processes = new BackgroundProcessManager("status-bar-shared-idle-test");
+        try {
+            StatusBar bar = new StatusBar(
+                    new BackgroundTaskManager(), processes, null, new TerminalRenderer(true));
+            assertFalse(bar.hasActiveItems());
+
+            processes.upsertShared(
+                    "shared-other-proc-1", "mvn test", "Other chat build",
+                    12345L, java.time.Instant.now(),
+                    BackgroundProcessManager.ProcessState.RUNNING, null, null, null, Map.of());
+            assertFalse(bar.hasActiveItems(),
+                    "another chat's mirrored shared process must not spin this idle chat's 200ms redraw timer");
+        } finally {
+            processes.close();
+        }
+    }
 }

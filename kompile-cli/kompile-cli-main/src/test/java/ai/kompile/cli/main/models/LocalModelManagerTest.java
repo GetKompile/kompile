@@ -107,11 +107,30 @@ class LocalModelManagerTest {
             assertTrue(first.path("ggufReady").asBoolean());
             assertFalse(first.path("cachedLocally").asBoolean());
 
-            // Download via pure-Java HF fallback
+            // Download via pure-Java HF fallback with structured byte progress
+            java.util.List<LocalModelDownloadProgress> progressEvents = new java.util.ArrayList<>();
             ObjectNode dl = LocalModelManagerService.downloadFromHuggingFace(
-                    home, "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "main", null);
+                    home, "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "main", null, progressEvents::add);
             assertTrue(dl.path("ok").asBoolean());
             assertTrue(dl.path("sizeBytes").asLong() >= ggufBytes.length);
+            assertFalse(progressEvents.isEmpty(), "Expected byte-level download progress events");
+            assertEquals("resolving", progressEvents.get(0).phase());
+            assertTrue(progressEvents.stream().anyMatch(e ->
+                    "downloading".equals(e.phase())
+                            && "qwen2.5-0.5b-instruct-q4_k_m.gguf".equals(e.fileName())
+                            && e.fileBytesDownloaded() == ggufBytes.length
+                            && e.fileTotalBytes() == ggufBytes.length
+                            && e.totalFiles() == 2));
+            LocalModelDownloadProgress lastProgress = progressEvents.get(progressEvents.size() - 1);
+            assertEquals("completed", lastProgress.phase());
+            assertEquals(ggufBytes.length + "{\"version\":\"1.0\"}".length(), lastProgress.bytesDownloaded());
+            ObjectNode jsonEvt = lastProgress.toJsonEvent(
+                    ai.kompile.cli.common.util.JsonUtils.standardMapper(),
+                    "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+                    System.nanoTime() - 500_000_000L);
+            assertEquals("progress", jsonEvt.path("type").asText());
+            assertEquals(100.0, jsonEvt.path("percent").asDouble(), 0.1);
+            assertTrue(jsonEvt.path("bytesPerSecond").asLong() > 0L);
             Path cachedDir = Path.of(dl.path("directory").asText());
             assertTrue(Files.isRegularFile(cachedDir.resolve("qwen2.5-0.5b-instruct-q4_k_m.gguf")));
             assertTrue(Files.isRegularFile(cachedDir.resolve("tokenizer.json")));

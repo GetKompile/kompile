@@ -32,6 +32,7 @@ import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-
 import { ToolUsageDetailsComponent } from '../tool-usage-details/tool-usage-details.component';
 import { CostReportComponent } from '../cost-report/cost-report.component';
 import { DashboardReportComponent } from '../dashboard-report/dashboard-report.component';
+import { EvalReportSummary, HarnessEvalsService } from '../evals-page/evals-page.service';
 import {
   WorkspaceFolderDialogComponent,
   WorkspaceFolderDialogData,
@@ -359,13 +360,24 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     else if (this.autoRefresh) this.refresh();
   };
 
+  latestLongContextReport: EvalReportSummary | null = null;
+
   constructor(
     private readonly chatService: LocalAgentChatService,
     private readonly route: ActivatedRoute,
     private readonly router: Router,
     private readonly cdr: ChangeDetectorRef,
-    @Optional() private readonly dialog?: MatDialog
+    @Optional() private readonly dialog?: MatDialog,
+    @Optional() private readonly evalsService?: HarnessEvalsService
   ) {}
+
+  openLongContextEval(suite = 'long-context-economics', reportId?: string): void {
+    const queryParams: Record<string, string> = { suite };
+    if (reportId) {
+      queryParams['report'] = reportId;
+    }
+    void this.router.navigate(['/evals'], { queryParams });
+  }
 
   browseProjectDirectory(): void {
     if (!this.dialog) return;
@@ -404,6 +416,19 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
       this.applyParams(params);
       this.show(false);
     }));
+    if (this.evalsService) {
+      this.subscriptions.add(
+        this.evalsService.listReports('long-context', undefined, 5).subscribe({
+          next: res => {
+            this.latestLongContextReport = (res.reports && res.reports.length > 0) ? res.reports[0] : null;
+            this.render();
+          },
+          error: () => {
+            this.latestLongContextReport = null;
+          }
+        })
+      );
+    }
     document.addEventListener('visibilitychange', this.onVisibilityChange);
   }
 

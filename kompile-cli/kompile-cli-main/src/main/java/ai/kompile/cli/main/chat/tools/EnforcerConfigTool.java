@@ -102,7 +102,8 @@ public class EnforcerConfigTool implements CliTool {
                         + "workflow_required_skills, workflow_required_memories, workflow_require_plan_before_mutation, "
                         + "workflow_max_corrections, memory_before_response (default true: opt out with false), "
                         + "memory_before_response_mode (smart|every_turn, default smart), "
-                        + "memory_before_response_max_corrections");
+                        + "memory_before_response_max_corrections, "
+                        + "block_on_failed_edit (default true: block other ops until every failed edit is fixed)");
         props.putObject("value").put("type", "string")
                 .put("description", "For workflow_required_memories: comma-separated project:file.md/global:file.md (bare names use project scope); empty clears selection. Otherwise use booleans/numbers as strings.");
 
@@ -209,6 +210,11 @@ public class EnforcerConfigTool implements CliTool {
                 .append(config.isMemoryBeforeResponse()
                         ? "every response must follow a memory call (max "
                                 + config.getMemoryBeforeResponseMaxCorrections() + " corrections)"
+                        : "off (opted out)")
+                .append("\n");
+        sb.append("Failed edits:    ")
+                .append(config.isBlockOnFailedEdit()
+                        ? "block other operations until every failed edit is applied cleanly"
                         : "off (opted out)")
                 .append("\n");
         sb.append("Direction:       ")
@@ -335,6 +341,13 @@ public class EnforcerConfigTool implements CliTool {
             case "memory_before_response_max_corrections" -> config.setMemoryBeforeResponseMaxCorrections(
                     Math.max(0, Math.min(MemoryResponseMandate.HARD_MAX_CORRECTIONS,
                             Integer.parseInt(value.trim()))));
+            case "block_on_failed_edit" -> {
+                String flag = value.trim().toLowerCase(java.util.Locale.ROOT);
+                if (!java.util.Set.of("true", "false", "on", "off").contains(flag)) {
+                    return ToolResult.error("block_on_failed_edit must be true/false (or on/off)");
+                }
+                config.setBlockOnFailedEdit("true".equals(flag) || "on".equals(flag));
+            }
             default -> {
                 return ToolResult.error("Unknown field: " + field + ". Valid fields: keyword_mode, "
                         + "max_corrections, semantic_mode, semantic_threshold, embedding_url, "
@@ -345,7 +358,7 @@ public class EnforcerConfigTool implements CliTool {
                         + "direction_cross_turn_limit, direction_report_only, workflow_mode, "
                         + "workflow_required_skills, workflow_required_memories, workflow_require_plan_before_mutation, "
                         + "workflow_max_corrections, memory_before_response, memory_before_response_mode, "
-                        + "memory_before_response_max_corrections");
+                        + "memory_before_response_max_corrections, block_on_failed_edit");
             }
         }
 

@@ -9,7 +9,9 @@ package ai.kompile.cli.main.chat;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.gateway.CliToolGatewayInterceptor;
 import ai.kompile.cli.main.chat.gateway.CliToolGatewayRulesLoader;
+import ai.kompile.cli.main.chat.harness.eval.BuiltinEvalCatalog;
 import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.tools.BuiltinEvalTool;
 import ai.kompile.cli.main.chat.tools.EvalTool;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolResult;
@@ -111,10 +113,36 @@ public final class HarnessEvalGatewaySlashCommands {
                 params.put("action", "delete_run");
                 params.put("run_id", parts[1]);
             }
+            case "builtin", "benchmarks", "benchmark" -> {
+                handleBuiltinEval(parts.length > 1 ? remainder(trimmed, parts[0]) : "suites", workingDirectory, out);
+                return;
+            }
+            case "jobs" -> {
+                handleBuiltinEval("jobs" + (parts.length > 1 ? " " + remainder(trimmed, parts[0]) : ""), workingDirectory, out);
+                return;
+            }
+            case "reports" -> {
+                handleBuiltinEval("reports" + (parts.length > 1 ? " " + remainder(trimmed, parts[0]) : ""), workingDirectory, out);
+                return;
+            }
+            case "status" -> {
+                handleBuiltinEval("status" + (parts.length > 1 ? " " + remainder(trimmed, parts[0]) : ""), workingDirectory, out);
+                return;
+            }
+            case "cancel" -> {
+                handleBuiltinEval("cancel" + (parts.length > 1 ? " " + remainder(trimmed, parts[0]) : ""), workingDirectory, out);
+                return;
+            }
             case "run" -> {
+                if (parts.length > 1 && BuiltinEvalCatalog.find(parts[1]).isPresent()) {
+                    handleBuiltinEval("run " + remainder(trimmed, parts[0]), workingDirectory, out);
+                    return;
+                }
                 String suiteArg = parts.length > 1 ? remainder(trimmed, parts[0]) : "<suite.yaml>";
                 out.println("  Run evaluation suites from your shell or background process tool:");
                 out.println("    kompile eval run " + suiteArg);
+                out.println("  Or run a built-in benchmark suite directly:");
+                out.println("    /eval builtin run graph --mode symbolic --in-process");
                 return;
             }
             default -> {
@@ -274,8 +302,135 @@ public final class HarnessEvalGatewaySlashCommands {
         }
     }
 
+    public static void handleBuiltinEval(String rest, Path workingDirectory, PrintStream out) {
+        String trimmed = rest == null ? "" : rest.strip();
+        String[] parts = trimmed.isEmpty() ? new String[0] : trimmed.split("\\s+");
+        String sub = parts.length == 0 ? "suites" : parts[0].toLowerCase(Locale.ROOT);
+        ObjectNode params = MAPPER.createObjectNode();
+
+        switch (sub) {
+            case "suites", "list", "catalog" -> {
+                params.put("action", "list_suites");
+                if (parts.length > 1) {
+                    params.put("family", parts[1]);
+                }
+                if (parts.length > 2) {
+                    params.put("query", remainder(remainder(trimmed, parts[0]), parts[1]));
+                }
+            }
+            case "jobs" -> {
+                params.put("action", "list_jobs");
+                if (parts.length > 1) {
+                    params.put("status", parts[1]);
+                }
+            }
+            case "status", "logs" -> {
+                if (parts.length < 2) {
+                    out.println("  Usage: /eval builtin status <job-id> [tail-lines]");
+                    return;
+                }
+                params.put("action", "status");
+                params.put("job_id", parts[1]);
+                if (parts.length > 2) {
+                    try {
+                        params.put("tail_lines", Integer.parseInt(parts[2]));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            case "cancel", "stop", "kill" -> {
+                if (parts.length < 2) {
+                    out.println("  Usage: /eval builtin cancel <job-id>");
+                    return;
+                }
+                params.put("action", "cancel");
+                params.put("job_id", parts[1]);
+            }
+            case "reports" -> {
+                params.put("action", "list_reports");
+                if (parts.length > 1) {
+                    params.put("family", parts[1]);
+                }
+            }
+            case "show", "report" -> {
+                if (parts.length < 2) {
+                    out.println("  Usage: /eval builtin show <report-id>");
+                    return;
+                }
+                params.put("action", "show_report");
+                params.put("report_id", parts[1]);
+            }
+            case "run" -> {
+                if (parts.length < 2) {
+                    out.println("  Usage: /eval builtin run <suite> [--arms a,b] [--limit N] [--provider P] [--model M] [--mode M] [--in-process] [--crawl-corpus] [--dry-run] [--wait]");
+                    return;
+                }
+                params.put("action", "run");
+                params.put("suite", parts[1]);
+                for (int i = 2; i < parts.length; i++) {
+                    String tok = parts[i];
+                    switch (tok) {
+                        case "--in-process" -> params.put("in_process", true);
+                        case "--resume" -> params.put("resume", true);
+                        case "--dry-run" -> params.put("dry_run", true);
+                        case "--wait" -> params.put("wait", true);
+                        case "--crawl-corpus" -> {
+                            if (i + 1 < parts.length && ("true".equalsIgnoreCase(parts[i + 1]) || "false".equalsIgnoreCase(parts[i + 1]))) {
+                                params.put("crawl_corpus", Boolean.parseBoolean(parts[++i]));
+                            } else {
+                                params.put("crawl_corpus", true);
+                            }
+                        }
+                        case "--arms" -> { if (i + 1 < parts.length) params.put("arms", parts[++i]); }
+                        case "--limit" -> { if (i + 1 < parts.length) params.put("limit", Integer.parseInt(parts[++i])); }
+                        case "--top-k" -> { if (i + 1 < parts.length) params.put("top_k", Integer.parseInt(parts[++i])); }
+                        case "--concurrency" -> { if (i + 1 < parts.length) params.put("concurrency", Integer.parseInt(parts[++i])); }
+                        case "--provider" -> { if (i + 1 < parts.length) params.put("provider", parts[++i]); }
+                        case "--runner" -> { if (i + 1 < parts.length) params.put("runner", parts[++i]); }
+                        case "--auth" -> { if (i + 1 < parts.length) params.put("auth", parts[++i]); }
+                        case "--credential" -> { if (i + 1 < parts.length) params.put("credential", parts[++i]); }
+                        case "--model" -> { if (i + 1 < parts.length) params.put("model", parts[++i]); }
+                        case "--effort" -> { if (i + 1 < parts.length) params.put("effort", parts[++i]); }
+                        case "--api-base" -> { if (i + 1 < parts.length) params.put("api_base", parts[++i]); }
+                        case "--mode" -> { if (i + 1 < parts.length) params.put("mode", parts[++i]); }
+                        case "--ragbench-domain" -> { if (i + 1 < parts.length) params.put("ragbench_domain", parts[++i]); }
+                        case "--project-dir" -> { if (i + 1 < parts.length) params.put("project_dir", parts[++i]); }
+                        case "--reuse-project" -> { if (i + 1 < parts.length) params.put("reuse_project", parts[++i]); }
+                        case "--job" -> { if (i + 1 < parts.length) params.put("job_id", parts[++i]); }
+                        case "--judge-model" -> { if (i + 1 < parts.length) params.put("judge_model", parts[++i]); }
+                        default -> { }
+                    }
+                }
+            }
+            default -> {
+                out.println("  Unknown /eval builtin subcommand '" + sub + "'.");
+                printEvalHelp(out);
+                return;
+            }
+        }
+
+        try {
+            BuiltinEvalTool tool = new BuiltinEvalTool();
+            ToolContext ctx = new ToolContext(
+                    "slash-eval-builtin",
+                    null,
+                    new PermissionService(),
+                    workingDirectory != null ? workingDirectory : Path.of("."),
+                    null);
+            ToolResult result = tool.execute(params, ctx);
+            if (result.isError()) {
+                out.println("  " + result.getOutput());
+            } else {
+                out.println(result.getOutput());
+            }
+        } catch (Exception e) {
+            out.println("  /eval builtin failed: " + e.getMessage());
+        }
+    }
+
     private static void printEvalHelp(PrintStream out) {
-        out.println("  Usage: /eval [list|report [suite]|show <run-id>|inspect <file>|create <file> [name]|compare <a> <b>|trend <suite>|delete <run-id>|run <file>]");
+        out.println("  Usage: /eval [list|report [suite]|show <run-id>|inspect <file>|create <file> [name]|compare <a> <b>|trend <suite>|delete <run-id>|run <file-or-builtin-suite>]");
+        out.println("         /eval builtin [suites [family]|run <suite> [flags]|jobs|status <job-id>|cancel <job-id>|reports [family]|show <report-id>]");
     }
 
     private static void printPerfHelp(PrintStream out) {

@@ -410,6 +410,49 @@ class ClaudeCodeAdapterTest {
     }
 
     @Test
+    void keepsModernQueuedSessionsWithKompileEntrypointOrAssistantReplyWhenAbsentFromHistory() throws Exception {
+        Path projects = tempDir.resolve("projects");
+        Path project = projects.resolve("-work-project");
+        Files.createDirectories(project);
+
+        String kompileChatId = "11111111-2222-3333-4444-555555555555";
+        String sdkChatId = "22222222-2222-3333-4444-555555555555";
+        String abandonedTaskId = "33333333-2222-3333-4444-555555555555";
+
+        Files.writeString(project.resolve(kompileChatId + ".jsonl"), """
+                {"type":"ai-title","aiTitle":"Kompile Claude Chat","sessionId":"%s"}
+                {"type":"queue-operation","operation":"enqueue","sessionId":"%s","content":"Fix resume"}
+                {"type":"queue-operation","operation":"dequeue","sessionId":"%s"}
+                {"type":"user","message":{"role":"user","content":"Fix resume"},"entrypoint":"kompile","cwd":"/work/project","sessionId":"%s"}
+                {"type":"assistant","message":{"role":"assistant","content":"Done."},"cwd":"/work/project","sessionId":"%s"}
+                """.formatted(kompileChatId, kompileChatId, kompileChatId, kompileChatId, kompileChatId),
+                StandardCharsets.UTF_8);
+
+        Files.writeString(project.resolve(sdkChatId + ".jsonl"), """
+                {"type":"queue-operation","operation":"enqueue","sessionId":"%s","content":"SDK prompt"}
+                {"type":"user","message":{"role":"user","content":"SDK prompt"},"entrypoint":"sdk-cli","cwd":"/work/project","sessionId":"%s"}
+                """.formatted(sdkChatId, sdkChatId), StandardCharsets.UTF_8);
+
+        Files.writeString(project.resolve(abandonedTaskId + ".jsonl"), """
+                {"type":"queue-operation","operation":"enqueue","sessionId":"%s","content":"One-shot task stub"}
+                {"type":"user","message":{"role":"user","content":"One-shot task stub"},"cwd":"/work/project","sessionId":"%s"}
+                """.formatted(abandonedTaskId, abandonedTaskId), StandardCharsets.UTF_8);
+
+        // Simulate real-world ~/.claude/history.jsonl that exists (e.g. from /login) without listing these sessions.
+        Files.writeString(tempDir.resolve("history.jsonl"),
+                "{\"display\":\"/login\",\"project\":\"/work/project\",\"sessionId\":\"other-login\"}\n",
+                StandardCharsets.UTF_8);
+
+        ClaudeCodeAdapter adapter = new TestClaudeCodeAdapter(projects);
+        List<ChatSessionSummary> summaries = adapter.list(Path.of("/work/project"));
+        List<String> ids = summaries.stream().map(ChatSessionSummary::sessionId).toList();
+
+        assertTrue(ids.contains(kompileChatId), "Kompile-entrypoint Claude chat must not be dropped");
+        assertTrue(ids.contains(sdkChatId), "SDK Claude chat must not be dropped");
+        assertFalse(ids.contains(abandonedTaskId), "Unattended queued task without assistant reply stays excluded");
+    }
+
+    @Test
     void projectScopedListEnumeratesOnlyMatchingClaudeProjectDirectories() throws Exception {
         Path projects = tempDir.resolve("projects");
         Path matching = projects.resolve("-work-project");

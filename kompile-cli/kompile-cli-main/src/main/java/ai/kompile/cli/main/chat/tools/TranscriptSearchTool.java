@@ -21,10 +21,12 @@ import ai.kompile.cli.common.blob.ArchiveBlobStore;
 import ai.kompile.cli.common.blob.ArchiveBlobSyncService;
 import ai.kompile.cli.common.blob.ArchiveIndexStore;
 import ai.kompile.cli.common.blob.BlobStoreConfig;
+import ai.kompile.cli.common.chat.vcc.ViewOrientedConversationCompiler;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.blob.BlobStoreRegistry;
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.ConversationSearchIndex;
+import ai.kompile.cli.main.chat.context.VccCompactionSupport;
 import ai.kompile.cli.main.sources.HarnessComponent;
 import ai.kompile.cli.main.sources.HarnessSourceConfig;
 import ai.kompile.cli.main.sources.HarnessSourceService;
@@ -79,6 +81,9 @@ public class TranscriptSearchTool implements CliTool {
                 "'list' (conversations, optionally filtered by session-ID prefix or agent), " +
                 "'read' (paged transcript by exact ID or unique prefix), 'recent' (N most recent), " +
                 "'fulltext' (explicit indexed FTS5/BM25 search, not regex), 'rebuild_index' (rebuild disposable projection), " +
+                "'vcc_ui' (VCC UI overview with one-line tool summaries and full-view line pointers), " +
+                "'vcc_full' (resolve exact line range in the VCC full view coordinate system), " +
+                "'vcc_grep' (VCC adaptive/transposed role-tagged search with block line-range pointers), " +
                 "and 'search' (grep-style search, or ID-prefix lookup without a pattern). " +
                 "Content search supports regex/literal patterns, agent/session filters, " +
                 "context lines (before/after/context), case sensitivity, inverted match, " +
@@ -94,7 +99,7 @@ public class TranscriptSearchTool implements CliTool {
         ObjectNode props = schema.putObject("properties");
 
         prop(props, "action", "string",
-                "Action: 'list', 'read', 'search', 'recent', 'fulltext', or 'rebuild_index'");
+                "Action: 'list', 'read', 'search', 'recent', 'fulltext', 'rebuild_index', 'vcc_ui', 'vcc_full', or 'vcc_grep'");
         prop(props, "session_id", "string",
                 "Session ID or literal, case-sensitive ID prefix for 'list' and 'search'. " +
                         "For 'read', an exact ID wins; a prefix must match exactly one session. " +
@@ -146,6 +151,10 @@ public class TranscriptSearchTool implements CliTool {
         prop(props, "peer", "string", "Optional paired TLS peer name (or 'all') to search or read remote peer transcripts.");
         prop(props, "include_sources", "boolean", "For 'fulltext', 'search', and 'read': also query all enabled harness sources supporting transcripts (mixing peers, blob stores, local dirs & external harnesses; default false).");
         prop(props, "source", "string", "Optional configured harness source name (or 'all') to search or read transcripts from.");
+        prop(props, "chain", "integer", "For VCC actions ('vcc_ui', 'vcc_full', 'vcc_grep'): 1-based compaction epoch chain index (0 = all chains for vcc_ui/vcc_grep, or latest chain for vcc_full).");
+        prop(props, "modality", "string", "For 'vcc_grep': 'index' (default, flat role-tagged block list) or 'document' (structure-preserving adaptive view in conversation order).");
+        prop(props, "truncate", "integer", "For 'vcc_ui': assistant block token truncation limit (default 128).");
+        prop(props, "truncate_user", "integer", "For 'vcc_ui': user block token truncation limit (default 256).");
 
         schema.putArray("required").add("action");
         return schema;
@@ -184,9 +193,15 @@ public class TranscriptSearchTool implements CliTool {
                 return searchTranscripts(params);
             case "recent":
                 return recentConversations(params.path("count").asInt(5));
+            case "vcc_ui":
+                return vccUiView(params, context);
+            case "vcc_full":
+                return vccFullView(params, context);
+            case "vcc_grep":
+                return vccAdaptiveGrep(params, context);
             default:
                 return ToolResult.error("Unknown action: " + action +
-                        ". Use 'list', 'read', 'search', 'recent', 'fulltext', or 'rebuild_index'.");
+                        ". Use 'list', 'read', 'search', 'recent', 'fulltext', 'rebuild_index', 'vcc_ui', 'vcc_full', or 'vcc_grep'.");
         }
     }
 
@@ -867,5 +882,252 @@ public class TranscriptSearchTool implements CliTool {
 
         return ToolResult.success("transcript_search: recent", sb.toString(),
                 Map.of("count", limit, "total", convos.size()));
+    }
+
+    // ------------------------------------------------------------------------
+    // VCC (View-oriented Conversation Compiler, arXiv:2603.29678) views
+    // ------------------------------------------------------------------------
+
+    private record ResolvedVccSession(
+            String sessionId,
+            List<ViewOrientedConversationCompiler.CompiledConversation> chains,
+            String sourceKind) {
+    }
+
+    private ResolvedVccSession resolveVccSession(JsonNode params, ToolContext context) throws IOException {
+        String requested = params.path("session_id").asText("").trim();
+        if (requested.isEmpty() && context != null && context.getSessionId() != null) {
+            requested = context.getSessionId().trim();
+        }
+        if (requested.isEmpty()) {
+            throw new IllegalArgumentException("session_id is required (no active session id available).");
+        }
+        if (requested.contains("/") || requested.contains("\\") || requested.equals(".") || requested.equals("..")) {
+            throw new IllegalArgumentException("session_id must be a transcript ID, not a path");
+        }
+
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        // 1. Prefer the durable ConversationLedger (contains lossless tool calls, results, errors & checkpoints)
+        List<ViewOrientedConversationCompiler.CompiledConversation> ledgerChains =
+                VccCompactionSupport.compileSessionLedger(requested, mapper);
+        if (!ledgerChains.isEmpty()) {
+            return new ResolvedVccSession(requested, ledgerChains, "ledger");
+        }
+
+        // 2. Resolve prefix against saved transcripts, then check its ledger first before plain text fallback
+        String resolvedId = requested;
+        if (!ChatHistory.exists(resolvedId)) {
+            List<String> matches = matchingTranscriptIds(resolvedId);
+            if (matches.isEmpty()) {
+                throw new IllegalArgumentException("No conversation ledger or transcript found for session ID: " + requested);
+            }
+            if (matches.size() > 1) {
+                throw new IllegalArgumentException("Ambiguous session ID prefix: " + requested
+                        + " (" + matches.size() + " sessions). Supply a longer prefix or an exact ID.");
+            }
+            resolvedId = matches.get(0);
+            ledgerChains = VccCompactionSupport.compileSessionLedger(resolvedId, mapper);
+            if (!ledgerChains.isEmpty()) {
+                return new ResolvedVccSession(resolvedId, ledgerChains, "ledger");
+            }
+        }
+
+        String plain = new ChatHistory(resolvedId).readTranscript();
+        ViewOrientedConversationCompiler.CompiledConversation compiled =
+                VccCompactionSupport.compilePlainTranscript(plain, mapper);
+        List<ViewOrientedConversationCompiler.CompiledConversation> chains =
+                compiled.isEmpty() ? List.of() : List.of(compiled);
+        return new ResolvedVccSession(resolvedId, chains, "transcript");
+    }
+
+    private static String vccChainLabel(String sessionId, int chainIndex1Based, int totalChains) {
+        String shortId = sessionId.length() > 12
+                ? "#" + sessionId.substring(sessionId.length() - 6)
+                : sessionId;
+        return totalChains > 1 ? shortId + "_" + chainIndex1Based : shortId;
+    }
+
+    private ToolResult vccUiView(JsonNode params, ToolContext context) {
+        ResolvedVccSession resolved;
+        try {
+            resolved = resolveVccSession(params, context);
+        } catch (IllegalArgumentException | IOException e) {
+            return ToolResult.error(e.getMessage());
+        }
+        if (resolved.chains().isEmpty()) {
+            return ToolResult.success("transcript_search: vcc_ui",
+                    "Session " + resolved.sessionId() + " has no compiled conversation content.",
+                    Map.of("sessionId", resolved.sessionId(), "chains", 0));
+        }
+
+        int requestedChain = params.path("chain").asInt(0);
+        int truncate = params.path("truncate").asInt(ViewOrientedConversationCompiler.DEFAULT_TRUNCATE_TOKENS);
+        int truncateUser = params.path("truncate_user").asInt(ViewOrientedConversationCompiler.DEFAULT_TRUNCATE_USER_TOKENS);
+
+        List<ViewOrientedConversationCompiler.CompiledConversation> chains = resolved.chains();
+        int fromIdx = 0;
+        int toIdx = chains.size() - 1;
+        if (requestedChain > 0) {
+            if (requestedChain > chains.size()) {
+                return ToolResult.error("Requested chain " + requestedChain
+                        + " exceeds available chains (" + chains.size() + ").");
+            }
+            fromIdx = requestedChain - 1;
+            toIdx = requestedChain - 1;
+        }
+
+        StringBuilder out = new StringBuilder();
+        out.append("VCC UI View — session=").append(resolved.sessionId())
+                .append(" source=").append(resolved.sourceKind())
+                .append(" chains=").append(chains.size()).append('\n');
+        out.append("Resolve any (ref:start-end) pointer via transcript_search(action=\"vcc_full\", session_id=\"")
+                .append(resolved.sessionId()).append("\", chain=<n>, offset=<start>, limit=<end-start+1>).\n\n");
+
+        for (int i = fromIdx; i <= toIdx; i++) {
+            ViewOrientedConversationCompiler.CompiledConversation c = chains.get(i);
+            String label = vccChainLabel(resolved.sessionId(), i + 1, chains.size());
+            if (chains.size() > 1) {
+                out.append("=== Chain ").append(i + 1).append('/').append(chains.size())
+                        .append(" (").append(label).append(", ").append(c.totalLines()).append(" full lines) ===\n");
+            }
+            out.append(c.uiView(label, truncate, truncateUser)).append("\n\n");
+        }
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("sessionId", resolved.sessionId());
+        meta.put("source", resolved.sourceKind());
+        meta.put("chains", chains.size());
+        return ToolResult.success("transcript_search: vcc_ui", out.toString().stripTrailing(), meta);
+    }
+
+    private ToolResult vccFullView(JsonNode params, ToolContext context) {
+        ResolvedVccSession resolved;
+        try {
+            resolved = resolveVccSession(params, context);
+        } catch (IllegalArgumentException | IOException e) {
+            return ToolResult.error(e.getMessage());
+        }
+        if (resolved.chains().isEmpty()) {
+            return ToolResult.success("transcript_search: vcc_full",
+                    "Session " + resolved.sessionId() + " has no compiled conversation content.",
+                    Map.of("sessionId", resolved.sessionId(), "totalLines", 0));
+        }
+
+        List<ViewOrientedConversationCompiler.CompiledConversation> chains = resolved.chains();
+        int requestedChain = params.path("chain").asInt(chains.size());
+        if (requestedChain < 1 || requestedChain > chains.size()) {
+            return ToolResult.error("Requested chain " + requestedChain
+                    + " out of range (1.." + chains.size() + ").");
+        }
+
+        ViewOrientedConversationCompiler.CompiledConversation compiled = chains.get(requestedChain - 1);
+        int total = compiled.totalLines();
+        int offset = Math.max(1, params.path("offset").asInt(1));
+        int limit = Math.max(1, Math.min(2000, params.path("limit").asInt(200)));
+        int endLine = Math.min(total, offset + limit - 1);
+
+        String slice = offset > total ? "" : compiled.sliceFullView(offset, endLine);
+        boolean more = endLine < total;
+
+        StringBuilder out = new StringBuilder();
+        out.append("VCC Full View — session=").append(resolved.sessionId())
+                .append(" chain=").append(requestedChain).append('/').append(chains.size())
+                .append(" lines=").append(offset).append('-').append(endLine).append('/').append(total).append('\n');
+        out.append(slice);
+        if (more) {
+            out.append("\n... (continued: transcript_search action=\"vcc_full\" session_id=\"")
+                    .append(resolved.sessionId()).append("\" chain=").append(requestedChain)
+                    .append(" offset=").append(endLine + 1).append(" limit=").append(limit).append(')');
+        }
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("sessionId", resolved.sessionId());
+        meta.put("chain", requestedChain);
+        meta.put("chains", chains.size());
+        meta.put("offset", offset);
+        meta.put("endLine", endLine);
+        meta.put("totalLines", total);
+        meta.put("truncated", more);
+        meta.put("nextOffset", more ? endLine + 1 : null);
+        return ToolResult.success("transcript_search: vcc_full", out.toString(), meta);
+    }
+
+    private ToolResult vccAdaptiveGrep(JsonNode params, ToolContext context) {
+        String patternStr = params.path("pattern").asText("");
+        if (patternStr.isEmpty()) {
+            patternStr = params.path("query").asText("");
+        }
+        if (patternStr.isBlank()) {
+            return ToolResult.error("pattern is required for 'vcc_grep'.");
+        }
+        boolean literal = params.path("literal").asBoolean(false);
+        boolean caseSensitive = params.path("case_sensitive").asBoolean(false);
+        int flags = caseSensitive ? 0 : (Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        Pattern regex;
+        try {
+            regex = Pattern.compile(literal ? Pattern.quote(patternStr) : patternStr, flags);
+        } catch (PatternSyntaxException e) {
+            return ToolResult.error("Invalid regex pattern: " + e.getMessage());
+        }
+
+        ResolvedVccSession resolved;
+        try {
+            resolved = resolveVccSession(params, context);
+        } catch (IllegalArgumentException | IOException e) {
+            return ToolResult.error(e.getMessage());
+        }
+        if (resolved.chains().isEmpty()) {
+            return ToolResult.success("transcript_search: vcc_grep",
+                    "No matches in session " + resolved.sessionId() + ".",
+                    Map.of("sessionId", resolved.sessionId(), "matches", 0));
+        }
+
+        String modality = params.path("modality").asText("index").trim().toLowerCase(Locale.ROOT);
+        boolean documentModality = "document".equals(modality) || "adaptive".equals(modality);
+        int requestedChain = params.path("chain").asInt(0);
+
+        List<ViewOrientedConversationCompiler.CompiledConversation> chains = resolved.chains();
+        int fromIdx = 0;
+        int toIdx = chains.size() - 1;
+        if (requestedChain > 0) {
+            if (requestedChain > chains.size()) {
+                return ToolResult.error("Requested chain " + requestedChain
+                        + " exceeds available chains (" + chains.size() + ").");
+            }
+            fromIdx = requestedChain - 1;
+            toIdx = requestedChain - 1;
+        }
+
+        StringBuilder out = new StringBuilder();
+        int totalBlocks = 0;
+        for (int i = fromIdx; i <= toIdx; i++) {
+            ViewOrientedConversationCompiler.CompiledConversation c = chains.get(i);
+            int matched = c.adaptiveMatches(regex).size();
+            if (matched == 0) continue;
+            totalBlocks += matched;
+            String label = vccChainLabel(resolved.sessionId(), i + 1, chains.size());
+            String view = documentModality
+                    ? c.adaptiveView(regex, label)
+                    : c.transposedView(regex, label, false);
+            if (!out.isEmpty()) out.append("\n\n");
+            if (chains.size() > 1) {
+                out.append("=== Chain ").append(i + 1).append('/').append(chains.size())
+                        .append(" (").append(label).append(") ===\n");
+            }
+            out.append(view);
+        }
+
+        if (totalBlocks == 0) {
+            return ToolResult.success("transcript_search: vcc_grep",
+                    "No VCC blocks matched /" + patternStr + "/ in session " + resolved.sessionId() + ".",
+                    Map.of("sessionId", resolved.sessionId(), "matches", 0, "modality", documentModality ? "document" : "index"));
+        }
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("sessionId", resolved.sessionId());
+        meta.put("chains", chains.size());
+        meta.put("matches", totalBlocks);
+        meta.put("modality", documentModality ? "document" : "index");
+        return ToolResult.success("transcript_search: vcc_grep", out.toString(), meta);
     }
 }

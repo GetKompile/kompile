@@ -734,7 +734,11 @@ public class ModelBridge implements AutoCloseable {
                             .build()
                     : null;
 
-            // Send final chunk with finish_reason (and optional usage when stream_options.include_usage=true)
+            ChatCompletionResponse.Logprobs streamLogprobs = (Boolean.TRUE.equals(request.getLogprobs()) && finalResult != null)
+                    ? toOpenAiLogprobs(finalResult)
+                    : null;
+
+            // Send final chunk with finish_reason (and optional usage/logprobs when requested)
             ChatCompletionChunk finalChunk = ChatCompletionChunk.builder()
                     .id(completionId)
                     .object("chat.completion.chunk")
@@ -744,6 +748,7 @@ public class ModelBridge implements AutoCloseable {
                             ChatCompletionChunk.Choice.builder()
                                     .index(0)
                                     .delta(ChatCompletionChunk.Delta.builder().build())
+                                    .logprobs(streamLogprobs)
                                     .finishReason(finishReason)
                                     .build()))
                     .usage(usage)
@@ -1088,6 +1093,8 @@ public class ModelBridge implements AutoCloseable {
             }
             batchStats.put("activeKvMemoryBytes", batchEngine.getActiveKvMemoryBytes());
             batchStats.put("kvCompressionRatio", batchEngine.getKvMemoryCompressionRatio());
+            batchStats.put("enableKvHostSwap", batchEngine.getConfig().isEnableKvHostSwap());
+            batchStats.put("enableKvPreemption", batchEngine.getConfig().isEnableKvPreemption());
             batchStats.put("asyncDetokenizationEnabled", batchEngine.getConfig().isEnableAsyncDetokenization());
             batchStats.put("speculativeDrafter", batchEngine.getSpeculativeDrafterName());
             batchStats.put("preemptionsExecuted", stats.getPreemptionsExecuted());
@@ -1104,6 +1111,36 @@ public class ModelBridge implements AutoCloseable {
             status.put("batchStats", batchStats);
         }
         return status;
+    }
+
+    /**
+     * Structured JSON serving telemetry for {@code GET /v1/serving/stats}, consumed by
+     * Kompile's standardized long-context goodput and KV-quantization economics evals.
+     */
+    public Map<String, Object> getServingStats() {
+        Map<String, Object> out = new LinkedHashMap<>(getHealthStatus());
+        out.put("timestampEpochMs", System.currentTimeMillis());
+        out.put("servingEngine", "kompile-sdk-serving");
+        if (batchEngine != null) {
+            out.put("kvCacheQuantFormat", batchEngine.getConfig().getKvCacheQuantFormat() != null
+                    ? batchEngine.getConfig().getKvCacheQuantFormat().name()
+                    : "NONE");
+            out.put("activeKvQuantFormat", batchEngine.getConfig().getActiveKvQuantFormat() != null
+                    ? batchEngine.getConfig().getActiveKvQuantFormat().name()
+                    : "NONE");
+            out.put("enableKvHostSwap", batchEngine.getConfig().isEnableKvHostSwap());
+            out.put("kvPoolUtilization", batchEngine.getKvPoolUtilization());
+            out.put("activeKvMemoryBytes", batchEngine.getActiveKvMemoryBytes());
+            out.put("kvCompressionRatio", batchEngine.getKvMemoryCompressionRatio());
+        } else {
+            out.put("kvCacheQuantFormat", "NONE");
+            out.put("activeKvQuantFormat", "NONE");
+            out.put("enableKvHostSwap", false);
+            out.put("kvPoolUtilization", 0.0);
+            out.put("activeKvMemoryBytes", 0L);
+            out.put("kvCompressionRatio", 1.0);
+        }
+        return out;
     }
 
     /** Prometheus exposition metrics for GET /metrics. */

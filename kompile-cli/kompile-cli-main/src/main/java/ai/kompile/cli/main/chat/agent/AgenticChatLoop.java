@@ -45,6 +45,7 @@ import ai.kompile.cli.main.chat.config.ProviderConnectivityPolicy;
 import ai.kompile.cli.main.chat.context.CompactionWorkingSet;
 import ai.kompile.cli.main.chat.context.ConversationBoundaryPlanner;
 import ai.kompile.cli.main.chat.context.ConversationLedger;
+import ai.kompile.cli.main.chat.context.VccCompactionSupport;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConversationContext;
 import ai.kompile.cli.main.chat.enforcer.EnforcerDecision;
 import ai.kompile.cli.main.chat.enforcer.EnforcerEvaluator;
@@ -145,6 +146,10 @@ public class AgenticChatLoop {
     private static final String AGY_NATIVE_TRANSPORT = "agy-cli";
     /** Best-effort partial assistant output captured when a turn fails during ledger persistence. */
     private volatile String lastPartialTurnResponse;
+    /** Accumulated model reasoning/thinking for the current turn, for transcript retention. */
+    private final StringBuilder currentTurnThinking = new StringBuilder();
+    private boolean currentTurnThinkingBoundary;
+    private volatile String lastTurnThinking;
 
     /**
      * Optional standard-chat side channel for tool lifecycle activity. The listener
@@ -456,6 +461,13 @@ public class AgenticChatLoop {
     // count proposed or denied calls, and never carry receipts into a new turn.
     private final StringBuffer executedDeflectionReceipts = new StringBuffer();
     private final AtomicLong deflectionReceiptTurn = new AtomicLong();
+
+    // Failed-edit mandate (FailedEditMandate): on by default, opt out per project config.
+    // Whenever an edit fails (single or partial batch), block all unrelated operations and
+    // turn completion until EVERY failed edit is applied cleanly.
+    private final ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker failedEditTracker =
+            new ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker();
+    private volatile int failedEditMandateCorrections;
 
     // Memory mandate (MemoryResponseMandate): on by default, opt out per project config.
     // Set from the same completion receipts as deflection, so native and provider-run
@@ -1377,6 +1389,52 @@ public class AgenticChatLoop {
         return partial;
     }
 
+    /**
+     * Consume the model reasoning/thinking captured during the most recent turn
+     * so transcript writers can persist it alongside the assistant response.
+     */
+    public String consumeTurnThinking() {
+        String thinking = lastTurnThinking;
+        lastTurnThinking = null;
+        return thinking;
+    }
+
+    private void resetTurnThinking() {
+        synchronized (currentTurnThinking) {
+            currentTurnThinking.setLength(0);
+            currentTurnThinkingBoundary = false;
+        }
+        lastTurnThinking = null;
+    }
+
+    private void appendTurnThinking(String chunk) {
+        if (chunk == null || chunk.isEmpty()) return;
+        synchronized (currentTurnThinking) {
+            if (currentTurnThinkingBoundary && !currentTurnThinking.isEmpty()) {
+                currentTurnThinking.append("\n\n");
+            }
+            currentTurnThinkingBoundary = false;
+            currentTurnThinking.append(chunk);
+        }
+    }
+
+    private void markTurnThinkingBoundary() {
+        synchronized (currentTurnThinking) {
+            if (!currentTurnThinking.isEmpty()) {
+                currentTurnThinkingBoundary = true;
+            }
+        }
+    }
+
+    private void finalizeTurnThinking() {
+        synchronized (currentTurnThinking) {
+            String trimmed = currentTurnThinking.toString().trim();
+            lastTurnThinking = trimmed.isEmpty() ? null : trimmed;
+            currentTurnThinking.setLength(0);
+            currentTurnThinkingBoundary = false;
+        }
+    }
+
     private void recordClaudeNativeSession(StreamResult result) {
         if (result.claudeNativeSession == null) return;
         ModelContextResolver.ModelLimits limits = directLlmClient.claudeReportedLimits(activeModelOverride());
@@ -1454,6 +1512,18 @@ public class AgenticChatLoop {
         if (!workflowPrompt.isBlank()) {
             sb.append("\n\n").append(workflowPrompt);
             baseTokens += PromptInjectionBudget.estimateTokens(workflowPrompt);
+        }
+
+        if (toolRegistry != null && policy.profile() == PromptInjectionBudget.Profile.COMPACT_SMALL) {
+            boolean hasMemory = toolRegistry.get(MemoryResponseMandate.MEMORY_TOOL) != null
+                    && toolRegistry.getDynamicToolManager().isActive(MemoryResponseMandate.MEMORY_TOOL);
+            boolean hasActivate = toolRegistry.get("activate_tools") != null;
+            String compactHint = PromptInjectionBudget.compactToolNavigationHint(
+                    hasMemory, hasActivate, toolRegistry.getDynamicToolManager().availableGroupNames());
+            if (!compactHint.isBlank()) {
+                sb.append("\n\n").append(compactHint);
+                baseTokens += PromptInjectionBudget.estimateTokens(compactHint);
+            }
         }
 
         if (toolRegistry != null && policy.profile() != PromptInjectionBudget.Profile.COMPACT_SMALL) {
@@ -2148,6 +2218,7 @@ public class AgenticChatLoop {
         }
         String strategy = "generic";
         ConversationSummarizer.SummaryResult summary;
+        VccCompactionSupport.CompiledBundle vccBundle = null;
         if (nativeResult.applied()) {
             strategy = "native-" + directLlmClient.compactionCapabilities(modelOverride)
                     .nativeCompaction().name().toLowerCase(Locale.ROOT);
@@ -2161,21 +2232,30 @@ public class AgenticChatLoop {
             }
             summary = new ConversationSummarizer.SummaryResult(
                     portableSummary, 0L, 0L);
-        } else if (isLocalProviderRoute() && isFastLocalCompactionMode()) {
-            progressRef.phase("Writing fast deterministic continuation digest");
-            String digest = compactionService.renderDigest(toSummarize);
-            strategy = "deterministic-fast-local";
-            summary = new ConversationSummarizer.SummaryResult(digest, 0L, 0L, !digest.isBlank());
         } else {
-            progressRef.phase("Summarizing " + toSummarize.size() + " older entr"
-                    + (toSummarize.size() == 1 ? "y" : "ies") + " with the model");
-            ConversationSummarizer summarizer = new ConversationSummarizer(directLlmClient);
-            if (isLocalProviderRoute()) {
-                int localBudget = Math.max(1_024, (int) Math.floor(compactionService.getMaxTokens() * 0.55d));
-                summary = summarizer.summarizeWithinBudget(
-                        toSummarize, focusInstruction, modelOverride, localBudget);
+            progressRef.phase("Compiling VCC views for " + toSummarize.size() + " older entr"
+                    + (toSummarize.size() == 1 ? "y" : "ies"));
+            vccBundle = VccCompactionSupport.compileAndArchive(
+                    toSummarize, exactToolArchive(), conversationSessionId, objectMapper);
+            if (isLocalProviderRoute() && isFastLocalCompactionMode()) {
+                progressRef.phase("Writing fast deterministic VCC continuation digest");
+                String digest = vccBundle.deterministicDigest();
+                if (digest.isBlank()) {
+                    digest = compactionService.renderDigest(toSummarize);
+                }
+                strategy = "deterministic-fast-local";
+                summary = new ConversationSummarizer.SummaryResult(digest, 0L, 0L, !digest.isBlank());
             } else {
-                summary = summarizer.summarize(toSummarize, focusInstruction, modelOverride);
+                progressRef.phase("Summarizing " + toSummarize.size() + " older entr"
+                        + (toSummarize.size() == 1 ? "y" : "ies") + " with the model");
+                ConversationSummarizer summarizer = new ConversationSummarizer(directLlmClient);
+                if (isLocalProviderRoute()) {
+                    int localBudget = Math.max(1_024, (int) Math.floor(compactionService.getMaxTokens() * 0.55d));
+                    summary = summarizer.summarizeCompiledWithinBudget(
+                            vccBundle, focusInstruction, modelOverride, localBudget);
+                } else {
+                    summary = summarizer.summarizeCompiled(vccBundle, focusInstruction, modelOverride);
+                }
             }
         }
 
@@ -2189,10 +2269,11 @@ public class AgenticChatLoop {
             return ForceCompactResult.failed("Summarization returned empty output; history unchanged.");
         }
         // A provider-native checkpoint is what that provider replays; only a portable
-        // summary is what the model reads, so only it can carry the reload.
+        // summary is what the model reads, so only it can carry the reload and VCC trace handle.
         if (!nativeResult.applied()) {
             String reloaded = withCompactionReload(
                     summary.getSummary(), toSummarize, toPreserve, tokensBefore);
+            reloaded = withVccRecoveryBlock(reloaded, vccBundle, toPreserve, tokensBefore);
             if (!reloaded.equals(summary.getSummary())) {
                 summary = new ConversationSummarizer.SummaryResult(
                         reloaded, summary.getInputTokens(), summary.getOutputTokens());
@@ -2373,6 +2454,8 @@ public class AgenticChatLoop {
                 history.subList(preserveIndex, history.size()));
         int tokensBefore = compactionService.estimateTokens(history);
 
+        VccCompactionSupport.CompiledBundle vccBundle = VccCompactionSupport.compileAndArchive(
+                prefix, exactToolArchive(), conversationSessionId, objectMapper);
         ConversationSummarizer.SummaryResult summary;
         if (isLocalProviderRoute() && isFastLocalCompactionMode()) {
             summary = new ConversationSummarizer.SummaryResult("", 0, 0, false);
@@ -2381,13 +2464,13 @@ public class AgenticChatLoop {
                 ConversationSummarizer summarizer = new ConversationSummarizer(directLlmClient);
                 if (isLocalProviderRoute()) {
                     int localBudget = Math.max(1_024, (int) Math.floor(compactionService.getMaxTokens() * 0.55d));
-                    summary = summarizer.summarizeWithinBudget(
-                            prefix,
+                    summary = summarizer.summarizeCompiledWithinBudget(
+                            vccBundle,
                             "Recover from a provider context-window rejection",
                             modelOverride,
                             localBudget);
                 } else {
-                    summary = summarizer.summarize(prefix,
+                    summary = summarizer.summarizeCompiled(vccBundle,
                             "Recover from a provider context-window rejection",
                             modelOverride);
                 }
@@ -2404,12 +2487,17 @@ public class AgenticChatLoop {
                 ? null : summary.getSummary();
         int tokensAfter = estimateCompactedTokens(summaryText, tail);
         if (summaryText == null || tokensAfter >= tokensBefore) {
-            summaryText = compactionService.renderDigest(prefix);
-            strategy = "deterministic-overflow-recovery";
+            summaryText = vccBundle.deterministicDigest();
             tokensAfter = estimateCompactedTokens(summaryText, tail);
+            if (summaryText.isBlank() || tokensAfter >= tokensBefore) {
+                summaryText = compactionService.renderDigest(prefix);
+                tokensAfter = estimateCompactedTokens(summaryText, tail);
+            }
+            strategy = "deterministic-overflow-recovery";
         }
         if (summaryText != null && tokensAfter < tokensBefore) {
             summaryText = withCompactionReload(summaryText, prefix, tail, tokensBefore);
+            summaryText = withVccRecoveryBlock(summaryText, vccBundle, tail, tokensBefore);
             tokensAfter = estimateCompactedTokens(summaryText, tail);
         }
         if (summaryText == null || summaryText.isBlank() || tokensAfter >= tokensBefore) {
@@ -2467,6 +2555,21 @@ public class AgenticChatLoop {
         if (reload == null) return summary;
         String reloaded = summary + "\n\n" + reload;
         return estimateCompactedTokens(reloaded, tail) < tokensBefore ? reloaded : summary;
+    }
+
+    /**
+     * Append the compact {@code <kompile_vcc_trace>} recovery handle block when it still
+     * keeps the compacted checkpoint strictly smaller than {@code tokensBefore}.
+     */
+    private String withVccRecoveryBlock(String summary,
+                                        VccCompactionSupport.CompiledBundle vccBundle,
+                                        List<CompactionService.ConversationEntry> tail,
+                                        int tokensBefore) {
+        if (summary == null || summary.isBlank() || vccBundle == null || !vccBundle.hasArchiveHandle()) {
+            return summary;
+        }
+        String withTrace = vccBundle.appendRecoveryBlock(summary, conversationSessionId);
+        return estimateCompactedTokens(withTrace, tail) < tokensBefore ? withTrace : summary;
     }
 
     private int estimateCompactedTokens(
@@ -2810,19 +2913,25 @@ public class AgenticChatLoop {
             }
             autoProgress.phase("Writing a deterministic digest checkpoint");
 
-            // Summarization unavailable or failed — commit a deterministic portable
+            // Summarization unavailable or failed — commit a deterministic VCC portable
             // digest at the same complete-exchange boundary. Raw events remain durable.
+            List<CompactionService.ConversationEntry> prefixEntries =
+                    conversationHistory.subList(0, preserveIndex);
             List<CompactionService.ConversationEntry> tail = new ArrayList<>(
                     conversationHistory.subList(preserveIndex, conversationHistory.size()));
-            String digest = compactionService.renderDigest(
-                    conversationHistory.subList(0, preserveIndex));
+            VccCompactionSupport.CompiledBundle vccFallback = VccCompactionSupport.compileAndArchive(
+                    prefixEntries, exactToolArchive(), conversationSessionId, objectMapper);
+            String digest = vccFallback.deterministicDigest();
+            if (digest.isBlank() || estimateCompactedTokens(digest, tail) >= tokensBefore) {
+                digest = compactionService.renderDigest(prefixEntries);
+            }
             if (digest.isBlank()) {
                 autoProgress.abandonIfActive(
                         "Nothing could be summarized from the older history.");
                 return;
             }
-            digest = withCompactionReload(digest,
-                    conversationHistory.subList(0, preserveIndex), tail, tokensBefore);
+            digest = withCompactionReload(digest, prefixEntries, tail, tokensBefore);
+            digest = withVccRecoveryBlock(digest, vccFallback, tail, tokensBefore);
             List<CompactionService.ConversationEntry> candidate = new ArrayList<>();
             candidate.add(CompactionService.ConversationEntry.system(
                     ConversationLedger.SUMMARY_MARKER + digest));
@@ -3014,25 +3123,49 @@ public class AgenticChatLoop {
         if (!tightWindowExceeded && toolTokens <= threshold) {
             return toolDefs;
         }
-        return compactToolDefinitionsForTightWindow(toolDefs, 120, 64);
+        Map<String, String> compactHints = toolRegistry != null
+                ? toolRegistry.compactHintsForAgent(turnAgentConfig)
+                : Map.of();
+        return compactToolDefinitionsForTightWindow(toolDefs, 120, 48, compactHints);
     }
 
     public static ArrayNode compactToolDefinitionsForTightWindow(
             ArrayNode toolDefs, int maxToolDescChars, int maxParamDescChars) {
+        return compactToolDefinitionsForTightWindow(toolDefs, maxToolDescChars, maxParamDescChars, Map.of());
+    }
+
+    public static ArrayNode compactToolDefinitionsForTightWindow(
+            ArrayNode toolDefs, int maxToolDescChars, int maxParamDescChars,
+            Map<String, String> compactHints) {
         if (toolDefs == null) return null;
+        Map<String, String> hints = compactHints == null ? Map.of() : compactHints;
         ArrayNode copy = toolDefs.deepCopy();
         for (JsonNode entry : copy) {
             if (!(entry instanceof ObjectNode toolObj)) continue;
-            // Supports both Anthropic/direct shape {name, description, input_schema} and OpenAI {function: {...}}
+            // Supports OpenAI {function: {...}}, direct MCP {name, description, inputSchema},
+            // and Anthropic {name, description, input_schema} shapes.
             ObjectNode target = toolObj.path("function").isObject()
                     ? (ObjectNode) toolObj.get("function") : toolObj;
-            trimJsonStringField(target, "description", maxToolDescChars);
-            JsonNode schema = target.has("input_schema") ? target.get("input_schema") : target.get("parameters");
+            String toolName = target.path("name").asText(null);
+            String curatedHint = toolName == null ? null : hints.get(toolName);
+            if (curatedHint != null && !curatedHint.isBlank()) {
+                target.put("description", curatedHint.length() > 200
+                        ? curatedHint.substring(0, 197) + "..." : curatedHint);
+            } else {
+                trimJsonStringField(target, "description", maxToolDescChars);
+            }
+            JsonNode schema = target.has("inputSchema") ? target.get("inputSchema")
+                    : target.has("input_schema") ? target.get("input_schema")
+                    : target.get("parameters");
             if (schema instanceof ObjectNode schemaObj) {
+                schemaObj.remove("additionalProperties");
                 JsonNode props = schemaObj.get("properties");
                 if (props instanceof ObjectNode propsObj) {
                     propsObj.fields().forEachRemaining(e -> {
                         if (e.getValue() instanceof ObjectNode propObj) {
+                            propObj.remove("additionalProperties");
+                            propObj.remove("minimum");
+                            propObj.remove("maximum");
                             trimJsonStringField(propObj, "description", maxParamDescChars);
                         }
                     });
@@ -3154,6 +3287,8 @@ public class AgenticChatLoop {
             executedDeflectionReceipts.setLength(0);
             memoryCalledThisTurn.set(false);
         }
+        failedEditTracker.clear();
+        failedEditMandateCorrections = 0;
         memoryMandateCorrections = 0;
         memoryMandateActive = memoryMandateApplies();
         if (memoryMandateActive) {
@@ -3168,10 +3303,11 @@ public class AgenticChatLoop {
         if (memoryMandateActive && !memoryCalledThisTurn.get()
                 && !DirectLlmClient.isProviderFollowUp(message)
                 && !TodoAutopilot.isHarnessReminder(message)) {
-            message = MemoryResponseMandate.withTurnDirective(message);
+            message = MemoryResponseMandate.withTurnDirective(message, memoryAlreadyActiveInDirectLoop());
         }
         compileFixAttempts = 0;
         compileFixFindings[0] = null;
+        resetTurnThinking();
         boolean recordLive = sessionId != null && !sessionId.isBlank() && !SubagentDelegationGuard.isSubagent();
         if (recordLive) {
             this.activeLiveSessionId = sessionId;
@@ -3188,6 +3324,7 @@ public class AgenticChatLoop {
         } finally {
             // However the turn ended, text still held is the last thing the agent said.
             releaseHeldResponse();
+            finalizeTurnThinking();
             if (directLlmClient != null) directLlmClient.setMemoryToolGate(false);
             turnAgentConfig = null;
             workflowController.completeTurn();
@@ -3206,6 +3343,17 @@ public class AgenticChatLoop {
             return false;
         }
         return MemoryResponseMandate.Settings.load(workingDirectory).enabled();
+    }
+
+    /** Whether Kompile's own direct tool loop already exposes {@code memory} as an active tool. */
+    private boolean memoryAlreadyActiveInDirectLoop() {
+        if (!isDirectMode() || toolRegistry == null) return false;
+        ChatConfig cfg = directLlmClient == null ? null : directLlmClient.getChatConfig();
+        if (cfg != null && (cfg.isClaudeCliNative() || cfg.isAgyCliNative()
+                || cfg.isOpenCodeNative() || cfg.isAcpNative())) {
+            return false;
+        }
+        return toolRegistry.getDynamicToolManager().isActive(MemoryResponseMandate.MEMORY_TOOL);
     }
 
     /** Response text is held while the turn's memory mandate is unmet. */
@@ -3475,6 +3623,7 @@ public class AgenticChatLoop {
                         TurnTransition finalDecision = host.resolveWorkflowFinal();
                         if (finalDecision == TurnTransition.STOP) break;
                         if (finalDecision == TurnTransition.CONTINUE) continue;
+                        if (host.resolveFailedEditMandate() == TurnTransition.CONTINUE) continue;
                         if (host.resolveMemoryMandate() == TurnTransition.CONTINUE) continue;
                         if (host.resolveTextOnlyCompletion() == TurnTransition.CONTINUE) continue;
                         break;
@@ -4145,6 +4294,43 @@ public class AgenticChatLoop {
         }
 
         /**
+         * Failed-edit mandate: a final response with unapplied failed edits is held and the
+         * agent is forced to apply every failed edit cleanly before ending the turn (bounded).
+         */
+        TurnTransition resolveFailedEditMandate() {
+                if (!failedEditTracker.hasPendingFailures() || isCancelled() || providerCancelledTurn) {
+                    return TurnTransition.PROCEED;
+                }
+                ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Settings settings =
+                        ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Settings.load(workingDirectory);
+                if (!settings.enabled()) {
+                    return TurnTransition.PROCEED;
+                }
+                List<ai.kompile.cli.main.chat.enforcer.FailedEditMandate.PendingFailure> pending =
+                        failedEditTracker.pendingFailures();
+                if (pending.isEmpty()) {
+                    return TurnTransition.PROCEED;
+                }
+                if (failedEditMandateCorrections >= settings.maxCorrections()) {
+                    emitLine(renderer.red("[failed-edit] "
+                            + ai.kompile.cli.main.chat.enforcer.FailedEditMandate.exhaustedNotice(
+                                    settings.maxCorrections(), pending)));
+                    return TurnTransition.PROCEED;
+                }
+                responseHold.discard();
+                fullResponse.setLength(fullResponseLengthBeforeIteration);
+                failedEditMandateCorrections++;
+                emitLine(renderer.yellow("[failed-edit] " + pending.size()
+                        + " failed edit(s) still unapplied — holding the response (correction "
+                        + failedEditMandateCorrections + "/" + settings.maxCorrections() + ")"));
+                currentMessage = ai.kompile.cli.main.chat.enforcer.FailedEditMandate.turnEndCorrectionPrompt(
+                        pending, failedEditMandateCorrections, settings.maxCorrections());
+                pendingToolResults = null;
+                conversationLedger.append(CompactionService.ConversationEntry.user(currentMessage));
+                return TurnTransition.CONTINUE;
+        }
+
+        /**
          * Memory mandate: a final response with no memory call this turn is held, and the
          * agent is told to call memory and answer again (bounded). Vendor routes count the
          * memory calls their own tool loop made, reported through the provider listener.
@@ -4173,7 +4359,7 @@ public class AgenticChatLoop {
                 emitLine(renderer.yellow("[memory] no memory call this turn — holding the response (correction "
                         + memoryMandateCorrections + "/" + settings.maxCorrections() + ")"));
                 currentMessage = MemoryResponseMandate.correctionPrompt(
-                        memoryMandateCorrections, settings.maxCorrections());
+                        memoryMandateCorrections, settings.maxCorrections(), memoryAlreadyActiveInDirectLoop());
                 pendingToolResults = null;
                 conversationLedger.append(CompactionService.ConversationEntry.user(currentMessage));
                 return TurnTransition.CONTINUE;
@@ -4311,6 +4497,10 @@ public class AgenticChatLoop {
                 if (supervision.blocked()) {
                     String denied = "Blocked by " + supervision.source()
                             + ": " + supervision.reason();
+                    if ("failed edit mandate".equals(supervision.source())
+                            && supervision.feedback() != null && !supervision.feedback().isBlank()) {
+                        denied = denied + "\n\n" + supervision.feedback();
+                    }
                     fireFirstOutput();
                     notifyToolDenied(call, rawToolInput, denied);
                     emitToolDenied(call, rawToolInput, denied);
@@ -4332,7 +4522,7 @@ public class AgenticChatLoop {
                 String rawToolInput = attempt.rawToolInput;
                 // Memory mandate: the turn's first action is a memory call.
                 if (holdingResponse() && !MemoryResponseMandate.passesToolGate(call.name, rawToolInput)) {
-                    String denied = MemoryResponseMandate.toolGateRefusal(call.name);
+                    String denied = MemoryResponseMandate.toolGateRefusal(call.name, memoryAlreadyActiveInDirectLoop());
                     fireFirstOutput();
                     notifyToolDenied(call, rawToolInput, denied);
                     emitToolDenied(call, rawToolInput, "call memory first");
@@ -4409,7 +4599,7 @@ public class AgenticChatLoop {
                     if (tool == null) {
                         if (spinner != null) spinner.stop();
                         String errMsg = OptionalToolAvailability.unavailableMessage(call.name)
-                                .orElse("Unknown tool: " + call.name);
+                                .orElseGet(() -> toolRegistry.getDynamicToolManager().unknownToolHint(call.name));
                         ToolResult missing = ToolResult.error(errMsg);
                         workflowController.afterTool(call.name, call.arguments, missing);
                         notifyToolComplete(call, rawToolInput, missing);
@@ -4456,6 +4646,7 @@ public class AgenticChatLoop {
                     }
 
                     workflowController.afterTool(call.name, call.arguments, toolResult);
+                    failedEditTracker.observeToolResult(call.name, call.arguments, toolResult, workingDirectory);
 
                     // Keep the full result readable in insights even when the model receives a shortened payload.
                     ToolResult rawToolResult = toolResult;
@@ -4905,6 +5096,14 @@ public class AgenticChatLoop {
         if (messageMandate != null) {
             return new ToolInterception(arguments, "coordination message mandate",
                     messageMandate.blockMessage(), messageMandate.getCorrectionPrompt(), true);
+        }
+        // Failed-edit mandate: whenever an edit fails, block all unrelated operations until
+        // every failed edit is applied cleanly.
+        EnforcerToolCallDecision failedEditMandate = failedEditTracker.evaluate(
+                toolName, toolInput, workingDirectory);
+        if (failedEditMandate != null) {
+            return new ToolInterception(arguments, "failed edit mandate",
+                    failedEditMandate.blockMessage(), failedEditMandate.getCorrectionPrompt(), true);
         }
         // CLI Tool Gateway evaluation (mirrors McpStdioCommand & McpSocketSession).
         // Zero-cost no-op when disabled; read/grep/glob/list always bypass network gating.
@@ -6329,6 +6528,7 @@ public class AgenticChatLoop {
             fireFirstOutput();
             reconnecting.set(false);
             setForegroundActivity("Responding");
+            markTurnThinkingBoundary();
             if (requestProgress != null) requestProgress.recordTextDelta(progressSequence, chunk);
             String liveId = activeLiveSessionId;
             if (liveId != null && chunk != null && !chunk.isEmpty()) {
@@ -6342,6 +6542,7 @@ public class AgenticChatLoop {
         directLlmClient.setThinkingConsumer(sessionContext.wrapConsumer(chunk -> {
             if (chunk == null || chunk.isEmpty()) return;
             setForegroundActivity("Thinking");
+            appendTurnThinking(chunk);
             if (requestProgress != null) requestProgress.recordTextDelta(progressSequence, chunk);
             String liveId = activeLiveSessionId;
             if (liveId != null) {
@@ -6435,16 +6636,24 @@ public class AgenticChatLoop {
                     public void onToolInput(String callId, String name, String input) {
                         sessionContext.wrap(() -> {
                             providerToolInputs.put(callId, input == null ? "" : input);
+                            if (name != null && !name.isBlank()) {
+                                String prev = providerToolNames.get(callId);
+                                if (prev == null || prev.isBlank() || "tool".equals(prev)
+                                        || "call_mcp_tool".equalsIgnoreCase(prev)) {
+                                    providerToolNames.put(callId, name);
+                                }
+                            }
+                            String effectiveName = providerToolNames.getOrDefault(callId, name);
                             if (providerRichActivity) {
                                 setForegroundActivity("Running: "
-                                        + TerminalRenderer.summarizeToolCall(name, input, 96));
+                                        + TerminalRenderer.summarizeToolCall(effectiveName, input, 96));
                                 ToolTranscriptBlock block = providerToolBlocks.get(callId);
                                 if (block != null) block.updateInput(input);
                             }
                             ProviderActivityListener previous =
                                     previousProviderActivityListener;
-                            if (previous != null) previous.onToolInput(callId, name, input);
-                            notifyToolActivity(listener -> listener.onToolInput(callId, name, input));
+                            if (previous != null) previous.onToolInput(callId, effectiveName, input);
+                            notifyToolActivity(listener -> listener.onToolInput(callId, effectiveName, input));
                         }).run();
                     }
 
@@ -6490,6 +6699,8 @@ public class AgenticChatLoop {
                             String toolName = providerToolNames.remove(callId);
                             if (toolName == null || toolName.isBlank()) toolName = name;
                             recordDeflectionReceipt(toolName, rawInput, requestReceiptTurn, !error && exitCode == 0);
+                            failedEditTracker.observeToolOutcome(
+                                    toolName, rawInput, output, error || exitCode != 0, workingDirectory);
                             if (providerRichActivity) {
                                 ((PresentationMarkdownRenderer) markdownRenderer).boundary();
                                 thinkingRenderer.flush();

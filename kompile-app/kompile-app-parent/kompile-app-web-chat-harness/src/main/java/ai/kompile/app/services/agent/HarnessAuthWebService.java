@@ -38,7 +38,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -108,8 +110,11 @@ public class HarnessAuthWebService implements AutoCloseable {
     private volatile CompletableFuture<ObjectNode> inFlightStatus;
     private long statusInvalidatedAtMs;
     private long inFlightStartedAtMs;
-    private final Object workerLock = new Object();
-    private AuthWorker worker;
+    private final WorkerSlot authWorkerSlot = new WorkerSlot();
+    private final WorkerSlot cliWorkerSlot = new WorkerSlot();
+    private volatile int statusWaitSeconds = 50;
+    private volatile int workerStatusTimeoutSeconds = 30;
+    private volatile int fallbackStatusTimeoutSeconds = 20;
     private volatile boolean workerUnsupported;
     private volatile boolean cliOpUnsupported;
     private volatile boolean closed;
@@ -117,11 +122,7 @@ public class HarnessAuthWebService implements AutoCloseable {
     /** Result returned by the warm persistent CLI worker for an allowlisted subcommand. */
     public record CliWorkerResult(int exitCode, String stdout, String stderr) { }
     private final AtomicInteger workerSeq = new AtomicInteger();
-    private final ExecutorService background = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "kompile-web-auth-warm");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService background = createStatusExecutor();
     private final ExecutorService workerReaderPool = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "kompile-web-auth-worker-io");
         t.setDaemon(true);
@@ -132,6 +133,24 @@ public class HarnessAuthWebService implements AutoCloseable {
         t.setDaemon(true);
         return t;
     });
+
+    private static ExecutorService createStatusExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                2, 2, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
+            Thread t = new Thread(r, "kompile-web-auth-warm");
+            t.setDaemon(true);
+            return t;
+        });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    /** Package-private test seam for bounding status wait timeouts without multi-minute sleeps. */
+    void setStatusTimeoutsForTest(int statusWaitSeconds, int workerStatusTimeoutSeconds, int fallbackStatusTimeoutSeconds) {
+        this.statusWaitSeconds = Math.max(1, statusWaitSeconds);
+        this.workerStatusTimeoutSeconds = Math.max(1, workerStatusTimeoutSeconds);
+        this.fallbackStatusTimeoutSeconds = Math.max(1, fallbackStatusTimeoutSeconds);
+    }
 
     @Autowired
     public HarnessAuthWebService() {
@@ -166,22 +185,28 @@ public class HarnessAuthWebService implements AutoCloseable {
      */
     @PostConstruct
     void prewarmOnStartup() {
-        if (!usePersistentWorker && !enableStatusCache) {
+        if (closed || (!usePersistentWorker && !enableStatusCache)) {
             return;
         }
         if ("false".equalsIgnoreCase(System.getProperty("kompile.web.auth.prewarm"))) {
             return;
         }
-        background.submit(() -> {
-            if (closed) {
-                return;
-            }
-            try {
-                status(true);
-            } catch (Throwable ignored) {
-                // Best-effort warm-up; live requests will retry cleanly.
-            }
-        });
+        if (enableStatusCache) {
+            // Trigger the background refresh directly without calling status(true) inside `background`
+            // (blocking on the same executor that runs the refresh deadlocks startup for 50s).
+            triggerBackgroundStatusRefresh();
+        } else {
+            background.submit(() -> {
+                if (closed) {
+                    return;
+                }
+                try {
+                    fetchStatusNow();
+                } catch (Throwable ignored) {
+                    // Best-effort warm-up; live requests will retry cleanly.
+                }
+            });
+        }
     }
 
     public ObjectNode status() throws IOException {
@@ -206,12 +231,13 @@ public class HarnessAuthWebService implements AutoCloseable {
         }
         CompletableFuture<ObjectNode> future = getOrStartStatusRefresh(forceRefresh);
         try {
-            ObjectNode fresh = future.get(50, TimeUnit.SECONDS);
+            ObjectNode fresh = future.get(statusWaitSeconds, TimeUnit.SECONDS);
             return fresh.deepCopy();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted waiting for Kompile CLI auth status", interrupted);
         } catch (TimeoutException timeout) {
+            clearInFlightIfSame(future);
             throw new IOException("Kompile CLI auth status timed out");
         } catch (ExecutionException failed) {
             Throwable cause = failed.getCause();
@@ -222,6 +248,14 @@ public class HarnessAuthWebService implements AutoCloseable {
                 throw re;
             }
             throw new IOException("Kompile CLI auth status failed: " + (cause != null ? cause.getMessage() : failed.getMessage()), cause);
+        }
+    }
+
+    private void clearInFlightIfSame(CompletableFuture<ObjectNode> future) {
+        synchronized (statusCacheLock) {
+            if (inFlightStatus == future) {
+                inFlightStatus = null;
+            }
         }
     }
 
@@ -254,11 +288,7 @@ public class HarnessAuthWebService implements AutoCloseable {
                 } catch (Throwable failure) {
                     future.completeExceptionally(failure);
                 } finally {
-                    synchronized (statusCacheLock) {
-                        if (inFlightStatus == future) {
-                            inFlightStatus = null;
-                        }
-                    }
+                    clearInFlightIfSame(future);
                 }
             });
             return future;
@@ -278,19 +308,20 @@ public class HarnessAuthWebService implements AutoCloseable {
 
     private ObjectNode fetchStatusNow() throws IOException {
         if (usePersistentWorker && !workerUnsupported) {
-            ObjectNode fromWorker = runViaWorker("status", null, 45);
+            ObjectNode fromWorker = runViaWorker(authWorkerSlot, "status", null, workerStatusTimeoutSeconds);
             if (fromWorker != null) {
                 return fromWorker;
             }
         }
-        return runSingleJson(List.of("auth", "--web-status"), null, 45);
+        return runSingleJson(List.of("auth", "--web-status"), null, fallbackStatusTimeoutSeconds);
     }
 
     /**
      * Execute an allowlisted CLI subcommand ({@code processes}, {@code sources}, {@code explain})
-     * via the warm persistent CLI worker JVM. Returns {@code null} when the worker is unavailable
-     * or an older CLI does not support the {@code cli} op, so callers fall back cleanly to one-shot
-     * subprocess execution.
+     * via a dedicated warm persistent CLI worker JVM (separate from the auth worker so background
+     * workspace/source/process polling never blocks Provider Accounts & Sign-In). Returns {@code null}
+     * when the worker is unavailable or an older CLI does not support the {@code cli} op, so callers
+     * fall back cleanly to one-shot subprocess execution.
      */
     public CliWorkerResult runCliCommand(List<String> args, int timeoutSeconds) {
         if (args == null || args.isEmpty() || !usePersistentWorker || workerUnsupported || cliOpUnsupported || closed) {
@@ -301,7 +332,7 @@ public class HarnessAuthWebService implements AutoCloseable {
         for (String arg : args) {
             arr.add(arg);
         }
-        ObjectNode resp = runViaWorker("cli", req, timeoutSeconds);
+        ObjectNode resp = runViaWorker(cliWorkerSlot, "cli", req, timeoutSeconds);
         if (resp == null) {
             return null;
         }
@@ -322,7 +353,7 @@ public class HarnessAuthWebService implements AutoCloseable {
     private ObjectNode runActionJson(ObjectNode req, int timeoutSeconds, boolean allowWorker) throws IOException {
         ObjectNode out = null;
         if (allowWorker && usePersistentWorker && !workerUnsupported) {
-            out = runViaWorker("action", req, timeoutSeconds);
+            out = runViaWorker(authWorkerSlot, "action", req, timeoutSeconds);
         }
         if (out == null) {
             out = runSingleJson(List.of("auth", "--web-action"), req, timeoutSeconds);
@@ -776,13 +807,67 @@ public class HarnessAuthWebService implements AutoCloseable {
         }
     }
 
-    private ObjectNode runViaWorker(String op, ObjectNode actionRequest, int timeoutSeconds) {
-        synchronized (workerLock) {
+    private static final class WorkerTimeoutException extends IOException {
+        WorkerTimeoutException(String message, Throwable cause) {
+            super(message, cause);
+        }
+
+        WorkerTimeoutException(String message) {
+            super(message);
+        }
+    }
+
+    private final class WorkerSlot {
+        private final Object lock = new Object();
+        private AuthWorker worker;
+
+        AuthWorker ensureLocked() {
+            if (worker != null && worker.isAlive()) {
+                return worker;
+            }
+            closeLocked();
+            try {
+                List<String> cmd = new ArrayList<>(launcher.resolve());
+                cmd.add("auth");
+                cmd.add("--web-worker");
+                Process proc = starter.start(List.copyOf(cmd), Map.of());
+                AuthWorker candidate = new AuthWorker(proc);
+                if (!candidate.awaitReady(WORKER_READY_TIMEOUT_SECONDS)) {
+                    boolean unsupported = !proc.isAlive() && proc.exitValue() != 0;
+                    candidate.close();
+                    if (unsupported) {
+                        workerUnsupported = true;
+                    }
+                    return null;
+                }
+                worker = candidate;
+                return worker;
+            } catch (Exception failed) {
+                return null;
+            }
+        }
+
+        void closeLocked() {
+            if (worker != null) {
+                worker.close();
+                worker = null;
+            }
+        }
+
+        void close() {
+            synchronized (lock) {
+                closeLocked();
+            }
+        }
+    }
+
+    private ObjectNode runViaWorker(WorkerSlot slot, String op, ObjectNode actionRequest, int timeoutSeconds) {
+        synchronized (slot.lock) {
             if (closed || workerUnsupported) {
                 return null;
             }
             for (int attempt = 0; attempt < 2; attempt++) {
-                AuthWorker active = ensureWorkerLocked();
+                AuthWorker active = slot.ensureLocked();
                 if (active == null) {
                     return null;
                 }
@@ -798,44 +883,15 @@ public class HarnessAuthWebService implements AutoCloseable {
                     if (response != null) {
                         return response;
                     }
+                } catch (WorkerTimeoutException timedOut) {
+                    // Close the wedged worker immediately without burning a second full timeout cycle.
+                    slot.closeLocked();
+                    return null;
                 } catch (Exception broken) {
-                    closeWorkerLocked();
+                    slot.closeLocked();
                 }
             }
             return null;
-        }
-    }
-
-    private AuthWorker ensureWorkerLocked() {
-        if (worker != null && worker.isAlive()) {
-            return worker;
-        }
-        closeWorkerLocked();
-        try {
-            List<String> cmd = new ArrayList<>(launcher.resolve());
-            cmd.add("auth");
-            cmd.add("--web-worker");
-            Process proc = starter.start(List.copyOf(cmd), Map.of());
-            AuthWorker candidate = new AuthWorker(proc);
-            if (!candidate.awaitReady(WORKER_READY_TIMEOUT_SECONDS)) {
-                boolean unsupported = !proc.isAlive() && proc.exitValue() != 0;
-                candidate.close();
-                if (unsupported) {
-                    workerUnsupported = true;
-                }
-                return null;
-            }
-            worker = candidate;
-            return worker;
-        } catch (Exception failed) {
-            return null;
-        }
-    }
-
-    private void closeWorkerLocked() {
-        if (worker != null) {
-            worker.close();
-            worker = null;
         }
     }
 
@@ -888,7 +944,7 @@ public class HarnessAuthWebService implements AutoCloseable {
                 try {
                     line = readLineWithTimeout(remainingMs);
                 } catch (TimeoutException timeout) {
-                    throw new IOException("Kompile auth worker timed out after " + timeoutSeconds + "s", timeout);
+                    throw new WorkerTimeoutException("Kompile auth worker timed out after " + timeoutSeconds + "s", timeout);
                 } catch (Exception failed) {
                     throw new IOException("Kompile auth worker read failed: " + failed.getMessage(), failed);
                 }
@@ -909,7 +965,7 @@ public class HarnessAuthWebService implements AutoCloseable {
                 }
                 return frame;
             }
-            throw new IOException("Kompile auth worker timed out after " + timeoutSeconds + "s");
+            throw new WorkerTimeoutException("Kompile auth worker timed out after " + timeoutSeconds + "s");
         }
 
         private String readLineWithTimeout(long timeoutMs) throws Exception {
@@ -942,9 +998,8 @@ public class HarnessAuthWebService implements AutoCloseable {
     @PreDestroy
     public void close() {
         closed = true;
-        synchronized (workerLock) {
-            closeWorkerLocked();
-        }
+        authWorkerSlot.close();
+        cliWorkerSlot.close();
         background.shutdownNow();
         workerReaderPool.shutdownNow();
         reaper.shutdownNow();

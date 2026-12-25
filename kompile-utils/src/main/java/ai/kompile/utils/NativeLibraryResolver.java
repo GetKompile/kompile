@@ -81,6 +81,11 @@ public class NativeLibraryResolver {
 
     static final String EXTRACT_LOCK_FILE = ".extract.lock";
 
+    private static final String CLASSPATH_INDEX_PREFIX = ".classpath-index-v1-";
+    private static final String CLASSPATH_INDEX_HEADER = "# kompile-classpath-native-index-v1";
+    private static final int FAST_SAMPLE_BYTES = 4096;
+    private static final int MAX_CLASSPATH_INDEX_FILES = 16;
+
     private static final int MAX_CLASSPATH_NATIVE_CACHES = 2;
     private static final long CLASSPATH_CACHE_GRACE_MILLIS = 10L * 60L * 1_000L;
     private static final Object CLASSPATH_EXTRACT_LOCK = new Object();
@@ -963,21 +968,69 @@ public class NativeLibraryResolver {
             }
         }
 
-        // Fingerprint and extract ONLY JARs that actually contain native libraries for this
-        // platform. Hashing all ~200+ pure-Java application/Spring JARs invalidated the multi-GB
-        // native cache on every app JAR rebuild and forced concurrent subprocesses (graph-matrix,
-        // embedding) to re-extract 1+ GB simultaneously.
-        List<Path> nativeJars = filterNativeClasspathJars(jarEntries);
-        if (!nativeJars.isEmpty()) {
-            Path cacheDir = versionedClasspathCache(cacheRoot, nativeJars);
+        // Fast path: check a stat + edge-sample index keyed by the exact classpath JARs so
+        // repeat JVM launches (kompile chat, kompile mcp-stdio, subprocesses) avoid re-opening
+        // multi-GB fat JARs when nothing changed and every extracted native library is intact.
+        String fastKey = cacheRoot != null && !jarEntries.isEmpty()
+                ? computeClasspathFastKey(jarEntries)
+                : null;
+        if (fastKey != null) {
+            FastPathResult cached = tryResolveFromClasspathIndex(cacheRoot, fastKey);
+            if (cached != null) {
+                if (cached.cacheDir != null) {
+                    resultDirs.add(cached.cacheDir);
+                }
+                return new ArrayList<>(resultDirs);
+            }
+        }
+
+        // Single-pass scan: open each classpath JAR once to identify platform native entries,
+        // compute their (fileName -> size:crc) fingerprint payloads, and avoid re-scanning
+        // pure-Java entries during extraction.
+        Map<String, String> nativePayloads = new LinkedHashMap<>();
+        Map<String, Long> expectedSizes = new LinkedHashMap<>();
+        Map<Path, List<NativeJarEntry>> matchedByJar = new LinkedHashMap<>();
+        List<Path> fallbackEntries = new ArrayList<>();
+        for (Path jarPath : jarEntries) {
+            Path normalized = jarPath.toAbsolutePath().normalize();
+            if (!Files.isRegularFile(normalized)) continue;
+            List<NativeJarEntry> matched = scanJarForPlatformNativeEntries(normalized);
+            if (matched == null) {
+                // Corrupt/non-ZIP .jar fixture: preserve fallback byte-sampling semantics.
+                fallbackEntries.add(normalized);
+            } else if (!matched.isEmpty()) {
+                // Honor standard JVM classpath precedence (first JAR wins) so a later companion JAR
+                // carrying a different-sized duplicate .so does not clobber the primary JAR's library
+                // and permanently invalidate the fast-path size check on every launch.
+                List<NativeJarEntry> winning = new ArrayList<>();
+                for (NativeJarEntry entry : matched) {
+                    if (!nativePayloads.containsKey(entry.fileName)) {
+                        nativePayloads.put(entry.fileName, entry.size + ":" + entry.crc);
+                        expectedSizes.put(entry.fileName, entry.size);
+                        winning.add(entry);
+                    }
+                }
+                if (!winning.isEmpty()) {
+                    matchedByJar.put(normalized, winning);
+                }
+            }
+        }
+
+        if (!matchedByJar.isEmpty()) {
+            Path cacheDir = versionedClasspathCacheFromPayloads(cacheRoot, nativePayloads, fallbackEntries);
             acquireCacheInUseLock(cacheDir);
-            int extractedCount = extractNativeJarsWithLock(nativeJars, cacheDir);
+            int extractedCount = extractMatchedNativeEntriesWithLock(matchedByJar, cacheDir);
             if (extractedCount > 0 && cacheDir != null) {
                 resultDirs.add(cacheDir);
+                if (fastKey != null) {
+                    writeClasspathIndex(cacheRoot, fastKey, cacheDir.getFileName().toString(), expectedSizes);
+                }
                 logger.info("Resolved " + extractedCount + " native libs from "
-                        + nativeJars.size() + " native JAR(s) (" + entries.size()
+                        + matchedByJar.size() + " native JAR(s) (" + entries.size()
                         + " classpath/loader entries) in " + cacheDir);
             }
+        } else if (fastKey != null && fallbackEntries.isEmpty()) {
+            writeClasspathIndex(cacheRoot, fastKey, "NONE", Map.of());
         }
 
         return new ArrayList<>(resultDirs);
@@ -1225,7 +1278,6 @@ public class NativeLibraryResolver {
     static Path versionedClasspathCache(Path cacheRoot, Collection<Path> entries) {
         if (cacheRoot == null) return null;
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
             Map<String, String> nativePayloads = new LinkedHashMap<>();
             List<Path> fallbackEntries = new ArrayList<>();
             for (Path entry : entries) {
@@ -1237,6 +1289,17 @@ public class NativeLibraryResolver {
                 }
                 fallbackEntries.add(normalized);
             }
+            return versionedClasspathCacheFromPayloads(cacheRoot, nativePayloads, fallbackEntries);
+        } catch (IOException io) {
+            throw new IllegalStateException("Unable to fingerprint native-library classpath", io);
+        }
+    }
+
+    private static Path versionedClasspathCacheFromPayloads(
+            Path cacheRoot, Map<String, String> nativePayloads, List<Path> fallbackEntries) {
+        if (cacheRoot == null) return null;
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
             if (!nativePayloads.isEmpty()) {
                 digest.update("native-v2\0".getBytes(StandardCharsets.UTF_8));
                 TreeMap<String, String> sorted = new TreeMap<>(nativePayloads);
@@ -1271,6 +1334,330 @@ public class NativeLibraryResolver {
         } catch (IOException io) {
             throw new IllegalStateException("Unable to fingerprint native-library classpath", io);
         }
+    }
+
+    private record NativeJarEntry(String entryName, String fileName, long size, long crc) { }
+
+    private record FastPathResult(Path cacheDir) { }
+
+    /**
+     * Computes a lightweight fingerprint over classpath JAR stats plus small leading/trailing byte
+     * samples (~8 KiB/JAR) so unchanged multi-GB fat JARs bypass full ZIP central-directory scans
+     * while in-place overwrites (even with preserved size+mtime) still invalidate immediately.
+     */
+    private static String computeClasspathFastKey(List<Path> jarEntries) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            digest.update("cp-fast-v1\0".getBytes(StandardCharsets.UTF_8));
+            digest.update(PLATFORM.getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            for (Path jarPath : jarEntries) {
+                Path normalized = jarPath.toAbsolutePath().normalize();
+                digest.update(normalized.toString().getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) '|');
+                if (Files.isRegularFile(normalized)) {
+                    long size = Files.size(normalized);
+                    long mtime = Files.getLastModifiedTime(normalized).toMillis();
+                    digest.update(Long.toString(size).getBytes(StandardCharsets.UTF_8));
+                    digest.update((byte) ':');
+                    digest.update(Long.toString(mtime).getBytes(StandardCharsets.UTF_8));
+                    updateBoundedByteSamples(digest, normalized, size, FAST_SAMPLE_BYTES);
+                }
+                digest.update((byte) 0);
+            }
+            return HexFormat.of().formatHex(digest.digest()).substring(0, 24);
+        } catch (NoSuchAlgorithmException | IOException e) {
+            logger.log(Level.FINE, "Skipping classpath fast-path key computation", e);
+            return null;
+        }
+    }
+
+    private static void updateBoundedByteSamples(MessageDigest digest, Path artifact, long size, int sampleSize)
+            throws IOException {
+        if (size <= 0L) return;
+        try (SeekableByteChannel channel = Files.newByteChannel(artifact, StandardOpenOption.READ)) {
+            ByteBuffer sample = ByteBuffer.allocate((int) Math.min(sampleSize, size));
+            while (sample.hasRemaining() && channel.read(sample) >= 0) {
+                // Fill leading sample.
+            }
+            digest.update(sample.array(), 0, sample.position());
+            if (size > sampleSize) {
+                channel.position(Math.max(0L, size - sampleSize));
+                sample.clear();
+                while (sample.hasRemaining() && channel.read(sample) >= 0) {
+                    // Fill trailing EOCD/central-directory sample.
+                }
+                digest.update(sample.array(), 0, sample.position());
+            }
+        }
+    }
+
+    private static FastPathResult tryResolveFromClasspathIndex(Path cacheRoot, String fastKey) {
+        Path indexFile = cacheRoot.resolve(CLASSPATH_INDEX_PREFIX + fastKey + ".txt");
+        if (!Files.isRegularFile(indexFile, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        try {
+            List<String> lines = Files.readAllLines(indexFile, StandardCharsets.UTF_8);
+            if (lines.size() < 3
+                    || !CLASSPATH_INDEX_HEADER.equals(lines.get(0))
+                    || !("platform=" + PLATFORM).equals(lines.get(1))
+                    || !lines.get(2).startsWith("cacheDir=")) {
+                return null;
+            }
+            String cacheDirName = lines.get(2).substring("cacheDir=".length()).trim();
+            if ("NONE".equals(cacheDirName)) {
+                return new FastPathResult(null);
+            }
+            if (!cacheDirName.startsWith(CLASSPATH_CACHE_PREFIX)
+                    || cacheDirName.contains("/") || cacheDirName.contains("\\") || cacheDirName.contains("..")) {
+                return null;
+            }
+            Path cacheDir = cacheRoot.resolve(cacheDirName).normalize();
+            if (!cacheDir.startsWith(cacheRoot.normalize()) || !Files.isDirectory(cacheDir)) {
+                return null;
+            }
+            acquireCacheInUseLock(cacheDir);
+            int verifiedCount = 0;
+            for (int i = 3; i < lines.size(); i++) {
+                String line = lines.get(i);
+                if (line.isBlank()) continue;
+                int sep = line.indexOf('\t');
+                if (sep <= 0 || sep >= line.length() - 1) return null;
+                String fileName = line.substring(0, sep);
+                if (fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")) return null;
+                long expectedSize = Long.parseLong(line.substring(sep + 1));
+                Path target = cacheDir.resolve(fileName);
+                if (!Files.isRegularFile(target)) {
+                    return null;
+                }
+                if (expectedSize >= 0 && Files.size(target) != expectedSize) {
+                    return null;
+                }
+                verifiedCount++;
+            }
+            if (verifiedCount == 0) {
+                return null;
+            }
+            try {
+                Files.setLastModifiedTime(cacheDir,
+                        java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
+            } catch (IOException ignored) {
+                // Best-effort touch for LRU cache pruning.
+            }
+            return new FastPathResult(cacheDir);
+        } catch (IOException | NumberFormatException e) {
+            logger.log(Level.FINE, "Ignoring stale classpath native index " + indexFile, e);
+            return null;
+        }
+    }
+
+    private static void writeClasspathIndex(
+            Path cacheRoot, String fastKey, String cacheDirName, Map<String, Long> expectedSizes) {
+        if (cacheRoot == null || fastKey == null) return;
+        try {
+            Files.createDirectories(cacheRoot);
+            StringBuilder sb = new StringBuilder();
+            sb.append(CLASSPATH_INDEX_HEADER).append('\n');
+            sb.append("platform=").append(PLATFORM).append('\n');
+            sb.append("cacheDir=").append(cacheDirName).append('\n');
+            for (Map.Entry<String, Long> entry : expectedSizes.entrySet()) {
+                sb.append(entry.getKey()).append('\t').append(entry.getValue()).append('\n');
+            }
+            Path target = cacheRoot.resolve(CLASSPATH_INDEX_PREFIX + fastKey + ".txt");
+            Path temp = Files.createTempFile(cacheRoot, CLASSPATH_INDEX_PREFIX, ".tmp");
+            try {
+                Files.writeString(temp, sb.toString(), StandardCharsets.UTF_8);
+                try {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+            pruneClasspathIndexFiles(cacheRoot, target);
+        } catch (IOException e) {
+            logger.log(Level.FINE, "Could not persist classpath native index", e);
+        }
+    }
+
+    private static void pruneClasspathIndexFiles(Path cacheRoot, Path keep) {
+        try (Stream<Path> children = Files.list(cacheRoot)) {
+            List<Path> indices = children
+                    .filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().startsWith(CLASSPATH_INDEX_PREFIX)
+                            && p.getFileName().toString().endsWith(".txt"))
+                    .sorted(Comparator.comparingLong(NativeLibraryResolver::lastModifiedMillis).reversed())
+                    .collect(Collectors.toList());
+            Path normalizedKeep = keep.toAbsolutePath().normalize();
+            int retained = 0;
+            for (Path index : indices) {
+                if (index.toAbsolutePath().normalize().equals(normalizedKeep)) {
+                    retained++;
+                    continue;
+                }
+                if (retained < MAX_CLASSPATH_INDEX_FILES) {
+                    retained++;
+                    continue;
+                }
+                Files.deleteIfExists(index);
+            }
+        } catch (IOException ignored) {
+            // Best-effort cleanup.
+        }
+    }
+
+    private static List<NativeJarEntry> scanJarForPlatformNativeEntries(Path artifact) {
+        List<JarEntry> matched = new ArrayList<>();
+        try (JarFile jar = new JarFile(artifact.toFile())) {
+            Enumeration<JarEntry> entries = jar.entries();
+            while (entries.hasMoreElements()) {
+                JarEntry entry = entries.nextElement();
+                if (entry.isDirectory()) continue;
+                String name = entry.getName();
+                if (!name.contains(PLATFORM)) continue;
+                String fileName = name.substring(name.lastIndexOf('/') + 1);
+                if (isNativeLib(fileName)) {
+                    matched.add(entry);
+                }
+            }
+            if (matched.isEmpty()) {
+                return List.of();
+            }
+            matched.sort(Comparator.comparing(JarEntry::getName));
+            List<NativeJarEntry> result = new ArrayList<>(matched.size());
+            for (JarEntry entry : matched) {
+                String name = entry.getName();
+                String fileName = name.substring(name.lastIndexOf('/') + 1);
+                long crc = entry.getCrc();
+                long size = entry.getSize();
+                if (crc < 0 || size < 0) {
+                    CRC32 crc32 = new CRC32();
+                    long computedSize = 0L;
+                    byte[] buffer = new byte[8192];
+                    try (InputStream is = jar.getInputStream(entry)) {
+                        int read;
+                        while ((read = is.read(buffer)) >= 0) {
+                            crc32.update(buffer, 0, read);
+                            computedSize += read;
+                        }
+                    }
+                    crc = crc32.getValue();
+                    size = computedSize;
+                }
+                result.add(new NativeJarEntry(name, fileName, size, crc));
+            }
+            return result;
+        } catch (IOException e) {
+            logger.log(Level.FINE, "Skipping unreadable JAR while scanning native libs: " + artifact, e);
+            return null;
+        }
+    }
+
+    private static int extractMatchedNativeEntriesWithLock(
+            Map<Path, List<NativeJarEntry>> matchedByJar, Path cacheDir) {
+        if (cacheDir == null || matchedByJar == null || matchedByJar.isEmpty()) {
+            return 0;
+        }
+        // Quick unlocked check: if every expected native file is already extracted with matching
+        // size, skip acquiring the exclusive .extract.lock and re-opening any multi-GB JAR.
+        int alreadyPresent = countAlreadyExtracted(matchedByJar, cacheDir);
+        if (alreadyPresent >= 0) {
+            return alreadyPresent;
+        }
+        synchronized (CLASSPATH_EXTRACT_LOCK) {
+            try {
+                Files.createDirectories(cacheDir);
+            } catch (IOException e) {
+                logger.log(Level.WARNING, "Cannot create native cache dir: " + cacheDir, e);
+                return 0;
+            }
+            Path lockFile = cacheDir.resolve(EXTRACT_LOCK_FILE);
+            try (FileChannel channel = FileChannel.open(
+                    lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 FileLock ignored = channel.lock()) {
+                return extractMatchedNativeEntries(matchedByJar, cacheDir);
+            } catch (IOException e) {
+                logger.log(Level.WARNING,
+                        "Unable to lock native extraction cache " + cacheDir + "; extracting without file lock", e);
+                return extractMatchedNativeEntries(matchedByJar, cacheDir);
+            }
+        }
+    }
+
+    private static int countAlreadyExtracted(Map<Path, List<NativeJarEntry>> matchedByJar, Path cacheDir) {
+        int count = 0;
+        for (List<NativeJarEntry> entries : matchedByJar.values()) {
+            for (NativeJarEntry entry : entries) {
+                Path target = cacheDir.resolve(entry.fileName);
+                try {
+                    if (!Files.isRegularFile(target)
+                            || (entry.size >= 0 && Files.size(target) != entry.size)) {
+                        return -1;
+                    }
+                } catch (IOException e) {
+                    return -1;
+                }
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int extractMatchedNativeEntries(
+            Map<Path, List<NativeJarEntry>> matchedByJar, Path targetDir) {
+        int count = 0;
+        for (Map.Entry<Path, List<NativeJarEntry>> jarEntry : matchedByJar.entrySet()) {
+            Path jarPath = jarEntry.getKey();
+            List<NativeJarEntry> entries = jarEntry.getValue();
+            List<NativeJarEntry> missing = new ArrayList<>();
+            for (NativeJarEntry entry : entries) {
+                Path target = targetDir.resolve(entry.fileName);
+                try {
+                    if (Files.isRegularFile(target)
+                            && (entry.size < 0 || Files.size(target) == entry.size)) {
+                        count++;
+                        continue;
+                    }
+                } catch (IOException ignored) {
+                    // Fall through to extraction.
+                }
+                missing.add(entry);
+            }
+            if (missing.isEmpty()) continue;
+            try (JarFile jar = new JarFile(jarPath.toFile())) {
+                Files.createDirectories(targetDir);
+                for (NativeJarEntry entry : missing) {
+                    JarEntry zipEntry = jar.getJarEntry(entry.entryName);
+                    if (zipEntry == null) continue;
+                    Path target = targetDir.resolve(entry.fileName);
+                    Path temp = Files.createTempFile(targetDir, "." + entry.fileName + "-", ".tmp");
+                    try {
+                        try (InputStream is = jar.getInputStream(zipEntry)) {
+                            Files.copy(is, temp, StandardCopyOption.REPLACE_EXISTING);
+                        }
+                        if (entry.size >= 0 && Files.size(temp) != entry.size) {
+                            throw new IOException("Incomplete native extraction for " + entry.fileName);
+                        }
+                        temp.toFile().setExecutable(true);
+                        try {
+                            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
+                                    StandardCopyOption.ATOMIC_MOVE);
+                        } catch (AtomicMoveNotSupportedException unsupported) {
+                            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    } finally {
+                        Files.deleteIfExists(temp);
+                    }
+                    logger.fine("Extracted: " + entry.fileName + " from " + jarPath.getFileName());
+                    count++;
+                }
+            } catch (IOException e) {
+                logger.log(Level.FINE, "Skipping " + jarPath.getFileName(), e);
+            }
+        }
+        return count;
     }
 
     private static void pruneClasspathCaches(Path cacheRoot, Path selected) {

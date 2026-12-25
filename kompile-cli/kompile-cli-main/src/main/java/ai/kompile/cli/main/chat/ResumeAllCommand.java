@@ -32,7 +32,9 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -389,6 +391,7 @@ public class ResumeAllCommand implements Callable<Integer> {
             System.out.println(DIM + "No resumable sessions" +
                     (filterAgent != null ? " for agent '" + filterAgent + "'" : "") +
                     (filterProject != null ? " in project '" + filterProject + "'" : "") +
+                    (activeCutoff != null ? " active in the last " + activeWindowLabel() : "") +
                     RESET);
             return 0;
         }
@@ -398,7 +401,7 @@ public class ResumeAllCommand implements Callable<Integer> {
                         + (limited ? " most recent" : "") + ")" + RESET);
         System.out.println();
         System.out.printf("  %-12s %-10s %-12s %-18s %s%n",
-                "SESSION", "AGENT", "STATUS", "STARTED", "PROJECT");
+                "SESSION", "AGENT", "STATUS", "LAST ACTIVE", "PROJECT");
         System.out.println("  " + "─".repeat(80));
 
         for (SessionEntry entry : entries) {
@@ -409,10 +412,11 @@ public class ResumeAllCommand implements Callable<Integer> {
                 default -> DIM;
             };
 
-            String started = "";
-            try {
-                started = TIME_FMT.format(Instant.parse(entry.getStartedAt()));
-            } catch (Exception ignored) {}
+            String lastActive = "";
+            Instant lastActiveInstant = SessionRegistry.resolveLastActive(entry);
+            if (lastActiveInstant != null) {
+                lastActive = TIME_FMT.format(lastActiveInstant);
+            }
 
             String projectShort = shortenPath(entry.getProjectDirectory(), 30);
 
@@ -420,7 +424,7 @@ public class ResumeAllCommand implements Callable<Integer> {
                     StringUtils.truncate(entry.getKompileSessionId(), 12),
                     displayAgent(entry),
                     statusColor, status, RESET,
-                    started,
+                    lastActive,
                     projectShort);
 
             // Show conversation ID and title on second line if present
@@ -661,8 +665,7 @@ public class ResumeAllCommand implements Callable<Integer> {
             SessionEntry entry = entries.get(i);
             String title = entry.getTitle() == null || entry.getTitle().isBlank()
                     ? "(untitled)" : entry.getTitle();
-            Instant timestamp = parseInstant(entry.getEndedAt());
-            if (timestamp == null) timestamp = parseInstant(entry.getStartedAt());
+            Instant timestamp = SessionRegistry.resolveLastActive(entry);
             lines.add((i + 1) + ". " + sessionUuid(entry) + " | "
                     + title.replaceAll("[\\p{Cntrl}]", " ") + " | "
                     + (timestamp == null ? "unknown" : timestamp.toString()));
@@ -709,55 +712,65 @@ public class ResumeAllCommand implements Callable<Integer> {
     // ── Filtering ───────────────────────────────────────────────────────────
 
     private List<SessionEntry> getFilteredEntries(List<SessionEntry> entries) {
-        return entries.stream()
-                .filter(this::matchesFilters)
-                .sorted(newestFirst())
-                .collect(Collectors.toList());
+        Map<SessionEntry, Instant> resolvedLastActive = new IdentityHashMap<>(entries.size());
+        List<SessionEntry> matched = new ArrayList<>();
+        for (SessionEntry entry : entries) {
+            if (!matchesStaticFilters(entry)) {
+                continue;
+            }
+            Instant lastActive = SessionRegistry.resolveLastActive(entry);
+            if (activeCutoff != null && (lastActive == null || lastActive.isBefore(activeCutoff))) {
+                continue;
+            }
+            Instant sortKey = lastActive != null
+                    ? lastActive
+                    : SessionRegistry.resolveLifecycleTimestamp(entry);
+            resolvedLastActive.put(entry, sortKey == null ? Instant.EPOCH : sortKey);
+            matched.add(entry);
+        }
+        matched.sort(Comparator.comparing(
+                (SessionEntry entry) -> resolvedLastActive.getOrDefault(entry, Instant.EPOCH))
+                .reversed());
+        return matched;
+    }
+
+    private boolean matchesStaticFilters(SessionEntry entry) {
+        return (filterAgent == null || filterAgent.equalsIgnoreCase(displayAgent(entry)))
+                && (filterProject == null
+                || (entry.getProjectDirectory() != null
+                && entry.getProjectDirectory().startsWith(filterProject)));
     }
 
     private boolean matchesFilters(SessionEntry entry) {
-        return (filterAgent == null || filterAgent.equalsIgnoreCase(displayAgent(entry)))
-                && (filterProject == null
-                || entry.getProjectDirectory().startsWith(filterProject))
+        return matchesStaticFilters(entry)
                 && (activeCutoff == null || wasActiveAtOrAfter(entry, activeCutoff));
     }
 
     /**
-     * A session was active in the window when its last recorded activity falls
-     * inside it: the end timestamp for finished sessions, the start timestamp for
-     * legacy/crash rows without one.
+     * A session was active in the window when its latest chat message activity
+     * (persisted {@code lastActiveAt} recorded on chat messages, actual chat
+     * turns in the transcript, or live turn events) falls inside the window.
      */
     static boolean wasActiveAtOrAfter(SessionEntry entry, Instant cutoff) {
         if (entry == null || cutoff == null) return false;
-        Instant lastActive = parseInstant(entry.getEndedAt());
-        if (lastActive == null) {
-            lastActive = parseInstant(entry.getStartedAt());
-        }
+        Instant lastActive = SessionRegistry.resolveLastActive(entry);
         return lastActive != null && !lastActive.isBefore(cutoff);
     }
 
-    private static Instant parseInstant(String value) {
-        try {
-            return value == null || value.isBlank() ? null : Instant.parse(value);
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
     /**
-     * Newest-first ordering by last activity (end time, falling back to start
-     * time), so the batch always surfaces the conversations the user touched
-     * most recently rather than the ones that were merely started first.
-     * Unparsable timestamps sort last.
+     * Newest-first ordering by last chat message activity (falling back to
+     * lifecycle timestamps only when ordering sessions that have no chat
+     * messages under explicit {@code --recent}/{@code --all}). Unparsable
+     * timestamps sort last.
      */
     static Comparator<SessionEntry> newestFirst() {
         return Comparator.comparing(ResumeAllCommand::lastActiveSortKey).reversed();
     }
 
     private static Instant lastActiveSortKey(SessionEntry entry) {
-        Instant lastActive = parseInstant(entry.getEndedAt());
+        Instant lastActive = SessionRegistry.resolveLastActive(entry);
         if (lastActive == null) {
-            lastActive = parseInstant(entry.getStartedAt());
+            lastActive = SessionRegistry.resolveLifecycleTimestamp(entry);
         }
         return lastActive == null ? Instant.EPOCH : lastActive;
     }

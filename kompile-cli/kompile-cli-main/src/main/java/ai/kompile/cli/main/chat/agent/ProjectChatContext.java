@@ -32,6 +32,8 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -50,6 +52,7 @@ public final class ProjectChatContext {
     private final AgentsMdLoader agentsLoader;
     private final SkillRegistry skillRegistry;
     private final String skillsContent;
+    private final String claudeSkillsContent;
     private final String graphInventoryContent;
     private final boolean workspaceInstructions;
 
@@ -67,6 +70,7 @@ public final class ProjectChatContext {
             this.agentsMdFiles = List.of();
             this.agentsLoader = null;
             this.skillsContent = "";
+            this.claudeSkillsContent = "";
             this.graphInventoryContent = "";
             return;
         }
@@ -75,6 +79,15 @@ public final class ProjectChatContext {
         this.claudeAgentsMdContent = agentsLoader.load(file -> !nativeClaudeImports(file));
         this.agentsMdFiles = List.copyOf(agentsLoader.listFiles());
         this.skillsContent = SkillsMarkdownGenerator.generateCompact(skillRegistry.all());
+        Set<String> nativeClaudeSkills = new CustomSkillLoader(this.workingDirectory).nativeClaudeSkillNames();
+        if (nativeClaudeSkills.isEmpty()) {
+            this.claudeSkillsContent = this.skillsContent;
+        } else {
+            List<SkillConfig> nonNativeSkills = skillRegistry.all().stream()
+                    .filter(s -> !nativeClaudeSkills.contains(s.getName().toLowerCase(Locale.ROOT)))
+                    .toList();
+            this.claudeSkillsContent = SkillsMarkdownGenerator.generateCompact(nonNativeSkills);
+        }
         this.graphInventoryContent = ProjectGraphInventory.renderSummary(this.workingDirectory);
         int maxChars = Integer.getInteger(
                 "kompile.chat.maxProjectContextChars", DEFAULT_MAX_CONTEXT_CHARS);
@@ -173,17 +186,21 @@ public final class ProjectChatContext {
     }
 
     private String render(boolean nativeClaude, boolean worker) {
-        return render(nativeClaude ? claudeAgentsMdContent : agentsMdContent, worker);
+        return render(nativeClaude ? claudeAgentsMdContent : agentsMdContent, worker, nativeClaude);
     }
 
     private String render(String agentsContent, boolean worker) {
+        return render(agentsContent, worker, false);
+    }
+
+    private String render(String agentsContent, boolean worker, boolean nativeClaude) {
         StringBuilder prompt = new StringBuilder(workspaceInstructions ? KompileToolGuidance.PROMPT : "");
         String projectInstructions = stripLeakedManagedBlocks(agentsContent);
         if (!projectInstructions.isBlank()) {
             prompt.append("\n\n# Project Instructions (from AGENTS.md)\n\n")
                     .append(projectInstructions);
         }
-        String skillsPrompt = worker ? renderWorkerSkillsPrompt() : renderSkillsPrompt();
+        String skillsPrompt = worker ? renderWorkerSkillsPrompt() : renderSkillsPrompt(nativeClaude);
         if (!skillsPrompt.isBlank()) {
             if (prompt.length() > 0) prompt.append("\n\n");
             prompt.append(skillsPrompt);
@@ -317,10 +334,15 @@ public final class ProjectChatContext {
     }
 
     public String renderSkillsPrompt() {
-        if (skillsContent == null || skillsContent.isBlank()) return "";
+        return renderSkillsPrompt(false);
+    }
+
+    private String renderSkillsPrompt(boolean nativeClaude) {
+        String content = nativeClaude ? claudeSkillsContent : skillsContent;
+        if (content == null || content.isBlank()) return "";
         return "# Kompile Skills\n\n"
                 + "The normal Kompile chat has loaded these skills. When a user invokes one, "
                 + "follow the expanded <skill> instructions in that user turn.\n\n"
-                + skillsContent.strip();
+                + content.strip();
     }
 }

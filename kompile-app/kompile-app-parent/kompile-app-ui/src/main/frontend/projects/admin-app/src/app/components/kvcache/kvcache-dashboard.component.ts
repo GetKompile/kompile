@@ -35,6 +35,10 @@ import { Subscription } from 'rxjs';
             {{ status?.enabled ? 'Enabled' : 'Disabled' }}
           </mat-slide-toggle>
           <span *ngIf="status?.enabled" class="cache-count">{{ status?.cacheCount || 0 }} caches</span>
+          <a mat-stroked-button color="primary" href="#/evals?suite=kv-quant-drift"
+             style="margin-left: auto;">
+            <mat-icon>science</mat-icon> Run KV Quality &amp; Drift Eval
+          </a>
         </div>
       </div>
 

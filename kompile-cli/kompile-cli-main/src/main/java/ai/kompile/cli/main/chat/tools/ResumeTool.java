@@ -28,6 +28,7 @@ import ai.kompile.cli.main.chat.ResumeAllCommand;
 import ai.kompile.cli.main.chat.ResumeConfig;
 import ai.kompile.cli.main.chat.SessionIndex;
 import ai.kompile.cli.main.chat.SessionRegistry;
+import ai.kompile.cli.main.chat.TranscriptLogScope;
 import ai.kompile.cli.main.chat.format.ConversationExporter;
 import ai.kompile.cli.main.chat.format.ConversationFormatter;
 import ai.kompile.cli.main.chat.format.ConversationReader;
@@ -46,8 +47,11 @@ import org.jline.terminal.Terminal;
 import org.jline.terminal.TerminalBuilder;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.IOError;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -58,6 +62,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.Comparator;
@@ -109,14 +114,18 @@ public class ResumeTool implements CliTool {
     private int currentTab = 0;
     private int pageStart = 0;
     private static final int PAGE_SIZE = 15;
+    private static final String ALL_AGENTS_TAB = "all";
+    private static final String ALL_AGENTS_TAB_LABEL = "All";
     private static final String STANDARD_CHAT_AGENT = "kompile";
     private static final String STANDARD_CHAT_TAB_LABEL = "Kompile Chat";
     private static final long LEGACY_WRAPPER_DEDUP_WINDOW_MILLIS = TimeUnit.MINUTES.toMillis(5);
     private String searchQuery = "";
     private String filterAgent = "";
     private String filterSource = "";
+    private boolean loadedLocalOnly = true;
     private final Set<String> expandedConversationKeys = new HashSet<>();
     private final Map<String, List<String>> previewCache = new HashMap<>();
+    private final Map<String, Optional<TranscriptLogScope.LockOwner>> activeOwnerCache = new HashMap<>();
 
     // Sort state
     private String sortField = "date"; // date, title, agent
@@ -242,6 +251,10 @@ public class ResumeTool implements CliTool {
         ObjectNode source = props.putObject("source");
         source.put("type", "string");
         source.put("description", "Filter by source (e.g., 'kompile', 'claude-code', 'opencode')");
+
+        ObjectNode scope = props.putObject("scope");
+        scope.put("type", "string");
+        scope.put("description", "Scope for 'search': 'local' (current directory, default) or 'all' (all projects)");
 
         ObjectNode sessionId = props.putObject("session_id");
         sessionId.put("type", "string");
@@ -782,13 +795,25 @@ public class ResumeTool implements CliTool {
     private final Map<String, String> nativeSessionIds = new HashMap<>();
     private boolean conversationsLoaded = false;
 
+    private void loadAllConversations(boolean scopedLocalOnly) {
+        boolean previousLocalOnly = this.localOnly;
+        this.localOnly = scopedLocalOnly;
+        try {
+            loadAllConversations();
+        } finally {
+            this.localOnly = previousLocalOnly;
+        }
+    }
+
     private void loadAllConversations() {
+        loadedLocalOnly = localOnly;
         allConversations.clear();
         harvestedExternalIds.clear();
         sessionFilePaths.clear();
         nativeSessionIds.clear();
         expandedConversationKeys.clear();
         previewCache.clear();
+        activeOwnerCache.clear();
 
         // Load kompile sessions (always loaded - these are local passthrough sessions)
         try {
@@ -800,10 +825,6 @@ public class ResumeTool implements CliTool {
                     continue;
                 }
                 String normalizedAgent = normalizeAgentName(session.agent());
-                if (localOnly && isProviderBackedSyntheticWrapper(
-                        session.sessionId(), normalizedAgent)) {
-                    continue;
-                }
                 // Collect both recorded and canonical native IDs for stable deduplication.
                 for (String harvestedId : session.harvestedSourceIds()) {
                     harvestedExternalIds.add(harvestedId);
@@ -1644,12 +1665,19 @@ public class ResumeTool implements CliTool {
             conversations.stream()
                     .map(ConversationSummary::agent)
                     .filter(Objects::nonNull)
+                    .filter(agent -> !ALL_AGENTS_TAB.equalsIgnoreCase(agent))
                     .forEach(agents::add);
         }
-        return List.copyOf(agents);
+        List<String> ordered = new ArrayList<>(agents.size() + 1);
+        ordered.add(ALL_AGENTS_TAB);
+        ordered.addAll(agents);
+        return List.copyOf(ordered);
     }
 
     static String agentTabLabel(String agent) {
+        if (ALL_AGENTS_TAB.equalsIgnoreCase(agent)) {
+            return ALL_AGENTS_TAB_LABEL;
+        }
         return STANDARD_CHAT_AGENT.equalsIgnoreCase(agent)
                 ? STANDARD_CHAT_TAB_LABEL
                 : agent;
@@ -1662,7 +1690,8 @@ public class ResumeTool implements CliTool {
         List<String> agents = agentTabs(allConversations);
         
         if (currentTab >= 0 && currentTab < agents.size()) {
-            filterAgent = agents.get(currentTab);
+            String selected = agents.get(currentTab);
+            filterAgent = ALL_AGENTS_TAB.equalsIgnoreCase(selected) ? "" : selected;
         }
     }
 
@@ -1690,11 +1719,11 @@ public class ResumeTool implements CliTool {
         printViewportLine("Scope: " + (localOnly ? "local" : "all projects")
                 + " | Sort: " + sortField + (sortAscending ? " asc" : " desc"));
         printViewportLine("Search: " + terminalSafe(searchQuery)
-                + " | Agent: " + terminalSafe(filterAgent)
+                + " | Agent: " + (filterAgent.isEmpty() ? ALL_AGENTS_TAB : terminalSafe(filterAgent))
                 + " | Source: " + terminalSafe(filterSource));
         renderConversationList();
         renderPagination();
-        printViewportLine(DIM + "next / prev / page <n> | search <text> | tab <n>" + RESET);
+        printViewportLine(DIM + "next / prev / page <n> | search <text> | tab <n> | all/local" + RESET);
         printViewportLine(DIM + "resume / view / expand <row|id> | h help | q back" + RESET);
         terminal.writer().flush();
     }
@@ -1717,7 +1746,7 @@ public class ResumeTool implements CliTool {
     }
 
     private void refreshPageGeometry() {
-        visiblePageSize = Math.max(1, Math.min(PAGE_SIZE, (viewportHeight() - 14) / 4));
+        visiblePageSize = Math.max(1, Math.min(PAGE_SIZE, (viewportHeight() - 14) / 2));
         pageStart = filteredConversations.isEmpty()
                 ? 0
                 : Math.max(0, Math.min(pageStart, filteredConversations.size() - 1));
@@ -1747,11 +1776,21 @@ public class ResumeTool implements CliTool {
                 .columnSplitLength(Math.max(1, width - 1)).size());
     }
 
+    private Optional<TranscriptLogScope.LockOwner> activeOwnerFor(ConversationSummary conversation) {
+        if (conversation == null || !"kompile".equals(conversation.source())) {
+            return Optional.empty();
+        }
+        return activeOwnerCache.computeIfAbsent(conversation.sessionId(), TranscriptLogScope::findActiveOwner);
+    }
+
     private int conversationRowCount(ConversationSummary conversation) {
+        String liveBadge = activeOwnerFor(conversation)
+                .map(owner -> "  " + owner.badge())
+                .orElse("");
         return wrappedRows("  ▸99 " + java.util.Objects.toString(conversation.title(), "session"))
                 + wrappedRows("      " + wizardSessionIdentifier(conversation.sessionId(),
                         nativeSessionIds.get(conversation.sessionId())) + "  " + conversation.agent()
-                        + "  " + conversation.lastModified());
+                        + "  " + conversation.lastModified() + liveBadge);
     }
 
     private void syncPageWindow() {
@@ -1833,11 +1872,14 @@ public class ResumeTool implements CliTool {
             String marker = expanded ? "▾" : "▸";
             String color = number % 2 == 0 ? WHITE : DIM;
 
+            String liveBadge = activeOwnerFor(conversation)
+                    .map(owner -> "  " + YELLOW + terminalSafe(owner.badge()) + RESET)
+                    .orElse("");
             printViewportLine(color + String.format("  %s%2d %s", marker, number, terminalSafe(title)) + RESET);
             printViewportLine(DIM + "      " + wizardSessionIdentifier(
                     conversation.sessionId(), nativeSessionIds.get(conversation.sessionId()))
                     + "  " + terminalSafe(conversation.agent()) + "  "
-                    + terminalSafe(conversation.lastModified()) + RESET);
+                    + terminalSafe(conversation.lastModified()) + RESET + liveBadge);
 
             if (expanded && detailBudget > 0) {
                 detailBudget -= renderExpandedConversation(conversation, detailBudget);
@@ -2078,7 +2120,8 @@ public class ResumeTool implements CliTool {
             int tabIndex = displayNum - 1;
 
             if (tabIndex >= 0 && tabIndex < agents.size()) {
-                filterAgent = agents.get(tabIndex);
+                String selected = agents.get(tabIndex);
+                filterAgent = ALL_AGENTS_TAB.equalsIgnoreCase(selected) ? "" : selected;
                 currentTab = tabIndex;
                 resetPage();
                 refreshView();
@@ -2351,6 +2394,13 @@ public class ResumeTool implements CliTool {
             terminal.writer().println();
             terminal.writer().println(BOLD + GREEN + "Conversation: " + sessionId + RESET);
             terminal.writer().println(DIM + "  " + displayTitle + RESET);
+            if ("kompile".equals(convoSource)) {
+                Optional<TranscriptLogScope.LockOwner> liveOwner = TranscriptLogScope.findActiveOwner(sessionId);
+                activeOwnerCache.put(sessionId, liveOwner);
+                if (liveOwner.isPresent()) {
+                    terminal.writer().println(YELLOW + "  ⚠ " + liveOwner.get().conflictMessage(sessionId) + RESET);
+                }
+            }
             terminal.writer().println();
             terminal.writer().println("What would you like to do?");
             terminal.writer().println("  " + CYAN + "1" + RESET + "  Resume normally (launch same agent, continue conversation)");
@@ -2772,6 +2822,13 @@ public class ResumeTool implements CliTool {
     private void launchStandardChatResume(String sessionId, Path workingDirectory) {
         boolean terminalClosed = false;
         try {
+            // Check active lock ownership before tearing down the picker terminal so a live
+            // session in another harness surfaces its exact PID/TTY immediately.
+            Optional<TranscriptLogScope.LockOwner> activeOwner = TranscriptLogScope.findActiveOwner(sessionId);
+            activeOwnerCache.put(sessionId, activeOwner);
+            if (activeOwner.isPresent()) {
+                throw new IllegalStateException(activeOwner.get().conflictMessage(sessionId));
+            }
             // Resolve/refresh saved auth while the browser still owns its working TTY.
             // Missing/revoked pins must not tear down the picker just to fail in ChatCommand.
             var saved = ai.kompile.cli.main.chat.config.ChatConfig.loadSession(sessionId);
@@ -2794,8 +2851,10 @@ public class ResumeTool implements CliTool {
                 args.add("--working-dir");
                 args.add(workingDirectory.toString());
             }
-            int exitCode = new picocli.CommandLine(new ai.kompile.cli.main.chat.ChatCommand())
-                    .execute(args.toArray(String[]::new));
+            ByteArrayOutputStream capturedErr = new ByteArrayOutputStream();
+            int exitCode = executeWithCapturedStderr(capturedErr, () ->
+                    new picocli.CommandLine(new ai.kompile.cli.main.chat.ChatCommand())
+                            .execute(args.toArray(String[]::new)));
             if (ai.kompile.cli.main.chat.SessionRestartLauncher.isRestartPending()) return;
 
             Terminal newTerminal = TerminalBuilder.builder().system(true).build();
@@ -2806,10 +2865,18 @@ public class ResumeTool implements CliTool {
             terminalClosed = false;
 
             newTerminal.writer().println();
-            newTerminal.writer().println(exitCode == 0
-                    ? GREEN + "✓ Standard chat ended" + RESET
-                    : RED + "Standard chat could not continue (exit code: " + exitCode
-                            + "). Returning to the resume browser." + RESET);
+            if (exitCode == 0) {
+                newTerminal.writer().println(GREEN + "✓ Standard chat ended" + RESET);
+            } else {
+                String detail = formatCapturedResumeFailure(capturedErr.toString(StandardCharsets.UTF_8));
+                if (!detail.isEmpty()) {
+                    for (String line : detail.split("\\R")) {
+                        newTerminal.writer().println(RED + line + RESET);
+                    }
+                }
+                newTerminal.writer().println(RED + "Standard chat could not continue (exit code: " + exitCode
+                        + "). Returning to the resume browser." + RESET);
+            }
             newTerminal.writer().println(DIM + "Press Enter to continue..." + RESET);
             newTerminal.writer().flush();
             try {
@@ -2827,6 +2894,80 @@ public class ResumeTool implements CliTool {
             } else {
                 System.err.println("Error resuming standard chat: " + errorMsg);
             }
+        }
+    }
+
+    /**
+     * Runs an in-process nested command while teeing {@link System#err} into a bounded
+     * buffer so fatal startup diagnostics are not lost when the outer chat REPL has
+     * installed a TUI notice sink on {@link TranscriptLogScope}.
+     */
+    static int executeWithCapturedStderr(ByteArrayOutputStream capture, IntSupplier action) {
+        PrintStream previousErr = System.err;
+        OutputStream tee = new BoundedCaptureTeeStream(previousErr, capture, 4096);
+        PrintStream wrapped = new PrintStream(tee, true, StandardCharsets.UTF_8);
+        System.setErr(wrapped);
+        try {
+            return action.getAsInt();
+        } finally {
+            wrapped.flush();
+            System.setErr(previousErr);
+        }
+    }
+
+    static String formatCapturedResumeFailure(String capturedStderr) {
+        if (capturedStderr == null || capturedStderr.isBlank()) {
+            return "";
+        }
+        List<String> lines = new ArrayList<>();
+        for (String raw : capturedStderr.split("\\R")) {
+            String trimmed = raw.trim();
+            if (!trimmed.isEmpty()) {
+                lines.add(trimmed);
+            }
+        }
+        if (lines.isEmpty()) {
+            return "";
+        }
+        int start = Math.max(0, lines.size() - 6);
+        return String.join("\n", lines.subList(start, lines.size()));
+    }
+
+    private static final class BoundedCaptureTeeStream extends OutputStream {
+        private final OutputStream delegate;
+        private final ByteArrayOutputStream capture;
+        private final int maxBytes;
+
+        private BoundedCaptureTeeStream(OutputStream delegate, ByteArrayOutputStream capture, int maxBytes) {
+            this.delegate = delegate;
+            this.capture = capture;
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            delegate.write(b);
+            synchronized (capture) {
+                if (capture.size() < maxBytes) {
+                    capture.write(b);
+                }
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            delegate.write(b, off, len);
+            synchronized (capture) {
+                int remaining = maxBytes - capture.size();
+                if (remaining > 0) {
+                    capture.write(b, off, Math.min(len, remaining));
+                }
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
         }
     }
 
@@ -3342,9 +3483,13 @@ public class ResumeTool implements CliTool {
         String query = params.has("query") ? params.get("query").asText() : "";
         String agent = params.has("agent") ? params.get("agent").asText() : "";
         String source = params.has("source") ? params.get("source").asText() : "";
+        String scope = params.has("scope") ? params.get("scope").asText("").trim().toLowerCase(Locale.ROOT) : "";
+        boolean effectiveLocalOnly = "all".equals(scope)
+                ? false
+                : ("local".equals(scope) ? true : localOnly);
 
-        if (!conversationsLoaded) {
-            loadAllConversations();
+        if (!conversationsLoaded || loadedLocalOnly != effectiveLocalOnly) {
+            loadAllConversations(effectiveLocalOnly);
         }
         searchQuery = query;
         filterAgent = agent;
@@ -3727,8 +3872,7 @@ public class ResumeTool implements CliTool {
     }
 
     private void refreshRecentSnapshot() {
-        localOnly = false;
-        loadAllConversations();
+        loadAllConversations(false);
         searchQuery = "";
         filterAgent = "";
         filterSource = "";

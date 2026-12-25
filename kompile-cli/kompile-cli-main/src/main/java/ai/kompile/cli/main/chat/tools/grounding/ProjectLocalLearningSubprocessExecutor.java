@@ -1235,8 +1235,12 @@ final class ProjectLocalLearningSubprocessExecutor {
                 .filter(name -> !(plan.embedding().enabled()
                         && UnifiedGraphKgeLifecycle.MODEL_ARTIFACT.equals(name)))
                 // Recorded traces are not learned: the guard below requires them unchanged.
+                // UnifiedGraphReasoningLifecycle.learn() also attaches GraphCommunitySummary
+                // (COMMUNITIES_ARTIFACT), which is excluded from isLearnedArtifact() staleness
+                // checks but is legitimately written by the reasoning learning subprocess.
                 .filter(name -> !(plan.reasoning().enabled()
-                        && UnifiedGraphReasoningLifecycle.isLearnedArtifact(name)))
+                        && (UnifiedGraphReasoningLifecycle.isLearnedArtifact(name)
+                        || UnifiedGraphReasoningLifecycle.COMMUNITIES_ARTIFACT.equals(name))))
                 .forEach(names::add);
         return names;
     }
@@ -1249,6 +1253,7 @@ final class ProjectLocalLearningSubprocessExecutor {
                     && (key.startsWith("embedding") || "phase.embeddingLearning".equals(key));
             boolean reasoning = plan.reasoning().enabled()
                     && (key.startsWith("reasoningLearning.")
+                    || key.startsWith("communities.")
                     || INCREMENTAL_PSL_METADATA_KEYS.contains(key));
             if (!learningExecution && !embedding && !reasoning) {
                 values.put(key, value);

@@ -44,6 +44,8 @@ import java.util.stream.Collectors;
  */
 public class SessionLifecycleManager {
 
+    private static final long ACTIVITY_TOUCH_INTERVAL_MILLIS = 1_000L;
+
     private final ChatRepl repl;
     private final String sessionId;
     private final boolean localMode;
@@ -54,6 +56,7 @@ public class SessionLifecycleManager {
     private final AgenticChatLoop agenticLoop;
     private final AgentRegistry agentRegistry;
     private final ToolRegistry toolRegistry;
+    private volatile long lastActivityTouchMillis;
 
     public SessionLifecycleManager(
             ChatRepl repl,
@@ -120,6 +123,24 @@ public class SessionLifecycleManager {
             registry.setTitle(sessionId, title);
         } catch (Exception ignored) {
             // Best-effort — title sync must never break the REPL.
+        }
+    }
+
+    /**
+     * Record recent activity in the session registry (throttled to at most once
+     * per minute) so long-running sessions that later crash or reboot still
+     * carry an accurate {@code lastActiveAt} timestamp for {@code resume-all}.
+     */
+    void touchSessionActivity() {
+        long now = System.currentTimeMillis();
+        if (now - lastActivityTouchMillis < ACTIVITY_TOUCH_INTERVAL_MILLIS) {
+            return;
+        }
+        lastActivityTouchMillis = now;
+        try {
+            SessionRegistry.load().touchActivity(sessionId, ProcessHandle.current().pid());
+        } catch (Exception ignored) {
+            // Best-effort — activity heartbeat must never break the REPL.
         }
     }
 

@@ -1008,6 +1008,19 @@ public class BackgroundProcessManager implements AutoCloseable {
                                      long pid, Instant startTime, ProcessState state,
                                      Integer exitCode, Instant endTime, Path outputFile,
                                      Map<String, String> metadata) {
+        return upsertShared(localId, command, description, pid, startTime, state,
+                exitCode, endTime, outputFile, metadata, null);
+    }
+
+    /**
+     * Variant that accumulates whether any field changed into {@code changedOut} so a bulk
+     * mirror pass can coalesce listener notifications into a single UI refresh.
+     */
+    public ProcessEntry upsertShared(String localId, String command, String description,
+                                     long pid, Instant startTime, ProcessState state,
+                                     Integer exitCode, Instant endTime, Path outputFile,
+                                     Map<String, String> metadata,
+                                     java.util.concurrent.atomic.AtomicBoolean changedOut) {
         ProcessState resolvedState = state != null ? state : ProcessState.RUNNING;
         Map<String, String> resolvedMetadata = metadata != null ? Map.copyOf(metadata) : Map.of();
         ProcessEntry entry = processes.get(localId);
@@ -1075,7 +1088,13 @@ public class BackgroundProcessManager implements AutoCloseable {
             entry.sharedOutputSize = size;
             changed = true;
         }
-        if (changed) fireChange();
+        if (changed) {
+            if (changedOut != null) {
+                changedOut.set(true);
+            } else {
+                notifyChangeListeners();
+            }
+        }
         return entry;
     }
 
@@ -1084,6 +1103,16 @@ public class BackgroundProcessManager implements AutoCloseable {
      * never deleted — they belong to the owning session.
      */
     public void pruneShared(Set<String> keepLocalIds) {
+        if (pruneSharedEntries(keepLocalIds)) {
+            notifyChangeListeners();
+        }
+    }
+
+    /**
+     * Remove stale shared mirrors without immediately firing listeners; returns true if any
+     * mirror was removed so a caller can coalesce notifications across a poll pass.
+     */
+    public boolean pruneSharedEntries(Set<String> keepLocalIds) {
         boolean changed = false;
         for (ProcessEntry entry : processes.values()) {
             if (entry.getKind() == ProcessKind.SHARED
@@ -1093,7 +1122,12 @@ public class BackgroundProcessManager implements AutoCloseable {
                 }
             }
         }
-        if (changed) fireChange();
+        return changed;
+    }
+
+    /** Fire change listeners after a coalesced shared-mirror pass (shared entries are never persisted to history). */
+    public void notifySharedChange() {
+        notifyChangeListeners();
     }
 
     private void fireOutput(ProcessEntry entry, String line) {
@@ -1106,7 +1140,7 @@ public class BackgroundProcessManager implements AutoCloseable {
         }
     }
 
-    private void fireChange() {
+    private void notifyChangeListeners() {
         for (Runnable l : changeListeners) {
             try {
                 l.run();
@@ -1114,6 +1148,10 @@ public class BackgroundProcessManager implements AutoCloseable {
                 // Swallow — a buggy listener must not break the REPL.
             }
         }
+    }
+
+    private void fireChange() {
+        notifyChangeListeners();
         persistHistory();
     }
 
@@ -1191,6 +1229,10 @@ public class BackgroundProcessManager implements AutoCloseable {
             if (stopping) {
                 throw new IOException("Background process manager for session " + sessionId
                         + " is closed");
+            }
+            String processBan = ai.kompile.cli.main.chat.enforcer.ProcessEnforcerPolicy.commandViolation(command);
+            if (processBan != null) {
+                throw new IOException(processBan);
             }
             int cap = processLimits().concurrencyCap();
             if (cap > 0) {

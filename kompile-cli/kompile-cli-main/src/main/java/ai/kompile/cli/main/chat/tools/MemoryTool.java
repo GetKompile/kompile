@@ -177,34 +177,27 @@ public class MemoryTool implements CliTool {
 
     @Override
     public String description() {
-        return "Persistent memory across chat sessions. Four layers: "
-                + "(1) UNIFIED SEARCH + FLAT FILES — 'search' performs ranked, token-aware retrieval across project/global Kompile "
-                + "memory and third-party harness memory (Hermes, Claude Code, Codex, Antigravity/agy, Gemini, Qwen, OpenCode) together; "
-                + "'read', 'write', 'append', and 'list' manage raw markdown files under "
+        return "Persistent memory across sessions. Start with typed memory: "
+                + "'recall' (query=<topic>) to retrieve relevant memories and 'save' "
+                + "(memoryType=user|feedback|project|reference, name, description, content) to store "
+                + "durable facts, preferences, or corrections (merges near-duplicates and auto-indexes MEMORY.md); "
+                + "'forget' by name, 'types', 'compact' (dry-run unless apply=true), 'merge' (names[]), "
+                + "'stats', 'prune', 'sync_index', 'changelog', 'timeline', 'observe'. "
+                + "Flat & unified search: 'search' (query=<topic>) runs ranked retrieval across project/global "
+                + "Kompile memory and third-party harness memory (Hermes, Claude Code, Codex, Antigravity/agy, "
+                + "Gemini, Qwen, OpenCode); 'read', 'write', 'append', 'list' manage markdown files in "
                 + ".kompile/memory/ (project) or ~/.kompile/memory/ (global). "
-                + "(2) TYPED MEMORIES — 'save' with memoryType=user|feedback|project|reference, "
-                + "name, description, content; 'forget' by name; 'recall' with query and optional "
-                + "memoryType or include_harnesses=true filter; 'types' to browse by type. Typed memories are individual "
-                + "files with YAML frontmatter and are auto-indexed in MEMORY.md. Use for user "
-                + "preferences, workflow feedback, project facts, and external references. "
-                + "'save' merges into an existing near-duplicate of the same type instead of adding "
-                + "another copy; 'compact' collapses duplicate memories already on disk (dry run "
-                + "unless apply=true; backs up first) and repairs the MEMORY.md index; 'merge' with "
-                + "names[] (files or memory names) and the consolidated content collapses memories "
-                + "that say the same thing in different words, which compact cannot detect. "
-                + "(3) THIRD-PARTY HARNESS MEMORY — 'discover_harnesses' lists detected external harness memory roots and files "
-                + "(hermes, claude-code/claude, codex, agy/antigravity, gemini, qwen, opencode); "
-                + "'read_harness' reads a specific file from any discovered harness; "
-                + "'import_harness' imports a discovered external harness memory file into Kompile's typed memory; "
-                + "'scan_providers' reads matching memory files across harnesses; "
-                + "'read_claude' directly reads this project's Claude Code auto-memory. "
-                + "(4) KNOWLEDGE GRAPH — 'create_entity' with entities[{name,entityType,observations[]}], "
-                + "'create_relation' with relations[{from,to,relationType}], 'add_observation' with "
-                + "observations[{entityName,contents[]}], 'delete_entity' with names[], "
-                + "'delete_relation', 'delete_observation' with deletions[{entityName,observations[]}], "
-                + "'read_graph', 'search_nodes' with query, 'open_nodes' with names[]. Backed by "
-                + "graph.jsonl; implements the official MCP memory server API. "
+                + "Third-party harnesses: 'discover_harnesses', 'read_harness', 'import_harness', "
+                + "'scan_providers', 'read_claude'. "
+                + "Knowledge graph (graph.jsonl): 'create_entity', 'create_relation', 'add_observation', "
+                + "'delete_entity', 'delete_relation', 'delete_observation', 'read_graph', 'search_nodes', 'open_nodes'. "
                 + "Default scope is 'project'; pass scope='global' for cross-project memory.";
+    }
+
+    @Override
+    public String compactHint() {
+        return "Persistent memory. Core actions: recall(query), save(memoryType=user|feedback|project|reference, "
+                + "name, description, content), search(query), read(file), list, forget(name). Default scope='project'.";
     }
 
     @Override
@@ -214,91 +207,62 @@ public class MemoryTool implements CliTool {
         schema.put("type", "object");
         ObjectNode props = schema.putObject("properties");
 
-        addStringProp(props, "action",
-                "Action. Flat: read|write|append|list|search. "
-                        + "Typed: save|forget|recall|types|compact|merge|stats|prune|sync_index|changelog|timeline|observe. "
-                        + "Third-party harness memory: discover_harnesses|read_harness|import_harness|scan_providers|read_claude. "
-                        + "Graph: create_entity|create_relation|add_observation|"
-                        + "delete_entity|delete_relation|delete_observation|"
-                        + "read_graph|search_nodes|open_nodes");
-        addStringProp(props, "scope", "Memory scope: 'project' (default) or 'global'");
-        addStringProp(props, "file",
-                "File name for flat ops. Required for write/append — pass a topic file like "
-                        + "'debugging.md', or 'MEMORY.md' to deliberately edit the index; for a new "
-                        + "memory use action='save' instead. Defaults to MEMORY.md for read/read_claude, "
-                        + "or selects a discovered file path for read_harness/import_harness.");
-        addStringProp(props, "content", "Content to write/append/save");
-        addStringProp(props, "query",
-                "Search query. Multi-word queries are tokenized and ranked; 'search' searches Kompile "
-                        + "and all provider memory (Hermes, Claude, Codex, Antigravity/agy, Gemini, Qwen, OpenCode) together; "
-                        + "also used by recall/search_nodes/scan_providers. Use top_k to bound results.");
-        addStringProp(props, "harness",
-                "Third-party harness filter for discover_harnesses/read_harness/import_harness/scan_providers/recall: "
-                        + "hermes|claude-code|claude|codex|agy|antigravity|gemini|qwen|opencode");
+        ObjectNode actionProp = props.putObject("action");
+        actionProp.put("type", "string");
+        ArrayNode actionEnum = actionProp.putArray("enum");
+        for (String a : List.of(
+                "recall", "save", "search", "read", "write", "append", "list", "forget",
+                "types", "compact", "merge", "stats", "prune", "sync_index", "changelog", "timeline", "observe",
+                "discover_harnesses", "read_harness", "import_harness", "scan_providers", "read_claude",
+                "create_entity", "create_relation", "add_observation",
+                "delete_entity", "delete_relation", "delete_observation",
+                "read_graph", "search_nodes", "open_nodes")) {
+            actionEnum.add(a);
+        }
+        actionProp.put("description",
+                "Core: recall|save|search|read|write|append|list|forget. "
+                        + "Also: maintenance, harnesses (read_claude, discover_harnesses), or graph ops.");
+        addStringProp(props, "scope", "'project' (default) or 'global'");
+        addStringProp(props, "file", "Topic file for flat/harness ops (default MEMORY.md for read)");
+        addStringProp(props, "content", "Body text for save/write/append/merge");
+        addStringProp(props, "query", "Search query (recall, search across all provider memory, search_nodes)");
+        addStringProp(props, "harness", "Third-party harness filter (claude, codex, agy, gemini, qwen, opencode, hermes)");
         ObjectNode includeHarnesses = props.putObject("include_harnesses");
         includeHarnesses.put("type", "boolean");
-        includeHarnesses.put("description",
-                "For recall: true also includes matching third-party harness memories (Hermes, Claude, Codex, Antigravity/agy, etc.)");
-        addStringProp(props, "memoryType",
-                "Memory type for save/recall/types: user|feedback|project|reference");
-        addStringProp(props, "name",
-                "Memory name (for save/forget) or a single entity name (for graph ops)");
-        addStringProp(props, "description",
-                "One-line description used as the MEMORY.md index hook for typed memories");
-        addStringProp(props, "supersedes",
-                "Optional file name or memory name that this save replaces; marks the older memory "
-                        + "status='superseded' and removes it from MEMORY.md");
-        addStringArrayProp(props, "paths",
-                "Optional path globs (e.g. ['kompile-cli/**/chat/**']) that auto-surface this memory "
-                        + "once per session when a matching file is read or edited");
-        addStringArrayProp(props, "commands",
-                "Optional command names/patterns (e.g. ['mvn', 'build-dist.sh']) that auto-surface "
-                        + "this memory once per session when a matching build/bash command runs");
-        addStringArrayProp(props, "tags",
-                "Optional topical tags for search and organization");
-        addIntegerProp(props, "top_k",
-                "Maximum ranked matches returned by search/recall (default 5 for recall, 20 for search, max 100)");
+        includeHarnesses.put("description", "For recall: include third-party harness memories");
+        addStringProp(props, "memoryType", "user|feedback|project|reference");
+        addStringProp(props, "name", "Memory name (save/forget) or entity name");
+        addStringProp(props, "description", "One-line MEMORY.md index summary (save)");
+        addStringProp(props, "supersedes", "Older memory file/name replaced by this save");
+        addStringArrayProp(props, "paths", "Path globs that auto-surface this memory on read/edit");
+        addStringArrayProp(props, "commands", "Command patterns that auto-surface this memory");
+        addStringArrayProp(props, "tags", "Topical tags");
+        addIntegerProp(props, "top_k", "Max matches (default 5 recall, 20 search, max 100)");
         ObjectNode full = props.putObject("full");
         full.put("type", "boolean");
-        full.put("description", "For recall: true returns full bodies up to 8000 chars each; "
-                + "false (default) keeps entries concise (~1800 chars) so results stay inline");
+        full.put("description", "For recall: return full bodies (default false)");
         ObjectNode includePeers = props.putObject("include_peers");
         includePeers.put("type", "boolean");
-        includePeers.put("description", "For search/recall: also search registered TLS peers server-side "
-                + "without transferring memory files (default false)");
-        addStringProp(props, "peer",
-                "Optional paired TLS peer name (or 'all') for search/recall/list/read/write/save/forget. "
-                        + "Operates directly against that peer over TLS without local copying.");
+        includePeers.put("description", "Also search paired TLS peers (default false)");
+        addStringProp(props, "peer", "Paired TLS peer name (or 'all')");
         ObjectNode includeSources = props.putObject("include_sources");
         includeSources.put("type", "boolean");
-        includeSources.put("description", "For search/recall/list/read: query enabled harness sources supporting memories "
-                + "(mixing configured TLS peers, blob stores, and local dirs; auto-enabled when autoIncludeInSearch sources exist, pass false to opt out)");
-        addStringProp(props, "source",
-                "Optional remote harness source name (peers/blob stores/local dirs) OR third-party harness filter "
-                        + "(hermes|claude-code|claude|codex|agy|antigravity|gemini|qwen|opencode) for discover_harnesses/read_harness/import_harness/scan_providers.");
+        includeSources.put("description", "Query enabled harness sources (false to opt out)");
+        addStringProp(props, "source", "Remote harness source or third-party harness name");
         ObjectNode staleDays = props.putObject("stale_days");
         staleDays.put("type", "integer");
         staleDays.put("minimum", 1);
-        staleDays.put("description", "For stats/prune: age in days before an unused project memory "
-                + "is considered stale (default 60)");
+        staleDays.put("description", "Age in days before unused memory is stale (default 60)");
         ObjectNode apply = props.putObject("apply");
         apply.put("type", "boolean");
-        apply.put("description", "For compact/prune: true applies changes (compact backs up first; "
-                + "prune marks stale unused project memories status=archived without deleting files); "
-                + "false or omitted performs a dry run");
+        apply.put("description", "For compact/prune: true applies changes; default dry-run");
 
         // Array params for batch ops (graph + bulk typed operations)
-        addArrayProp(props, "entities",
-                "Array for create_entity: [{name, entityType, observations[]}]");
-        addArrayProp(props, "relations",
-                "Array for create_relation/delete_relation: [{from, to, relationType}]");
-        addArrayProp(props, "observations",
-                "Array for add_observation: [{entityName, contents[]}]");
-        addArrayProp(props, "deletions",
-                "Array for delete_observation: [{entityName, observations[]}]");
-        addArrayProp(props, "names",
-                "Array of names for delete_entity/open_nodes; for merge, the memories to collapse "
-                        + "(file names like rule.md or memory names)");
+        addArrayProp(props, "entities", "create_entity: [{name, entityType, observations[]}]");
+        addArrayProp(props, "relations", "create_relation/delete_relation: [{from, to, relationType}]");
+        addArrayProp(props, "observations", "add_observation: [{entityName, contents[]}]");
+        addArrayProp(props, "deletions", "delete_observation: [{entityName, observations[]}]");
+        addArrayProp(props, "names", "Names for merge, delete_entity, or open_nodes");
 
         schema.putArray("required").add("action");
         return schema;

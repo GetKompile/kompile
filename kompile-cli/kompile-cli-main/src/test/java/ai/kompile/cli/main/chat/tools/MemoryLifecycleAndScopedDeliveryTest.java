@@ -173,6 +173,51 @@ class MemoryLifecycleAndScopedDeliveryTest {
     }
 
     @Test
+    void scopedDeliveryCachesTriggerSnapshotAcrossRepeatedCallsAndInvalidatesOnSave() throws Exception {
+        ScopedMemoryDelivery.clearCacheForTest();
+        ToolRegistry registry = new ToolRegistry(MAPPER);
+        MemoryTool memoryTool = new MemoryTool();
+        registry.register(memoryTool);
+        ToolContext ctx = newContext(registry);
+
+        // Create project memory dir with a regular (non-scoped) memory
+        ObjectNode plain = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("memoryType", "project")
+                .put("name", "plain-note")
+                .put("description", "Unscoped memory")
+                .put("content", "General note without path or command triggers.");
+        assertFalse(memoryTool.execute(plain, ctx).isError());
+
+        // Repeated reads on unrelated files load the SQLite snapshot once, then hit the cache
+        for (int i = 0; i < 5; i++) {
+            ToolResult r = ScopedMemoryDelivery.enrich("read",
+                    MAPPER.createObjectNode().put("file_path", "src/other/File" + i + ".java"),
+                    ctx, ToolResult.success("read", "body"));
+            assertEquals("body", r.getOutput());
+        }
+        int loadsAfterSteadyState = ScopedMemoryDelivery.cacheLoadCountForTest();
+        assertTrue(loadsAfterSteadyState <= 2,
+                "Expected at most one load per existing scope (project/global), got " + loadsAfterSteadyState);
+
+        // Saving a new path-scoped memory invalidates the project scope cache immediately
+        ObjectNode scoped = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("memoryType", "feedback")
+                .put("name", "mcp-hot-path-rule")
+                .put("description", "Keep MCP tool calls non-blocking")
+                .put("content", "Do not open SQLite per read call.");
+        scoped.putArray("paths").add("src/mcp/**");
+        assertFalse(memoryTool.execute(scoped, ctx).isError());
+
+        ToolResult matched = ScopedMemoryDelivery.enrich("read",
+                MAPPER.createObjectNode().put("file_path", "src/mcp/Server.java"),
+                ctx, ToolResult.success("read", "class Server {}"));
+        assertTrue(matched.getOutput().contains("mcp-hot-path-rule"), matched.getOutput());
+        assertEquals(loadsAfterSteadyState + 1, ScopedMemoryDelivery.cacheLoadCountForTest());
+    }
+
+    @Test
     void supersedesDeactivatesOlderMemoryAndWriteHygieneWarnsOnEphemeralFeedback() throws Exception {
         MemoryTool tool = new MemoryTool();
         ToolContext ctx = newContext(new ToolRegistry(MAPPER));
