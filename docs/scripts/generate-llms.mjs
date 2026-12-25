@@ -28,6 +28,7 @@ const curatedSections = [
     heading: 'Harness, Coding Workbench, Guardrails & Peers',
     pages: [
       { file: 'concepts/harness.md', url: '/concepts/harness', title: 'Harness Overview', summary: 'CLI, Web Harness (:8081), Enforcer, Judge, subagent budgets, and peer sync.' },
+      { file: 'concepts/computer-use.md', url: '/concepts/computer-use', title: 'Computer Use (Desktop, Browser & Phone)', summary: 'Permission-gated desktop, browser, Android phone, and paired remote PC control with live Web viewing, standardized v1 replays, and built-in grounding & safety evals.' },
       { file: 'coding/README.md', url: '/coding/', title: 'Coding Tools (:8084)', summary: 'Dedicated PR/diff, staged-draft, Code Index, and Test Milestone review UI.' },
       { file: 'concepts/memory-layer-for-other-harnesses.md', url: '/concepts/memory-layer-for-other-harnesses', title: 'Peer-Synced Recall & Local Search', summary: 'Local hybrid recall synced across machines over pinned mTLS or S3/R2.' },
       { file: 'mcp/README.md', url: '/mcp/', title: 'MCP Tools & Integration', summary: 'Model Context Protocol stdio and local HTTP server exposing Kompile tools to external agents.' },

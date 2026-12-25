@@ -277,6 +277,7 @@ export default defineConfig({
               { text: 'CLI Harness (TUI & Config)', link: '/concepts/cli-harness' },
               { text: 'How the Chat REPL Works', link: '/concepts/chat-repl' },
               { text: 'Web Harness', link: '/concepts/web-harness' },
+              { text: 'Computer Use (Desktop, Browser & Phone)', link: '/concepts/computer-use' },
               { text: 'Channels (Messaging Surfaces)', link: '/concepts/channels' },
               { text: 'ACP v1 (Agent Client Protocol)', link: '/concepts/acp' },
               { text: 'Installable Client Harnesses', link: '/concepts/installable-harnesses' }
