@@ -164,6 +164,7 @@ export default defineConfig({
           { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
           { text: 'Knowledge Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
           { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
+          { text: 'Running Evaluations (kompile eval)', link: '/concepts/running-evals' },
           { text: 'Graph & RAG Benchmarks (118 Suites)', link: '/concepts/graph-benchmarks' }
         ]
       },
@@ -290,6 +291,7 @@ export default defineConfig({
               { text: 'The Judge', link: '/concepts/judge' },
               { text: 'Reminders', link: '/concepts/reminders' },
               { text: 'Security & Isolation', link: '/concepts/security-and-permissions' },
+              { text: 'Running Evaluations (kompile eval)', link: '/concepts/running-evals' },
               { text: 'Auditing & Provenance', link: '/concepts/auditing' }
             ]
           },
@@ -317,6 +319,7 @@ export default defineConfig({
               { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
               { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
               { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
+              { text: 'Running Evaluations (kompile eval)', link: '/concepts/running-evals' },
               { text: 'Graph & RAG Benchmarks (118 Suites)', link: '/concepts/graph-benchmarks' },
               { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
               { text: 'Ontology Governance & Interchange', link: '/concepts/ontology-governance-and-interchange' },

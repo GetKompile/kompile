@@ -143,7 +143,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/progress-reports` | Print the last `n` agent progress reports (default `1`) | `[n]` |
 | `/progress-reports-subagents` | Print the last `n` subagent progress reports | `[n]` |
 | `/test-milestones` | Recent session test milestones (auto-captured + agent-recorded) | — |
-| `/eval` | Inspect, create, compare, and trend agent evaluation suites & runs ([guide](/concepts/guardrails-and-evaluation)) | `list`, `report [suite]`, `show <run-id>`, `inspect <file>`, `create <file> [name]`, `compare <a> <b>`, `trend <suite>`, `delete <run-id>`, `run <file>` |
+| `/eval` | Run built-in benchmarks and manage custom YAML/JSON agent evaluation suites ([guide](/concepts/running-evals)) | `builtin [suites\|run\|jobs\|status\|cancel\|reports\|show]`, `list`, `report [suite]`, `show <run-id>`, `inspect <file>`, `create <file> [name]`, `compare <a> <b>`, `trend <suite>`, `delete <run-id>`, `run <file-or-suite>` |
 | `/perf` | Model/agent performance harness leaderboard and recommendations ([guide](/concepts/guardrails-and-evaluation)) | `report [task]`, `recommend [task]`, `config`, `stats`, `reset --yes` |
 | `/activity` | Show local work or live project-agent dashboard | `clear`, `close` |
 | `/processes` | Show managed background processes & subagents | — |

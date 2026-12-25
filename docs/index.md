@@ -207,7 +207,7 @@ Yes. Kompile is licensed under Apache-2.0 with free local installation and prebu
 | **Fleet governance, recall & multi-machine sync** | **[Harness Overview](/concepts/harness)** · **[Subagents](/concepts/subagents)** · **[Shared Recall & Local Search](/concepts/memory-layer-for-other-harnesses)** · **[Peers & Sources](/concepts/peers-and-sources)** |
 | **Connect external CLIs, MCP & ACP** | **[Quickstarts by Audience](/getting-started/quickstarts)** · **[MCP Tools & Integration](/mcp/)** · **[ACP v1](/concepts/acp)** |
 | **Purpose-built spins** | **[Krucible (Catalogs & Ops Decision Support)](/krucible/)** · **[Kronicle (Personal Brain & Recording)](/kronicle/)** |
-| **Commands, configuration & benchmarks** | **[CLI & Slash Commands](/cli/)** · **[Configuration Reference](/configuration/)** · **[118-Suite Graph & RAG Benchmarks](/concepts/graph-benchmarks)** |
+| **Commands, configuration & benchmarks** | **[CLI & Slash Commands](/cli/)** · **[Configuration Reference](/configuration/)** · **[Running Evaluations (`kompile eval`)](/concepts/running-evals)** · **[118-Suite Graph & RAG Benchmarks](/concepts/graph-benchmarks)** |
 | **Underneath the Hood: How the Engine Works** | **[Engine Overview](/under-the-hood/)** · **[How the Local Runtime Works](/local-models/runtime-architecture)** · **[DSP Compilation](/local-models/dsp-compilation)** · **[MCP Server Architecture](/mcp/server-architecture)** · **[Embeddable AOT Mobile Harness](/concepts/mobile-embeddable-harness)** · **[System Architecture](/architecture/)** |
 
 </div>

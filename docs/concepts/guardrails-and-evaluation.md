@@ -49,15 +49,19 @@ Inside `kompile chat`:
 
 Configuration options: model source, fail-open behavior, dry-run mode, evaluation timeout, and per-rule conditions/actions.
 
-### Agent Evaluation Suites (`eval`)
+### Agent Evaluation Suites (`eval`) & Built-In Benchmarks (`kompile eval builtin`)
 
-The CLI evaluation harness runs structured YAML/JSON suites against coding agents, tracks pass/fail outcomes, optionally scores completions with a judge LLM, and stores historical runs for trend and side-by-side comparison.
+> [!TIP]
+> **Full evaluation guide:** See **[Running Evaluations (`kompile eval`)](./running-evals.md)** for the complete native CLI (`kompile eval builtin`, `kompile eval long-context`, `kompile eval gui-grounding`, `kompile eval computer-use-safety`), `/eval` slash commands, `builtin_eval` MCP tool, Web Harness `/#/evals` UI, how paired arms and scoring work, and the full 11-family suite catalog.
 
-It is exposed across **all three harness surfaces**:
+The CLI evaluation harness runs both Kompile's built-in benchmark catalog and custom YAML/JSON suites against coding agents, tracks pass/fail outcomes, optionally scores completions with a judge LLM, and stores historical runs for trend and side-by-side comparison.
 
-- **CLI**: `kompile eval ...`
-- **Interactive chat**: `/eval ...`
-- **MCP tool** (`kompile mcp-stdio` and `kompile serve`): `eval` (`list_suites`, `list_runs`, `show_run`, `inspect_suite`, `create_suite`, `compare_runs`, `trend`, `delete_run`)
+It is exposed across **all four harness surfaces**:
+
+- **CLI**: `kompile eval ...` (including `kompile eval builtin ...`, `long-context`, `gui-grounding`, and `computer-use-safety`)
+- **Interactive chat**: `/eval ...` and `/eval builtin ...`
+- **MCP tools** (`kompile mcp-stdio` and `kompile serve`): `builtin_eval` (`list_suites`, `run`, `list_jobs`, `status`, `logs`, `cancel`, `list_reports`, `show_report`) and `eval` (`list_suites`, `list_runs`, `show_run`, `inspect_suite`, `create_suite`, `compare_runs`, `trend`, `delete_run`)
+- **Web Harness**: `kompile chat --web` → **`/#/evals`**
 
 ```bash
 # Scaffold and validate a suite file
@@ -116,7 +120,7 @@ Kompile's Enforcer, Required Workflow Memories, and ACP coding loop are evaluate
 - **Real-Repo Coding (`SWE-bench Verified`, `6` preflight-verified `sympy/sympy` issues):** `kompile acp` matched stock `claude-code` (`4/6 = 0.667` resolved, `0/6/0` W/T/L).
 
 > [!NOTE]
-> **Benchmark Disclaimer:** Stratified `2026-12-18` snapshot on Claude Opus 5.5 (`--effort low`) and Claude Haiku; results vary by model, policy complexity, and repository. See full tables, Fixes #26–#27, and reproducibility commands in **[Agentic Ecosystem Benchmarks →](./graph-benchmarks.md#agentic-ecosystem-benchmarks)**.
+> **Benchmark Disclaimer:** Stratified `2026-12-18` snapshot on Claude Opus 5.5 (`--effort low`) and Claude Haiku; results vary by model, policy complexity, and repository. See full tables in **[Agentic Ecosystem Benchmarks →](./graph-benchmarks.md#agentic-ecosystem-benchmarks)** and native execution commands in **[Running Evaluations (`kompile eval`) →](./running-evals.md)**.
 
 ---
 
