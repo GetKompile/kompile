@@ -641,7 +641,7 @@ public final class WebAuthBridge {
         ArrayNode providers = root.putArray("providers");
         Set<String> emitted = new LinkedHashSet<>();
 
-        // 1. Antigravity (Google Gemini native CLI login)
+        // 1. Antigravity (Google Gemini native CLI + Desktop App login)
         try {
             ObjectNode agy = providers.addObject();
             agy.put("id", "agy");
@@ -650,8 +650,15 @@ public final class WebAuthBridge {
             agy.put("category", "llm");
             agy.put("kind", "native");
             agy.put("connected", agyState.signedIn());
-            if (agyState.account() != null && !agyState.account().isBlank()) {
-                agy.put("activeAccount", agyState.account());
+            String activeAgyAccount = (agyState.account() != null && !agyState.account().isBlank())
+                    ? agyState.account()
+                    : (agyAccounts != null && agyAccounts.active() != null && !agyAccounts.active().isBlank()
+                            ? agyAccounts.active() : null);
+            String detectedAgyAccount = activeAgyAccount != null
+                    ? activeAgyAccount
+                    : (agyAccounts != null && !agyAccounts.all().isEmpty() ? agyAccounts.all().get(0) : null);
+            if (activeAgyAccount != null) {
+                agy.put("activeAccount", activeAgyAccount);
             }
             ArrayNode known = agy.putArray("knownAccounts");
             if (agyAccounts != null) {
@@ -662,8 +669,10 @@ public final class WebAuthBridge {
                 agy.put("probeError", agyProbe.error());
             } else {
                 agy.put("statusText", agyState.signedIn()
-                        ? "Signed in as " + agyState.summary()
-                        : "Not signed in to Antigravity CLI (agy)");
+                        ? "Signed in as " + (activeAgyAccount != null ? activeAgyAccount : agyState.summary())
+                        : (detectedAgyAccount != null
+                                ? "Antigravity Desktop account detected (" + detectedAgyAccount + "); sign in to agy CLI to run headless turns"
+                                : "Not signed in to Antigravity CLI (agy)"));
             }
             agy.putArray("loginMethods").add("native");
             agy.put("supportsApiKey", false);
@@ -672,8 +681,18 @@ public final class WebAuthBridge {
             HarnessInstaller.HarnessStatus agyHarness = harnessByCommand.get("agy");
             if (agyHarness != null) {
                 agy.put("harnessInstalled", agyHarness.installed());
+                if (agyHarness.desktopInstalled()) {
+                    agy.put("desktopInstalled", true);
+                    agy.put("desktopAppPath", agyHarness.desktopAppPath());
+                }
                 if (!agyHarness.installed() && !agyState.signedIn() && agyProbe.error() == null) {
-                    agy.put("statusText", "Antigravity CLI (agy) is not installed");
+                    if (agyHarness.desktopInstalled() || detectedAgyAccount != null) {
+                        agy.put("statusText", detectedAgyAccount != null
+                                ? "Antigravity Desktop detected (" + detectedAgyAccount + "); install the agy CLI to run headless turns"
+                                : "Antigravity Desktop detected; install the agy CLI to run headless turns");
+                    } else {
+                        agy.put("statusText", "Antigravity CLI (agy) is not installed");
+                    }
                 }
             }
             agy.putArray("credentials");

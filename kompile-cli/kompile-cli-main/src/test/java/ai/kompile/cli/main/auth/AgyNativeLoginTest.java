@@ -11,7 +11,12 @@ import org.junit.jupiter.api.io.TempDir;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -251,5 +256,99 @@ class AgyNativeLoginTest {
                 System.setProperty("kompile.agy.geminiDir", previous);
             }
         }
+    }
+
+    @Test
+    void isRealAgyBinaryAcceptsWindowsShims() {
+        assertTrue(AgyNativeLogin.isRealAgyBinary("/usr/local/bin/agy"));
+        assertTrue(AgyNativeLogin.isRealAgyBinary("C:\\Users\\adam\\bin\\agy.exe"));
+        assertTrue(AgyNativeLogin.isRealAgyBinary("C:\\Users\\adam\\AppData\\Roaming\\npm\\agy.cmd"));
+        assertTrue(AgyNativeLogin.isRealAgyBinary("C:\\Users\\adam\\bin\\AGY.BAT"));
+        assertFalse(AgyNativeLogin.isRealAgyBinary("C:\\Users\\adam\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe"));
+        assertFalse(AgyNativeLogin.isRealAgyBinary(""));
+    }
+
+    @Test
+    void accountFromDesktopStateDbReadsEmailOnlyFromSqliteItemTable() throws Exception {
+        Path db = tempDir.resolve("state.vscdb");
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db.toAbsolutePath());
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)");
+            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO ItemTable(key, value) VALUES(?, ?)")) {
+                ps.setString(1, "antigravityAuthStatus");
+                ps.setString(2, "{\"name\":\"Adam\",\"email\":\"winuser@example.com\",\"apiKey\":\"ya29.secret-ignored\"}");
+                ps.executeUpdate();
+            }
+        }
+        assertEquals("winuser@example.com", AgyNativeLogin.accountFromDesktopStateDb(db));
+        assertNull(AgyNativeLogin.accountFromDesktopStateDb(tempDir.resolve("missing.vscdb")));
+    }
+
+    @Test
+    void desktopStateDbCandidatesCoversWindowsMacAndLinux() {
+        Path home = tempDir.resolve("home");
+        List<Path> win = AgyNativeLogin.desktopStateDbCandidates(
+                Map.of("AppData", tempDir.resolve("roaming").toString(),
+                        "LocalAppData", tempDir.resolve("local").toString()),
+                home, true, false);
+        assertTrue(win.contains(tempDir.resolve("roaming")
+                .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb")));
+        assertTrue(win.contains(home.resolve("AppData").resolve("Roaming")
+                .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb")));
+        assertTrue(win.contains(tempDir.resolve("local")
+                .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb")));
+
+        List<Path> mac = AgyNativeLogin.desktopStateDbCandidates(Map.of(), home, false, true);
+        assertEquals(List.of(home.resolve("Library").resolve("Application Support")
+                .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb")), mac);
+
+        List<Path> linux = AgyNativeLogin.desktopStateDbCandidates(
+                Map.of("XDG_CONFIG_HOME", tempDir.resolve("xdg").toString()), home, false, false);
+        assertEquals(List.of(
+                tempDir.resolve("xdg").resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"),
+                home.resolve(".config").resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb")),
+                linux);
+    }
+
+    @Test
+    void accountsDiscoversDesktopStateDbAndDesktopLogsWhenCliLogsAbsent() throws Exception {
+        Path gemini = Files.createDirectories(tempDir.resolve("g-desktop"));
+        Path db = tempDir.resolve("desktop-state.vscdb");
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db.toAbsolutePath());
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)");
+            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO ItemTable(key, value) VALUES(?, ?)")) {
+                ps.setString(1, "antigravityAuthStatus");
+                ps.setString(2, "{\"email\":\"desktop@example.test\",\"apiKey\":\"secret\"}");
+                ps.executeUpdate();
+            }
+        }
+
+        String prevGemini = System.getProperty("kompile.agy.geminiDir");
+        String prevDb = System.getProperty(AgyNativeLogin.DESKTOP_STATE_DB_PROPERTY);
+        System.setProperty("kompile.agy.geminiDir", gemini.toString());
+        System.setProperty(AgyNativeLogin.DESKTOP_STATE_DB_PROPERTY, db.toString());
+        try {
+            AgyNativeLogin.Accounts discovered = AgyNativeLogin.accounts();
+            assertEquals("desktop@example.test", discovered.active());
+            assertEquals(List.of("desktop@example.test"), discovered.all());
+        } finally {
+            if (prevGemini == null) {
+                System.clearProperty("kompile.agy.geminiDir");
+            } else {
+                System.setProperty("kompile.agy.geminiDir", prevGemini);
+            }
+            if (prevDb == null) {
+                System.clearProperty(AgyNativeLogin.DESKTOP_STATE_DB_PROPERTY);
+            } else {
+                System.setProperty(AgyNativeLogin.DESKTOP_STATE_DB_PROPERTY, prevDb);
+            }
+        }
+
+        // Also verifies desktop app-data log fallback (~/.gemini/antigravity/log/*login*.log)
+        Path desktopLogDir = Files.createDirectories(gemini.resolve("antigravity").resolve("log"));
+        Files.writeString(desktopLogDir.resolve("desktop-login-1.log"),
+                "authenticated successfully as desktop-log@example.test\n");
+        assertEquals("desktop-log@example.test", AgyNativeLogin.activeAccount(gemini));
     }
 }

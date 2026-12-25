@@ -593,4 +593,53 @@ class WebAuthBridgeTest {
         assertTrue(frames.get(3).path("response").path("stdout").asText().contains("processes"), frames.get(3).toString());
         assertEquals("bye", frames.get(4).path("type").asText());
     }
+
+    @Test
+    void buildStatusSurfacesAntigravityDesktopAndDiscoveredAccountWithoutCli() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("agy-desktop-auth.json"));
+        String winDesktopExe = "C:\\Users\\adam\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe";
+        WebAuthBridge.NativeProbes probes = new WebAuthBridge.NativeProbes() {
+            @Override
+            public NativeCliAuth.AgyAccountState agyState() {
+                return new NativeCliAuth.AgyAccountState(false, null);
+            }
+
+            @Override
+            public AgyNativeLogin.Accounts agyAccounts() {
+                return new AgyNativeLogin.Accounts("winuser@example.com", List.of());
+            }
+
+            @Override
+            public LiveModelDiscovery.ClaudeCodeLogin claudeLogin() {
+                return new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false);
+            }
+
+            @Override
+            public AgyNativeLogin.Result loginAgy(OAuthProviderFlow.Interaction interaction) {
+                return new AgyNativeLogin.Result(1, null, "unavailable");
+            }
+
+            @Override
+            public List<HarnessInstaller.HarnessStatus> harnesses() {
+                return List.of(
+                        new HarnessInstaller.HarnessStatus(
+                                "agy-cli", "agy-cli", "Antigravity", "agy", "Google Antigravity CLI",
+                                false, false, "desktop-app", null, "/home/u/.kompile/harnesses/agy-cli",
+                                0L, "desktop 2.38.0", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                                "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                                "kompile auth login agy", true, false, false,
+                                winDesktopExe));
+            }
+        };
+
+        ObjectNode status = WebAuthBridge.buildStatus(store, new OAuthProviderRegistry(), probes);
+        JsonNode agy = findProvider(status, "agy");
+        assertTrue(agy.path("desktopInstalled").asBoolean(), agy.toString());
+        assertEquals(winDesktopExe, agy.path("desktopAppPath").asText());
+        assertEquals("winuser@example.com", agy.path("activeAccount").asText());
+        assertEquals(1, agy.path("knownAccounts").size());
+        assertEquals("winuser@example.com", agy.path("knownAccounts").get(0).asText());
+        assertTrue(agy.path("statusText").asText().contains("Antigravity Desktop detected (winuser@example.com)"),
+                agy.toString());
+    }
 }

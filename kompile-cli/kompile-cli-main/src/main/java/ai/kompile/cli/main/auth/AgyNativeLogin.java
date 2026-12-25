@@ -17,7 +17,14 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Duration;
+import org.sqlite.SQLiteConfig;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
@@ -76,6 +83,17 @@ public final class AgyNativeLogin {
 
     /** agy's app-data subdirectory under the Gemini dir (its {@code --app-data-dir} default). */
     private static final String APP_DATA_DIR = "antigravity-cli";
+
+    /** Antigravity Desktop's app-data subdirectory under the Gemini dir. */
+    private static final String DESKTOP_APP_DATA_DIR = "antigravity";
+
+    /** System property override pointing at an Antigravity Desktop {@code state.vscdb} (tests/diagnostics). */
+    static final String DESKTOP_STATE_DB_PROPERTY = "kompile.agy.desktopStateDb";
+
+    /** VS Code / Antigravity Desktop {@code ItemTable} key holding signed-in account metadata. */
+    private static final String DESKTOP_AUTH_STATUS_KEY = "antigravityAuthStatus";
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     /** How long to wait for agy to present the link, to finish after the code is sent, or to report status. */
     private static final Duration URL_WAIT = Duration.ofSeconds(60);
@@ -148,6 +166,7 @@ public final class AgyNativeLogin {
         Path geminiDir = geminiDir();
         Accounts stale = accounts(geminiDir.resolve("google_accounts.json"));
         String fromLog = activeAccount(geminiDir);
+        String desktop = desktopAccount();
         String active = activeAccount();
         Set<String> known = new LinkedHashSet<>();
         if (active != null) {
@@ -155,6 +174,9 @@ public final class AgyNativeLogin {
         }
         if (fromLog != null) {
             known.add(fromLog);
+        }
+        if (desktop != null) {
+            known.add(desktop);
         }
         if (stale.active() != null) {
             known.add(stale.active());
@@ -169,7 +191,8 @@ public final class AgyNativeLogin {
     /**
      * agy's active Google account: live {@code agy login --status} when using the host's default
      * Gemini dir (so external {@code agy login}/{@code agy logout} switches are seen immediately),
-     * else agy's login log, else the stale account file, else null.
+     * else agy's login log (CLI or Desktop), else the stale account file, else Antigravity Desktop's
+     * {@code state.vscdb} account email (never token material), else null.
      */
     public static String activeAccount() {
         Path dir = geminiDir();
@@ -182,13 +205,21 @@ public final class AgyNativeLogin {
                 return null;
             }
         }
-        return activeAccount(dir);
+        String fromDir = activeAccount(dir);
+        if (fromDir != null) {
+            return fromDir;
+        }
+        return desktopAccount();
     }
 
     static String activeAccount(Path geminiDir) {
         String fromLog = accountFromLogs(logDir(geminiDir), null, 0L);
         if (fromLog != null) {
             return fromLog;
+        }
+        String fromDesktopLog = accountFromLogs(desktopLogDir(geminiDir), null, 0L);
+        if (fromDesktopLog != null) {
+            return fromDesktopLog;
         }
         return accounts(geminiDir.resolve("google_accounts.json")).active();
     }
@@ -254,16 +285,11 @@ public final class AgyNativeLogin {
         if (binary == null || binary.isBlank()) {
             return false;
         }
-        try {
-            Path namePath = Path.of(binary.strip()).getFileName();
-            if (namePath == null) {
-                return false;
-            }
-            String name = namePath.toString().toLowerCase(Locale.ROOT);
-            return "agy".equals(name) || "agy.exe".equals(name);
-        } catch (RuntimeException invalidPath) {
-            return false;
-        }
+        String trimmed = binary.strip();
+        int slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+        String name = (slash >= 0 ? trimmed.substring(slash + 1) : trimmed).toLowerCase(Locale.ROOT);
+        return "agy".equals(name) || "agy.exe".equals(name)
+                || "agy.cmd".equals(name) || "agy.bat".equals(name);
     }
 
     static LoginStatus refreshLoginStatus(String binaryOverride) {
@@ -377,7 +403,19 @@ public final class AgyNativeLogin {
     }
 
     private static LoginLogSnapshot latestLoginLog(Path geminiDir) {
-        Path logsDir = logDir(geminiDir);
+        LoginLogSnapshot cli = latestLoginLogInDir(logDir(geminiDir));
+        if (cli != null) {
+            return cli;
+        }
+        LoginLogSnapshot desktop = latestLoginLogInDir(desktopLogDir(geminiDir));
+        if (desktop != null) {
+            return desktop;
+        }
+        String fallback = accounts(geminiDir.resolve("google_accounts.json")).active();
+        return fallback == null ? LoginLogSnapshot.EMPTY : new LoginLogSnapshot(fallback, "");
+    }
+
+    private static LoginLogSnapshot latestLoginLogInDir(Path logsDir) {
         try {
             if (Files.isDirectory(logsDir)) {
                 List<Path> logs;
@@ -397,10 +435,9 @@ public final class AgyNativeLogin {
                 }
             }
         } catch (IOException unreadable) {
-            // Fall through to the legacy account file fallback.
+            // Fall through to the next account source.
         }
-        String fallback = accounts(geminiDir.resolve("google_accounts.json")).active();
-        return fallback == null ? LoginLogSnapshot.EMPTY : new LoginLogSnapshot(fallback, "");
+        return null;
     }
 
     /** The Gemini home agy uses ({@code ~/.gemini}), overridable for tests and relocated homes. */
@@ -418,6 +455,160 @@ public final class AgyNativeLogin {
 
     static Path logDir(Path geminiDir) {
         return geminiDir.resolve(APP_DATA_DIR).resolve("log");
+    }
+
+    static Path desktopLogDir(Path geminiDir) {
+        return geminiDir.resolve(DESKTOP_APP_DATA_DIR).resolve("log");
+    }
+
+    /**
+     * Auto-discover the signed-in Google account email from Antigravity Desktop's
+     * {@code User/globalStorage/state.vscdb} ({@code antigravityAuthStatus} entry).
+     * Reads ONLY the non-secret {@code email} field — never reads, logs, or exposes tokens.
+     * Gated to the host's default Gemini dir unless {@link #DESKTOP_STATE_DB_PROPERTY} is set,
+     * so isolated per-account or test {@code GEMINI_HOME} profiles never inherit host state.
+     */
+    static String desktopAccount() {
+        String override = System.getProperty(DESKTOP_STATE_DB_PROPERTY);
+        if (override != null && !override.isBlank()) {
+            return accountFromDesktopStateDb(Path.of(override.strip()));
+        }
+        if (!isDefaultHostGeminiDir(geminiDir())) {
+            return null;
+        }
+        String osName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        boolean windows = osName.contains("win");
+        boolean mac = osName.contains("mac");
+        Path home = Path.of(System.getProperty("user.home", ""));
+        for (Path candidate : desktopStateDbCandidates(System.getenv(), home, windows, mac)) {
+            String email = accountFromDesktopStateDb(candidate);
+            if (email != null) {
+                return email;
+            }
+        }
+        return null;
+    }
+
+    static List<Path> desktopStateDbCandidates(Map<String, String> env, Path home, boolean windows, boolean mac) {
+        Set<Path> candidates = new LinkedHashSet<>();
+        if (windows) {
+            String appData = envIgnoreCase(env, "APPDATA");
+            if (appData != null && !appData.isBlank()) {
+                candidates.add(Path.of(appData.strip())
+                        .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+            }
+            if (home != null) {
+                candidates.add(home.resolve("AppData").resolve("Roaming")
+                        .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+            }
+            String localAppData = envIgnoreCase(env, "LOCALAPPDATA");
+            if (localAppData != null && !localAppData.isBlank()) {
+                candidates.add(Path.of(localAppData.strip())
+                        .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+            }
+            if (home != null) {
+                candidates.add(home.resolve("AppData").resolve("Local")
+                        .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+            }
+        } else if (mac) {
+            if (home != null) {
+                candidates.add(home.resolve("Library").resolve("Application Support")
+                        .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+            }
+        } else {
+            String xdgConfig = env == null ? null : env.get("XDG_CONFIG_HOME");
+            if (xdgConfig != null && !xdgConfig.isBlank()) {
+                candidates.add(Path.of(xdgConfig.strip())
+                        .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+            }
+            if (home != null) {
+                candidates.add(home.resolve(".config")
+                        .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+            }
+        }
+        return List.copyOf(candidates);
+    }
+
+    /**
+     * Read ONLY the non-secret {@code email} field from Antigravity Desktop's {@code state.vscdb}
+     * ({@code ItemTable.key = 'antigravityAuthStatus'}). Opens read-only and falls back to a
+     * short-lived temp copy if Antigravity Desktop holds an open file lock (common on Windows).
+     */
+    static String accountFromDesktopStateDb(Path dbPath) {
+        if (dbPath == null || !Files.isRegularFile(dbPath)) {
+            return null;
+        }
+        try {
+            return readEmailFromStateDb(dbPath);
+        } catch (SQLException lockedOrBusy) {
+            Path snapshot = null;
+            try {
+                snapshot = Files.createTempFile("kompile-agy-state-", ".vscdb");
+                Files.copy(dbPath, snapshot, StandardCopyOption.REPLACE_EXISTING);
+                return readEmailFromStateDb(snapshot);
+            } catch (Exception unreadable) {
+                return null;
+            } finally {
+                if (snapshot != null) {
+                    try {
+                        Files.deleteIfExists(snapshot);
+                    } catch (IOException ignored) {
+                        // Best effort cleanup
+                    }
+                }
+            }
+        } catch (Exception unreadable) {
+            return null;
+        }
+    }
+
+    private static String readEmailFromStateDb(Path dbPath) throws SQLException {
+        SQLiteConfig config = new SQLiteConfig();
+        config.setReadOnly(true);
+        config.setBusyTimeout(1500);
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath.toAbsolutePath(), config.toProperties());
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT value FROM ItemTable WHERE key = ? LIMIT 1")) {
+            ps.setString(1, DESKTOP_AUTH_STATUS_KEY);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                String raw = rs.getString(1);
+                if (raw == null || raw.isBlank()) {
+                    return null;
+                }
+                JsonNode root = JSON.readTree(raw);
+                JsonNode emailNode = root.path("email");
+                if (emailNode.isTextual()) {
+                    String email = emailNode.asText().strip();
+                    if (!email.isEmpty() && email.contains("@")) {
+                        return email;
+                    }
+                }
+                return null;
+            }
+        } catch (SQLException sqlEx) {
+            throw sqlEx;
+        } catch (Exception malformed) {
+            return null;
+        }
+    }
+
+    private static String envIgnoreCase(Map<String, String> env, String key) {
+        if (env == null || key == null) {
+            return null;
+        }
+        String direct = env.get(key);
+        if (direct != null) {
+            return direct;
+        }
+        for (Map.Entry<String, String> entry : env.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     /**
