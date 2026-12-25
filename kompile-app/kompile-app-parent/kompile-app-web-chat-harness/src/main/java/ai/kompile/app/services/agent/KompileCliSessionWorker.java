@@ -1120,8 +1120,13 @@ public final class KompileCliSessionWorker implements AutoCloseable {
     static Path privateDirectory(Path workspace) throws IOException {
         Path root = workspace.toRealPath(); Path directory = root.resolve(".kompile");
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
-            try { Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))); }
-            catch (FileAlreadyExistsException raced) { /* verify below */ }
+            try {
+                if (directory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                    Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+                } else {
+                    Files.createDirectory(directory);
+                }
+            } catch (FileAlreadyExistsException raced) { /* verify below */ }
         }
         if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
                 || !directory.toRealPath().getParent().equals(root)) throw new IOException("Invalid product private directory");

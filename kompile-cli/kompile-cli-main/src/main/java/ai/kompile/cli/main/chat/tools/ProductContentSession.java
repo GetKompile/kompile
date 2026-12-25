@@ -763,26 +763,36 @@ public final class ProductContentSession {
             throw new SecurityException("Symlink forbidden", e);
         }
     }
-    /** Anchored NOFOLLOW handles: no follow-the-link fallback on non-POSIX filesystems. */
+    /** Anchored NOFOLLOW handles on Linux; symlink-checked NOFOLLOW channel fallback on macOS/Windows. */
     private byte[] read(Path file, int limit) throws IOException { safe(file); return readAnchored(file, limit); }
     private byte[] readAnchored(Path file, int limit) throws IOException {
         List<SecureDirectoryStream<Path>> handles = new ArrayList<>();
         try {
             Path absolute = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(file, "Symlink forbidden");
             DirectoryStream<Path> opened = Files.newDirectoryStream(absolute.getRoot());
-            if (!(opened instanceof SecureDirectoryStream<Path> root)) { opened.close(); throw new IOException("Secure directory handles required"); }
+            if (!(opened instanceof SecureDirectoryStream<Path> root)) {
+                opened.close();
+                require(!Files.isSymbolicLink(absolute) && Files.isRegularFile(absolute, LinkOption.NOFOLLOW_LINKS),
+                        "Regular file required");
+                try (SeekableByteChannel channel = Files.newByteChannel(absolute, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+                    return readChannelLimited(channel, limit);
+                }
+            }
             handles.add(root); SecureDirectoryStream<Path> current = root;
             Path relative = absolute.getRoot().relativize(absolute);
             for (int i = 0; i < relative.getNameCount() - 1; i++) {
                 current = current.newDirectoryStream(relative.getName(i), LinkOption.NOFOLLOW_LINKS); handles.add(current);
             }
             try (SeekableByteChannel channel = current.newByteChannel(relative.getFileName(), Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
-                require(channel.size() <= limit, "Artifact byte limit exceeded");
-                ByteArrayOutputStream bytes = new ByteArrayOutputStream(); ByteBuffer buffer = ByteBuffer.allocate(8192);
-                for (int count; (count = channel.read(buffer)) >= 0;) { require(bytes.size() + count <= limit, "Artifact byte limit exceeded"); bytes.write(buffer.array(), 0, count); buffer.clear(); }
-                return bytes.toByteArray();
+                return readChannelLimited(channel, limit);
             }
         } finally { for (int i = handles.size() - 1; i >= 0; i--) handles.get(i).close(); }
+    }
+    private static byte[] readChannelLimited(SeekableByteChannel channel, int limit) throws IOException {
+        require(channel.size() <= limit, "Artifact byte limit exceeded");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(); ByteBuffer buffer = ByteBuffer.allocate(8192);
+        for (int count; (count = channel.read(buffer)) >= 0;) { require(bytes.size() + count <= limit, "Artifact byte limit exceeded"); bytes.write(buffer.array(), 0, count); buffer.clear(); }
+        return bytes.toByteArray();
     }
     private List<Path> children(Path dir, int limit) throws IOException {
         safe(dir); if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return List.of();

@@ -49,10 +49,9 @@ public final class KompileCliLauncher {
         if (!configured.isEmpty()) return configured;
 
         Path install = KompileHome.installDirectory().toPath().toAbsolutePath().normalize();
-        String binaryName = isWindows() ? "kompile.exe" : "kompile";
         Path binary = firstExecutable(
-                install.resolve("bin").resolve(binaryName),
-                KompileHome.binDirectory().toPath().resolve(binaryName));
+                resolveInstalledLauncher(install),
+                resolveInstalledLauncherInBin(KompileHome.binDirectory().toPath()));
         if (binary != null) return List.of(binary.toString());
         Path home = KompileHome.homeDirectory().toPath();
         Path jar = firstJar(
@@ -61,10 +60,44 @@ public final class KompileCliLauncher {
                 home.resolve("lib/kompile-cli.jar"),
                 home.resolve("lib/kompile-cli-harness.jar"));
         if (jar != null) return List.of(JavaRuntimeLocator.javaExecutable(), "-jar", jar.toString());
-        binary = findOnPath(binaryName);
+        binary = findLauncherOnPath();
         if (binary != null) return List.of(binary.toString());
         throw new IOException("No Kompile CLI found; set KOMPILE_CLI_BINARY / KOMPILE_CLI_JAR "
                 + "or install Kompile under " + install);
+    }
+
+    /** Candidate launcher filenames for the current OS, ordered by preference. */
+    public static List<String> executableNames() {
+        return isWindows()
+                ? List.of("kompile.exe", "kompile.cmd", "kompile.bat", "kompile")
+                : List.of("kompile");
+    }
+
+    /** Resolves an installed {@code bin/kompile*} launcher under {@code installDirectory}, or null. */
+    public static Path resolveInstalledLauncher(Path installDirectory) {
+        if (installDirectory == null) return null;
+        return resolveInstalledLauncherInBin(installDirectory.resolve("bin"));
+    }
+
+    /** Resolves a {@code kompile*} launcher directly inside a {@code bin} directory, or null. */
+    public static Path resolveInstalledLauncherInBin(Path binDirectory) {
+        if (binDirectory == null) return null;
+        for (String name : executableNames()) {
+            Path candidate = binDirectory.resolve(name).toAbsolutePath().normalize();
+            if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** Resolves a {@code kompile*} launcher on {@code PATH}, or null. */
+    public static Path findLauncherOnPath() {
+        for (String name : executableNames()) {
+            Path found = findOnPath(name);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     /** An explicitly configured binary or jar; empty when neither is configured. */

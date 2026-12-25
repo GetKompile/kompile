@@ -20,6 +20,7 @@ import {
   AuthCredentialInfo,
   AuthLoginFlowSnapshot,
   AuthProviderStatus,
+  AuthStatusDiagnostics,
   CliHarnessStatus,
   ErpConnectionStatus,
   HarnessAuthService,
@@ -69,10 +70,42 @@ export interface CliAuthDialogResult {
       <mat-dialog-content class="auth-body">
         <div *ngIf="error" class="auth-alert-row" role="alert">
           <p class="auth-alert">{{ error }}</p>
-          <button *ngIf="!loadingStatus && !providers.length" mat-stroked-button type="button"
-            data-testid="auth-retry-btn" (click)="loadStatus(undefined, true)">
-            Retry
-          </button>
+          <div class="auth-alert-actions">
+            <button *ngIf="!loadingStatus && !statusDiagnostics" mat-button type="button"
+              data-testid="auth-diagnostics-btn" (click)="fetchDiagnostics()">
+              Diagnostics
+            </button>
+            <button *ngIf="!loadingStatus && !providers.length" mat-stroked-button type="button"
+              data-testid="auth-retry-btn" (click)="loadStatus(undefined, true)">
+              Retry
+            </button>
+          </div>
+        </div>
+        <div *ngIf="statusDiagnostics as diag" class="auth-diagnostics-box" data-testid="auth-diagnostics-box">
+          <div class="auth-diagnostics-header">
+            <strong>
+              Auth Status Diagnostics
+              <span *ngIf="diag.phase"> · phase: <code>{{ diag.phase }}</code></span>
+              <span *ngIf="diag.elapsedMs != null"> ({{ formatElapsed(diag.elapsedMs) }})</span>
+            </strong>
+            <button mat-button type="button" data-testid="auth-copy-diagnostics-btn"
+              (click)="copyText(formatDiagnosticsText(diag), 'Auth diagnostics copied')">
+              <mat-icon>content_copy</mat-icon> Copy
+            </button>
+          </div>
+          <div class="auth-diagnostics-meta">
+            <span *ngIf="diag.os">OS: <code>{{ diag.os }}</code><span *ngIf="diag.arch"> ({{ diag.arch }})</span></span>
+            <span *ngIf="diag.launcher">Launcher: <code>{{ diag.launcher }}</code></span>
+            <span *ngIf="diag.workerNote">Worker: <code>{{ diag.workerNote }}</code></span>
+            <span *ngIf="diag.fallbackNote">Fallback: <code>{{ diag.fallbackNote }}</code></span>
+          </div>
+          <ul *ngIf="diag.events?.length" class="auth-diagnostics-events">
+            <li *ngFor="let ev of diag.events"><code>{{ ev }}</code></li>
+          </ul>
+          <pre *ngIf="diag.workerStderr" class="auth-diagnostics-stderr"><strong>Worker stderr:</strong>&#10;{{ diag.workerStderr }}</pre>
+          <pre *ngIf="diag.workerStdout" class="auth-diagnostics-stderr"><strong>Worker stdout (pre-ready):</strong>&#10;{{ diag.workerStdout }}</pre>
+          <pre *ngIf="diag.fallbackStderr" class="auth-diagnostics-stderr"><strong>Fallback stderr:</strong>&#10;{{ diag.fallbackStderr }}</pre>
+          <pre *ngIf="diag.fallbackStdout" class="auth-diagnostics-stderr"><strong>Fallback stdout:</strong>&#10;{{ diag.fallbackStdout }}</pre>
         </div>
         <p *ngIf="notice" class="auth-notice" role="status">{{ notice }}</p>
 
@@ -761,6 +794,9 @@ export interface CliAuthDialogResult {
 
         <p *ngIf="loadingStatus && !providers.length && !error" class="auth-loading-state" role="status" data-testid="auth-loading-state">
           Loading provider accounts and sign-in status from Kompile CLI…
+          <span *ngIf="livePhaseSummary" class="auth-loading-phase" data-testid="auth-loading-phase">
+            {{ livePhaseSummary }}
+          </span>
         </p>
 
         <p *ngIf="!loadingStatus && !providers.length && !error && (activeTab === 'llm' || activeTab === 'integration')" role="status">
@@ -779,9 +815,17 @@ export interface CliAuthDialogResult {
     .auth-header h2 { margin: 0; padding: 0; }
     .auth-subtitle { margin: 4px 0 0; font-size: 0.85rem; color: var(--text-secondary, #6c757d); }
     .auth-body { padding-top: 12px; max-height: 70vh; }
-    .auth-alert-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
-    .auth-alert { color: var(--status-error-text, #c62828); margin: 0; }
-    .auth-loading-state { color: var(--text-secondary, #6c757d); margin: 16px 0; font-size: 0.9rem; }
+    .auth-alert-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+    .auth-alert-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .auth-alert { color: var(--status-error-text, #c62828); margin: 0; word-break: break-word; }
+    .auth-loading-state { color: var(--text-secondary, #6c757d); margin: 16px 0; font-size: 0.9rem; display: flex; flex-direction: column; gap: 4px; }
+    .auth-loading-phase { font-size: 0.8rem; opacity: 0.9; font-family: monospace; }
+    .auth-diagnostics-box { border: 1px solid var(--border-color, #dee2e6); border-radius: 6px; padding: 10px 12px; margin: 0 0 12px; background: var(--bg-surface, rgba(127, 127, 127, 0.05)); font-size: 0.8rem; }
+    .auth-diagnostics-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .auth-diagnostics-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 6px; color: var(--text-secondary, #6c757d); }
+    .auth-diagnostics-meta code, .auth-diagnostics-header code { word-break: break-all; }
+    .auth-diagnostics-events { margin: 4px 0 6px; padding-left: 18px; max-height: 120px; overflow: auto; }
+    .auth-diagnostics-stderr { margin: 6px 0 0; padding: 6px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.06); white-space: pre-wrap; word-break: break-word; max-height: 140px; overflow: auto; font-size: 0.76rem; }
     .auth-notice { color: var(--color-primary, #1976d2); margin: 0 0 12px; }
     .auth-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid var(--border-color, #dee2e6); padding-bottom: 8px; }
     .auth-tabs button { border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; padding: 6px 12px; font: inherit; font-size: 0.86rem; font-weight: 500; cursor: pointer; }
@@ -877,6 +921,8 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   error = '';
   notice = '';
   changed = false;
+  statusDiagnostics: AuthStatusDiagnostics | null = null;
+  livePhaseSummary = '';
 
   selectedMethod = '';
   oauthCredentialName = '';
@@ -914,6 +960,7 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   erpSecret = '';
 
   private pollTimer?: ReturnType<typeof setInterval>;
+  private diagTimer?: ReturnType<typeof setInterval>;
   private readonly subs = new Subscription();
 
   constructor(
@@ -984,6 +1031,7 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.stopPolling();
+    this.stopDiagnosticsPolling();
     if (this.flow && !this.flow.done) {
       this.auth.cancelLogin(this.flow.flowId).subscribe({ error: () => undefined });
     }
@@ -1023,20 +1071,98 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   loadStatus(preferredProvider?: string, forceRefresh = false): void {
     this.loadingStatus = true;
     this.error = '';
+    this.statusDiagnostics = null;
+    this.livePhaseSummary = '';
+    this.startDiagnosticsPolling();
     this.subs.add(this.auth.getStatus(forceRefresh).subscribe({
       next: res => {
         this.loadingStatus = false;
+        this.stopDiagnosticsPolling();
+        this.livePhaseSummary = '';
         if (!res.ok) {
           this.error = res.error || 'Could not load authentication status.';
           return;
         }
+        this.statusDiagnostics = null;
         this.applyStatusResponse(res, preferredProvider);
       },
       error: err => {
         this.loadingStatus = false;
+        this.stopDiagnosticsPolling();
+        this.livePhaseSummary = '';
         this.error = this.errorMessage(err, 'Could not load authentication status from Kompile CLI.');
+        const embeddedDiag = err?.error?.diagnostics as AuthStatusDiagnostics | undefined;
+        if (embeddedDiag && typeof embeddedDiag === 'object') {
+          this.statusDiagnostics = embeddedDiag;
+        } else if (err?.name === 'TimeoutError' || err?.status === 0 || err?.status === 504) {
+          this.fetchDiagnostics();
+        }
       }
     }));
+  }
+
+  fetchDiagnostics(): void {
+    this.subs.add(this.auth.getDiagnostics().subscribe({
+      next: diag => {
+        if (diag) {
+          this.statusDiagnostics = diag;
+        }
+      },
+      error: () => undefined
+    }));
+  }
+
+  formatElapsed(ms: number | undefined): string {
+    if (ms == null || ms < 0) return '';
+    return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+  }
+
+  formatDiagnosticsText(diag: AuthStatusDiagnostics): string {
+    const lines: string[] = [];
+    if (this.error) lines.push(`error: ${this.error}`);
+    if (diag.phase) lines.push(`phase: ${diag.phase} (${this.formatElapsed(diag.elapsedMs)})`);
+    if (diag.os) lines.push(`os: ${diag.os}${diag.arch ? ` (${diag.arch})` : ''}`);
+    if (diag.launcher) lines.push(`launcher: ${diag.launcher}`);
+    if (diag.workerNote) lines.push(`worker: ${diag.workerNote}`);
+    if (diag.fallbackNote) lines.push(`fallback: ${diag.fallbackNote}`);
+    if (diag.events?.length) {
+      lines.push('events:');
+      for (const ev of diag.events) lines.push(`  ${ev}`);
+    }
+    if (diag.workerStderr) lines.push(`workerStderr:\n${diag.workerStderr}`);
+    if (diag.workerStdout) lines.push(`workerStdout:\n${diag.workerStdout}`);
+    if (diag.fallbackStderr) lines.push(`fallbackStderr:\n${diag.fallbackStderr}`);
+    if (diag.fallbackStdout) lines.push(`fallbackStdout:\n${diag.fallbackStdout}`);
+    return lines.join('\n');
+  }
+
+  private startDiagnosticsPolling(): void {
+    this.stopDiagnosticsPolling();
+    this.diagTimer = setInterval(() => {
+      if (!this.loadingStatus) {
+        this.stopDiagnosticsPolling();
+        return;
+      }
+      this.subs.add(this.auth.getDiagnostics().subscribe({
+        next: diag => {
+          if (!this.loadingStatus || !diag) return;
+          const parts: string[] = [];
+          if (diag.phase) parts.push(`phase: ${diag.phase}`);
+          if (diag.elapsedMs != null) parts.push(this.formatElapsed(diag.elapsedMs));
+          if (diag.launcher) parts.push(`launcher: ${diag.launcher}`);
+          if (diag.workerNote) parts.push(`worker: ${diag.workerNote}`);
+          this.livePhaseSummary = parts.join(' · ');
+        },
+        error: () => undefined
+      }));
+    }, 3000);
+  }
+
+  private stopDiagnosticsPolling(): void {
+    if (this.diagTimer) {
+      clearInterval(this.diagTimer);
+      this.diagTimer = undefined;
+    }
   }
 
   private applyStatusResponse(res: {

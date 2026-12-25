@@ -225,10 +225,14 @@ public final class WebAuthBridge {
             ObjectNode status = buildStatus(
                     CredentialStore.create(),
                     new OAuthProviderRegistry(),
-                    NativeProbes.live());
+                    OAuthClientSettings.create(),
+                    ObsidianVaultRegistry.create(CredentialStore.create()),
+                    NativeProbes.live(),
+                    line -> emitDiag(err, line));
             out.println(MAPPER.writeValueAsString(status));
             return 0;
         } catch (Throwable t) {
+            emitDiag(err, "runWebStatus failed: " + messageOf(t));
             out.println(errorJson("Failed to read authentication status: " + messageOf(t)));
             return 1;
         } finally {
@@ -279,8 +283,16 @@ public final class WebAuthBridge {
              PrintStream quiet = new PrintStream(OutputStream.nullOutputStream(), false, StandardCharsets.UTF_8)) {
             System.setOut(quiet);
             System.setErr(quiet);
-            return runWorkerLoop(reader, writer, CredentialStore.create(), new OAuthProviderRegistry(), NativeProbes.live());
+            emitDiag(origErr, "worker ready os=" + System.getProperty("os.name", "unknown"));
+            return runWorkerLoop(
+                    reader,
+                    writer,
+                    CredentialStore.create(),
+                    new OAuthProviderRegistry(),
+                    NativeProbes.live(),
+                    line -> emitDiag(origErr, line));
         } catch (Throwable t) {
+            emitDiag(origErr, "worker fatal: " + messageOf(t));
             wireOut.println(errorJson("Auth worker failed: " + messageOf(t)));
             return 1;
         } finally {
@@ -295,6 +307,16 @@ public final class WebAuthBridge {
             CredentialStore store,
             OAuthProviderRegistry registry,
             NativeProbes probes) throws IOException {
+        return runWorkerLoop(reader, writer, store, registry, probes, null);
+    }
+
+    static int runWorkerLoop(
+            BufferedReader reader,
+            PrintWriter writer,
+            CredentialStore store,
+            OAuthProviderRegistry registry,
+            NativeProbes probes,
+            java.util.function.Consumer<String> diagSink) throws IOException {
         ObjectNode ready = MAPPER.createObjectNode();
         ready.put("type", "ready");
         writer.println(MAPPER.writeValueAsString(ready));
@@ -330,7 +352,13 @@ public final class WebAuthBridge {
                 }
                 ObjectNode payload;
                 if ("status".equals(op)) {
-                    payload = buildStatus(store, registry, probes);
+                    payload = buildStatus(
+                            store,
+                            registry,
+                            OAuthClientSettings.create(),
+                            ObsidianVaultRegistry.create(store),
+                            probes,
+                            diagSink);
                 } else if ("action".equals(op)) {
                     payload = handleAction(frame.path("request"), store, registry);
                 } else if ("cli".equals(op)) {
@@ -473,12 +501,67 @@ public final class WebAuthBridge {
     private record ProbeResult<T>(T value, String error) {
     }
 
+    private static void emitDiag(PrintStream err, String line) {
+        if (err == null || line == null || line.isBlank()) {
+            return;
+        }
+        try {
+            err.println("[auth-probe] " + line);
+            err.flush();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static <T> CompletableFuture<T> timedProbe(
+            String name,
+            Supplier<T> probe,
+            ExecutorService pool,
+            long startedNanos,
+            Map<String, Long> probeMillis,
+            java.util.function.Consumer<String> diagSink) {
+        return CompletableFuture.supplyAsync(() -> {
+            long pStart = System.nanoTime();
+            try {
+                T result = probe.get();
+                long durMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pStart);
+                probeMillis.put(name, durMs);
+                if (diagSink != null) {
+                    diagSink.accept(name + "=" + durMs + "ms (+"
+                            + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos) + "ms)");
+                }
+                return result;
+            } catch (Throwable t) {
+                long durMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pStart);
+                probeMillis.put(name, durMs);
+                if (diagSink != null) {
+                    diagSink.accept(name + "=error:" + messageOf(t) + " (" + durMs + "ms)");
+                }
+                throw t;
+            }
+        }, pool);
+    }
+
     static ObjectNode buildStatus(
             CredentialStore store,
             OAuthProviderRegistry registry,
             OAuthClientSettings clientSettings,
             ObsidianVaultRegistry obsidianVaults,
             NativeProbes probes) throws IOException {
+        return buildStatus(store, registry, clientSettings, obsidianVaults, probes, null);
+    }
+
+    static ObjectNode buildStatus(
+            CredentialStore store,
+            OAuthProviderRegistry registry,
+            OAuthClientSettings clientSettings,
+            ObsidianVaultRegistry obsidianVaults,
+            NativeProbes probes,
+            java.util.function.Consumer<String> diagSink) throws IOException {
+        long startedNanos = System.nanoTime();
+        if (diagSink != null) {
+            diagSink.accept("status start os=" + System.getProperty("os.name", "unknown"));
+        }
+        Map<String, Long> probeMillis = new java.util.concurrent.ConcurrentHashMap<>();
         ExecutorService probePool = Executors.newFixedThreadPool(5, runnable -> {
             Thread t = new Thread(runnable, "kompile-web-auth-probe");
             t.setDaemon(true);
@@ -491,18 +574,17 @@ public final class WebAuthBridge {
         ProbeResult<List<SourceInfo>> vendorChatsProbe;
         try {
             CompletableFuture<NativeCliAuth.AgyAccountState> agyFuture =
-                    CompletableFuture.supplyAsync(probes::agyState, probePool);
+                    timedProbe("agy", probes::agyState, probePool, startedNanos, probeMillis, diagSink);
             CompletableFuture<AgyNativeLogin.Accounts> agyAccountsFuture =
-                    CompletableFuture.supplyAsync(probes::agyAccounts, probePool);
+                    timedProbe("agyAccounts", probes::agyAccounts, probePool, startedNanos, probeMillis, diagSink);
             CompletableFuture<LiveModelDiscovery.ClaudeCodeLogin> claudeFuture =
-                    CompletableFuture.supplyAsync(probes::claudeLogin, probePool);
+                    timedProbe("claude", probes::claudeLogin, probePool, startedNanos, probeMillis, diagSink);
             CompletableFuture<List<HarnessInstaller.HarnessStatus>> harnessesFuture =
-                    CompletableFuture.supplyAsync(probes::harnesses, probePool);
+                    timedProbe("harnesses", probes::harnesses, probePool, startedNanos, probeMillis, diagSink);
             CompletableFuture<List<SourceInfo>> vendorChatsFuture =
-                    CompletableFuture.supplyAsync(probes::vendorChatSources, probePool);
+                    timedProbe("vendorChats", probes::vendorChatSources, probePool, startedNanos, probeMillis, diagSink);
 
             // Shared wall-clock deadline (15s total) so stalled probes never stack into 61s.
-            long startedNanos = System.nanoTime();
             long overallDeadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(15);
             long fastDeadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(8);
             harnessesProbe = awaitProbeUntil(harnessesFuture, List.of(), fastDeadlineNanos, 8);
@@ -513,6 +595,15 @@ public final class WebAuthBridge {
             agyAccountsProbe = awaitProbeUntil(agyAccountsFuture, null, overallDeadlineNanos, 15);
         } finally {
             probePool.shutdownNow();
+        }
+        long probesTotalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+        if (diagSink != null) {
+            diagSink.accept("status probes done total=" + probesTotalMs + "ms"
+                    + (harnessesProbe.error() != null ? " harnessesErr=" + harnessesProbe.error() : "")
+                    + (vendorChatsProbe.error() != null ? " vendorChatsErr=" + vendorChatsProbe.error() : "")
+                    + (agyProbe.error() != null ? " agyErr=" + agyProbe.error() : "")
+                    + (claudeProbe.error() != null ? " claudeErr=" + claudeProbe.error() : "")
+                    + (agyAccountsProbe.error() != null ? " agyAccountsErr=" + agyAccountsProbe.error() : ""));
         }
 
         NativeCliAuth.AgyAccountState agyState = agyProbe.value() != null

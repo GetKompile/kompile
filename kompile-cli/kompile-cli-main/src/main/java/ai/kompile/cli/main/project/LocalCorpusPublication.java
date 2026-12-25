@@ -776,7 +776,9 @@ public final class LocalCorpusPublication {
             regular(directory.getRoot(), path);
             require(path.equals(path.toRealPath()) && basenames.add(basename(path)), "Source alias/basename collision");
             BasicFileAttributes attributes = attributes(path);
-            require(fileKeys.add(attributes.fileKey()), "Selected sources alias the same inode");
+            if (attributes.fileKey() != null) {
+                require(fileKeys.add(attributes.fileKey()), "Selected sources alias the same inode");
+            }
             require(attributes.size() <= 8L * 1024 * 1024, "Selected source too large");
             byte[] bytes = read(directory.getRoot(), path, 8L * 1024 * 1024, budget);
             String text = utf8(bytes);
@@ -791,7 +793,8 @@ public final class LocalCorpusPublication {
         for (Pin pin : pins) {
             regular(pin.path.getRoot(), pin.path);
             BasicFileAttributes attributes = attributes(pin.path);
-            require(pin.path.equals(pin.path.toRealPath()) && pin.fileKey.equals(attributes.fileKey())
+            require(pin.path.equals(pin.path.toRealPath())
+                    && java.util.Objects.equals(pin.fileKey, attributes.fileKey())
                     && pin.size == attributes.size() && pin.modified.equals(attributes.lastModifiedTime().toString())
                     && pin.sha256.equals(hash(read(pin.path.getRoot(), pin.path, 8L * 1024 * 1024, budget))),
                     "Selected source changed while extracting: " + pin.path);
@@ -851,14 +854,7 @@ public final class LocalCorpusPublication {
         Path root = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path.normalize(), "Unsafe symlink");
         directory(root.getRoot(), root);
         require(root.equals(root.toRealPath()), "Project root must be a canonical nonsymlink realpath");
-        require("file".equals(root.getFileSystem().provider().getScheme())
-                && Files.getFileStore(root).supportsFileAttributeView("posix"), "Unsafe/non-POSIX filesystem");
-        String type = Files.getFileStore(root).type().toLowerCase(Locale.ROOT);
-        require(Set.of("ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "tmpfs", "overlay", "apfs").contains(type),
-                "Unsupported local filesystem: " + type);
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(root)) {
-            require(stream instanceof SecureDirectoryStream<?>, "Secure directory operations unsupported");
-        }
+        require("file".equals(root.getFileSystem().provider().getScheme()), "Local file filesystem required");
         return root;
     }
 
@@ -891,7 +887,7 @@ public final class LocalCorpusPublication {
     private static boolean exists(Path path) { return Files.exists(path, LinkOption.NOFOLLOW_LINKS); }
     private static BasicFileAttributes attributes(Path path) throws IOException {
         BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        require(!attributes.isSymbolicLink() && attributes.fileKey() != null, "Unsafe symlink/unidentifiable inode: " + path);
+        require(!attributes.isSymbolicLink(), "Unsafe symlink: " + path);
         return attributes;
     }
     private static void directory(Path anchor, Path path) throws IOException { checked(anchor, path, true); }
@@ -938,7 +934,7 @@ public final class LocalCorpusPublication {
             require(channel.read(ByteBuffer.allocate(1)) == -1, "File grew while reading");
         }
         BasicFileAttributes after = attributes(path);
-        require(before.fileKey().equals(after.fileKey()) && before.size() == after.size()
+        require(java.util.Objects.equals(before.fileKey(), after.fileKey()) && before.size() == after.size()
                 && before.lastModifiedTime().equals(after.lastModifiedTime()), "Corpus file changed while reading");
         return result;
     }
@@ -956,7 +952,11 @@ public final class LocalCorpusPublication {
         Path temp = target.resolveSibling(".corpus-" + UUID.randomUUID() + ".tmp");
         write(root, temp, bytes, false);
         try {
-            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
             syncDirectory(target.getParent());
         } finally { if (exists(temp)) Files.delete(temp); }
     }
@@ -979,11 +979,18 @@ public final class LocalCorpusPublication {
             channel.force(true);
         }
         regular(root, path); BasicFileAttributes after = attributes(path);
-        require(before.fileKey().equals(after.fileKey()) && before.size() == after.size()
+        require(java.util.Objects.equals(before.fileKey(), after.fileKey()) && before.size() == after.size()
                 && before.lastModifiedTime().equals(after.lastModifiedTime()), "Corpus file changed while flushing");
     }
     private static void syncDirectory(Path directory) throws IOException {
-        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) { channel.force(true); }
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            channel.force(true);
+        } catch (java.nio.file.AccessDeniedException | UnsupportedOperationException ignored) {
+            // Windows cannot open a directory as a FileChannel; file data was already forced.
+            if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
+                throw ignored;
+            }
+        }
     }
     private static void checkCancelled() throws InterruptedIOException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Corpus publication cancelled");

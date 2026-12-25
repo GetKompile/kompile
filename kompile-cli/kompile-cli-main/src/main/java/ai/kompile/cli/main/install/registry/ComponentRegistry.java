@@ -345,7 +345,8 @@ public class ComponentRegistry {
      */
     private String buildGitHubReleaseUrl(String componentId, String platform) {
         String tagName = "v" + version;
-        String fileName = componentId + "-" + version + "-" + platform + ".tar.gz";
+        String ext = platform != null && platform.startsWith("windows-") ? ".zip" : ".tar.gz";
+        String fileName = componentId + "-" + version + "-" + platform + ext;
         return String.format(GITHUB_RELEASES_BASE + "%s/%s", githubRepo, tagName, fileName);
     }
 

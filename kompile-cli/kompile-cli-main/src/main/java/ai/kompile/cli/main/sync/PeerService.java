@@ -1455,7 +1455,7 @@ public final class PeerService {
     private static Path resolveInstallRootFor(Path scopeHome) {
         if (Files.isDirectory(scopeHome.resolve("lib"))
                 || Files.isDirectory(scopeHome.resolve("extensions"))
-                || Files.isRegularFile(scopeHome.resolve("bin/kompile"))
+                || ai.kompile.cli.common.util.KompileCliLauncher.resolveInstalledLauncher(scopeHome) != null
                 || Files.isRegularFile(scopeHome.resolve(".dist-info.json"))) {
             return scopeHome;
         }

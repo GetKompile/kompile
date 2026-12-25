@@ -542,9 +542,14 @@ public final class ProjectArchiveService {
                                      Predicate<String> includedFiles,
                                      String payloadPrefix) throws IOException {
         SnapshotCollector collector = new SnapshotCollector();
-        try (SecureDirectoryStream<Path> secureRoot = openSecureDirectory(root)) {
-            captureDirectory(secureRoot, "", excludedPaths, options, zip, collector,
-                    includedFiles, payloadPrefix);
+        try (SecureDirectoryStream<Path> secureRoot = openSecureDirectoryIfSupported(root)) {
+            if (secureRoot != null) {
+                captureDirectory(secureRoot, "", excludedPaths, options, zip, collector,
+                        includedFiles, payloadPrefix);
+            } else {
+                captureDirectoryDirect(root, "", excludedPaths, options, zip, collector,
+                        includedFiles, payloadPrefix);
+            }
         }
         if (collector.projectDescriptor == null) {
             throw new IOException("Selected project inventory does not contain "
@@ -664,7 +669,145 @@ public final class ProjectArchiveService {
         }
     }
 
-    private static SecureDirectoryStream<Path> openSecureDirectory(Path root) throws IOException {
+    private void captureDirectoryDirect(Path directory, String prefix,
+                                        Set<String> excludedPaths, ProjectArchiveExportOptions options,
+                                        ZipOutputStream zip, SnapshotCollector collector,
+                                        Predicate<String> includedFiles,
+                                        String payloadPrefix) throws IOException {
+        List<Path> names = new ArrayList<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+            for (Path child : stream) {
+                Path name = child.getFileName();
+                if (name == null) throw new IOException("Project contains an unnamed directory entry");
+                names.add(name);
+            }
+        }
+        names.sort(Comparator.comparing(Path::toString));
+        for (Path name : names) {
+            String relative = prefix.isEmpty() ? unix(name) : prefix + "/" + unix(name);
+            validateRelativePath(relative);
+            Path child = directory.resolve(name);
+            BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attrs.isSymbolicLink()) {
+                throw new IOException("Symbolic links are not supported: " + relative);
+            }
+            if (attrs.isDirectory()) {
+                if (relative.equals("data/pids")) {
+                    if (!options.allowRunning() && containsRegularFileDirect(child)) {
+                        throw new IOException("Project appears to be running (data/pids contains files); use allowRunning");
+                    }
+                    continue;
+                }
+                if (excludedDirectory(relative, options.includeSensitiveFiles())) continue;
+                captureDirectoryDirect(child, relative, excludedPaths, options, zip, collector,
+                        includedFiles, payloadPrefix);
+            } else if (attrs.isRegularFile()
+                    && includedFiles.test(relative)
+                    && !excludedPaths.contains(relative)
+                    && !excludedFile(relative, options.includeSensitiveFiles())) {
+                captureFileDirect(child, relative, attrs, options, zip, collector, payloadPrefix);
+            }
+        }
+    }
+
+    private void captureFileDirect(Path file, String relative,
+                                   BasicFileAttributes listedAttributes,
+                                   ProjectArchiveExportOptions options, ZipOutputStream zip,
+                                   SnapshotCollector collector, String payloadPrefix) throws IOException {
+        if (collector.entries.size() >= ProjectArchiveImportOptions.defaults().maxEntries()) {
+            throw new IOException("Project exceeds supported archive entry limit");
+        }
+        try (SeekableByteChannel channel = Files.newByteChannel(file, SECURE_READ_OPTIONS)) {
+            BasicFileAttributes openedAttributes = Files.readAttributes(
+                    file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            requireSameSecureFile(relative, listedAttributes, openedAttributes);
+            exportHook.afterFileOpened(relative);
+
+            byte[] descriptor = null;
+            if (relative.equals(KompileProjectStore.MANIFEST_FILE)) {
+                descriptor = readChannelBounded(channel, MAX_PROJECT_DESCRIPTOR_BYTES, relative);
+            }
+            if (containsEmbeddedSecret(channel, relative)) {
+                throw new IOException("Potential embedded credential in " + relative
+                        + "; remove it before exporting");
+            }
+
+            boolean executable = directExecutable(file);
+            channel.position(0);
+            MessageDigest digest = sha256();
+            long count = 0;
+            ByteBuffer buffer = ByteBuffer.allocate(BUFFER_SIZE);
+            if (zip != null) {
+                ZipEntry entry = new ZipEntry(payloadPrefix + relative);
+                entry.setTime(0);
+                zip.putNextEntry(entry);
+            }
+            int read;
+            while ((read = channel.read(buffer)) >= 0) {
+                if (read == 0) {
+                    buffer.clear();
+                    continue;
+                }
+                count = Math.addExact(count, read);
+                if (count > ProjectArchiveImportOptions.defaults().maxEntrySize()) {
+                    throw new IOException("Project file exceeds supported archive entry limit: " + relative);
+                }
+                digest.update(buffer.array(), 0, read);
+                if (zip != null) zip.write(buffer.array(), 0, read);
+                buffer.clear();
+            }
+            if (zip != null) zip.closeEntry();
+
+            BasicFileAttributes finishedAttributes = Files.readAttributes(
+                    file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            requireSameSecureFile(relative, openedAttributes, finishedAttributes);
+            if (collector.totalSize > ProjectArchiveImportOptions.defaults().maxTotalSize() - count) {
+                throw new IOException("Project exceeds supported archive total size limit");
+            }
+            collector.totalSize += count;
+            ProjectArchiveManifest.Entry item = new ProjectArchiveManifest.Entry(
+                    relative, count, HexFormat.of().formatHex(digest.digest()), executable);
+            String folded = relative.toLowerCase(Locale.ROOT);
+            if (!collector.foldedPaths.add(folded)) {
+                throw new IOException("Project contains case-colliding paths: " + relative);
+            }
+            collector.entries.add(item);
+            if (descriptor != null) collector.projectDescriptor = descriptor;
+        } catch (ArithmeticException e) {
+            throw new IOException("Project size exceeds supported archive range", e);
+        }
+    }
+
+    private static boolean directExecutable(Path file) throws IOException {
+        PosixFileAttributeView view = Files.getFileAttributeView(
+                file, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (view == null) return false;
+        try {
+            Set<PosixFilePermission> permissions = view.readAttributes().permissions();
+            return permissions.contains(PosixFilePermission.OWNER_EXECUTE)
+                    || permissions.contains(PosixFilePermission.GROUP_EXECUTE)
+                    || permissions.contains(PosixFilePermission.OTHERS_EXECUTE);
+        } catch (UnsupportedOperationException e) {
+            return false;
+        }
+    }
+
+    private static boolean containsRegularFileDirect(Path directory) throws IOException {
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+            for (Path child : stream) {
+                BasicFileAttributes attrs = Files.readAttributes(
+                        child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isSymbolicLink()) {
+                    throw new IOException("Symbolic links are not supported in data/pids");
+                }
+                if (attrs.isRegularFile()) return true;
+                if (attrs.isDirectory() && containsRegularFileDirect(child)) return true;
+            }
+            return false;
+        }
+    }
+
+    private static SecureDirectoryStream<Path> openSecureDirectoryIfSupported(Path root) throws IOException {
         Path parent = root.getParent();
         Path name = root.getFileName();
         if (parent == null || name == null) {
@@ -672,7 +815,12 @@ public final class ProjectArchiveService {
         }
         try (DirectoryStream<Path> parentStream = Files.newDirectoryStream(parent)) {
             if (!(parentStream instanceof SecureDirectoryStream<?>)) {
-                throw new IOException("Project filesystem does not support race-safe directory access");
+                BasicFileAttributes attrs = Files.readAttributes(
+                        root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
+                    throw new IOException("Project root must be a regular directory: " + root);
+                }
+                return null;
             }
             @SuppressWarnings("unchecked")
             SecureDirectoryStream<Path> secureParent = (SecureDirectoryStream<Path>) parentStream;

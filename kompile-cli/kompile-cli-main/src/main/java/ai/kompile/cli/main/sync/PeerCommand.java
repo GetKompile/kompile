@@ -105,13 +105,17 @@ public final class PeerCommand implements Callable<Integer> {
                 System.out.println("Kompile bootstrap HTTP server listening on " + server.bindHost() + ":" + server.port());
                 System.out.println("Allowlisted files:");
                 System.out.println("  /install.sh -> " + server.installScript());
+                server.windowsInstallScript().ifPresent(ps1 ->
+                        System.out.println("  /install.ps1 -> " + ps1));
                 for (PeerBootstrapHttpServer.ServedArchive a : server.archives()) {
                     System.out.printf("  /dist/%s (%d bytes, sha256=%s…) + .sha256%n",
                             a.filename(), a.size(), a.sha256().substring(0, 12));
                 }
                 System.out.println();
                 System.out.println("Run on the target box (requires Java 17+ on PATH; no SSH needed):");
-                System.out.println("  " + server.bootstrapCommand());
+                System.out.println("  Linux/macOS: " + server.bootstrapCommand());
+                server.windowsBootstrapCommand().ifPresent(winCmd ->
+                        System.out.println("  Windows (PowerShell): " + winCmd));
                 System.out.println();
                 server.pairingInstructions(profile, peerPort).ifPresentOrElse(
                         System.out::println,

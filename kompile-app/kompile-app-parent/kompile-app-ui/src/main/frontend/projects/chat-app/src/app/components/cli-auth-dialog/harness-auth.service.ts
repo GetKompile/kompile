@@ -173,6 +173,33 @@ export interface NoteSyncConnectionsResponse {
   items?: NoteSyncConnectionSummary[];
 }
 
+export interface AuthStatusDiagnostics {
+  phase?: string;
+  elapsedMs?: number;
+  phaseElapsedMs?: number;
+  os?: string;
+  arch?: string;
+  inFlight?: boolean;
+  hasCachedStatus?: boolean;
+  workerAlive?: boolean;
+  workerUnsupported?: boolean;
+  launcher?: string;
+  workerPid?: number;
+  workerProcessAlive?: boolean;
+  workerExitCode?: number;
+  workerNote?: string;
+  workerStderr?: string;
+  workerStdout?: string;
+  fallbackPid?: number;
+  fallbackProcessAlive?: boolean;
+  fallbackExitCode?: number;
+  fallbackNote?: string;
+  fallbackStderr?: string;
+  fallbackStdout?: string;
+  error?: string;
+  events?: string[];
+}
+
 export interface AuthStatusResponse {
   ok: boolean;
   providers: AuthProviderStatus[];
@@ -254,6 +281,7 @@ export class HarnessAuthService extends BaseService {
   }
 
   static readonly STATUS_TIMEOUT_MS = 55_000;
+  static readonly DIAGNOSTICS_TIMEOUT_MS = 5_000;
 
   getStatus(refresh = false): Observable<AuthStatusResponse> {
     const endpoint = refresh ? `${this.url}/status?refresh=true` : `${this.url}/status`;
@@ -264,6 +292,12 @@ export class HarnessAuthService extends BaseService {
           this.cachedStatus = res;
         }
       })
+    );
+  }
+
+  getDiagnostics(): Observable<AuthStatusDiagnostics> {
+    return this.http.get<AuthStatusDiagnostics>(`${this.url}/diagnostics`).pipe(
+      timeout(HarnessAuthService.DIAGNOSTICS_TIMEOUT_MS)
     );
   }
 

@@ -743,13 +743,26 @@ class HarnessAuthWebServiceTest {
                 true);
         service.setStatusTimeoutsForTest(1, 1, 5);
 
-        IOException firstErr = assertThrows(IOException.class, () -> service.status());
+        HarnessAuthWebService.StatusUnavailableException firstErr = assertThrows(
+                HarnessAuthWebService.StatusUnavailableException.class, () -> service.status());
         assertTrue(firstErr.getMessage().contains("timed out"));
+        assertTrue(firstErr.getMessage().contains("oneshot-fallback-waiting"),
+                "Timeout message must name active phase: " + firstErr.getMessage());
+        assertTrue(firstErr.getMessage().contains("/opt/kompile/bin/kompile"),
+                "Timeout message must name resolved launcher: " + firstErr.getMessage());
+        assertNotNull(firstErr.diagnostics());
+        assertEquals("oneshot-fallback-waiting", firstErr.diagnostics().path("phase").asText());
+        assertEquals("/opt/kompile/bin/kompile", firstErr.diagnostics().path("launcher").asText());
+        assertTrue(firstErr.diagnostics().path("events").size() > 0);
+
+        ObjectNode liveDiag = service.statusDiagnostics();
+        assertEquals("oneshot-fallback-waiting", liveDiag.path("phase").asText());
 
         // Second call must NOT coalesce onto the timed-out future; it should start fresh and succeed.
         ObjectNode recovered = service.status();
         assertTrue(recovered.path("ok").asBoolean());
         assertEquals("openai", recovered.path("providers").get(0).path("id").asText());
+        assertEquals("completed", service.statusDiagnostics().path("phase").asText());
         releaseHungFallback.countDown();
     }
 

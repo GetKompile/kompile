@@ -319,7 +319,8 @@ class ProductChatHttpFilterTest {
         ProductChatHttpFilter filter = enabled();
         String flowId = "12345678-1234-1234-1234-123456789abc";
 
-        for (String getPath : List.of("/api/agents/chat/auth/status", "/api/agents/chat/auth/login/" + flowId)) {
+        for (String getPath : List.of("/api/agents/chat/auth/status", "/api/agents/chat/auth/diagnostics",
+                "/api/agents/chat/auth/login/" + flowId)) {
             MockHttpServletRequest req = local("GET", getPath);
             AtomicBoolean reached = new AtomicBoolean();
             MockHttpServletResponse resp = new MockHttpServletResponse();

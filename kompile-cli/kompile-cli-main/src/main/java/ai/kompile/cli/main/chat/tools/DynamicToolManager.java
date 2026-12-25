@@ -140,7 +140,7 @@ public class DynamicToolManager {
                         "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
                         "config_archive", "side_panel", "dictation", "ambient_garden",
                         "test_milestone", "performance_harness", "eval", "builtin_eval",
-                        "cost", "gc", "spin")));
+                        "cost", "gc", "spin", "incident")));
 
         GROUPS.put("integrations", new ToolGroup("integrations",
                 "External integrations, provider accounts, channels, encrypted CLI peers, and harness onboarding",

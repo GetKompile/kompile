@@ -8,9 +8,14 @@ package ai.kompile.app.web.controllers;
 import ai.kompile.app.services.agent.HarnessAuthWebService;
 import ai.kompile.app.services.agent.KompileCliHarnessClient;
 import ai.kompile.cli.common.ProductChatPolicy;
+import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -69,6 +74,8 @@ public class HarnessAuthController {
     public record LoginReplyRequest(String promptId, String value) { }
     public record TestIntegrationRequest(String sourceType, String locator, Integer maxDocuments) { }
 
+    private static final Logger log = LoggerFactory.getLogger(HarnessAuthController.class);
+
     private final HarnessAuthWebService service;
     @Autowired(required = false) private KompileCliHarnessClient harnessClient;
     @Autowired(required = false) private ChatWorkspaceController workspaceController;
@@ -89,6 +96,11 @@ public class HarnessAuthController {
     @GetMapping("/status")
     public ObjectNode status(@RequestParam(name = "refresh", defaultValue = "false") boolean refresh) {
         return invoke(() -> service.status(refresh));
+    }
+
+    @GetMapping("/diagnostics")
+    public ObjectNode diagnostics() {
+        return service.statusDiagnostics();
     }
 
     @PostMapping("/api-key")
@@ -317,6 +329,39 @@ public class HarnessAuthController {
         return ChatWorkspaceController.browseDirectory(path, includeHidden);
     }
 
+    @ExceptionHandler(HarnessAuthWebService.StatusUnavailableException.class)
+    public ResponseEntity<ObjectNode> handleStatusUnavailable(HarnessAuthWebService.StatusUnavailableException ex) {
+        String reason = ex.getMessage() != null && !ex.getMessage().isBlank()
+                ? ex.getMessage()
+                : "Kompile CLI authentication status is unavailable";
+        log.warn("Auth status unavailable (503): {}", reason);
+        ObjectNode body = JsonUtils.standardMapper().createObjectNode()
+                .put("ok", false)
+                .put("status", HttpStatus.SERVICE_UNAVAILABLE.value())
+                .put("error", reason)
+                .put("message", reason);
+        if (ex.diagnostics() != null) {
+            body.set("diagnostics", ex.diagnostics().deepCopy());
+        }
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
+    }
+
+    @ExceptionHandler(ResponseStatusException.class)
+    public ResponseEntity<ObjectNode> handleStatusException(ResponseStatusException ex) {
+        String reason = ex.getReason() != null && !ex.getReason().isBlank()
+                ? ex.getReason()
+                : ex.getStatusCode().toString();
+        if (ex.getStatusCode().is5xxServerError()) {
+            log.warn("Auth API error ({}): {}", ex.getStatusCode().value(), reason);
+        }
+        ObjectNode body = JsonUtils.standardMapper().createObjectNode()
+                .put("ok", false)
+                .put("status", ex.getStatusCode().value())
+                .put("error", reason)
+                .put("message", reason);
+        return ResponseEntity.status(ex.getStatusCode()).body(body);
+    }
+
     @FunctionalInterface
     private interface Action {
         ObjectNode run() throws IOException;
@@ -325,6 +370,8 @@ public class HarnessAuthController {
     private static ObjectNode invoke(Action action) {
         try {
             return action.run();
+        } catch (HarnessAuthWebService.StatusUnavailableException unavailable) {
+            throw new RuntimeStatusUnavailable(unavailable);
         } catch (NoSuchElementException missing) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, missing.getMessage(), missing);
         } catch (IllegalArgumentException invalid) {
@@ -333,6 +380,20 @@ public class HarnessAuthController {
             throw new ResponseStatusException(HttpStatus.CONFLICT, busy.getMessage(), busy);
         } catch (IOException unavailable) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, unavailable.getMessage(), unavailable);
+        }
+    }
+
+    @ExceptionHandler(RuntimeStatusUnavailable.class)
+    public ResponseEntity<ObjectNode> handleWrappedStatusUnavailable(RuntimeStatusUnavailable ex) {
+        return handleStatusUnavailable(ex.cause);
+    }
+
+    private static final class RuntimeStatusUnavailable extends RuntimeException {
+        final HarnessAuthWebService.StatusUnavailableException cause;
+
+        RuntimeStatusUnavailable(HarnessAuthWebService.StatusUnavailableException cause) {
+            super(cause.getMessage(), cause);
+            this.cause = cause;
         }
     }
 }

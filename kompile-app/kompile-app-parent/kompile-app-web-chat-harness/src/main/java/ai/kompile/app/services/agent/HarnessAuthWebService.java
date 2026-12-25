@@ -12,6 +12,8 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -56,6 +58,7 @@ import java.util.regex.Pattern;
 @Service
 public class HarnessAuthWebService implements AutoCloseable {
 
+    private static final Logger log = LoggerFactory.getLogger(HarnessAuthWebService.class);
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final Pattern SAFE_ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$");
     private static final int MAX_ACTIVE_FLOWS = 8;
@@ -85,6 +88,29 @@ public class HarnessAuthWebService implements AutoCloseable {
     private record CachedStatus(ObjectNode payload, long fetchedAtMs) {
     }
 
+    /**
+     * Typed {@link IOException} thrown when auth status loading fails or times out, carrying
+     * a structured diagnostic snapshot (current phase, OS, launcher command, subprocess PID/state,
+     * and captured stderr/stdout tails) so the web harness UI and logs expose the exact cause.
+     */
+    public static final class StatusUnavailableException extends IOException {
+        private final ObjectNode diagnostics;
+
+        public StatusUnavailableException(String message, ObjectNode diagnostics) {
+            super(message);
+            this.diagnostics = diagnostics;
+        }
+
+        public StatusUnavailableException(String message, Throwable cause, ObjectNode diagnostics) {
+            super(message, cause);
+            this.diagnostics = diagnostics;
+        }
+
+        public ObjectNode diagnostics() {
+            return diagnostics;
+        }
+    }
+
     @FunctionalInterface
     interface Launcher {
         List<String> resolve() throws IOException;
@@ -112,6 +138,7 @@ public class HarnessAuthWebService implements AutoCloseable {
     private long inFlightStartedAtMs;
     private final WorkerSlot authWorkerSlot = new WorkerSlot();
     private final WorkerSlot cliWorkerSlot = new WorkerSlot();
+    private volatile StatusAttemptTrace lastStatusTrace;
     private volatile int statusWaitSeconds = 50;
     private volatile int workerStatusTimeoutSeconds = 30;
     private volatile int fallbackStatusTimeoutSeconds = 20;
@@ -213,9 +240,52 @@ public class HarnessAuthWebService implements AutoCloseable {
         return status(false);
     }
 
+    /**
+     * Non-blocking snapshot of the current or most recent auth status probe (launcher command,
+     * current phase, elapsed time, OS, worker/fallback PID/state, stderr/stdout tails, and timeline).
+     * Never spawns subprocesses or acquires worker locks, so it answers immediately even while
+     * {@link #status(boolean)} is hung or timing out.
+     */
+    public ObjectNode statusDiagnostics() {
+        CompletableFuture<ObjectNode> inFlight = inFlightStatus;
+        boolean running = inFlight != null && !inFlight.isDone();
+        boolean hasCache = cachedStatus != null;
+        boolean workerAlive = authWorkerSlot.isAliveSnapshot();
+        StatusAttemptTrace trace = lastStatusTrace;
+        if (trace == null) {
+            ObjectNode idle = MAPPER.createObjectNode();
+            idle.put("phase", hasCache ? "cached" : "idle");
+            idle.put("elapsedMs", 0L);
+            idle.put("phaseElapsedMs", 0L);
+            idle.put("os", System.getProperty("os.name", "unknown"));
+            idle.put("arch", System.getProperty("os.arch", "unknown"));
+            idle.put("inFlight", running);
+            idle.put("hasCachedStatus", hasCache);
+            idle.put("workerAlive", workerAlive);
+            idle.put("workerUnsupported", workerUnsupported);
+            idle.putArray("events");
+            return idle;
+        }
+        return trace.snapshot(running, hasCache, workerAlive, workerUnsupported);
+    }
+
     public ObjectNode status(boolean forceRefresh) throws IOException {
         if (!enableStatusCache) {
-            return fetchStatusNow();
+            StatusAttemptTrace trace = new StatusAttemptTrace();
+            lastStatusTrace = trace;
+            try {
+                ObjectNode res = fetchStatusNow(trace);
+                trace.markDone();
+                return res;
+            } catch (IOException failure) {
+                trace.markFailed(failure.getMessage());
+                ObjectNode diag = trace.snapshot(false, false, authWorkerSlot.isAliveSnapshot(), workerUnsupported);
+                log.warn("Auth status failed: {} | diagnostics={}", failure.getMessage(), diag);
+                if (failure instanceof StatusUnavailableException existing) {
+                    throw existing;
+                }
+                throw new StatusUnavailableException(failure.getMessage(), failure, diag);
+            }
         }
         long now = System.currentTimeMillis();
         CachedStatus snap = cachedStatus;
@@ -235,19 +305,37 @@ public class HarnessAuthWebService implements AutoCloseable {
             return fresh.deepCopy();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new IOException("Interrupted waiting for Kompile CLI auth status", interrupted);
+            ObjectNode diag = statusDiagnostics();
+            throw new StatusUnavailableException("Interrupted waiting for Kompile CLI auth status", interrupted, diag);
         } catch (TimeoutException timeout) {
             clearInFlightIfSame(future);
-            throw new IOException("Kompile CLI auth status timed out");
+            StatusAttemptTrace trace = lastStatusTrace;
+            ObjectNode diag = statusDiagnostics();
+            String msg = trace != null
+                    ? trace.summarizeTimeout(statusWaitSeconds)
+                    : "Kompile CLI auth status timed out after " + statusWaitSeconds + "s";
+            diag.put("error", msg);
+            log.warn("Auth status timed out: {} | diagnostics={}", msg, diag);
+            throw new StatusUnavailableException(msg, diag);
         } catch (ExecutionException failed) {
             Throwable cause = failed.getCause();
+            if (cause instanceof StatusUnavailableException unavailable) {
+                throw unavailable;
+            }
             if (cause instanceof IOException io) {
-                throw io;
+                ObjectNode diag = statusDiagnostics();
+                diag.put("error", io.getMessage() != null ? io.getMessage() : "IOException");
+                log.warn("Auth status failed: {} | diagnostics={}", io.getMessage(), diag);
+                throw new StatusUnavailableException(io.getMessage(), io, diag);
             }
             if (cause instanceof RuntimeException re) {
                 throw re;
             }
-            throw new IOException("Kompile CLI auth status failed: " + (cause != null ? cause.getMessage() : failed.getMessage()), cause);
+            String msg = "Kompile CLI auth status failed: " + (cause != null ? cause.getMessage() : failed.getMessage());
+            ObjectNode diag = statusDiagnostics();
+            diag.put("error", msg);
+            log.warn("{} | diagnostics={}", msg, diag);
+            throw new StatusUnavailableException(msg, cause, diag);
         }
     }
 
@@ -276,16 +364,23 @@ public class HarnessAuthWebService implements AutoCloseable {
                 return inFlightStatus;
             }
             CompletableFuture<ObjectNode> future = new CompletableFuture<>();
+            StatusAttemptTrace trace = new StatusAttemptTrace();
+            lastStatusTrace = trace;
             inFlightStatus = future;
             inFlightStartedAtMs = System.currentTimeMillis();
             background.submit(() -> {
                 try {
-                    ObjectNode result = fetchStatusNow();
+                    ObjectNode result = fetchStatusNow(trace);
                     if (result != null && result.path("ok").asBoolean(false)) {
                         cachedStatus = new CachedStatus(result.deepCopy(), System.currentTimeMillis());
+                        trace.markDone();
+                    } else {
+                        String err = result == null ? "null status payload" : result.path("error").asText("status returned ok=false");
+                        trace.markFailed(err);
                     }
                     future.complete(result);
                 } catch (Throwable failure) {
+                    trace.markFailed(failure.getMessage() != null ? failure.getMessage() : failure.getClass().getSimpleName());
                     future.completeExceptionally(failure);
                 } finally {
                     clearInFlightIfSame(future);
@@ -307,13 +402,21 @@ public class HarnessAuthWebService implements AutoCloseable {
     }
 
     private ObjectNode fetchStatusNow() throws IOException {
+        return fetchStatusNow(null);
+    }
+
+    private ObjectNode fetchStatusNow(StatusAttemptTrace trace) throws IOException {
         if (usePersistentWorker && !workerUnsupported) {
-            ObjectNode fromWorker = runViaWorker(authWorkerSlot, "status", null, workerStatusTimeoutSeconds);
+            ObjectNode fromWorker = runViaWorker(authWorkerSlot, "status", null, workerStatusTimeoutSeconds, trace);
             if (fromWorker != null) {
                 return fromWorker;
             }
+        } else if (trace != null) {
+            trace.event(usePersistentWorker
+                    ? "skipping persistent worker (marked unsupported); using one-shot --web-status"
+                    : "persistent worker disabled; using one-shot --web-status");
         }
-        return runSingleJson(List.of("auth", "--web-status"), null, fallbackStatusTimeoutSeconds);
+        return runSingleJson(List.of("auth", "--web-status"), null, fallbackStatusTimeoutSeconds, trace);
     }
 
     /**
@@ -332,7 +435,7 @@ public class HarnessAuthWebService implements AutoCloseable {
         for (String arg : args) {
             arr.add(arg);
         }
-        ObjectNode resp = runViaWorker(cliWorkerSlot, "cli", req, timeoutSeconds);
+        ObjectNode resp = runViaWorker(cliWorkerSlot, "cli", req, timeoutSeconds, null);
         if (resp == null) {
             return null;
         }
@@ -353,10 +456,10 @@ public class HarnessAuthWebService implements AutoCloseable {
     private ObjectNode runActionJson(ObjectNode req, int timeoutSeconds, boolean allowWorker) throws IOException {
         ObjectNode out = null;
         if (allowWorker && usePersistentWorker && !workerUnsupported) {
-            out = runViaWorker(authWorkerSlot, "action", req, timeoutSeconds);
+            out = runViaWorker(authWorkerSlot, "action", req, timeoutSeconds, null);
         }
         if (out == null) {
-            out = runSingleJson(List.of("auth", "--web-action"), req, timeoutSeconds);
+            out = runSingleJson(List.of("auth", "--web-action"), req, timeoutSeconds, null);
         }
         // Clear stale cache without eagerly starting a competing background probe that races
         // with the UI's immediate GET /status?refresh=true follow-up.
@@ -757,12 +860,28 @@ public class HarnessAuthWebService implements AutoCloseable {
         return flow;
     }
 
-    private ObjectNode runSingleJson(List<String> args, ObjectNode stdinPayload, int timeoutSeconds) throws IOException {
-        List<String> cmd = new ArrayList<>(launcher.resolve());
+    private ObjectNode runSingleJson(
+            List<String> args,
+            ObjectNode stdinPayload,
+            int timeoutSeconds,
+            StatusAttemptTrace trace) throws IOException {
+        if (trace != null) {
+            trace.setPhase("oneshot-resolving-launcher");
+        }
+        List<String> baseCmd = launcher.resolve();
+        List<String> cmd = new ArrayList<>(baseCmd);
         cmd.addAll(args);
+        if (trace != null) {
+            trace.setLauncher(baseCmd);
+            trace.setPhase("oneshot-fallback-spawning");
+        }
         Process process = starter.start(List.copyOf(cmd), Map.of());
-        StringBuilder stdout = new StringBuilder();
-        StringBuilder stderr = new StringBuilder();
+        StringBuffer stdout = new StringBuffer();
+        StringBuffer stderr = new StringBuffer();
+        if (trace != null) {
+            trace.attachFallback(process, stdout, stderr);
+            trace.setPhase("oneshot-fallback-waiting");
+        }
         Thread outThread = drain(process.getInputStream(), stdout, MAX_STDOUT_CHARS, "kompile-web-auth-out");
         Thread errThread = drain(process.getErrorStream(), stderr, MAX_STDERR_CHARS, "kompile-web-auth-err");
         try {
@@ -776,19 +895,42 @@ public class HarnessAuthWebService implements AutoCloseable {
                 try { process.getOutputStream().close(); } catch (IOException ignored) { }
             }
             if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                String errTail = tailText(stderr.toString(), 600);
+                String outTail = tailText(stdout.toString(), 400);
                 terminate(process);
-                throw new IOException("Kompile CLI auth command timed out after " + timeoutSeconds + "s");
+                String detail = "Kompile CLI auth command timed out after " + timeoutSeconds + "s"
+                        + " (os=" + System.getProperty("os.name", "unknown")
+                        + ", cmd=" + String.join(" ", cmd)
+                        + (!errTail.isEmpty() ? ", stderr=" + singleLinePreview(errTail, 240) : "")
+                        + (errTail.isEmpty() && !outTail.isEmpty() ? ", stdout=" + singleLinePreview(outTail, 200) : "")
+                        + ")";
+                if (trace != null) {
+                    trace.setFallbackNote("timed out after " + timeoutSeconds + "s");
+                    trace.event("one-shot fallback timed out after " + timeoutSeconds + "s");
+                }
+                log.warn("{}", detail);
+                throw new IOException(detail);
             }
             outThread.join(2000L);
             errThread.join(2000L);
             ObjectNode parsed = extractJsonObject(stdout.toString());
             if (parsed != null) {
+                if (trace != null) {
+                    trace.setFallbackNote("exit " + process.exitValue() + " (ok)");
+                    trace.event("one-shot fallback succeeded (exit " + process.exitValue() + ")");
+                }
                 return parsed;
             }
             String errText = stderr.toString().trim();
             if (errText.isEmpty()) errText = stdout.toString().trim();
-            throw new IOException("Kompile CLI auth returned invalid response (exit " + process.exitValue() + ")"
-                    + (errText.isEmpty() ? "" : ": " + errText));
+            int exit = process.exitValue();
+            if (trace != null) {
+                trace.setFallbackNote("invalid response (exit " + exit + ")");
+                trace.event("one-shot fallback returned invalid response (exit " + exit + ")");
+            }
+            throw new IOException("Kompile CLI auth returned invalid response (exit " + exit
+                    + ", cmd=" + String.join(" ", cmd) + ")"
+                    + (errText.isEmpty() ? "" : ": " + singleLinePreview(errText, 400)));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             terminate(process);
@@ -819,30 +961,75 @@ public class HarnessAuthWebService implements AutoCloseable {
 
     private final class WorkerSlot {
         private final Object lock = new Object();
-        private AuthWorker worker;
+        private volatile AuthWorker worker;
 
-        AuthWorker ensureLocked() {
+        boolean isAliveSnapshot() {
+            AuthWorker current = worker;
+            return current != null && current.isAlive();
+        }
+
+        AuthWorker ensureLocked(StatusAttemptTrace trace) {
             if (worker != null && worker.isAlive()) {
+                if (trace != null) {
+                    trace.attachWorker(worker);
+                    trace.event("reusing live persistent worker (pid=" + safePid(worker.process) + ")");
+                }
                 return worker;
             }
             closeLocked();
             try {
-                List<String> cmd = new ArrayList<>(launcher.resolve());
+                if (trace != null) {
+                    trace.setPhase("resolving-launcher");
+                }
+                List<String> baseCmd = launcher.resolve();
+                List<String> cmd = new ArrayList<>(baseCmd);
                 cmd.add("auth");
                 cmd.add("--web-worker");
+                if (trace != null) {
+                    trace.setLauncher(baseCmd);
+                    trace.setPhase("worker-spawning");
+                }
                 Process proc = starter.start(List.copyOf(cmd), Map.of());
                 AuthWorker candidate = new AuthWorker(proc);
+                if (trace != null) {
+                    trace.attachWorker(candidate);
+                    trace.setPhase("worker-await-ready");
+                }
                 if (!candidate.awaitReady(WORKER_READY_TIMEOUT_SECONDS)) {
-                    boolean unsupported = !proc.isAlive() && proc.exitValue() != 0;
+                    boolean alive = proc.isAlive();
+                    Integer exitCode = alive ? null : safeExitCode(proc);
+                    boolean unsupported = !alive && exitCode != null && exitCode != 0;
+                    String errTail = candidate.stderrTail(600);
+                    String preReadyOut = candidate.preReadyStdoutTail(300);
+                    String reason = alive
+                            ? "did not emit ready within " + WORKER_READY_TIMEOUT_SECONDS + "s (still alive)"
+                            : "exited with code " + exitCode + " before ready";
+                    if (trace != null) {
+                        trace.setWorkerNote(reason
+                                + (!preReadyOut.isEmpty() ? "; stdout=" + singleLinePreview(preReadyOut, 180) : ""));
+                        trace.event("persistent worker " + reason
+                                + (!errTail.isEmpty() ? " | stderr=" + singleLinePreview(errTail, 180) : ""));
+                    }
+                    log.warn("Kompile auth persistent worker failed ready check: {} (cmd={}, stderr={}, stdout={})",
+                            reason, String.join(" ", cmd), singleLinePreview(errTail, 300), singleLinePreview(preReadyOut, 200));
                     candidate.close();
                     if (unsupported) {
                         workerUnsupported = true;
                     }
                     return null;
                 }
+                if (trace != null) {
+                    trace.event("persistent worker ready (pid=" + safePid(proc) + ")");
+                }
                 worker = candidate;
                 return worker;
             } catch (Exception failed) {
+                String reason = failed.getClass().getSimpleName() + ": " + failed.getMessage();
+                if (trace != null) {
+                    trace.setWorkerNote("failed to start: " + reason);
+                    trace.event("persistent worker start failed: " + reason);
+                }
+                log.warn("Kompile auth persistent worker start failed: {}", reason);
                 return null;
             }
         }
@@ -861,17 +1048,25 @@ public class HarnessAuthWebService implements AutoCloseable {
         }
     }
 
-    private ObjectNode runViaWorker(WorkerSlot slot, String op, ObjectNode actionRequest, int timeoutSeconds) {
+    private ObjectNode runViaWorker(
+            WorkerSlot slot,
+            String op,
+            ObjectNode actionRequest,
+            int timeoutSeconds,
+            StatusAttemptTrace trace) {
         synchronized (slot.lock) {
             if (closed || workerUnsupported) {
                 return null;
             }
             for (int attempt = 0; attempt < 2; attempt++) {
-                AuthWorker active = slot.ensureLocked();
+                AuthWorker active = slot.ensureLocked(trace);
                 if (active == null) {
                     return null;
                 }
                 try {
+                    if (trace != null) {
+                        trace.setPhase("worker-" + op + "-request");
+                    }
                     String reqId = "req-" + workerSeq.incrementAndGet();
                     ObjectNode envelope = MAPPER.createObjectNode();
                     envelope.put("id", reqId);
@@ -881,13 +1076,33 @@ public class HarnessAuthWebService implements AutoCloseable {
                     }
                     ObjectNode response = active.sendAndReceive(envelope, reqId, timeoutSeconds);
                     if (response != null) {
+                        if (trace != null) {
+                            trace.event("persistent worker answered '" + op + "'");
+                        }
                         return response;
                     }
                 } catch (WorkerTimeoutException timedOut) {
+                    String errTail = active.stderrTail(600);
+                    if (trace != null) {
+                        trace.setWorkerNote(timedOut.getMessage());
+                        trace.event("persistent worker '" + op + "' timed out after " + timeoutSeconds + "s"
+                                + (!errTail.isEmpty() ? " | stderr=" + singleLinePreview(errTail, 220) : ""));
+                    }
+                    log.warn("Kompile auth persistent worker '{}' timed out after {}s (pid={}, stderr={})",
+                            op, timeoutSeconds, safePid(active.process), singleLinePreview(errTail, 300));
                     // Close the wedged worker immediately without burning a second full timeout cycle.
                     slot.closeLocked();
                     return null;
                 } catch (Exception broken) {
+                    String errTail = active.stderrTail(400);
+                    if (trace != null) {
+                        trace.setWorkerNote("attempt " + (attempt + 1) + " failed: " + broken.getMessage());
+                        trace.event("persistent worker '" + op + "' error (attempt " + (attempt + 1) + "): "
+                                + broken.getMessage()
+                                + (!errTail.isEmpty() ? " | stderr=" + singleLinePreview(errTail, 180) : ""));
+                    }
+                    log.warn("Kompile auth persistent worker '{}' failed on attempt {}: {} (stderr={})",
+                            op, attempt + 1, broken.getMessage(), singleLinePreview(errTail, 240));
                     slot.closeLocked();
                 }
             }
@@ -899,7 +1114,8 @@ public class HarnessAuthWebService implements AutoCloseable {
         private final Process process;
         private final BufferedWriter stdin;
         private final BufferedReader stdout;
-        private final StringBuilder stderr = new StringBuilder();
+        private final StringBuffer stderr = new StringBuffer();
+        private final StringBuffer preReadyStdout = new StringBuffer();
 
         AuthWorker(Process process) {
             this.process = process;
@@ -910,6 +1126,14 @@ public class HarnessAuthWebService implements AutoCloseable {
 
         boolean isAlive() {
             return process.isAlive();
+        }
+
+        String stderrTail(int maxChars) {
+            return tailText(stderr.toString(), maxChars);
+        }
+
+        String preReadyStdoutTail(int maxChars) {
+            return tailText(preReadyStdout.toString(), maxChars);
         }
 
         boolean awaitReady(int timeoutSeconds) {
@@ -924,6 +1148,10 @@ public class HarnessAuthWebService implements AutoCloseable {
                     ObjectNode frame = extractJsonObject(line);
                     if (frame != null && "ready".equals(frame.path("type").asText(""))) {
                         return true;
+                    }
+                    if (!line.isBlank() && preReadyStdout.length() < 2048) {
+                        if (!preReadyStdout.isEmpty()) preReadyStdout.append('\n');
+                        preReadyStdout.append(line, 0, Math.min(line.length(), 2048 - preReadyStdout.length()));
                     }
                 }
                 return false;
@@ -994,6 +1222,222 @@ public class HarnessAuthWebService implements AutoCloseable {
         }
     }
 
+    private static final class StatusAttemptTrace {
+        private final long startedAtMs = System.currentTimeMillis();
+        private final String os = System.getProperty("os.name", "unknown");
+        private final String arch = System.getProperty("os.arch", "unknown");
+        private final List<String> events = new ArrayList<>();
+
+        private String phase = "starting";
+        private long phaseStartedAtMs = startedAtMs;
+        private long finishedAtMs;
+        private String launcher = "";
+        private Process workerProcess;
+        private StringBuffer workerStderr;
+        private StringBuffer workerPreReadyStdout;
+        private String workerNote = "";
+        private Process fallbackProcess;
+        private StringBuffer fallbackStdout;
+        private StringBuffer fallbackStderr;
+        private String fallbackNote = "";
+        private String error = "";
+
+        synchronized void setPhase(String nextPhase) {
+            long now = System.currentTimeMillis();
+            this.phase = nextPhase;
+            this.phaseStartedAtMs = now;
+            recordEventLocked(now, "phase -> " + nextPhase);
+        }
+
+        synchronized void setLauncher(List<String> cmd) {
+            if (cmd == null || cmd.isEmpty()) return;
+            String joined = String.join(" ", cmd);
+            if (!joined.equals(this.launcher)) {
+                this.launcher = joined;
+                recordEventLocked(System.currentTimeMillis(), "launcher: " + joined);
+            }
+        }
+
+        synchronized void attachWorker(AuthWorker worker) {
+            if (worker == null) return;
+            this.workerProcess = worker.process;
+            this.workerStderr = worker.stderr;
+            this.workerPreReadyStdout = worker.preReadyStdout;
+        }
+
+        synchronized void setWorkerNote(String note) {
+            this.workerNote = note == null ? "" : note;
+        }
+
+        synchronized void attachFallback(Process process, StringBuffer stdout, StringBuffer stderr) {
+            this.fallbackProcess = process;
+            this.fallbackStdout = stdout;
+            this.fallbackStderr = stderr;
+            recordEventLocked(System.currentTimeMillis(), "spawned one-shot fallback (pid=" + safePid(process) + ")");
+        }
+
+        synchronized void setFallbackNote(String note) {
+            this.fallbackNote = note == null ? "" : note;
+        }
+
+        synchronized void event(String msg) {
+            if (msg == null || msg.isBlank()) return;
+            recordEventLocked(System.currentTimeMillis(), msg);
+        }
+
+        synchronized void markDone() {
+            long now = System.currentTimeMillis();
+            this.phase = "completed";
+            this.phaseStartedAtMs = now;
+            this.finishedAtMs = now;
+            recordEventLocked(now, "completed");
+        }
+
+        synchronized void markFailed(String err) {
+            long now = System.currentTimeMillis();
+            this.error = err == null ? "" : err;
+            this.finishedAtMs = now;
+            recordEventLocked(now, "failed: " + singleLinePreview(this.error, 200));
+        }
+
+        private void recordEventLocked(long nowMs, String text) {
+            if (events.size() < 32) {
+                events.add("+" + Math.max(0L, nowMs - startedAtMs) + "ms: " + text);
+            }
+        }
+
+        synchronized String summarizeTimeout(int waitSeconds) {
+            long now = System.currentTimeMillis();
+            long phaseMs = Math.max(0L, now - phaseStartedAtMs);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Kompile CLI auth status timed out after ").append(waitSeconds)
+                    .append("s in phase '").append(phase).append("' (")
+                    .append(phaseMs).append("ms in phase, os=").append(os);
+            if (!launcher.isEmpty()) {
+                sb.append(", launcher=").append(launcher);
+            }
+            if (!workerNote.isEmpty()) {
+                sb.append(", worker=").append(workerNote);
+            } else if (workerProcess != null) {
+                sb.append(", workerPid=").append(safePid(workerProcess))
+                        .append(", workerAlive=").append(workerProcess.isAlive());
+            }
+            if (!fallbackNote.isEmpty()) {
+                sb.append(", fallback=").append(fallbackNote);
+            } else if (fallbackProcess != null) {
+                sb.append(", fallbackPid=").append(safePid(fallbackProcess))
+                        .append(", fallbackAlive=").append(fallbackProcess.isAlive());
+            }
+            String errHint = lastStderrLineLocked();
+            if (!errHint.isEmpty()) {
+                sb.append(", lastStderr=").append(errHint);
+            }
+            sb.append(')');
+            return sb.toString();
+        }
+
+        private String lastStderrLineLocked() {
+            String raw = "";
+            if (fallbackStderr != null && !fallbackStderr.isEmpty()) {
+                raw = fallbackStderr.toString();
+            } else if (workerStderr != null && !workerStderr.isEmpty()) {
+                raw = workerStderr.toString();
+            }
+            if (raw.isBlank()) return "";
+            String[] lines = raw.trim().split("\\R");
+            for (int i = lines.length - 1; i >= 0; i--) {
+                String line = lines[i].trim();
+                if (!line.isEmpty()) {
+                    return singleLinePreview(line, 180);
+                }
+            }
+            return "";
+        }
+
+        synchronized ObjectNode snapshot(boolean inFlight, boolean hasCache, boolean workerAlive, boolean workerUnsupported) {
+            long end = finishedAtMs > 0L ? finishedAtMs : System.currentTimeMillis();
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("phase", phase);
+            out.put("elapsedMs", Math.max(0L, end - startedAtMs));
+            out.put("phaseElapsedMs", Math.max(0L, end - phaseStartedAtMs));
+            out.put("os", os);
+            out.put("arch", arch);
+            out.put("inFlight", inFlight);
+            out.put("hasCachedStatus", hasCache);
+            out.put("workerAlive", workerAlive);
+            out.put("workerUnsupported", workerUnsupported);
+            if (!launcher.isEmpty()) out.put("launcher", launcher);
+            if (workerProcess != null) {
+                long pid = safePid(workerProcess);
+                if (pid > 0) out.put("workerPid", pid);
+                boolean alive = workerProcess.isAlive();
+                out.put("workerProcessAlive", alive);
+                if (!alive) {
+                    Integer code = safeExitCode(workerProcess);
+                    if (code != null) out.put("workerExitCode", code);
+                }
+            }
+            if (!workerNote.isEmpty()) out.put("workerNote", workerNote);
+            String wErr = workerStderr != null ? tailText(workerStderr.toString(), 2000) : "";
+            if (!wErr.isEmpty()) out.put("workerStderr", wErr);
+            String wOut = workerPreReadyStdout != null ? tailText(workerPreReadyStdout.toString(), 600) : "";
+            if (!wOut.isEmpty()) out.put("workerStdout", wOut);
+            if (fallbackProcess != null) {
+                long pid = safePid(fallbackProcess);
+                if (pid > 0) out.put("fallbackPid", pid);
+                boolean alive = fallbackProcess.isAlive();
+                out.put("fallbackProcessAlive", alive);
+                if (!alive) {
+                    Integer code = safeExitCode(fallbackProcess);
+                    if (code != null) out.put("fallbackExitCode", code);
+                }
+            }
+            if (!fallbackNote.isEmpty()) out.put("fallbackNote", fallbackNote);
+            String fErr = fallbackStderr != null ? tailText(fallbackStderr.toString(), 2000) : "";
+            if (!fErr.isEmpty()) out.put("fallbackStderr", fErr);
+            String fOut = fallbackStdout != null ? tailText(fallbackStdout.toString(), 600) : "";
+            if (!fOut.isEmpty() && !fOut.trim().startsWith("{\"ok\":true")) {
+                out.put("fallbackStdout", fOut);
+            }
+            if (!error.isEmpty()) out.put("error", error);
+            ArrayNode evs = out.putArray("events");
+            events.forEach(evs::add);
+            return out;
+        }
+    }
+
+    private static long safePid(Process process) {
+        if (process == null) return -1L;
+        try {
+            return process.pid();
+        } catch (RuntimeException ignored) {
+            return -1L;
+        }
+    }
+
+    private static Integer safeExitCode(Process process) {
+        if (process == null || process.isAlive()) return null;
+        try {
+            return process.exitValue();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String tailText(String text, int maxChars) {
+        if (text == null || text.isBlank()) return "";
+        String trimmed = text.trim();
+        if (trimmed.length() <= maxChars) return trimmed;
+        return "…" + trimmed.substring(trimmed.length() - maxChars);
+    }
+
+    private static String singleLinePreview(String text, int maxChars) {
+        if (text == null || text.isBlank()) return "";
+        String oneLine = text.replace('\r', ' ').replace('\n', ' ').trim().replaceAll("\\s+", " ");
+        if (oneLine.length() <= maxChars) return oneLine;
+        return oneLine.substring(0, maxChars) + "…";
+    }
+
     @Override
     @PreDestroy
     public void close() {
@@ -1046,6 +1490,25 @@ public class HarnessAuthWebService implements AutoCloseable {
         } catch (IOException ignored) {
             return null;
         }
+    }
+
+    private static Thread drain(InputStream stream, StringBuffer dest, int maxChars, String name) {
+        Thread thread = new Thread(() -> {
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (dest.length() < maxChars) {
+                        if (!dest.isEmpty()) dest.append('\n');
+                        int remaining = maxChars - dest.length();
+                        dest.append(line, 0, Math.min(line.length(), remaining));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, name);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
     }
 
     private static Thread drain(InputStream stream, StringBuilder dest, int maxChars, String name) {

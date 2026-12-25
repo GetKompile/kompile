@@ -259,13 +259,18 @@ public class ProductChatSessionService implements AutoCloseable {
         Path directory = KompileCliSessionWorker.privateDirectory(workspace);
         Path file = directory.resolve("product-chat.session");
         Set<OpenOption> options = Set.of(StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-        try (FileChannel channel = FileChannel.open(file, options,
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        boolean posix = file.getFileSystem().supportedFileAttributeViews().contains("posix");
+        try (FileChannel channel = posix
+                ? FileChannel.open(file, options,
+                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+                : FileChannel.open(file, options);
              FileLock lock = channel.tryLock()) {
             if (lock == null) throw new IOException("Product identity is locked");
-            var permissions = Files.getPosixFilePermissions(file, LinkOption.NOFOLLOW_LINKS);
-            if (permissions.stream().anyMatch(p -> p.name().startsWith("GROUP_") || p.name().startsWith("OTHERS_")))
-                throw new IOException("Product identity file must be private to its owner");
+            if (posix) {
+                var permissions = Files.getPosixFilePermissions(file, LinkOption.NOFOLLOW_LINKS);
+                if (permissions.stream().anyMatch(p -> p.name().startsWith("GROUP_") || p.name().startsWith("OTHERS_")))
+                    throw new IOException("Product identity file must be private to its owner");
+            }
             if (channel.size() == 0) {
                 String id = UUID.randomUUID().toString(); ByteBuffer bytes = StandardCharsets.UTF_8.encode(id + "\n");
                 while (bytes.hasRemaining()) channel.write(bytes); channel.force(true); return id;

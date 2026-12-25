@@ -663,7 +663,13 @@ final class ConversationLedgerJournal {
     }
 
     private static void forceDirectory(Path directory) throws IOException {
-        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) { channel.force(true); }
+        try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (java.nio.file.AccessDeniedException | UnsupportedOperationException unsupported) {
+            if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
+                throw unsupported;
+            }
+        }
     }
 
     private static IOException corrupt(String message) { return new IOException("Corrupt conversation journal: " + message); }

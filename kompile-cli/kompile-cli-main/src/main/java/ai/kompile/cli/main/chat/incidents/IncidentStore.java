@@ -94,9 +94,12 @@ public final class IncidentStore {
         if (changes.has("evidence")) array(changes.get("evidence"), "evidence");
         checkDirectory(true);
         Path lockPath = directory.resolve(".lock");
-        try (SecureDirectoryStream<Path> handle = openDirectory(directory);
-             SeekableByteChannel rawLock = handle.newByteChannel(lockPath.getFileName(),
-                     Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS))) {
+        try (SecureDirectoryStream<Path> handle = openDirectoryIfSupported(directory);
+             SeekableByteChannel rawLock = handle != null
+                     ? handle.newByteChannel(lockPath.getFileName(),
+                             Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS))
+                     : Files.newByteChannel(lockPath,
+                             Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS))) {
             if (!(rawLock instanceof FileChannel channel)) throw new IOException("Filesystem cannot lock incident storage");
             try (FileLock lock = channel.tryLock()) {
                 if (lock == null) throw new IOException("Incident store busy; retry after the other writer completes");
@@ -171,7 +174,7 @@ public final class IncidentStore {
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) return new SearchResult(List.of(), List.of(), false);
         List<Path> files = new ArrayList<>();
         boolean truncated = false;
-        try (var stream = openDirectory(directory)) {
+        try (var stream = openDirectoryStream(directory)) {
             for (Path entry : stream) {
                 String name = entry.getFileName().toString();
                 if (!name.startsWith("INC-") || !name.endsWith(".json")) continue;
@@ -421,8 +424,22 @@ public final class IncidentStore {
         } else if (create) Files.createDirectory(path);
     }
     private ObjectNode read(Path file) throws IOException {
-        try (SecureDirectoryStream<Path> handle = openDirectory(file.getParent())) {
-            return readRecord(handle, file.getFileName());
+        try (SecureDirectoryStream<Path> handle = openDirectoryIfSupported(file.getParent())) {
+            if (handle != null) {
+                return readRecord(handle, file.getFileName());
+            }
+        }
+        return readRecordDirect(file);
+    }
+
+    static ObjectNode readRecordDirect(Path file) throws IOException {
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(file, "Unsafe incident file");
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Incident file missing or unsafe: " + file.getFileName());
+        }
+        try (var input = Channels.newInputStream(Files.newByteChannel(file,
+                Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)))) {
+            return parseAndValidateRecord(input);
         }
     }
 
@@ -431,16 +448,20 @@ public final class IncidentStore {
                 .readAttributes().isRegularFile()) throw new IOException("Incident file missing or unsafe: " + name);
         try (var input = Channels.newInputStream(handle.newByteChannel(name,
                 Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)))) {
-            byte[] bytes = input.readNBytes(MAX_BYTES + 1);
-            if (bytes.length > MAX_BYTES) throw new IOException("Incident exceeds " + MAX_BYTES + " bytes");
-            JsonNode node = MAPPER.readTree(bytes);
-            if (!(node instanceof ObjectNode record)) throw new IOException("Incident must be a JSON object");
-            if (record.path("schemaVersion").asInt() != 1 || record.path("revision").asInt() < 1) {
-                throw new IOException("Unsupported incident schema or revision");
-            }
-            validate(record);
-            return record;
+            return parseAndValidateRecord(input);
         }
+    }
+
+    private static ObjectNode parseAndValidateRecord(java.io.InputStream input) throws IOException {
+        byte[] bytes = input.readNBytes(MAX_BYTES + 1);
+        if (bytes.length > MAX_BYTES) throw new IOException("Incident exceeds " + MAX_BYTES + " bytes");
+        JsonNode node = MAPPER.readTree(bytes);
+        if (!(node instanceof ObjectNode record)) throw new IOException("Incident must be a JSON object");
+        if (record.path("schemaVersion").asInt() != 1 || record.path("revision").asInt() < 1) {
+            throw new IOException("Unsupported incident schema or revision");
+        }
+        validate(record);
+        return record;
     }
     private static byte[] bytes(ObjectNode record) throws IOException {
         byte[] bytes = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsBytes(record);
@@ -448,8 +469,35 @@ public final class IncidentStore {
         return bytes;
     }
     private void atomicWrite(Path file, ObjectNode record) throws IOException {
-        try (SecureDirectoryStream<Path> handle = openDirectory(file.getParent())) {
-            writeRecord(handle, file.getFileName(), record);
+        try (SecureDirectoryStream<Path> handle = openDirectoryIfSupported(file.getParent())) {
+            if (handle != null) {
+                writeRecord(handle, file.getFileName(), record);
+                return;
+            }
+        }
+        writeRecordDirect(file, record);
+    }
+
+    static void writeRecordDirect(Path file, ObjectNode record) throws IOException {
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(file, "Unsafe incident file");
+        if (Files.exists(file, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Unsafe incident file: " + file.getFileName());
+        }
+        Path temp = file.resolveSibling(".incident-" + UUID.randomUUID() + ".tmp");
+        try {
+            try (SeekableByteChannel output = Files.newByteChannel(temp,
+                    Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS))) {
+                ByteBuffer data = ByteBuffer.wrap(bytes(record));
+                while (data.hasRemaining()) output.write(data);
+            }
+            try {
+                Files.move(temp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+                Files.move(temp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temp);
         }
     }
 
@@ -474,13 +522,14 @@ public final class IncidentStore {
         }
     }
 
-    /** Follow no untrusted descendant symlinks, and retain directory handles across record I/O. */
-    SecureDirectoryStream<Path> openDirectory(Path target) throws IOException {
+    /** Follow no untrusted descendant symlinks, returning a SecureDirectoryStream when supported (Linux) or null on macOS/Windows. */
+    SecureDirectoryStream<Path> openDirectoryIfSupported(Path target) throws IOException {
         if (!target.startsWith(project)) throw new IOException("Incident directory outside project");
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(target, "Unsafe incident directory");
         var root = Files.newDirectoryStream(project);
         if (!(root instanceof SecureDirectoryStream<?> secure)) {
             root.close();
-            throw new IOException("Filesystem does not support secure incident directory handles");
+            return null;
         }
         @SuppressWarnings("unchecked")
         SecureDirectoryStream<Path> handle = (SecureDirectoryStream<Path>) secure;
@@ -495,5 +544,19 @@ public final class IncidentStore {
             handle.close();
             throw failure;
         }
+    }
+
+    private java.nio.file.DirectoryStream<Path> openDirectoryStream(Path target) throws IOException {
+        SecureDirectoryStream<Path> secure = openDirectoryIfSupported(target);
+        return secure != null ? secure : Files.newDirectoryStream(target);
+    }
+
+    /** Follow no untrusted descendant symlinks, and retain directory handles across record I/O. */
+    SecureDirectoryStream<Path> openDirectory(Path target) throws IOException {
+        SecureDirectoryStream<Path> handle = openDirectoryIfSupported(target);
+        if (handle == null) {
+            throw new IOException("Filesystem does not support secure incident directory handles");
+        }
+        return handle;
     }
 }

@@ -76,7 +76,10 @@ public final class ProjectBundleResolver {
     }
 
     private static ResolvedProject resolveDirectory(Path root, String factSheetId) throws IOException {
-        try (SecureDirectoryStream<Path> secureRoot = openSecureDirectory(root)) {
+        try (SecureDirectoryStream<Path> secureRoot = openSecureDirectoryIfSupported(root)) {
+            if (secureRoot == null) {
+                return resolveDirectoryDirect(root, factSheetId);
+            }
             byte[] descriptor;
             try {
                 descriptor = readSecureFile(secureRoot, PROJECT_DESCRIPTOR, MAX_PROJECT_DESCRIPTOR_BYTES);
@@ -472,7 +475,154 @@ public final class ProjectBundleResolver {
         return output.toByteArray();
     }
 
-    private static SecureDirectoryStream<Path> openSecureDirectory(Path root) throws IOException {
+    private static ResolvedProject resolveDirectoryDirect(Path root, String factSheetId) throws IOException {
+        byte[] descriptor;
+        try {
+            descriptor = readDirectFile(root, PROJECT_DESCRIPTOR, MAX_PROJECT_DESCRIPTOR_BYTES);
+        } catch (IOException e) {
+            throw new IOException("Not a Kompile project directory; cannot securely read "
+                    + root.resolve(PROJECT_DESCRIPTOR), e);
+        }
+        ProjectIdentity identity = directoryIdentity(descriptor, root.resolve(PROJECT_DESCRIPTOR));
+        List<String> graphs = new ArrayList<>();
+        collectDirectoryGraphsDirect(root, "", graphs, new int[]{0});
+        graphs.sort(String::compareTo);
+        String selectedRelative;
+        if (factSheetId != null) {
+            selectedRelative = "data/graph/factsheet-" + factSheetId + ".kgraph";
+            if (!graphs.contains(selectedRelative)) {
+                throw new IOException("Requested fact-sheet graph not found: "
+                        + root.resolve(selectedRelative));
+            }
+        } else {
+            selectedRelative = selectGraph(graphs, "project directory " + root);
+        }
+
+        Path temporary = Files.createTempFile("kompile-chat-project-", ".kgraph");
+        boolean success = false;
+        try {
+            copyDirectFile(root, selectedRelative, temporary, MAX_ENTRY_BYTES);
+            success = true;
+            return new ResolvedProject(temporary, identity.projectId(), identity.name(), true);
+        } finally {
+            if (!success) Files.deleteIfExists(temporary);
+        }
+    }
+
+    private static void collectDirectoryGraphsDirect(Path directory, String prefix,
+                                                     List<String> graphs, int[] count) throws IOException {
+        List<Path> names = new ArrayList<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+            for (Path child : stream) names.add(child.getFileName());
+        }
+        names.sort((left, right) -> left.toString().compareTo(right.toString()));
+        for (Path name : names) {
+            if (++count[0] > MAX_ENTRIES) {
+                throw new IOException("Project directory exceeds entry limit of " + MAX_ENTRIES);
+            }
+            String relative = prefix.isEmpty() ? name.toString() : prefix + "/" + name;
+            relative = relative.replace('\\', '/');
+            validateRelativePath(relative, "project path");
+            Path child = directory.resolve(name);
+            BasicFileAttributes attrs = Files.readAttributes(
+                    child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attrs.isSymbolicLink()) {
+                throw new IOException("Project directory contains a symbolic link: " + relative);
+            }
+            if (attrs.isDirectory()) {
+                collectDirectoryGraphsDirect(child, relative, graphs, count);
+            } else if (attrs.isRegularFile() && relative.endsWith(".kgraph")) {
+                graphs.add(relative);
+            }
+        }
+    }
+
+    private static byte[] readDirectFile(Path root, String relative, int limit) throws IOException {
+        return withDirectFile(root, relative, channel -> {
+            if (channel.size() > limit) {
+                throw new IOException(relative + " exceeds size limit of " + limit + " bytes");
+            }
+            channel.position(0);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            ByteBuffer buffer = ByteBuffer.allocate(8192);
+            long total = 0;
+            int read;
+            while ((read = channel.read(buffer)) >= 0) {
+                if (read == 0) {
+                    buffer.clear();
+                    continue;
+                }
+                total += read;
+                if (total > limit) {
+                    throw new IOException(relative + " exceeds size limit of " + limit + " bytes");
+                }
+                output.write(buffer.array(), 0, read);
+                buffer.clear();
+            }
+            return output.toByteArray();
+        });
+    }
+
+    private static void copyDirectFile(Path root, String relative, Path target, long limit) throws IOException {
+        withDirectFile(root, relative, channel -> {
+            channel.position(0);
+            try (OutputStream output = Files.newOutputStream(target,
+                    StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+                long total = 0;
+                int read;
+                while ((read = channel.read(buffer)) >= 0) {
+                    if (read == 0) {
+                        buffer.clear();
+                        continue;
+                    }
+                    if (total > limit - read) {
+                        throw new IOException(relative + " exceeds size limit of " + limit + " bytes");
+                    }
+                    total += read;
+                    output.write(buffer.array(), 0, read);
+                    buffer.clear();
+                }
+                if (channel.size() != total) {
+                    throw new IOException("Project graph changed while being copied: " + relative);
+                }
+            }
+            return null;
+        });
+    }
+
+    private static <T> T withDirectFile(Path root, String relative, SecureFileOperation<T> operation)
+            throws IOException {
+        validateRelativePath(relative, "project path");
+        String[] parts = relative.split("/");
+        Path current = root;
+        for (int i = 0; i < parts.length - 1; i++) {
+            current = current.resolve(parts[i]);
+            BasicFileAttributes dirAttrs = Files.readAttributes(
+                    current, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!dirAttrs.isDirectory() || dirAttrs.isSymbolicLink()) {
+                throw new IOException("Project path directory is invalid or a symbolic link: " + relative);
+            }
+        }
+        Path file = current.resolve(parts[parts.length - 1]);
+        BasicFileAttributes before = Files.readAttributes(
+                file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!before.isRegularFile() || before.isSymbolicLink()) {
+            throw new IOException("Project path is not a regular file or is a symbolic link: " + relative);
+        }
+        try (SeekableByteChannel channel = Files.newByteChannel(file, SECURE_READ_OPTIONS)) {
+            BasicFileAttributes openedAttributes = Files.readAttributes(
+                    file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            requireSameSecureFile(relative, before, openedAttributes);
+            T result = operation.run(channel);
+            BasicFileAttributes finishedAttributes = Files.readAttributes(
+                    file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            requireSameSecureFile(relative, openedAttributes, finishedAttributes);
+            return result;
+        }
+    }
+
+    private static SecureDirectoryStream<Path> openSecureDirectoryIfSupported(Path root) throws IOException {
         Path parent = root.getParent();
         Path name = root.getFileName();
         if (parent == null || name == null) {
@@ -480,7 +630,12 @@ public final class ProjectBundleResolver {
         }
         try (DirectoryStream<Path> parentStream = Files.newDirectoryStream(parent)) {
             if (!(parentStream instanceof SecureDirectoryStream<?>)) {
-                throw new IOException("Project filesystem does not support race-safe directory access");
+                BasicFileAttributes attrs = Files.readAttributes(
+                        root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
+                    throw new IOException("Project path is not a regular directory: " + root);
+                }
+                return null;
             }
             @SuppressWarnings("unchecked")
             SecureDirectoryStream<Path> secureParent = (SecureDirectoryStream<Path>) parentStream;

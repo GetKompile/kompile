@@ -166,9 +166,9 @@ public final class McpToolInjectionSupport {
         CliProcessLauncher.Launcher launcher = CliProcessLauncher.find();
         if (launcher == null) return null;
         if (launcher.prefixArgs().contains("-jar")) {
-            Path wrapper = KompileHome.installDirectory().toPath()
-                    .resolve("bin").resolve("kompile").toAbsolutePath().normalize();
-            if (!Files.isExecutable(wrapper)) {
+            Path wrapper = ai.kompile.cli.common.util.KompileCliLauncher
+                    .resolveInstalledLauncher(KompileHome.installDirectory().toPath());
+            if (wrapper == null) {
                 // A direct java -jar child bypasses the wrapper's pre-main stderr and
                 // HotSpot ErrorFile routing. Do not silently launch an unobservable MCP.
                 return null;

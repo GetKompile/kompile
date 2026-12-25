@@ -232,6 +232,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
     private static boolean approvedAuthRoute(String method, String path) {
         if (method.equals("GET")) {
             return path.equals(AUTH + "/status")
+                    || path.equals(AUTH + "/diagnostics")
                     || path.matches(AUTH + "/login/" + UUID_SEGMENT);
         }
         if (method.equals("POST")) {

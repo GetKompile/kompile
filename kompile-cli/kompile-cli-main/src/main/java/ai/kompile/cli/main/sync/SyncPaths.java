@@ -190,14 +190,59 @@ final class SyncPaths {
         ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlinks are not allowed in sync paths");
     }
 
+    static volatile boolean disableSecureHandlesForTests = false;
+    static volatile boolean simulateNonPosixForTests = false;
+
+    static boolean supportsPosix(Path path) {
+        if (simulateNonPosixForTests || path == null) return false;
+        try {
+            return Files.getFileStore(path).supportsFileAttributeView("posix");
+        } catch (IOException | UnsupportedOperationException ignored) {
+            return false;
+        }
+    }
+
+    static byte[] readAnchoredBytes(Path target, int maximum) throws IOException {
+        Path safeTarget = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                target, "Symlinks are not allowed in sync paths");
+        if (!Files.isRegularFile(safeTarget, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Not a regular file: " + safeTarget);
+        }
+        try (var parent = openSecureParentIfSupported(safeTarget)) {
+            if (parent != null) {
+                try (var channel = parent.newByteChannel(safeTarget.getFileName(),
+                        java.util.Set.of(java.nio.file.StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+                    return readLimited(java.nio.channels.Channels.newInputStream(channel), maximum);
+                }
+            }
+        }
+        try (var channel = Files.newByteChannel(safeTarget,
+                java.util.Set.of(java.nio.file.StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+            return readLimited(java.nio.channels.Channels.newInputStream(channel), maximum);
+        }
+    }
+
+    private static byte[] readLimited(java.io.InputStream in, int maximum) throws IOException {
+        byte[] data = in.readNBytes(maximum + 1);
+        if (data.length > maximum) throw new IOException("Peer credential file too large.");
+        return data;
+    }
+
     byte[] read(SyncEntry entry) throws IOException {
         Path target = resolve(entry);
         if (!SyncCatalog.isSensitive(entry.component())) {
             try (var in = Files.newInputStream(target, LinkOption.NOFOLLOW_LINKS)) { return boundedBytes(in); }
         }
-        try (var parent = secureParent(target);
-             var channel = parent.newByteChannel(target.getFileName(),
-                     java.util.Set.of(java.nio.file.StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+        try (var parent = openSecureParentIfSupported(target)) {
+            if (parent != null) {
+                try (var channel = parent.newByteChannel(target.getFileName(),
+                        java.util.Set.of(java.nio.file.StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+                    return boundedBytes(java.nio.channels.Channels.newInputStream(channel));
+                }
+            }
+        }
+        try (var channel = Files.newByteChannel(target,
+                java.util.Set.of(java.nio.file.StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
             return boundedBytes(java.nio.channels.Channels.newInputStream(channel));
         }
     }
@@ -206,6 +251,36 @@ final class SyncPaths {
         byte[] bytes = in.readNBytes(16 * 1024 * 1024 + 1);
         if (bytes.length > 16 * 1024 * 1024) throw new IOException("Sync file exceeds the 16MiB transfer limit; archive or split it first.");
         return bytes;
+    }
+
+    /**
+     * Traverse from the filesystem root using anchored, no-follow directory handles when the
+     * underlying OS/JDK provider supports {@link java.nio.file.SecureDirectoryStream} (Linux),
+     * or returns {@code null} on platforms without it (macOS, Windows) after verifying no
+     * untrusted symlinks exist along {@code target}.
+     */
+    static java.nio.file.SecureDirectoryStream<Path> openSecureParentIfSupported(Path target) throws IOException {
+        Path absolute = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                target, "Symlinks are not allowed in sync paths");
+        if (disableSecureHandlesForTests) {
+            return null;
+        }
+        var rootStream = Files.newDirectoryStream(absolute.getRoot());
+        if (!(rootStream instanceof java.nio.file.SecureDirectoryStream<Path> current)) {
+            rootStream.close();
+            return null;
+        }
+        try {
+            for (Path segment : absolute.getRoot().relativize(absolute.getParent())) {
+                var next = current.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS);
+                current.close();
+                current = next;
+            }
+            return current;
+        } catch (IOException | RuntimeException e) {
+            current.close();
+            throw e;
+        }
     }
 
     /** Traverse from the filesystem root using anchored, no-follow directory handles. */
@@ -256,7 +331,7 @@ final class SyncPaths {
             return;
         }
         // Random, privately created temporary files: never follow a predictable .tmp symlink.
-        boolean posix = Files.getFileStore(target.getParent()).supportsFileAttributeView("posix");
+        boolean posix = supportsPosix(target.getParent());
         String perms = (entry.executable() && SyncCatalog.EXTENSIONS.equals(entry.component()))
                 ? "rwx------" : "rw-------";
         Path tmp = posix ? Files.createTempFile(target.getParent(), ".kompile-sync-", ".tmp",
@@ -265,35 +340,71 @@ final class SyncPaths {
         try {
             Files.write(tmp, bytes);
             rejectLinks(target);
-            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            moveReplacing(tmp, target);
         } finally {
             Files.deleteIfExists(tmp);
         }
     }
 
     private static void writeHarness(Path target, byte[] bytes) throws IOException {
-        try (var parent = secureParent(target)) {
-            if (parent.getFileAttributeView(java.nio.file.attribute.PosixFileAttributeView.class) == null) {
-                throw new IOException("Private POSIX permissions are required for harness sync on this filesystem.");
-            }
-            Path tmp = Path.of(".kompile-sync-" + java.util.UUID.randomUUID() + ".tmp");
-            boolean created = false;
-            try {
-                // CREATE_NEW and NOFOLLOW_LINKS are applied to the anchored parent;
-                // keep this handle through writing and replacement, never reopen the temp name.
-                try (var channel = parent.newByteChannel(tmp,
-                        java.util.Set.of(java.nio.file.StandardOpenOption.CREATE_NEW,
-                                java.nio.file.StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),
-                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))) {
-                    created = true;
-                    var buffer = java.nio.ByteBuffer.wrap(bytes);
-                    while (buffer.hasRemaining()) channel.write(buffer);
-                    parent.move(tmp, parent, target.getFileName());
-                    created = false;
+        boolean posix = supportsPosix(target.getParent());
+        try (var parent = openSecureParentIfSupported(target)) {
+            if (parent != null) {
+                boolean parentPosix = posix
+                        && parent.getFileAttributeView(java.nio.file.attribute.PosixFileAttributeView.class) != null;
+                Path tmp = Path.of(".kompile-sync-" + java.util.UUID.randomUUID() + ".tmp");
+                boolean created = false;
+                try {
+                    var options = java.util.Set.<java.nio.file.OpenOption>of(
+                            java.nio.file.StandardOpenOption.CREATE_NEW,
+                            java.nio.file.StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+                    try (var channel = parentPosix
+                            ? parent.newByteChannel(tmp, options,
+                                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+                            : parent.newByteChannel(tmp, options)) {
+                        created = true;
+                        var buffer = java.nio.ByteBuffer.wrap(bytes);
+                        while (buffer.hasRemaining()) channel.write(buffer);
+                        parent.move(tmp, parent, target.getFileName());
+                        created = false;
+                    }
+                } finally {
+                    if (created) parent.deleteFile(tmp);
                 }
-            } finally {
-                if (created) parent.deleteFile(tmp);
+                return;
             }
+        }
+        rejectLinks(target);
+        Path tmp = posix
+                ? Files.createTempFile(target.getParent(), ".kompile-sync-", ".tmp",
+                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+                : Files.createTempFile(target.getParent(), ".kompile-sync-", ".tmp");
+        try {
+            try (var channel = Files.newByteChannel(tmp,
+                    java.util.Set.of(java.nio.file.StandardOpenOption.WRITE,
+                            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS))) {
+                var buffer = java.nio.ByteBuffer.wrap(bytes);
+                while (buffer.hasRemaining()) channel.write(buffer);
+            }
+            if (!posix) {
+                java.io.File f = tmp.toFile();
+                f.setReadable(false, false);
+                f.setWritable(false, false);
+                f.setReadable(true, true);
+                f.setWritable(true, true);
+            }
+            rejectLinks(target);
+            moveReplacing(tmp, target);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static void moveReplacing(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -301,7 +412,7 @@ final class SyncPaths {
         rejectLinks(path);
         if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) return;
         if (path.getParent() != null) createParents(path.getParent(), sensitive);
-        if (sensitive && Files.getFileStore(path.getParent()).supportsFileAttributeView("posix")) {
+        if (sensitive && supportsPosix(path.getParent())) {
             Files.createDirectory(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         } else {
             Files.createDirectory(path);
@@ -314,10 +425,16 @@ final class SyncPaths {
             Files.deleteIfExists(target);
             return;
         }
-        try (var parent = secureParent(target)) {
-            parent.deleteFile(target.getFileName());
+        try (var parent = openSecureParentIfSupported(target)) {
+            if (parent != null) {
+                parent.deleteFile(target.getFileName());
+                return;
+            }
         } catch (java.nio.file.NoSuchFileException missing) {
             // Already absent, including an absent provider directory.
+            return;
         }
+        rejectLinks(target);
+        Files.deleteIfExists(target);
     }
 }

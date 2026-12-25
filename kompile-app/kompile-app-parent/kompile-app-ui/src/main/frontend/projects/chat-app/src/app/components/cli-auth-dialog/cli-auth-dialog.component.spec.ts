@@ -327,11 +327,31 @@ describe('CliAuthDialogComponent', () => {
     expect(loadingEl?.textContent).toContain('Loading provider accounts');
 
     const failedReq = http.expectOne(backendUrl + '/agents/chat/auth/status?refresh=true');
-    failedReq.flush({ message: 'Kompile CLI auth status timed out' }, { status: 503, statusText: 'Service Unavailable' });
+    failedReq.flush(
+      {
+        message: "Kompile CLI auth status timed out after 50s in phase 'worker-await-ready'",
+        diagnostics: {
+          phase: 'worker-await-ready',
+          elapsedMs: 50012,
+          os: 'Windows 11',
+          arch: 'amd64',
+          launcher: 'C:\\Users\\me\\.kompile\\bin\\kompile.exe',
+          workerNote: 'did not emit ready within 25s (still alive)',
+          workerStderr: '[auth-probe] status start os=Windows 11',
+          events: ['+0ms: phase -> resolving-launcher', '+12ms: phase -> worker-await-ready']
+        }
+      },
+      { status: 503, statusText: 'Service Unavailable' }
+    );
     fixture.detectChanges();
 
     expect(component.loadingStatus).toBeFalse();
-    expect(component.error).toContain('timed out');
+    expect(component.error).toContain('worker-await-ready');
+    const diagBox = fixture.nativeElement.querySelector('[data-testid="auth-diagnostics-box"]') as HTMLElement | null;
+    expect(diagBox?.textContent).toContain('Windows 11');
+    expect(diagBox?.textContent).toContain('kompile.exe');
+    expect(diagBox?.textContent).toContain('did not emit ready within 25s');
+    expect(diagBox?.textContent).toContain('[auth-probe] status start os=Windows 11');
     const retryBtn = fixture.nativeElement.querySelector('[data-testid="auth-retry-btn"]') as HTMLButtonElement | null;
     expect(retryBtn).toBeTruthy();
 
@@ -341,6 +361,7 @@ describe('CliAuthDialogComponent', () => {
     fixture.detectChanges();
 
     expect(component.error).toBe('');
+    expect(component.statusDiagnostics).toBeNull();
     expect(component.providers.length).toBe(2);
     expect((component as any).errorMessage({ name: 'TimeoutError' }, 'fallback')).toContain('Timed out');
   });

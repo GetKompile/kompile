@@ -138,8 +138,10 @@ public class DictationTool implements CliTool {
             }
             slotInfo.append("\n");
         }
+        String finder = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")
+                ? "where" : "which";
         try {
-            Process proc = new ProcessBuilder("which", baseCmd)
+            Process proc = new ProcessBuilder(finder, baseCmd)
                 .redirectErrorStream(true).start();
             String output = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
             int rc = proc.waitFor();
@@ -279,8 +281,10 @@ public class DictationTool implements CliTool {
     }
 
     private boolean checkCommand(String cmd) {
+        String finder = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")
+                ? "where" : "which";
         try {
-            Process p = new ProcessBuilder("which", cmd).redirectErrorStream(true).start();
+            Process p = new ProcessBuilder(finder, cmd).redirectErrorStream(true).start();
             if (!p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) {
                 p.destroyForcibly();
                 return false;

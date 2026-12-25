@@ -96,6 +96,7 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
     private final int boundPort;
     private final String advertisedHost;
     private final Path installScript;
+    private final Path windowsInstallScript;
     private final List<ServedArchive> archives;
     private final Map<String, Route> routes;
 
@@ -104,6 +105,7 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
                                     String bindHost,
                                     String advertisedHost,
                                     Path installScript,
+                                    Path windowsInstallScript,
                                     List<ServedArchive> archives,
                                     Map<String, Route> routes) {
         this.server = server;
@@ -112,13 +114,14 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
         this.boundPort = server.getAddress().getPort();
         this.advertisedHost = advertisedHost;
         this.installScript = installScript;
+        this.windowsInstallScript = windowsInstallScript;
         this.archives = List.copyOf(archives);
         this.routes = Map.copyOf(routes);
     }
 
     /**
-     * Resolves {@code install.sh} and one or more distribution archives, then starts a bounded
-     * read-only HTTP server serving only those allowlisted files.
+     * Resolves {@code install.sh} (and optional {@code install.ps1}) and one or more distribution
+     * archives, then starts a bounded read-only HTTP server serving only those allowlisted files.
      */
     public static PeerBootstrapHttpServer start(String bindHost,
                                                 int port,
@@ -132,6 +135,7 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
         Path repoRoot = findRepoRoot(wd);
 
         Path installScript = resolveInstallScript(explicitInstallScript, archiveOrDir, wd, repoRoot);
+        Path windowsInstallScript = resolveOptionalWindowsInstallScript(installScript, archiveOrDir, wd, repoRoot);
         List<Path> archiveFiles = resolveArchives(archiveOrDir, preferredVariant, wd, repoRoot);
         if (archiveFiles.isEmpty()) {
             throw new IOException("No distribution archive (.tar.gz or .zip) found. "
@@ -141,6 +145,9 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
         List<ServedArchive> servedArchives = new ArrayList<>();
         Map<String, Route> routes = new LinkedHashMap<>();
         routes.put("/install.sh", new FileRoute(installScript, "text/x-shellscript; charset=utf-8"));
+        if (windowsInstallScript != null) {
+            routes.put("/install.ps1", new FileRoute(windowsInstallScript, "text/plain; charset=utf-8"));
+        }
 
         for (Path archiveFile : archiveFiles) {
             Path realFile = archiveFile.toAbsolutePath().normalize();
@@ -179,7 +186,7 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
 
         String advertised = resolveAdvertisedHost(explicitAdvertiseHost, effectiveBind);
         PeerBootstrapHttpServer instance = new PeerBootstrapHttpServer(
-                http, exec, effectiveBind, advertised, installScript, servedArchives, routes);
+                http, exec, effectiveBind, advertised, installScript, windowsInstallScript, servedArchives, routes);
         http.createContext("/", instance::handle);
         http.start();
         return instance;
@@ -199,6 +206,10 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
 
     public Path installScript() {
         return installScript;
+    }
+
+    public Optional<Path> windowsInstallScript() {
+        return Optional.ofNullable(windowsInstallScript);
     }
 
     public List<ServedArchive> archives() {
@@ -233,6 +244,23 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
         return "curl -fsSL " + base + "/install.sh | bash -s --"
                 + variantArg + versionArg
                 + " --archive-url " + base + "/dist/" + primary.filename();
+    }
+
+    /** Returns the ready-to-paste PowerShell bootstrap command for a Windows host when install.ps1 is served. */
+    public Optional<String> windowsBootstrapCommand() {
+        if (windowsInstallScript == null) {
+            return Optional.empty();
+        }
+        ServedArchive primary = primaryArchive();
+        String base = baseUrl();
+        String variant = (primary.variant() != null && !primary.variant().isBlank())
+                ? primary.variant() : "cli-harness";
+        String version = (primary.version() != null && !primary.version().isBlank())
+                ? primary.version() : ai.kompile.cli.main.Info.getVersion();
+        return Optional.of("& ([scriptblock]::Create((irm " + base + "/install.ps1)))"
+                + " -Variant " + variant
+                + " -Version " + version
+                + " -Url " + base + "/dist");
     }
 
     /**
@@ -369,6 +397,34 @@ public final class PeerBootstrapHttpServer implements AutoCloseable {
         }
         throw new IOException("Could not locate install.sh (checked repo root, current directory, and install dir). "
                 + "Pass --install-script <path/to/install.sh>.");
+    }
+
+    private static Path resolveOptionalWindowsInstallScript(Path installSh, Path archiveOrDir, Path wd, Path repoRoot) {
+        List<Path> candidates = new ArrayList<>();
+        if (installSh != null && installSh.getParent() != null) {
+            candidates.add(installSh.getParent().resolve("install.ps1"));
+        }
+        if (archiveOrDir != null) {
+            Path base = Files.isDirectory(archiveOrDir) ? archiveOrDir : archiveOrDir.getParent();
+            if (base != null) {
+                candidates.add(base.resolve("install.ps1"));
+                if (base.getParent() != null) {
+                    candidates.add(base.getParent().resolve("install.ps1"));
+                }
+            }
+        }
+        if (repoRoot != null) {
+            candidates.add(repoRoot.resolve("install.ps1"));
+        }
+        candidates.add(wd.resolve("install.ps1"));
+        candidates.add(ai.kompile.cli.common.KompileHome.installDirectory().toPath().resolve("install.ps1"));
+        for (Path candidate : candidates) {
+            Path normalized = candidate.toAbsolutePath().normalize();
+            if (Files.isRegularFile(normalized)) {
+                return normalized;
+            }
+        }
+        return null;
     }
 
     private static List<Path> resolveArchives(Path archiveOrDir, String preferredVariant, Path wd, Path repoRoot) throws IOException {

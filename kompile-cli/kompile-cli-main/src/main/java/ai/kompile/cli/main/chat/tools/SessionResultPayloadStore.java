@@ -107,9 +107,13 @@ final class SessionResultPayloadStore {
                 if (!hash.equals(HexFormat.of().formatHex(verified.digest()))) throw new IOException("Damaged deduplication payload");
                 encodedOffset = Files.size(target.resolve("data.bin"));
             } else {
-                try (var directory = FileChannel.open(pending, StandardOpenOption.READ)) { directory.force(true); }
-                Files.move(pending, target, StandardCopyOption.ATOMIC_MOVE);
-                try (var directory = FileChannel.open(blobs, StandardOpenOption.READ)) { directory.force(true); }
+                forceDirectoryIfSupported(pending);
+                try {
+                    Files.move(pending, target, StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+                    Files.move(pending, target);
+                }
+                forceDirectoryIfSupported(blobs);
             }
             return new Stored(hash, bytes, encodedOffset);
         } finally {
@@ -117,6 +121,16 @@ final class SessionResultPayloadStore {
             if (Files.isDirectory(pending, LinkOption.NOFOLLOW_LINKS)) {
                 Files.deleteIfExists(pending.resolve("data.bin")); Files.deleteIfExists(pending.resolve("blocks.idx"));
                 Files.deleteIfExists(pending);
+            }
+        }
+    }
+
+    private static void forceDirectoryIfSupported(Path directory) throws IOException {
+        try (var channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (java.nio.file.AccessDeniedException | UnsupportedOperationException unsupported) {
+            if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
+                throw unsupported;
             }
         }
     }

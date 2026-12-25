@@ -15,18 +15,60 @@ import java.util.concurrent.TimeUnit;
 
 /** Private on-disk identity and certificate pinning. Never uses a trust-all TLS context. */
 public final class PeerTls {
+    static volatile boolean simulateNonPosixForTests = false;
+
     private PeerTls() { }
+
+    static boolean supportsPosix(Path path) {
+        if (simulateNonPosixForTests || path == null) return false;
+        try {
+            return Files.getFileStore(path).supportsFileAttributeView("posix");
+        } catch (IOException | UnsupportedOperationException ignored) {
+            return false;
+        }
+    }
+
+    private static void restrictPrivate(Path path, boolean directory) throws IOException {
+        if (supportsPosix(path)) {
+            Files.setPosixFilePermissions(path,
+                    PosixFilePermissions.fromString(directory ? "rwx------" : "rw-------"));
+            return;
+        }
+        java.io.File file = path.toFile();
+        file.setReadable(false, false);
+        file.setWritable(false, false);
+        if (directory) file.setExecutable(false, false);
+        file.setReadable(true, true);
+        file.setWritable(true, true);
+        if (directory) file.setExecutable(true, true);
+    }
+
+    static String resolveKeytoolExecutable() {
+        String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
+        Path binDir = Path.of(System.getProperty("java.home"), "bin");
+        if (os.contains("win")) {
+            Path exe = binDir.resolve("keytool.exe");
+            if (Files.isRegularFile(exe)) return exe.toString();
+        }
+        Path unix = binDir.resolve("keytool");
+        if (Files.isExecutable(unix)) return unix.toString();
+        return os.contains("win") ? "keytool.exe" : "keytool";
+    }
+
     public static void init(Path directory) throws Exception {
         Path dir = directory.toAbsolutePath().normalize();
         SyncPaths.rejectLinks(dir);
         if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Identity directory already exists; refusing to replace it.");
         Files.createDirectories(dir.getParent());
-        if (!Files.getFileStore(dir.getParent()).supportsFileAttributeView("posix")) throw new IOException("Private POSIX storage is required for peer identities.");
-        Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        if (supportsPosix(dir.getParent())) {
+            Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        } else {
+            Files.createDirectory(dir);
+            restrictPrivate(dir, true);
+        }
         privateWrite(dir.resolve("password"), randomSecret());
         privateWrite(dir.resolve("token"), randomSecret());
-        Path keytool = Path.of(System.getProperty("java.home"), "bin", "keytool");
-        String executable = Files.isExecutable(keytool) ? keytool.toString() : "keytool";
+        String executable = resolveKeytoolExecutable();
         Process process = new ProcessBuilder(executable, "-genkeypair", "-alias", "kompile-peer", "-keyalg", "EC",
                 "-groupname", "secp256r1", "-dname", "CN=Kompile Peer", "-validity", "3650", "-storetype", "PKCS12",
                 "-keystore", dir.resolve("identity.p12").toString(), "-storepass:file", dir.resolve("password").toString(), "-noprompt")
@@ -36,16 +78,22 @@ public final class PeerTls {
         catch (InterruptedException e) { process.destroyForcibly(); Thread.currentThread().interrupt(); throw e; }
         if (!finished) { process.destroyForcibly(); throw new IOException("Peer identity keytool timed out."); }
         if (process.exitValue() != 0) throw new IOException("Peer identity generation failed; check keytool availability. Partial identity directory retained for inspection.");
-        Files.setPosixFilePermissions(dir.resolve("identity.p12"), PosixFilePermissions.fromString("rw-------"));
+        restrictPrivate(dir.resolve("identity.p12"), false);
     }
     private static String randomSecret() {
         byte[] bytes = new byte[32]; new SecureRandom().nextBytes(bytes); return HexFormat.of().formatHex(bytes);
     }
     private static void privateWrite(Path file, String text) throws IOException {
-        try (var channel = Files.newByteChannel(file, Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))) {
+        Set<OpenOption> options = Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+        boolean posix = supportsPosix(file.getParent());
+        try (var channel = posix
+                ? Files.newByteChannel(file, options, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+                : Files.newByteChannel(file, options)) {
             var buffer = java.nio.ByteBuffer.wrap(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             while (buffer.hasRemaining()) channel.write(buffer);
+        }
+        if (!posix) {
+            restrictPrivate(file, false);
         }
     }
     public static String readSecret(Path path) throws IOException {
@@ -93,16 +141,16 @@ public final class PeerTls {
         Path target = file.toAbsolutePath().normalize(); SyncPaths.rejectLinks(target);
         if (!Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Peer token/credential file not found on this host: " + target
-                    + ". Copy the peer's token file locally (chmod 600), or omit --token-file and --fingerprint to auto-pull from a broadcasting peer.");
+                    + ". Copy the peer's token file locally (owner-only permissions; chmod 600 on Unix), or omit --token-file and --fingerprint to auto-pull from a broadcasting peer.");
         }
-        var permissions = Files.getPosixFilePermissions(target, LinkOption.NOFOLLOW_LINKS);
-        if (!PosixFilePermissions.fromString("rw-------").containsAll(permissions)) throw new IOException("Peer credential files must be owner-only (chmod 600).");
+        if (supportsPosix(target)) {
+            var permissions = Files.getPosixFilePermissions(target, LinkOption.NOFOLLOW_LINKS);
+            if (!PosixFilePermissions.fromString("rw-------").containsAll(permissions)) {
+                throw new IOException("Peer credential files must be owner-only (chmod 600).");
+            }
+        }
         if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Peer credential is not a regular file.");
-        try (var parent = SyncPaths.secureParent(target); var channel = parent.newByteChannel(target.getFileName(),
-                Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
-            byte[] data = java.nio.channels.Channels.newInputStream(channel).readNBytes(maximum + 1);
-            if (data.length > maximum) throw new IOException("Peer credential file too large."); return data;
-        }
+        return SyncPaths.readAnchoredBytes(target, maximum);
     }
     private static KeyStore store(Path file, Path passwordFile) throws Exception {
         KeyStore store = KeyStore.getInstance("PKCS12");
