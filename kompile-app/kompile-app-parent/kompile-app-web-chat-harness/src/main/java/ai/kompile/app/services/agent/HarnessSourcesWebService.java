@@ -124,6 +124,7 @@ public class HarnessSourcesWebService {
     private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
     private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
     @Autowired(required = false) private HarnessAuthWebService authWorker;
+    @Autowired(required = false) private KompileCliHarnessClient harnessClient;
 
     @Autowired
     public HarnessSourcesWebService() {
@@ -2088,6 +2089,38 @@ public class HarnessSourcesWebService {
             String enableRuntimeLoraHooks,
             String idleUnloadMinutes,
             String maxResidentServers) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth,
+                pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
+                enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
+                activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                idleUnloadMinutes, maxResidentServers, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks,
+            String idleUnloadMinutes,
+            String maxResidentServers,
+            String maxNewTokens) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -2171,9 +2204,17 @@ public class HarnessSourcesWebService {
                 args.add("--max-resident-servers");
                 args.add(cleanPositiveOrAuto(maxResidentServers, "maxResidentServers"));
             }
+            if (maxNewTokens != null && !maxNewTokens.isBlank()) {
+                args.add("--max-output-tokens");
+                args.add(cleanTokenLimit(maxNewTokens, "maxNewTokens"));
+            }
         }
         args.add("--json");
-        return runJson(args);
+        ObjectNode result = runJson(args);
+        if (harnessClient != null) {
+            harnessClient.invalidateAllCaches();
+        }
+        return result;
     }
 
     private static String cleanKvQuantFormatOrAuto(String raw, String field) {

@@ -486,10 +486,13 @@ public final class BuiltinEvalCatalog {
                 continue;
             }
             if (!q.isEmpty()) {
+                EvalCategory cat = EvalCategory.forSuiteAndFamily(s.id(), s.family());
                 boolean match = s.id().toLowerCase(Locale.ROOT).contains(q)
                         || s.label().toLowerCase(Locale.ROOT).contains(q)
                         || s.description().toLowerCase(Locale.ROOT).contains(q)
                         || s.family().toLowerCase(Locale.ROOT).contains(q)
+                        || cat.id().toLowerCase(Locale.ROOT).contains(q)
+                        || cat.label().toLowerCase(Locale.ROOT).contains(q)
                         || s.aliases().stream().anyMatch(a -> a.toLowerCase(Locale.ROOT).contains(q));
                 if (!match) {
                     continue;
@@ -504,8 +507,10 @@ public final class BuiltinEvalCatalog {
         ObjectNode root = mapper.createObjectNode();
         ArrayNode famArr = root.putArray("families");
         Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, Integer> categoryCounts = new LinkedHashMap<>();
         for (SuiteSpec s : SUITES) {
             counts.merge(s.family(), 1, Integer::sum);
+            categoryCounts.merge(EvalCategory.forSuiteAndFamily(s.id(), s.family()).id(), 1, Integer::sum);
         }
         for (FamilyInfo f : FAMILIES) {
             ObjectNode fn = famArr.addObject();
@@ -514,6 +519,13 @@ public final class BuiltinEvalCatalog {
             fn.put("description", f.description());
             fn.put("defaultRunsSubdir", f.defaultRunsSubdir());
             fn.put("suiteCount", counts.getOrDefault(f.id(), 0));
+        }
+
+        ArrayNode categoriesArr = root.putArray("categories");
+        for (EvalCategory cat : EvalCategory.all()) {
+            ObjectNode cn = cat.toJson(mapper);
+            cn.put("suiteCount", categoryCounts.getOrDefault(cat.id(), 0));
+            categoriesArr.add(cn);
         }
 
         List<SuiteSpec> filtered = filter(family, query);
@@ -562,6 +574,9 @@ public final class BuiltinEvalCatalog {
         ArrayNode aliases = sn.putArray("aliases");
         s.aliases().forEach(aliases::add);
         sn.put("family", s.family());
+        EvalCategory category = EvalCategory.forSuiteAndFamily(s.id(), s.family());
+        sn.put("category", category.id());
+        sn.put("categoryLabel", category.label());
         sn.put("label", s.label());
         sn.put("description", s.description());
         ArrayNode defArms = sn.putArray("defaultArms");

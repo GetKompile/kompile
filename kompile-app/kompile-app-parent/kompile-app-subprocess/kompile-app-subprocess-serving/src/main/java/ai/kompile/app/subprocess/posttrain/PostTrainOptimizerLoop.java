@@ -76,6 +76,7 @@ public final class PostTrainOptimizerLoop implements AutoCloseable {
     private final SameDiff graph;
     private final String lossVarName;
     private final OptimizerOptions options;
+    private final DspTrainingPlanManager planManager;
     private final List<String> trainableParams;
     private final Map<String, GradientUpdater> updaters = new LinkedHashMap<>();
     private final Map<String, INDArray> updaterStates = new LinkedHashMap<>();
@@ -87,14 +88,28 @@ public final class PostTrainOptimizerLoop implements AutoCloseable {
                                   String lossVarName,
                                   OptimizerOptions options,
                                   Set<String> allowedTrainableParams) {
+        this(graph, lossVarName, options, allowedTrainableParams, DspTrainingPlanManager.defaults());
+    }
+
+    public PostTrainOptimizerLoop(SameDiff graph,
+                                  String lossVarName,
+                                  OptimizerOptions options,
+                                  Set<String> allowedTrainableParams,
+                                  DspTrainingPlanManager planManager) {
         this.graph = graph;
         this.lossVarName = lossVarName;
         this.options = options;
+        this.planManager = planManager != null ? planManager : DspTrainingPlanManager.defaults();
         this.graph.setLossVariables(lossVarName);
         this.trainableParams = resolveTrainableParams(graph, allowedTrainableParams);
         if (this.trainableParams.isEmpty()) {
             throw new IllegalStateException("No trainable parameters found in SameDiff graph");
         }
+        // Configure DSP execution mode and mark all trainable parameters mutable BEFORE the first
+        // forward/backward pass so DSP never constant-folds weight-derived subgraphs across steps
+        // or validation/reference forward passes.
+        this.planManager.configureGraph(this.graph);
+        this.planManager.markTrainableMutable(this.graph, this.trainableParams);
         IUpdater baseUpdater = createUpdater(options.optimizerName(), 1.0); // scaled dynamically per step via LR schedule
         for (String paramName : trainableParams) {
             INDArray arr = graph.getArrForVarName(paramName);
@@ -106,6 +121,10 @@ public final class PostTrainOptimizerLoop implements AutoCloseable {
             updaterStates.put(paramName, state);
             updaters.put(paramName, baseUpdater.instantiate(state, true));
         }
+    }
+
+    public DspTrainingPlanManager planManager() {
+        return planManager;
     }
 
     public List<String> trainableParams() {
@@ -135,7 +154,9 @@ public final class PostTrainOptimizerLoop implements AutoCloseable {
             }
         }
 
+        planManager.prepareForStep(graph, placeholders);
         OutAndGrad oag = graph.calculateGradientsAndOutputs(placeholders, requestedOutputs, trainableParams);
+        planManager.recordStepAfter(graph);
         INDArray lossArr = oag.getOutputs().get(lossVarName);
         double lossVal = lossArr != null ? lossArr.meanNumber().doubleValue() : Double.NaN;
 
@@ -219,6 +240,7 @@ public final class PostTrainOptimizerLoop implements AutoCloseable {
                             castUpdate.close();
                         }
                     }
+                    DspTrainingPlanManager.syncUpdatedParameter(param);
                 } finally {
                     acc.close();
                 }

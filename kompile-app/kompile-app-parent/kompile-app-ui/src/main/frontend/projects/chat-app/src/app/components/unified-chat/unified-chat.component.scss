@@ -22,3 +22,35 @@
     overflow-wrap: anywhere;
   }
 }
+
+.input-validation-warning {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #dc2626;
+  font-size: 0.85rem;
+  line-height: 1.35;
+
+  mat-icon {
+    font-size: 18px;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+  }
+}
+
+.continue-output-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  height: 28px;
+  line-height: 26px;
+  padding: 0 0.6rem;
+  font-size: 0.78rem;
+  margin-left: 0.25rem;
+}

@@ -34,6 +34,11 @@ public interface ChatHarnessClient {
         return Map.of();
     }
 
+    /** Session IDs (browser and harness) currently executing an active server-owned web chat turn. */
+    default java.util.Set<String> activeSessionIds() {
+        return java.util.Set.of();
+    }
+
     /** Non-secret harness/provider/persona capabilities for a project directory. */
     JsonNode capabilities(String workingDirectory, boolean refresh);
 
@@ -126,4 +131,17 @@ public interface ChatHarnessClient {
 
     /** Model context budget projected from {@link #capabilities}. */
     Map<String, Object> contextBudget(String agentName, String workingDirectory);
+
+    /** Session-scoped model context budget so switched/local models show their real window. */
+    default Map<String, Object> contextBudget(String agentName, String workingDirectory, String sessionId) {
+        return contextBudget(agentName, workingDirectory);
+    }
+
+    /** Manually compact a harness chat session's durable conversation ledger. */
+    default Map<String, Object> compact(String browserSessionId, String workingDirectory, String focusInstruction) {
+        return Map.of(
+                "compacted", false,
+                "managedBy", "kompile-cli-main",
+                "reason", "Manual compaction is not supported by this harness client");
+    }
 }

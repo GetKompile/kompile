@@ -1478,6 +1478,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: 12px 16px;
   background-color: var(--bg-body);
   display: flex;
@@ -3059,6 +3060,20 @@
 
 .tool-call-row::-webkit-details-marker {
   display: none;
+}
+
+.tool-call-marker {
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.tool-call-card[open] > .tool-call-row .tool-call-marker {
+  transform: rotate(90deg);
+}
+
+.no-details-toggle-btn.active {
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
 }
 
 .tool-call-name {

@@ -1618,7 +1618,7 @@ public final class KompileLocalServingBootstrap {
                 integerOption(options, "offHeapCriticalPercent", 90));
         root.put("offHeapKillThresholdPercent",
                 integerOption(options, "offHeapKillThresholdPercent", 95));
-        root.put("maxNewTokens", integerOption(options, "maxNewTokens", 1024));
+        root.put("maxNewTokens", integerOption(options, "maxNewTokens", 8192));
         putOptionalDouble(root, options, "temperature");
         putOptionalInteger(root, options, "topK");
         putOptionalBoolean(root, options, "dspEnabled");

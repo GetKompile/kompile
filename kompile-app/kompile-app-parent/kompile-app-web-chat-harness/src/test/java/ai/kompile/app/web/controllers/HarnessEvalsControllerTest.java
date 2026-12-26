@@ -111,4 +111,77 @@ class HarnessEvalsControllerTest {
         assertTrue(models.path("remoteModels").size() >= 5);
         assertTrue(models.path("tcoPresets").size() >= 5);
     }
+
+    @Test
+    void delegatesCategoriesTrackerLeaderboardPeerResourcesAndSchedulerToCliBridge() {
+        List<List<String>> recorded = new ArrayList<>();
+        HarnessEvalsWebService service = new HarnessEvalsWebService((args, timeout) -> {
+            recorded.add(List.copyOf(args));
+            if (args.contains("categories")) {
+                return new HarnessEvalsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"totalCategories\":10,\"categories\":[{\"id\":\"coding\",\"bestModel\":\"qwen3-coder-32b\"}]}", "");
+            }
+            if (args.contains("record")) {
+                return new HarnessEvalsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"record\":{\"recordId\":\"eval-1\",\"category\":\"coding\",\"model\":\"qwen3-coder-32b\",\"score\":0.92}}", "");
+            }
+            if (args.contains("tracker")) {
+                return new HarnessEvalsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"total\":1,\"returned\":1,\"records\":[{\"recordId\":\"eval-1\",\"peer\":\"gpu-box\",\"category\":\"coding\",\"model\":\"qwen3-coder-32b\",\"score\":0.92}]}", "");
+            }
+            if (args.contains("leaderboard")) {
+                return new HarnessEvalsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"count\":1,\"rankings\":[{\"category\":\"coding\",\"model\":\"qwen3-coder-32b\",\"peer\":\"gpu-box\",\"meanScore\":0.92}]}", "");
+            }
+            if (args.contains("peers-resources")) {
+                return new HarnessEvalsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"peerCount\":2,\"onlineCount\":2,\"peers\":[{\"peer\":\"local\",\"online\":true},{\"peer\":\"gpu-box\",\"online\":true}]}", "");
+            }
+            if (args.contains("eval-report")) {
+                return new HarnessEvalsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"peer\":\"gpu-box\",\"reportId\":\"rep-9\",\"report\":{\"track\":\"coding\"}}", "");
+            }
+            if (args.contains("schedule")) {
+                return new HarnessEvalsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"hasRecommendation\":true,\"category\":{\"id\":\"coding\"},\"recommended\":{\"peer\":\"gpu-box\",\"model\":\"qwen3-coder-32b\",\"dispatchTarget\":\"peer://gpu-box/qwen3-coder-32b\"}}", "");
+            }
+            return new HarnessEvalsWebService.CommandOutcome(1, "", "unexpected: " + args);
+        });
+        HarnessEvalsController controller = new HarnessEvalsController(service);
+
+        ObjectNode cats = controller.categories(null, "all");
+        assertEquals(10, cats.path("totalCategories").asInt());
+        assertTrue(recorded.get(0).containsAll(List.of("eval", "categories", "--peer", "all", "--json")));
+
+        ObjectNode tracked = controller.tracker(null, "all", "coding", null, null, null, null, null, null, 0.8, "score", 50, 0);
+        assertEquals(1, tracked.path("total").asInt());
+        assertTrue(recorded.get(1).containsAll(List.of("eval", "tracker", "--category", "coding", "--sort", "score", "--min-score", "0.8")));
+
+        ObjectNode saved = controller.recordEval(new HarnessEvalsController.RecordEvalBody(
+                "coding", "qwen3-coder-32b", 0.92, "kompile-serving", "coding", "core", "default", "pass_rate",
+                23, 25, 0, 180.0, 82.0, null, true, null, List.of("swe"), null));
+        assertEquals("eval-1", saved.path("record").path("recordId").asText());
+        assertTrue(recorded.get(2).containsAll(List.of("eval", "tracker", "record", "--category", "coding", "--model", "qwen3-coder-32b", "--local")));
+
+        ObjectNode board = controller.leaderboard(null, "coding", "all", 20);
+        assertEquals(1, board.path("count").asInt());
+
+        ObjectNode res = controller.peerResources(null, "all");
+        assertEquals(2, res.path("onlineCount").asInt());
+
+        ObjectNode remoteRep = controller.getPeerReport("gpu-box", "rep-9", null, null);
+        assertEquals("gpu-box", remoteRep.path("peer").asText());
+        assertTrue(recorded.get(5).containsAll(List.of("peer", "eval-report", "gpu-box", "--report-id", "rep-9")));
+
+        ObjectNode sched = controller.scheduleTask(new HarnessEvalsController.ScheduleTaskBody(
+                "coding", true, null, null, List.of("gpu-box"), List.of(), 0.75, 8192L, null, 0.85,
+                null, null, null, 5, null));
+        assertTrue(sched.path("hasRecommendation").asBoolean());
+        assertEquals("peer://gpu-box/qwen3-coder-32b", sched.path("recommended").path("dispatchTarget").asText());
+        assertTrue(recorded.get(6).containsAll(List.of("eval", "schedule", "--task-type", "coding", "--local-only", "--min-vram-mb", "8192")));
+
+        assertThrows(ResponseStatusException.class, () -> controller.scheduleTask(null));
+        assertThrows(ResponseStatusException.class, () -> controller.recordEval(null));
+        assertThrows(ResponseStatusException.class, () -> controller.getPeerReport("../bad", "rep-9", null, null));
+    }
 }

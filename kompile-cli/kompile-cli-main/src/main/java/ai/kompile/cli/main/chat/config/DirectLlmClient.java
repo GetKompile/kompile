@@ -92,7 +92,7 @@ public class DirectLlmClient implements AutoCloseable {
     /** Input tokens one inline image costs a vision encoder: ~1.15 MP on Anthropic, a full tile set on SmolVLM. */
     public static final int IMAGE_TOKEN_ESTIMATE = 1_600;
     /** Local serving output ceiling when the active model reports none. */
-    private static final int KOMPILE_SERVING_MAX_TOKENS = 1_024;
+    private static final int KOMPILE_SERVING_MAX_TOKENS = 8_192;
     private static final String MEMORY_CONTEXT_OPEN = "<memory_context>";
     private static final String MEMORY_CONTEXT_CLOSE = "</memory_context>";
     private static final String RESTORED_CONVERSATION_OPEN = "[Earlier conversation restored by "
@@ -202,6 +202,12 @@ public class DirectLlmClient implements AutoCloseable {
     /** Continuation passes for an output length cut: each one resumes the same
      * answer where it stopped, so the budget covers very long generations. */
     private static final int ANTHROPIC_LENGTH_CUTOFF_RESUME_ATTEMPTS = 6;
+    /** Continuation passes for local serving / local OpenAI-compat length cutoffs. */
+    private static final int LOCAL_LENGTH_CUTOFF_RESUME_ATTEMPTS = 4;
+    static final String LENGTH_CUTOFF_CONTINUE_PROMPT =
+            "Your previous response hit the output length limit. Continue "
+                    + "exactly where you stopped without repeating earlier text. "
+                    + "If it was already complete, reply DONE.";
     private record AnthropicCapabilityKey(String endpoint, String model, OAuthProviderFlow.RequestAuth auth) { }
     private record AnthropicContextCapabilities(boolean summarize, boolean clearTools) {
         private static final AnthropicContextCapabilities NONE = new AnthropicContextCapabilities(false, false);
@@ -1091,6 +1097,72 @@ public class DirectLlmClient implements AutoCloseable {
         long byWindow = (long) contextWindow - estimatedInputTokens
                 - Math.max(1_024L, contextWindow / 100);
         return (int) Math.max(Math.min(1_024L, outputCeiling), Math.min(outputCeiling, byWindow));
+    }
+
+    /** True for local OpenAI-compatible model runners (Ollama, LM Studio, vLLM, llama.cpp, etc.). */
+    public static boolean isLocalOpenAiProvider(String provider) {
+        if (provider == null || provider.isBlank()) return false;
+        String p = provider.strip().toLowerCase(Locale.ROOT);
+        return p.equals("ollama") || p.equals("lmstudio") || p.equals("lm-studio")
+                || p.equals("vllm") || p.equals("llamacpp") || p.equals("llama.cpp")
+                || p.equals("llama-server") || p.equals("local") || p.equals("local-openai")
+                || p.equals("local-staging");
+    }
+
+    /**
+     * Compute the non-overlapping text delta to append when merging a continuation segment
+     * onto an existing partial assistant output. Strips bare {@code DONE} sentinels and
+     * deduplicates repeated boundary suffixes/prefixes so multi-segment outputs merge into one.
+     */
+    public static String mergeContinuationSegment(String accumulated, String nextSegment) {
+        if (nextSegment == null || nextSegment.isEmpty()) return "";
+        String trimmed = nextSegment.strip();
+        if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("DONE") || trimmed.equalsIgnoreCase("DONE.")) {
+            return "";
+        }
+        if (accumulated == null || accumulated.isEmpty()) return nextSegment;
+
+        int maxOverlap = Math.min(256, Math.min(accumulated.length(), nextSegment.length()));
+        for (int len = maxOverlap; len >= 8; len--) {
+            if (accumulated.regionMatches(accumulated.length() - len, nextSegment, 0, len)) {
+                return nextSegment.substring(len);
+            }
+        }
+        // Check shorter word-boundary overlaps (3..7 chars) when preceded by whitespace/newline.
+        int shortMax = Math.min(7, maxOverlap);
+        for (int len = shortMax; len >= 3; len--) {
+            int start = accumulated.length() - len;
+            boolean atBoundary = start == 0 || Character.isWhitespace(accumulated.charAt(start - 1));
+            if (atBoundary && accumulated.regionMatches(start, nextSegment, 0, len)) {
+                return nextSegment.substring(len);
+            }
+        }
+        return nextSegment;
+    }
+
+    /**
+     * Merge two sequential assistant turn outputs (e.g. explicit Continue or auto-continue)
+     * into one cohesive response without duplicating boundary text or splitting code blocks.
+     */
+    public static String mergeMultiTurnOutputs(String existing, String continuation) {
+        if (existing == null || existing.isEmpty()) return continuation == null ? "" : continuation;
+        if (continuation == null || continuation.isEmpty()) return existing;
+        String delta = mergeContinuationSegment(existing, continuation);
+        if (delta.isEmpty()) return existing;
+        char last = existing.charAt(existing.length() - 1);
+        char first = delta.charAt(0);
+        if (Character.isWhitespace(last) || Character.isWhitespace(first)) {
+            return existing + delta;
+        }
+        if (last == '.' || last == '!' || last == '?') {
+            if (first == '#' || first == '-' || first == '*' || first == '`') {
+                return existing + "\n\n" + delta;
+            }
+            if (Character.isUpperCase(first)) {
+                return existing + "\n\n" + delta;
+            }
+        }
+        return existing + delta;
     }
 
     /**
@@ -6177,9 +6249,9 @@ public class DirectLlmClient implements AutoCloseable {
             }
             ObjectNode request = objectMapper.createObjectNode();
             ObjectNode structured = request.putObject("request");
-            ArrayNode messages = buildKompileServingMessages(
+            ArrayNode baseMessages = buildKompileServingMessages(
                     userMessage, systemPrompt, toolResults, attachments);
-            structured.set("messages", messages);
+            structured.set("messages", baseMessages.deepCopy());
             ArrayNode tools = buildKompileServingTools(toolDefs);
             structured.set("tools", tools);
             structured.put("addGenerationPrompt", true);
@@ -6198,137 +6270,244 @@ public class DirectLlmClient implements AutoCloseable {
                 // resolves templateArguments against the peer's own template.
                 request.put("thinking", config.getThinking().trim());
             }
-            request.put("maxTokens", wireMaxTokens(
-                    wireMaxOutputTokens > 0 ? wireMaxOutputTokens : KOMPILE_SERVING_MAX_TOKENS,
-                    contextWindowTokens, estimateRequestInputTokens(messages, tools)));
 
-            int statusCode;
-            String responseBody;
-            HttpHeaders responseHeaders = null;
-            LocalIncrementalStreamSink streamSink = new LocalIncrementalStreamSink(
-                    this::printThinkingChunk, this::printStreamingChunk, this::isCancelled);
-            boolean streamedLive = false;
-            if (config.isKompilePeerServing()) {
-                PeerModelClient.PeerModelSpec spec = PeerModelClient.parseSpec(
-                        config.getBaseUrl(), config.getModel());
-                if (spec == null) {
-                    throw new IllegalStateException(
-                            "Kompile peer route requires model '<peer>/<model>' or baseUrl 'peer://<peer>' with model set.");
+            StringBuilder accumulatedReasoning = new StringBuilder();
+            String lastRawText = "";
+            String lastPayloadContent = "";
+
+            for (int continuePass = 0; ; continuePass++) {
+                ArrayNode currentMessages = structured.get("messages") instanceof ArrayNode arr
+                        ? arr : baseMessages;
+                request.put("maxTokens", wireMaxTokens(
+                        wireMaxOutputTokens > 0 ? wireMaxOutputTokens : KOMPILE_SERVING_MAX_TOKENS,
+                        contextWindowTokens, estimateRequestInputTokens(currentMessages, tools)));
+
+                int statusCode;
+                String responseBody;
+                HttpHeaders responseHeaders = null;
+                boolean continuationPass = continuePass > 0;
+                // On continuation passes, buffer content deltas until completion so overlap
+                // deduplication and "DONE" sentinels never leak into the live stream.
+                Consumer<String> contentChunkSink = continuationPass
+                        ? ignored -> { } : this::printStreamingChunk;
+                LocalIncrementalStreamSink streamSink = new LocalIncrementalStreamSink(
+                        this::printThinkingChunk, contentChunkSink, this::isCancelled);
+                boolean streamedLive = false;
+                if (config.isKompilePeerServing()) {
+                    PeerModelClient.PeerModelSpec spec = PeerModelClient.parseSpec(
+                            config.getBaseUrl(), config.getModel());
+                    if (spec == null) {
+                        throw new IllegalStateException(
+                                "Kompile peer route requires model '<peer>/<model>' or baseUrl 'peer://<peer>' with model set.");
+                    }
+                    PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chatStreaming(
+                            KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
+                            spec.peerName(),
+                            spec.modelId(),
+                            request,
+                            connectivityPolicy().requestTimeout(),
+                            streamSink::accept);
+                    statusCode = peerResponse.statusCode();
+                    responseBody = peerResponse.body();
+                    streamedLive = peerResponse.streamedLive();
+                } else {
+                    KompileServingExchange exchange = sendKompileServing(request, streamSink::accept);
+                    statusCode = exchange.statusCode();
+                    responseBody = exchange.body();
+                    responseHeaders = exchange.headers();
+                    streamedLive = exchange.streamedLive();
                 }
-                PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chatStreaming(
-                        KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
-                        spec.peerName(),
-                        spec.modelId(),
-                        request,
-                        connectivityPolicy().requestTimeout(),
-                        streamSink::accept);
-                statusCode = peerResponse.statusCode();
-                responseBody = peerResponse.body();
-                streamedLive = peerResponse.streamedLive();
-            } else {
-                KompileServingExchange exchange = sendKompileServing(request, streamSink::accept);
-                statusCode = exchange.statusCode();
-                responseBody = exchange.body();
-                responseHeaders = exchange.headers();
-                streamedLive = exchange.streamedLive();
-            }
 
-            if (isCancelled() && (responseBody == null || responseBody.isBlank())) {
-                result.cancelled = true;
-                return result;
-            }
-
-            if (statusCode != 200) {
-                String error = extractErrorMessage(responseBody)
-                        + (responseHeaders != null ? ProviderResponseFailure.diagnostics(responseBody, responseHeaders) : "");
-                String detail = (config.isKompilePeerServing() ? "Kompile peer serving HTTP " : "Kompile serving HTTP ")
-                        + statusCode + ": " + error;
-                if (isContextOverflowFailure(statusCode, responseBody)) {
-                    appendProviderFailure(
-                            result, statusCode, responseBody,
-                            "[Error: " + detail + "]", true);
+                if (isCancelled() && (responseBody == null || responseBody.isBlank())) {
+                    result.cancelled = true;
                     return result;
                 }
-                if (responseHeaders != null && recordHttpConnectivityFailure(
-                        result, statusCode, responseHeaders, detail,
-                        "[Error: " + detail + "]")) {
+
+                if (statusCode != 200) {
+                    if (continuationPass && !result.text.isEmpty()) {
+                        result.truncatedDetected = false;
+                        result.hasMoreOutput = true;
+                        break;
+                    }
+                    String error = extractErrorMessage(responseBody)
+                            + (responseHeaders != null ? ProviderResponseFailure.diagnostics(responseBody, responseHeaders) : "");
+                    String detail = (config.isKompilePeerServing() ? "Kompile peer serving HTTP " : "Kompile serving HTTP ")
+                            + statusCode + ": " + error;
+                    if (isContextOverflowFailure(statusCode, responseBody)) {
+                        appendProviderFailure(
+                                result, statusCode, responseBody,
+                                "[Error: " + detail + "]", true);
+                        return result;
+                    }
+                    if (responseHeaders != null && recordHttpConnectivityFailure(
+                            result, statusCode, responseHeaders, detail,
+                            "[Error: " + detail + "]")) {
+                        return result;
+                    }
+                    appendProtocolError(result, detail);
                     return result;
                 }
-                appendProtocolError(result, detail);
-                return result;
-            }
 
-            JsonNode payload = objectMapper.readTree(responseBody);
-            String finishReason = payload.path("finishReason").asText("");
-            if (finishReason.toLowerCase(Locale.ROOT).startsWith("error")) {
-                appendProtocolError(result, finishReason);
-                return result;
-            }
-            if ("cancelled".equalsIgnoreCase(finishReason)) {
-                result.cancelled = true;
-            }
-            long promptTokens = Math.max(0L, payload.path("promptTokens").asLong(0L));
-            long completionTokens = Math.max(0L, payload.path("completionTokens").asLong(0L));
-            if (promptTokens > 0L) {
-                result.inputTokens = promptTokens;
-                result.lastRequestInputTokens = promptTokens;
-                ProviderActivityListener listener = providerActivityListener;
-                if (listener != null) {
-                    listener.onContextUsage(promptTokens);
-                }
-            }
-            if (completionTokens > 0L) {
-                result.outputTokens = completionTokens;
-            }
-
-            String rawText = payload.path("rawText").asText("");
-            String reasoning = payload.path("reasoningContent").asText("");
-            result.text = payload.path("content").asText("");
-            JsonNode encodedCalls = payload.path("toolCalls");
-            if (encodedCalls.isArray()) {
-                for (JsonNode call : encodedCalls) {
-                    String name = call.path("name").asText("");
-                    if (name.isBlank()) continue;
-                    ToolCallOutput output = new ToolCallOutput();
-                    output.id = call.path("id").asText("");
-                    if (output.id.isBlank()) {
-                        output.id = "call_" + result.toolCalls.size();
+                JsonNode payload = objectMapper.readTree(responseBody);
+                String finishReason = payload.path("finishReason").asText("");
+                String errorKind = payload.path("errorKind").asText("");
+                if (finishReason.toLowerCase(Locale.ROOT).startsWith("error")
+                        || "CONTEXT_LENGTH_EXCEEDED".equalsIgnoreCase(errorKind)) {
+                    boolean overflow = "CONTEXT_LENGTH_EXCEEDED".equalsIgnoreCase(errorKind)
+                            || isContextOverflowFailure(statusCode, finishReason)
+                            || isContextOverflowFailure(statusCode, responseBody);
+                    if (continuationPass && !result.text.isEmpty()) {
+                        // Continuation pass ran out of room or errored after valid partial output:
+                        // preserve the merged output generated so far and flag more output available.
+                        result.truncatedDetected = false;
+                        result.hasMoreOutput = true;
+                        break;
                     }
-                    output.name = name;
-                    JsonNode arguments = call.path("arguments");
-                    output.arguments = arguments.isObject()
-                            ? arguments.deepCopy() : objectMapper.createObjectNode();
-                    result.toolCalls.add(output);
-                }
-            }
-
-            if (result.text.isBlank() && result.toolCalls.isEmpty() && !rawText.isBlank()) {
-                result.text = rawText;
-            }
-            // Rescue last: only fires when the serving child returned no native
-            // tool calls and the text echoed the replayed "[Tool call ...]" shape.
-            result.toolCalls.addAll(rescueTextEncodedToolCalls(result, toolDefs));
-            if (streamedLive) {
-                streamSink.flushTail();
-                if (!isCancelled()) {
-                    if (!reasoning.isEmpty() && !streamSink.emittedThinking()) {
-                        printThinkingChunk(reasoning);
+                    if (overflow) {
+                        String detail = finishReason.isBlank() ? extractErrorMessage(responseBody) : finishReason;
+                        appendProviderFailure(
+                                result, 400, responseBody,
+                                "[Error: " + detail + "]", true, FailureKind.CONTEXT_OVERFLOW);
+                        return result;
                     }
-                    if (!result.text.isEmpty() && !streamSink.emittedContent()) {
-                        printStreamingChunk(result.text);
+                    appendProtocolError(result, finishReason);
+                    return result;
+                }
+                if ("cancelled".equalsIgnoreCase(finishReason)) {
+                    result.cancelled = true;
+                }
+                boolean hitLength = "length".equalsIgnoreCase(finishReason)
+                        || "max_tokens".equalsIgnoreCase(finishReason)
+                        || "model_context_window_exceeded".equalsIgnoreCase(finishReason);
+
+                long promptTokens = Math.max(0L, payload.path("promptTokens").asLong(0L));
+                long completionTokens = Math.max(0L, payload.path("completionTokens").asLong(0L));
+                if (promptTokens > 0L) {
+                    result.inputTokens += promptTokens;
+                    result.lastRequestInputTokens = promptTokens;
+                    ProviderActivityListener listener = providerActivityListener;
+                    if (listener != null) {
+                        listener.onContextUsage(promptTokens);
+                    }
+                }
+                if (completionTokens > 0L) {
+                    result.outputTokens += completionTokens;
+                }
+
+                String rawText = payload.path("rawText").asText("");
+                String reasoning = payload.path("reasoningContent").asText("");
+                String payloadContent = payload.path("content").asText("");
+                lastRawText = rawText;
+                lastPayloadContent = payloadContent;
+                if (!reasoning.isEmpty()) {
+                    if (accumulatedReasoning.length() > 0) accumulatedReasoning.append("\n");
+                    accumulatedReasoning.append(reasoning);
+                }
+
+                List<ToolCallOutput> passToolCalls = new ArrayList<>();
+                JsonNode encodedCalls = payload.path("toolCalls");
+                if (encodedCalls.isArray()) {
+                    for (JsonNode call : encodedCalls) {
+                        String name = call.path("name").asText("");
+                        if (name.isBlank()) continue;
+                        ToolCallOutput output = new ToolCallOutput();
+                        output.id = call.path("id").asText("");
+                        if (output.id.isBlank()) {
+                            output.id = "call_" + (result.toolCalls.size() + passToolCalls.size());
+                        }
+                        output.name = name;
+                        JsonNode arguments = call.path("arguments");
+                        output.arguments = arguments.isObject()
+                                ? arguments.deepCopy() : objectMapper.createObjectNode();
+                        passToolCalls.add(output);
+                    }
+                }
+                result.toolCalls.addAll(passToolCalls);
+
+                String passText = payloadContent;
+                if (passText.isBlank() && passToolCalls.isEmpty() && !rawText.isBlank()) {
+                    passText = rawText;
+                }
+
+                if (!continuationPass) {
+                    result.text = passText;
+                    // Rescue last: only fires when the serving child returned no native
+                    // tool calls and the text echoed the replayed "[Tool call ...]" shape.
+                    result.toolCalls.addAll(rescueTextEncodedToolCalls(result, toolDefs));
+                    if (streamedLive) {
+                        streamSink.flushTail();
+                        if (!isCancelled()) {
+                            if (!reasoning.isEmpty() && !streamSink.emittedThinking()) {
+                                printThinkingChunk(reasoning);
+                            }
+                            if (!result.text.isEmpty() && !streamSink.emittedContent()) {
+                                printStreamingChunk(result.text);
+                            }
+                        } else {
+                            result.cancelled = true;
+                        }
+                    } else {
+                        if (!reasoning.isEmpty() && !isCancelled()) {
+                            printThinkingChunk(reasoning);
+                        }
+                        if (!result.text.isEmpty() && !isCancelled()) {
+                            printStreamingChunk(result.text);
+                        } else if (isCancelled()) {
+                            result.cancelled = true;
+                        }
                     }
                 } else {
-                    result.cancelled = true;
+                    if (streamedLive) {
+                        streamSink.flushTail();
+                    }
+                    if (!reasoning.isEmpty() && !isCancelled() && (!streamedLive || !streamSink.emittedThinking())) {
+                        printThinkingChunk(reasoning);
+                    }
+                    String mergedDelta = mergeContinuationSegment(result.text, passText);
+                    if (!mergedDelta.isEmpty() && !isCancelled()) {
+                        result.text += mergedDelta;
+                        printStreamingChunk(mergedDelta);
+                    } else if (isCancelled()) {
+                        result.cancelled = true;
+                    }
+                    // Stop if continuation produced no new text (e.g. DONE or empty).
+                    if (mergedDelta.isEmpty()) {
+                        hitLength = false;
+                    }
                 }
-            } else {
-                if (!reasoning.isEmpty() && !isCancelled()) {
-                    printThinkingChunk(reasoning);
+
+                result.responseStarted |= !result.text.isEmpty() || !result.toolCalls.isEmpty();
+
+                if (hitLength && !result.cancelled && !result.failed
+                        && result.toolCalls.isEmpty() && !result.text.isBlank()) {
+                    if (continuePass < LOCAL_LENGTH_CUTOFF_RESUME_ATTEMPTS) {
+                        ArrayNode resumeMessages = baseMessages.deepCopy();
+                        ObjectNode partialAssistant = resumeMessages.addObject();
+                        partialAssistant.put("role", "assistant");
+                        partialAssistant.put("content", result.text);
+                        ObjectNode continueMsg = resumeMessages.addObject();
+                        continueMsg.put("role", "user");
+                        continueMsg.put("content", LENGTH_CUTOFF_CONTINUE_PROMPT);
+                        long nextEstimate = estimateRequestInputTokens(resumeMessages, tools);
+                        if (contextWindowTokens <= 0 || nextEstimate + 64L < contextWindowTokens) {
+                            emitConnectivityEvent(new ConnectivityEvent(
+                                    config.getProvider(), continuePass + 1,
+                                    LOCAL_LENGTH_CUTOFF_RESUME_ATTEMPTS, Duration.ZERO,
+                                    "local model hit output length limit; continuing automatically"));
+                            structured.set("messages", resumeMessages);
+                            continue;
+                        }
+                    }
+                    // Auto-continuation budget or context room exhausted: preserve merged output
+                    // and advertise that more output is available for an explicit continue.
+                    result.truncatedDetected = false;
+                    result.hasMoreOutput = true;
+                    break;
                 }
-                if (!result.text.isEmpty() && !isCancelled()) {
-                    printStreamingChunk(result.text);
-                } else if (isCancelled()) {
-                    result.cancelled = true;
-                }
+
+                result.truncatedDetected = false;
+                result.hasMoreOutput = false;
+                break;
             }
 
             if (!result.cancelled && !result.failed) {
@@ -6336,25 +6515,27 @@ public class DirectLlmClient implements AutoCloseable {
                 if (userMessage != null || !attachments.isEmpty()) {
                     conversationHistory.add(kompileServingUserMessage(userMessage, attachments));
                 }
+                String reasoning = accumulatedReasoning.toString();
                 boolean rescued = !result.toolCalls.isEmpty()
-                        && !payload.path("content").asText("").equals(result.text);
-                if (!rawText.isBlank() || !result.text.isBlank() || !result.toolCalls.isEmpty()) {
+                        && !lastPayloadContent.equals(result.text);
+                if (!lastRawText.isBlank() || !result.text.isBlank() || !result.toolCalls.isEmpty()) {
                     ObjectNode assistant = objectMapper.createObjectNode();
                     assistant.put("role", "assistant");
-                    // Keep cleaned content when structured reasoning/tool calls or Muse-Glimmer
-                    // recipient framing were parsed, so chat_template.jinja does not escape and
-                    // double-wrap control tokens (<|start|>/<|message|>/<|eom|>) on replay.
-                    boolean hasRecipientFraming = rawText.contains("<|message|>")
-                            || rawText.contains("<|eom|>")
-                            || rawText.contains("<|eot|>")
-                            || rawText.contains("<|start|>")
-                            || rawText.contains("<|channel>")
-                            || rawText.contains("<channel|>")
-                            || rawText.contains("<|tool_call>");
-                    boolean useCleanedContent = rescued || rawText.isBlank()
+                    // Keep cleaned content when structured reasoning/tool calls, multi-segment
+                    // continuations, or recipient framing were parsed, so chat_template.jinja does
+                    // not escape and double-wrap control tokens on replay.
+                    boolean hasRecipientFraming = lastRawText.contains("<|message|>")
+                            || lastRawText.contains("<|eom|>")
+                            || lastRawText.contains("<|eot|>")
+                            || lastRawText.contains("<|start|>")
+                            || lastRawText.contains("<|channel>")
+                            || lastRawText.contains("<channel|>")
+                            || lastRawText.contains("<|tool_call>");
+                    boolean useCleanedContent = rescued || lastRawText.isBlank()
                             || !reasoning.isEmpty() || !result.toolCalls.isEmpty()
-                            || hasRecipientFraming;
-                    assistant.put("content", useCleanedContent ? result.text : rawText);
+                            || hasRecipientFraming
+                            || !result.text.equals(lastPayloadContent);
+                    assistant.put("content", useCleanedContent ? result.text : lastRawText);
                     if (!reasoning.isEmpty()) {
                         assistant.put("reasoning_content", reasoning);
                     }
@@ -6595,6 +6776,8 @@ public class DirectLlmClient implements AutoCloseable {
     static final class LocalIncrementalStreamSink {
         private static final String THINK_OPEN = "<think>";
         private static final String THINK_CLOSE = "</think>";
+        private static final String THOUGHT_OPEN = "<thought>";
+        private static final String THOUGHT_CLOSE = "</thought>";
         private static final String GEMMA_THOUGHT_OPEN = "<|channel>thought";
         private static final String GEMMA_CHANNEL_CLOSE = "<channel|>";
         private static final String MUSE_START = "<|start|>";
@@ -6729,26 +6912,29 @@ public class DirectLlmClient implements AutoCloseable {
                     break;
                 } else {
                     int thinkIdx = buf.indexOf(THINK_OPEN);
+                    int thoughtIdx = buf.indexOf(THOUGHT_OPEN);
                     int gemmaIdx = buf.indexOf(GEMMA_THOUGHT_OPEN);
-                    int openIdx;
-                    String openTag;
-                    String closeTag;
-                    boolean stripNewline;
-                    if (thinkIdx >= 0 && (gemmaIdx < 0 || thinkIdx <= gemmaIdx)) {
+                    int openIdx = -1;
+                    String openTag = null;
+                    String closeTag = THINK_CLOSE;
+                    boolean stripNewline = false;
+                    if (thinkIdx >= 0) {
                         openIdx = thinkIdx;
                         openTag = THINK_OPEN;
                         closeTag = THINK_CLOSE;
                         stripNewline = false;
-                    } else if (gemmaIdx >= 0) {
+                    }
+                    if (thoughtIdx >= 0 && (openIdx < 0 || thoughtIdx < openIdx)) {
+                        openIdx = thoughtIdx;
+                        openTag = THOUGHT_OPEN;
+                        closeTag = THOUGHT_CLOSE;
+                        stripNewline = false;
+                    }
+                    if (gemmaIdx >= 0 && (openIdx < 0 || gemmaIdx < openIdx)) {
                         openIdx = gemmaIdx;
                         openTag = GEMMA_THOUGHT_OPEN;
                         closeTag = GEMMA_CHANNEL_CLOSE;
                         stripNewline = true;
-                    } else {
-                        openIdx = -1;
-                        openTag = null;
-                        closeTag = THINK_CLOSE;
-                        stripNewline = false;
                     }
                     int toolIdx = earliestMarker(buf, TOOL_MARKERS);
                     if (openIdx >= 0 && (toolIdx < 0 || openIdx < toolIdx)) {
@@ -7032,7 +7218,9 @@ public class DirectLlmClient implements AutoCloseable {
         private static int maxPartialOverlap(String buf) {
             int keep = Math.max(
                     partialSuffixOverlap(buf, THINK_OPEN),
-                    partialSuffixOverlap(buf, GEMMA_THOUGHT_OPEN));
+                    Math.max(
+                            partialSuffixOverlap(buf, THOUGHT_OPEN),
+                            partialSuffixOverlap(buf, GEMMA_THOUGHT_OPEN)));
             return Math.max(keep, maxPartialOverlap(buf, TOOL_MARKERS));
         }
 
@@ -7322,14 +7510,22 @@ public class DirectLlmClient implements AutoCloseable {
             String baseUrl = config.resolveBaseUrl(auth);
             String url = appendPath(baseUrl, "/chat/completions");
             boolean zaiProvider = "zai".equalsIgnoreCase(config.getProvider());
+            boolean localOpenAiProvider = isLocalOpenAiProvider(config.getProvider());
             ProviderConnectivityPolicy policy = connectivityPolicy();
             int maxResumePasses = zaiProvider
                     ? Math.max(0, policy.maxAttempts() - 1)
                     : Math.min(1, Math.max(0, policy.maxAttempts() - 1));
+            int lengthResumePasses = 0;
 
             for (int pass = 0; ; pass++) {
                 StreamResult passResult = (pass == 0)
                         ? result : new StreamResult();
+                boolean bufferContinuationDeltas = pass > 0 && localOpenAiProvider;
+                Consumer<String> savedOutputConsumer = null;
+                if (bufferContinuationDeltas) {
+                    savedOutputConsumer = this.outputConsumer;
+                    this.outputConsumer = ignored -> { };
+                }
                 try {
                     ArrayNode currentMessages = request.get("messages") instanceof ArrayNode arr
                             ? arr : messages;
@@ -7338,10 +7534,17 @@ public class DirectLlmClient implements AutoCloseable {
                 } catch (Exception e) {
                     recordStreamFailure(passResult, e, "[Error: ");
                 } finally {
+                    if (bufferContinuationDeltas) {
+                        this.outputConsumer = savedOutputConsumer;
+                    }
                     if (pass > 0) {
                         // Preserve both requests' billed usage even if parsing the
                         // continuation throws after receiving a usage snapshot.
-                        result.text += passResult.text;
+                        String mergedDelta = mergeContinuationSegment(result.text, passResult.text);
+                        result.text += mergedDelta;
+                        if (bufferContinuationDeltas && !mergedDelta.isEmpty() && !isCancelled()) {
+                            printStreamingChunk(mergedDelta);
+                        }
                         result.inputTokens += passResult.inputTokens;
                         result.outputTokens += passResult.outputTokens;
                         result.cacheReadTokens += passResult.cacheReadTokens;
@@ -7350,7 +7553,7 @@ public class DirectLlmClient implements AutoCloseable {
                         result.responseStarted |= passResult.responseStarted;
                         result.providerSideEffectsObserved |= passResult.providerSideEffectsObserved;
                         result.refusalDetected |= passResult.refusalDetected;
-                        result.truncatedDetected |= passResult.truncatedDetected;
+                        result.truncatedDetected = passResult.truncatedDetected && !mergedDelta.isEmpty();
                         // Context is the resumed request alone, never their sum.
                         // Zero means its usage was not reported, not the prior input.
                         result.lastRequestInputTokens = passResult.contextInputTokens();
@@ -7369,8 +7572,44 @@ public class DirectLlmClient implements AutoCloseable {
                         && !passResult.cancelled
                         && !isCancelled()
                         && (silentDrop || passResult.retryableConnectivityFailure);
-                boolean shouldResume = silentDrop || retryableMidStreamDrop;
-                if (!shouldResume || pass >= maxResumePasses) {
+                boolean lengthCutoffResume = localOpenAiProvider
+                        && passResult.truncatedDetected
+                        && !passResult.refusalDetected
+                        && !passResult.cancelled
+                        && !passResult.failed
+                        && hasPartialOutput
+                        && result.toolCalls.isEmpty()
+                        && !isCancelled()
+                        && lengthResumePasses < LOCAL_LENGTH_CUTOFF_RESUME_ATTEMPTS;
+                if (lengthCutoffResume) {
+                    ArrayNode candidateResume = baseMessages.deepCopy();
+                    ObjectNode partialAssistant = candidateResume.addObject();
+                    partialAssistant.put("role", "assistant");
+                    partialAssistant.put("content", result.text);
+                    ObjectNode continueMsg = candidateResume.addObject();
+                    continueMsg.put("role", "user");
+                    continueMsg.put("content", LENGTH_CUTOFF_CONTINUE_PROMPT);
+                    long nextEstimate = estimateRequestInputTokens(candidateResume, toolDefs);
+                    if (contextWindowTokens > 0 && nextEstimate + 64L >= contextWindowTokens) {
+                        lengthCutoffResume = false;
+                    }
+                }
+                boolean dropResume = (silentDrop || retryableMidStreamDrop) && pass < maxResumePasses;
+                boolean shouldResume = dropResume || lengthCutoffResume;
+                if (!shouldResume) {
+                    if (localOpenAiProvider && result.truncatedDetected && !result.refusalDetected
+                            && !passResult.failed && !passResult.cancelled && result.toolCalls.isEmpty()
+                            && hasPartialOutput) {
+                        // Exhausted local length-cutoff continuations: keep the merged output
+                        // instead of throwing away generated text, and mark more output available.
+                        result.hasMoreOutput = true;
+                        result.truncatedDetected = false;
+                        result.failed = false;
+                        result.failureKind = FailureKind.NONE;
+                        result.failureMessage = null;
+                        commitOpenAiTurnHistory(result, toolResults, userMessage, attachments);
+                        return result;
+                    }
                     if (pass > 0) {
                         result.failed = passResult.failed;
                         result.failureKind = passResult.failureKind;
@@ -7429,22 +7668,31 @@ public class DirectLlmClient implements AutoCloseable {
                 result.connectivityFinalMessage = null;
                 result.connectivityHeaders = null;
                 result.silentStreamDrop = false;
+                result.truncatedDetected = false;
 
-                Duration delay = policy.retryDelay(pass + 1, passResult.connectivityHeaders);
-                String reason = silentDrop
-                        ? "provider dropped the stream mid-generation without a terminal "
-                                + "event; asking the model to continue"
-                        : (passResult.connectivityFailure != null
-                                && !passResult.connectivityFailure.isBlank()
-                                ? passResult.connectivityFailure + "; asking the model to continue"
-                                : "connection dropped mid-generation; asking the model to continue");
-                emitConnectivityEvent(new ConnectivityEvent(
-                        config.getProvider(), pass + 2, maxResumePasses + 1, delay, reason));
-                if (!waitForRetry(delay)) {
-                    result.cancelled = true;
-                    result.failed = false;
-                    result.retryableConnectivityFailure = false;
-                    return result;
+                if (lengthCutoffResume) {
+                    lengthResumePasses++;
+                    emitConnectivityEvent(new ConnectivityEvent(
+                            config.getProvider(), lengthResumePasses,
+                            LOCAL_LENGTH_CUTOFF_RESUME_ATTEMPTS, Duration.ZERO,
+                            "local model hit output length limit; continuing automatically"));
+                } else {
+                    Duration delay = policy.retryDelay(pass + 1, passResult.connectivityHeaders);
+                    String reason = silentDrop
+                            ? "provider dropped the stream mid-generation without a terminal "
+                                    + "event; asking the model to continue"
+                            : (passResult.connectivityFailure != null
+                                    && !passResult.connectivityFailure.isBlank()
+                                    ? passResult.connectivityFailure + "; asking the model to continue"
+                                    : "connection dropped mid-generation; asking the model to continue");
+                    emitConnectivityEvent(new ConnectivityEvent(
+                            config.getProvider(), pass + 2, maxResumePasses + 1, delay, reason));
+                    if (!waitForRetry(delay)) {
+                        result.cancelled = true;
+                        result.failed = false;
+                        result.retryableConnectivityFailure = false;
+                        return result;
+                    }
                 }
                 ArrayNode resumeMessages = baseMessages.deepCopy();
                 if (!result.text.isEmpty()) {
@@ -7454,8 +7702,9 @@ public class DirectLlmClient implements AutoCloseable {
                 }
                 ObjectNode continueMsg = resumeMessages.addObject();
                 continueMsg.put("role", "user");
-                continueMsg.put("content",
-                        "Your previous response was cut off by a connection drop before you finished. "
+                continueMsg.put("content", lengthCutoffResume
+                        ? LENGTH_CUTOFF_CONTINUE_PROMPT
+                        : "Your previous response was cut off by a connection drop before you finished. "
                                 + "Continue exactly where you stopped without repeating "
                                 + "any earlier text. If you had already finished, reply DONE.");
                 request.set("messages", zaiProvider
@@ -9943,6 +10192,9 @@ public class DirectLlmClient implements AutoCloseable {
         public FailureKind failureKind = FailureKind.NONE;
         private boolean refusalDetected;
         private boolean truncatedDetected;
+        /** True when the turn hit output length limits even after automatic continuations
+         * and still has more output available for an explicit user/agent continue. */
+        public boolean hasMoreOutput = false;
         /** A length cut that interrupted a tool_use block mid-arguments: the call
          * never completed, so the turn must be replayed, not continued. */
         private boolean truncatedWithIncompleteToolUse;
@@ -10004,6 +10256,9 @@ public class DirectLlmClient implements AutoCloseable {
 
         /** Provider stated a length cutoff for this stream (finish_reason=length). */
         public boolean isTruncatedDetected() { return truncatedDetected; }
+
+        /** True when the model still has more output after hitting per-turn output limits. */
+        public boolean hasMoreOutput() { return hasMoreOutput; }
 
         /** Provider stated a content refusal for this stream (finish_reason=content_filter). */
         public boolean isRefusalDetected() { return refusalDetected; }

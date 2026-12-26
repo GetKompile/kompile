@@ -167,6 +167,38 @@ public class TrainCommand implements Callable<Integer> {
                 description = "Enable DSP/throughput monitoring (default: ${DEFAULT-VALUE})")
         private boolean enableMonitoring;
 
+        @CommandLine.Option(names = {"--max-seq-length"}, defaultValue = "512",
+                description = "Maximum token sequence length per sample (default: ${DEFAULT-VALUE})")
+        private int maxSeqLength;
+
+        @CommandLine.Option(names = {"--max-tokens", "--max-tokens-per-batch"}, defaultValue = "0",
+                description = "Token budget cap per batch across bucketed sequences (0 = auto batchSize * maxSeqLength)")
+        private int maxTokensPerBatch;
+
+        @CommandLine.Option(names = {"--dsp"}, defaultValue = "true", negatable = true,
+                description = "Enable DynamicShapePlan (DSP) training execution (default: ${DEFAULT-VALUE})")
+        private boolean dspEnabled;
+
+        @CommandLine.Option(names = {"--dsp-mode"}, defaultValue = "AUTO",
+                description = "DSP GraphExecutionMode: AUTO, SLOT_BY_SLOT, CUDA_GRAPHS, TRITON, VULKAN, METAL, ONEDNN, PORTABLE_REPLAY (default: ${DEFAULT-VALUE})")
+        private String dspExecutionMode;
+
+        @CommandLine.Option(names = {"--bucket-strategy"}, defaultValue = "BUCKETED",
+                description = "Sequence bucketing strategy across batches: BUCKETED, FIXED, DYNAMIC (default: ${DEFAULT-VALUE})")
+        private String bucketStrategy;
+
+        @CommandLine.Option(names = {"--seq-bucket-size"}, defaultValue = "64",
+                description = "Sequence bucket stride in tokens for BUCKETED mode (default: ${DEFAULT-VALUE})")
+        private int seqBucketSize;
+
+        @CommandLine.Option(names = {"--plan-management"}, defaultValue = "BUCKET_GROUPED",
+                description = "DSP plan lifecycle policy: BUCKET_GROUPED, STRICT_SINGLE_PLAN, AUTO (default: ${DEFAULT-VALUE})")
+        private String dspPlanManagement;
+
+        @CommandLine.Option(names = {"--max-cached-plans"}, defaultValue = "3",
+                description = "Max resident DSP shape plans before resetting on shape switch (default: ${DEFAULT-VALUE})")
+        private int maxCachedPlans;
+
         @CommandLine.Option(names = {"--output-dir"},
                 description = "Output directory for trained model")
         private String outputDir;
@@ -242,6 +274,14 @@ public class TrainCommand implements Callable<Integer> {
             req.put("autoRegister", autoRegister);
             req.put("evaluateAfterTraining", evaluateAfterTraining);
             req.put("enableMonitoring", enableMonitoring);
+            req.put("maxSeqLength", maxSeqLength);
+            if (maxTokensPerBatch > 0) req.put("maxTokensPerBatch", maxTokensPerBatch);
+            req.put("dspEnabled", dspEnabled);
+            req.put("dspExecutionMode", dspExecutionMode);
+            req.put("bucketStrategy", bucketStrategy);
+            req.put("seqBucketSize", seqBucketSize);
+            req.put("dspPlanManagement", dspPlanManagement);
+            req.put("maxCachedPlans", maxCachedPlans);
             if (outputDir != null) req.put("outputDir", outputDir);
 
             Map<String, Object> updaterConfig = new LinkedHashMap<>();

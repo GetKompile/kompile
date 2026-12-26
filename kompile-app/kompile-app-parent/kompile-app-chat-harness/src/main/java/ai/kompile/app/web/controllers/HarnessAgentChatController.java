@@ -241,16 +241,19 @@ public class HarnessAgentChatController {
     @GetMapping("/context-budget")
     public ResponseEntity<Map<String, Object>> contextBudget(
             @RequestParam(required = false, defaultValue = "coder") String agentName,
-            @RequestParam(required = false) String workingDirectory) {
-        return ResponseEntity.ok(harnessClient.contextBudget(agentName, workingDirectory));
+            @RequestParam(required = false) String workingDirectory,
+            @RequestParam(required = false) String sessionId) {
+        return ResponseEntity.ok(sessionId == null || sessionId.isBlank()
+                ? harnessClient.contextBudget(agentName, workingDirectory)
+                : harnessClient.contextBudget(agentName, workingDirectory, sessionId));
     }
 
     @PostMapping("/compact")
     public ResponseEntity<Map<String, Object>> compact(@RequestBody(required = false) Map<String, Object> request) {
-        return ResponseEntity.ok(Map.of(
-                "compacted", false,
-                "managedBy", "kompile-cli-main",
-                "reason", "The CLI harness owns transcript compaction automatically"));
+        String sessionId = request != null && request.get("sessionId") instanceof String s ? s : null;
+        String workingDirectory = request != null && request.get("workingDirectory") instanceof String s ? s : null;
+        String focusInstruction = request != null && request.get("focusInstruction") instanceof String s ? s : null;
+        return ResponseEntity.ok(harnessClient.compact(sessionId, workingDirectory, focusInstruction));
     }
 
     @PutMapping("/agents/{name}/skip-permissions")

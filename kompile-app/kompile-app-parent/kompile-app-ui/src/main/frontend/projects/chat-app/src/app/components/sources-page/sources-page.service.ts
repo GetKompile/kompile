@@ -391,6 +391,7 @@ export interface LocalModelRuntimeOverrides {
   enableRuntimeLoraHooks?: boolean | null;
   idleUnloadMinutes?: number | null;
   maxResidentServers?: number | null;
+  maxNewTokens?: number | null;
 }
 
 export interface LocalModelRuntimeConfigPayload {
@@ -1065,6 +1066,7 @@ export class HarnessSourcesService {
     enableRuntimeLoraHooks?: string;
     idleUnloadMinutes?: string;
     maxResidentServers?: string;
+    maxNewTokens?: string;
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);

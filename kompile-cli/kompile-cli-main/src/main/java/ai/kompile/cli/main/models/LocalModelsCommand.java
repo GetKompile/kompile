@@ -148,6 +148,10 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: maximum local models kept loaded concurrently before auto-evicting the oldest (default: 1, or 'auto').")
     private String maxResidentServers;
 
+    @CommandLine.Option(names = {"--max-output-tokens", "--max-new-tokens"},
+            description = "For config: default max output tokens per turn (e.g. 8192, 16k, or 'auto').")
+    private String maxNewTokens;
+
     @CommandLine.Option(names = "--adapter-id",
             description = "For adapters: runtime LoRA adapter identifier to hot-load.")
     private String adapterId;
@@ -305,6 +309,34 @@ public final class LocalModelsCommand implements Callable<Integer> {
     @CommandLine.Option(names = "--max-seq-length",
             description = "For training/abliteration: max sequence length.")
     private Integer maxSeqLength;
+
+    @CommandLine.Option(names = {"--max-tokens", "--max-tokens-per-batch"},
+            description = "For training/alignment/distillation/pretrain: token budget cap per batch (0 = auto batchSize * maxSeqLength).")
+    private Integer maxTokensPerBatch;
+
+    @CommandLine.Option(names = "--dsp", negatable = true,
+            description = "For training/alignment/distillation/pretrain: enable or disable DynamicShapePlan (DSP) training execution (default: true).")
+    private Boolean dspEnabled;
+
+    @CommandLine.Option(names = "--dsp-mode",
+            description = "For training: DSP GraphExecutionMode (AUTO | SLOT_BY_SLOT | CUDA_GRAPHS | TRITON | VULKAN | METAL | ONEDNN | PORTABLE_REPLAY).")
+    private String dspExecutionMode;
+
+    @CommandLine.Option(names = "--bucket-strategy",
+            description = "For training: sequence length bucketing across batches (BUCKETED | FIXED | DYNAMIC).")
+    private String bucketStrategy;
+
+    @CommandLine.Option(names = "--seq-bucket-size",
+            description = "For training: sequence length bucket stride in tokens when --bucket-strategy=BUCKETED (default: 64).")
+    private Integer seqBucketSize;
+
+    @CommandLine.Option(names = "--plan-management",
+            description = "For training: DSP plan management policy across batch shapes (BUCKET_GROUPED | STRICT_SINGLE_PLAN | AUTO).")
+    private String dspPlanManagement;
+
+    @CommandLine.Option(names = "--max-cached-plans",
+            description = "For training: max resident DSP shape plans before resetting on shape transitions (default: 3).")
+    private Integer maxCachedPlans;
 
     @CommandLine.Option(names = "--method",
             description = "For abliterate: PROJECTED | DIFF_IN_MEANS | PCA.")
@@ -814,10 +846,30 @@ public final class LocalModelsCommand implements Callable<Integer> {
             throw new IllegalArgumentException("Usage: kompile local-models " + act + " <model-id> [options]");
         }
         boolean effMerge = !adapterOnly && mergeAdapter;
-        java.util.Map<String, Object> ptOpts = parseJsonMapOrFile(postTrainJson);
+        java.util.Map<String, Object> ptOpts = new java.util.LinkedHashMap<>(parseJsonMapOrFile(postTrainJson));
         if (chatTemplate != null && !chatTemplate.isBlank()) {
-            ptOpts = new java.util.LinkedHashMap<>(ptOpts);
             ptOpts.putIfAbsent("chatTemplate", chatTemplate);
+        }
+        if (maxTokensPerBatch != null && maxTokensPerBatch >= 0) {
+            ptOpts.put("maxTokensPerBatch", maxTokensPerBatch);
+        }
+        if (dspEnabled != null) {
+            ptOpts.put("dspEnabled", dspEnabled);
+        }
+        if (dspExecutionMode != null && !dspExecutionMode.isBlank()) {
+            ptOpts.put("dspExecutionMode", dspExecutionMode.trim());
+        }
+        if (bucketStrategy != null && !bucketStrategy.isBlank()) {
+            ptOpts.put("bucketStrategy", bucketStrategy.trim());
+        }
+        if (seqBucketSize != null && seqBucketSize > 0) {
+            ptOpts.put("seqBucketSize", seqBucketSize);
+        }
+        if (dspPlanManagement != null && !dspPlanManagement.isBlank()) {
+            ptOpts.put("dspPlanManagement", dspPlanManagement.trim());
+        }
+        if (maxCachedPlans != null && maxCachedPlans > 0) {
+            ptOpts.put("maxCachedPlans", maxCachedPlans);
         }
         ModelWorkflowService.WorkflowRequest req = new ModelWorkflowService.WorkflowRequest(
                 act,
@@ -997,7 +1049,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || asyncDetokenization != null
                 || runtimeLoraHooks != null
                 || idleUnloadMinutes != null
-                || maxResidentServers != null;
+                || maxResidentServers != null
+                || maxNewTokens != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -1039,6 +1092,11 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     ? LocalModelRuntimeConfig.parseTokenSetting(idleUnloadMinutes) : null;
             Integer reqMaxResidentServers = maxResidentServers != null
                     ? LocalModelRuntimeConfig.parsePositiveIntSetting(maxResidentServers, "maxResidentServers") : null;
+            Integer reqMaxNewTokens = maxNewTokens != null
+                    ? LocalModelRuntimeConfig.parseTokenSetting(maxNewTokens) : null;
+            if (reqMaxNewTokens != null && reqMaxNewTokens <= 0) {
+                throw new IllegalArgumentException("maxNewTokens must be > 0 or 'auto'");
+            }
             updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
                     new LocalModelRuntimeConfig.RuntimePatch(
                             reqPrefill, maxPrefill != null,
@@ -1059,7 +1117,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqAsyncDetok, asyncDetokenization != null,
                             reqRuntimeLora, runtimeLoraHooks != null,
                             reqIdleUnloadMinutes, idleUnloadMinutes != null,
-                            reqMaxResidentServers, maxResidentServers != null));
+                            reqMaxResidentServers, maxResidentServers != null,
+                            reqMaxNewTokens, maxNewTokens != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);

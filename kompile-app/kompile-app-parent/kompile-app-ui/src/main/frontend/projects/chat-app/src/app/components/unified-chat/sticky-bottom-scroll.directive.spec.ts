@@ -81,4 +81,70 @@ describe('StickyBottomScrollDirective', () => {
     const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     expect(distance).toBeLessThanOrEqual(2);
   });
+
+  it('stays pinned and catches up when container height shrinks (e.g. local model bar appears)', async () => {
+    expect(host.directive.isPinned).toBeTrue();
+    scroller.style.height = '60px';
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    expect(distance).toBeLessThanOrEqual(2);
+    expect(host.directive.isPinned).toBeTrue();
+  });
+
+  it('auto-scrolls when a details element opens via attribute change', async () => {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Tool call';
+    const body = document.createElement('div');
+    body.style.height = '180px';
+    body.textContent = 'tool output';
+    details.appendChild(summary);
+    details.appendChild(body);
+    scroller.appendChild(details);
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    details.setAttribute('open', '');
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    expect(distance).toBeLessThanOrEqual(2);
+    expect(host.directive.isPinned).toBeTrue();
+  });
+
+  it('stays pinned across display:none to display:block tab switches', async () => {
+    expect(host.directive.isPinned).toBeTrue();
+    scroller.style.display = 'none';
+    scroller.dispatchEvent(new Event('scroll'));
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    // Append content while hidden, then show again (browsers reset scrollTop to 0).
+    const extra = document.createElement('div');
+    extra.style.height = '180px';
+    extra.textContent = 'streamed while tab hidden';
+    scroller.appendChild(extra);
+    scroller.style.display = 'block';
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event('scroll'));
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    expect(distance).toBeLessThanOrEqual(2);
+    expect(host.directive.isPinned).toBeTrue();
+  });
+
+  it('pinToBottom re-pins after user scrolled up while scrollIfPinned respects unpinned state', async () => {
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(host.directive.isPinned).toBeFalse();
+
+    host.directive.scrollIfPinned();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(scroller.scrollTop).toBe(0);
+    expect(host.directive.isPinned).toBeFalse();
+
+    host.directive.pinToBottom();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    expect(distance).toBeLessThanOrEqual(2);
+    expect(host.directive.isPinned).toBeTrue();
+  });
 });

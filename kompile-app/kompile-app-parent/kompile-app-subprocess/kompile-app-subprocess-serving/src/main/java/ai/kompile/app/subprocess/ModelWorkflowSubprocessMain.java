@@ -9,6 +9,7 @@
  */
 package ai.kompile.app.subprocess;
 
+import ai.kompile.app.subprocess.posttrain.DspTrainingPlanManager;
 import ai.kompile.app.subprocess.posttrain.PostTrainData;
 import ai.kompile.app.subprocess.posttrain.PostTrainEngines;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -33,6 +34,8 @@ import org.nd4j.autodiff.samediff.config.AdaLoraConfig;
 import org.nd4j.autodiff.samediff.config.DoraConfig;
 import org.nd4j.autodiff.samediff.config.DyLoraConfig;
 import org.nd4j.autodiff.samediff.config.IA3Config;
+import org.nd4j.autodiff.samediff.config.LohaConfig;
+import org.nd4j.autodiff.samediff.config.LokrConfig;
 import org.nd4j.autodiff.samediff.config.LoraConfig;
 import org.nd4j.autodiff.samediff.config.PeftConfig;
 import org.nd4j.autodiff.samediff.config.PrefixTuningConfig;
@@ -246,12 +249,17 @@ public final class ModelWorkflowSubprocessMain {
                 }
             } else {
                 reporter.phase("DATASET", 25.0, "Preparing fine-tuning dataset");
-                List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, batchSize, maxSeqLen, false);
+                DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+                planManager.configureGraph(activeGraph);
+                int effectiveMaxSeq = planManager.effectiveMaxSeqLen(maxSeqLen, 1);
+                int effBatch = planManager.effectiveBatchSizeForBucket(batchSize, effectiveMaxSeq, 1);
+                List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, effBatch, effectiveMaxSeq, false);
                 if (batches.isEmpty()) {
                     throw new IllegalArgumentException("Dataset produced 0 training batches: " + args.datasetPath());
                 }
                 datasetBatchCount = batches.size();
-                outcome = runTrainingLoop(activeGraph, batches, epochs, lr, optimizerName, 30.0, 82.0, reporter);
+                outcome = runTrainingLoop(activeGraph, batches, epochs, lr, optimizerName, 30.0, 82.0, planManager, reporter);
+                engineExtra = planManager.toSummaryMetrics();
             }
 
             reporter.phase("SAVING", 88.0, "Saving output artifact " + outputModelId);
@@ -433,13 +441,18 @@ public final class ModelWorkflowSubprocessMain {
                 }
             } else {
                 reporter.phase("DATASET", 25.0, "Loading preference dataset for " + algorithm);
-                List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, batchSize, maxSeqLen, true);
+                DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+                planManager.configureGraph(activeGraph);
+                int effectiveMaxSeq = planManager.effectiveMaxSeqLen(maxSeqLen, 1);
+                int effBatch = planManager.effectiveBatchSizeForBucket(batchSize, effectiveMaxSeq, 1);
+                List<MultiDataSet> batches = loadTrainingBatches(activeGraph, args, effBatch, effectiveMaxSeq, true);
                 if (batches.isEmpty()) {
                     throw new IllegalArgumentException("Alignment dataset produced 0 batches: " + args.datasetPath());
                 }
                 datasetBatchCount = batches.size();
                 outcome = runTrainingLoop(activeGraph, batches, epochs, lr,
-                        stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, reporter);
+                        stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, planManager, reporter);
+                engineExtra = planManager.toSummaryMetrics();
             }
 
             Path outputDir = requireOutputDir(args);
@@ -539,7 +552,13 @@ public final class ModelWorkflowSubprocessMain {
                 }
             } else {
                 reporter.phase("DATASET", 25.0, "Loading distillation dataset");
-                List<MultiDataSet> rawBatches = loadTrainingBatches(student, args, batchSize, maxSeqLen, false);
+                DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+                planManager.configureGraph(student);
+                DspTrainingPlanManager teacherPlanManager = new DspTrainingPlanManager(planManager.config());
+                teacherPlanManager.configureGraph(teacher);
+                int effectiveMaxSeq = planManager.effectiveMaxSeqLen(maxSeqLen, 1);
+                int effBatch = planManager.effectiveBatchSizeForBucket(batchSize, effectiveMaxSeq, 1);
+                List<MultiDataSet> rawBatches = loadTrainingBatches(student, args, effBatch, effectiveMaxSeq, false);
                 if (rawBatches.isEmpty()) {
                     throw new IllegalArgumentException("Distillation dataset produced 0 batches");
                 }
@@ -554,6 +573,7 @@ public final class ModelWorkflowSubprocessMain {
                     if (teacherOutVar != null && teacherInVar != null) {
                         try {
                             Map<String, INDArray> teacherInputs = buildModelInputMap(teacher, teacherInVar, features);
+                            teacherPlanManager.prepareForStep(teacher, teacherInputs);
                             INDArray teacherOut = teacher.outputSingle(teacherInputs, teacherOutVar);
                             if (teacherOut != null && Arrays.equals(teacherOut.shape(), labels.shape())) {
                                 INDArray soft = teacherOut.div(temperature);
@@ -569,7 +589,8 @@ public final class ModelWorkflowSubprocessMain {
                 }
                 batchCount = distilledBatches.size();
                 outcome = runTrainingLoop(student, distilledBatches, epochs, lr,
-                        stringVal(trainCfg, "optimizer", "adam"), 35.0, 82.0, reporter);
+                        stringVal(trainCfg, "optimizer", "adam"), 35.0, 82.0, planManager, reporter);
+                engineExtra = planManager.toSummaryMetrics();
             }
 
             Path outputDir = requireOutputDir(args);
@@ -801,13 +822,18 @@ public final class ModelWorkflowSubprocessMain {
                 }
             } else {
                 reporter.phase("DATASET", 25.0, "Loading pretraining corpus");
-                List<MultiDataSet> batches = loadTrainingBatches(sd, args, batchSize, maxSeqLen, false);
+                DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+                planManager.configureGraph(sd);
+                int effectiveMaxSeq = planManager.effectiveMaxSeqLen(maxSeqLen, 1);
+                int effBatch = planManager.effectiveBatchSizeForBucket(batchSize, effectiveMaxSeq, 1);
+                List<MultiDataSet> batches = loadTrainingBatches(sd, args, effBatch, effectiveMaxSeq, false);
                 if (batches.isEmpty()) {
                     throw new IllegalArgumentException("Pretraining dataset produced 0 batches: " + args.datasetPath());
                 }
                 batchCount = batches.size();
                 outcome = runTrainingLoop(sd, batches, epochs, lr,
-                        stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, reporter);
+                        stringVal(trainCfg, "optimizer", "adam"), 30.0, 82.0, planManager, reporter);
+                engineExtra = planManager.toSummaryMetrics();
             }
 
             reporter.phase("SAVING", 88.0, "Saving pretrained model " + outputModelId);
@@ -938,7 +964,10 @@ public final class ModelWorkflowSubprocessMain {
                                                 String optimizerName,
                                                 double progressStart,
                                                 double progressEnd,
+                                                DspTrainingPlanManager planManager,
                                                 ModelWorkflowProgressReporter reporter) {
+        DspTrainingPlanManager effectivePlan = planManager != null ? planManager : DspTrainingPlanManager.defaults();
+        effectivePlan.configureGraph(sd);
         String inputVar = findPrimaryInputVar(sd);
         boolean llmGraph = isLanguageModelGraph(sd);
         String labelVar;
@@ -988,7 +1017,9 @@ public final class ModelWorkflowSubprocessMain {
                 if (labelVar != null && batch.getLabels() != null && batch.getLabels().length > 0) {
                     ph.put(labelVar, batch.getLabels(0));
                 }
+                effectivePlan.prepareForStep(sd, ph);
                 sd.fit(ph);
+                effectivePlan.recordStepAfter(sd);
                 INDArray lossArr = sd.outputSingle(ph, lossVar);
                 double lossVal = lossArr != null ? lossArr.getDouble(0) : Double.NaN;
                 if (Double.isFinite(lossVal)) {
@@ -1000,7 +1031,7 @@ public final class ModelWorkflowSubprocessMain {
                 step++;
                 double pct = progressStart + ((progressEnd - progressStart) * step / Math.max(1L, totalSteps));
                 reporter.metrics(epoch, epochs, step, totalSteps,
-                        Double.isFinite(lossVal) ? lossVal : null, lr, pct, null);
+                        Double.isFinite(lossVal) ? lossVal : null, lr, pct, effectivePlan.toStepTelemetry());
             }
         }
         return new TrainOutcome(
@@ -1423,6 +1454,14 @@ public final class ModelWorkflowSubprocessMain {
             case "IA3" -> IA3Config.builder()
                     .targetModules(targets)
                     .build();
+            case "LOHA" -> LohaConfig.builder()
+                    .dim(rank).alpha(alpha).dropout(dropout)
+                    .targetModules(targets)
+                    .build();
+            case "LOKR" -> LokrConfig.builder()
+                    .dim(rank).alpha(alpha).dropout(dropout)
+                    .targetModules(targets)
+                    .build();
             case "PROMPT_TUNING" -> PromptTuningConfig.builder()
                     .numVirtualTokens(positiveInt(m, "numVirtualTokens", 16))
                     .tokenEmbeddingDim(positiveInt(m, "tokenDim", 64))
@@ -1808,7 +1847,8 @@ public final class ModelWorkflowSubprocessMain {
             if (last > 0) return last;
         }
         for (SDVariable v : sd.variables()) {
-            if (v.getVariableType() != VariableType.VARIABLE || v.getArr() == null) continue;
+            VariableType vt = v.getVariableType();
+            if ((vt != VariableType.VARIABLE && vt != VariableType.CONSTANT) || v.getArr() == null) continue;
             String lower = v.name().toLowerCase(Locale.ROOT);
             if (lower.contains("lm_head") || lower.equals("output.weight") || lower.contains("token_embd") || lower.contains("embed_tokens")) {
                 long[] sh = v.getArr().shape();

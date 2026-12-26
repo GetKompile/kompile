@@ -1004,6 +1004,88 @@ describe('LocalAgentChatService harness transport', () => {
     expect(session.messages[1].content).toBe('<thinking>Partial local reasoning.</thinking>');
   });
 
+  it('separates multi-phase thinking around tool calls, escapes literal closing tags, and strips thinking from chatHistory', async () => {
+    const session = service.createSession('thinking-phases');
+    const { emit, finish } = openRun(session, 'inspect');
+    emit('start', { processId: 'harness-thinking-phases' });
+    emit('thinking', 'First phase mentioning </thinking> tag.');
+    emit('tool_use', { callId: 'c1', toolName: 'read', status: 'started', input: '{}' });
+    emit('thinking', 'Second phase after tool.');
+    emit('chunk', 'Final answer.');
+    await settle();
+    await finish('Final answer.');
+    expect(session.messages[1].content).toBe(
+      '<thinking>First phase mentioning &lt;/thinking&gt; tag.\n\nSecond phase after tool.</thinking>\n\nFinal answer.'
+    );
+
+    const history = (service as any).buildChatHistory({
+      ...session,
+      messages: [...session.messages, { id: 'u2', sessionId: session.id, role: 'USER', content: 'next', timestamp: '' },
+        { id: 'a2', sessionId: session.id, role: 'ASSISTANT', content: '', timestamp: '' }]
+    }, 20);
+    expect(history[1].content).toBe('Final answer.');
+    expect(session.messages[1].content).toContain('<thinking>');
+  });
+
+  it('preserves streamed thinking above the error when a stream fails mid-reasoning', async () => {
+    const session = service.createSession('thinking-error');
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    spyOn(window, 'fetch').and.resolveTo(new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }), { status: 200 }));
+    const run = service.sendMessage(session, 'fail', { name: 'coder', displayName: 'Coder' } as AgentProvider);
+    stream.enqueue(new TextEncoder().encode(
+      'event: start\ndata: {"processId":"harness-thinking-err"}\n\n'
+      + 'event: thinking\ndata: "Reasoning before failure."\n\n'
+      + 'event: error\ndata: {"message":"Model timed out"}\n\n'));
+    stream.close();
+    await run;
+    expect(session.messages[1].content).toBe('<thinking>Reasoning before failure.</thinking>\n\nError: Model timed out');
+  });
+
+  it('preserves streamed thinking above [Stopped] when cancelStreaming is called during reasoning', async () => {
+    const session = service.createSession('thinking-stop');
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    spyOn(window, 'fetch').and.callFake((_url, init) => init?.method === 'POST' && init.body
+      ? Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }), { status: 200 }))
+      : Promise.resolve(new Response('{}')));
+    const run = service.sendMessage(session, 'stop', { name: 'coder', displayName: 'Coder' } as AgentProvider);
+    stream.enqueue(new TextEncoder().encode(
+      'event: start\ndata: {"processId":"harness-thinking-stop"}\n\n'
+      + 'event: thinking\ndata: "Reasoning before stop."\n\n'));
+    await settle();
+    service.cancelStreaming();
+    await run;
+    expect(session.messages[1].content).toBe('<thinking>Reasoning before stop.</thinking>\n\n[Stopped]');
+  });
+
+  it('preserves streamed thinking across detach and reconnect bookmark resume', async () => {
+    let firstStream!: ReadableStreamDefaultController<Uint8Array>;
+    let secondStream!: ReadableStreamDefaultController<Uint8Array>;
+    spyOn(window, 'fetch').and.returnValues(
+      Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(c) { firstStream = c; } }))),
+      Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(c) { secondStream = c; } }))));
+    const session = service.createSession('thinking-reconnect');
+    const first = service.sendMessage(session, 'reason across reload', { name: 'coder' } as AgentProvider,
+      { sessionId: 'browser-thinking-reconnect' });
+    firstStream.enqueue(new TextEncoder().encode(
+      'id: 1\nevent: queued\ndata: {"processId":"harness-think-rec","reconnectable":true}\n\n'
+      + 'id: 2\nevent: thinking\ndata: "Part one. "\n\n'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    service.detachStreaming();
+    await first;
+    expect(service.getReconnectBookmark('browser-thinking-reconnect')?.thinkingBuffer).toBe('Part one. ');
+
+    const completed: string[] = [];
+    service.getStreamingComplete().subscribe(m => completed.push(m.content));
+    const resumed = service.resumeRun('browser-thinking-reconnect');
+    secondStream.enqueue(new TextEncoder().encode(
+      'id: 3\nevent: thinking\ndata: "Part two."\n\n'
+      + 'id: 4\nevent: chunk\ndata: "Short final."\n\n'
+      + 'id: 5\nevent: complete\ndata: {"content":"Short final."}\n\n'));
+    secondStream.close();
+    await resumed;
+    expect(completed).toEqual(['<thinking>Part one. Part two.</thinking>\n\nShort final.']);
+  });
+
   describe('workflow teams', () => {
     const team = { name: 'review', version: 2, lead: 'lead',
       participants: [

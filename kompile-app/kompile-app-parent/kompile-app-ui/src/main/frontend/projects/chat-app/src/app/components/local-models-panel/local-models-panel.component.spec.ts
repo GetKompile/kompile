@@ -139,9 +139,11 @@ describe('LocalModelsPanelComponent', () => {
     http.expectOne('/api/agents/chat/sources/local-models/starts').flush({ ok: true, count: 0, starts: [] });
   });
 
-  it('saves concurrency, idle auto-unload, and max resident server policies', () => {
+  it('saves concurrency, idle auto-unload, context length, max output tokens, and max resident server policies', () => {
     flushInitial();
 
+    component.localRuntimeKvInput = '32k';
+    component.localRuntimeMaxNewTokensInput = '8192';
     component.localRuntimeStreamsInput = '6';
     component.localRuntimeIdleUnloadInput = '15';
     component.localRuntimeMaxResidentInput = '1';
@@ -149,10 +151,12 @@ describe('LocalModelsPanelComponent', () => {
 
     const cfgReq = http.expectOne('/api/agents/chat/sources/local-models/config');
     expect(cfgReq.request.method).toBe('POST');
+    expect(cfgReq.request.body.maxKvCacheLength).toBe('32k');
+    expect(cfgReq.request.body.maxNewTokens).toBe('8192');
     expect(cfgReq.request.body.maxStreams).toBe('6');
     expect(cfgReq.request.body.idleUnloadMinutes).toBe('15');
     expect(cfgReq.request.body.maxResidentServers).toBe('1');
-    cfgReq.flush({ ok: true, runtimeConfig: { defaults: { maxStreams: 6, idleUnloadMinutes: 15, maxResidentServers: 1 } } });
+    cfgReq.flush({ ok: true, runtimeConfig: { defaults: { maxKvCacheLength: 32768, maxNewTokens: 8192, maxStreams: 6, idleUnloadMinutes: 15, maxResidentServers: 1 } } });
 
     http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
     http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });

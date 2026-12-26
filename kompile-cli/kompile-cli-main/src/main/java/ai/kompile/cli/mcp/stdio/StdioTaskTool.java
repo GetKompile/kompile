@@ -159,6 +159,13 @@ public class StdioTaskTool {
         preload.put("type", "array");
         preload.putObject("items").put("type", "string");
         preload.put("description", SubagentToolPreload.ARGUMENT_DESCRIPTION);
+        props.putObject("task_type").put("type", "string").put("description",
+                "Optional eval category / task type (coding, reasoning, grounding, long-context, memory, computer-use, structured-data, multilingual, throughput, general). "
+                        + "When supplied without an explicit model+provider (or with model='auto'), PeerTaskScheduler automatically selects the best peer and model across local + paired peers given live resource availability.");
+        props.putObject("local_only").put("type", "boolean").put("default", false).put("description",
+                "When using peer-scheduled task_type / model='auto', restrict candidates to locally hosted models on local or paired peers.");
+        props.putObject("min_free_vram_mb").put("type", "integer").put("minimum", 0).put("description",
+                "When using peer-scheduled task_type / model='auto', minimum free GPU VRAM (MB) required on the selected peer.");
         schema.putArray("required").add("description").add("prompt");
         return schema;
     }
@@ -190,6 +197,9 @@ public class StdioTaskTool {
         String authenticationMethod = (String) arguments.get("authentication_method");
         String credential = (String) arguments.get("credential");
         String roleName = (String) arguments.get("role"); // optional
+        String taskType = arguments.get("task_type") instanceof String s ? s.trim() : null;
+        boolean localOnly = Boolean.TRUE.equals(arguments.get("local_only"));
+        Long minFreeVramMb = longArgument(arguments, "min_free_vram_mb");
         Long tokenBudget = longArgument(arguments, "token_budget");
         Double costBudgetUsd = SubagentBudget.parseCostBudgetUsd(arguments.get("cost_budget_usd"));
         Long contextCeilingTok = longArgument(arguments, "context_ceiling_tok");
@@ -260,6 +270,28 @@ public class StdioTaskTool {
         if (roleName != null && !roleName.isBlank() && roleManager != null
                 && roleManager.getRole(roleName) == null) {
             return ToolResult.error("Unknown role '" + roleName + "'; refusing to launch subagent.");
+        }
+
+        // ── Peer-based automatic scheduling by task type & resource availability ──
+        ai.kompile.cli.main.sync.PeerTaskRouteResolver.ResolvedRoute scheduledRoute = null;
+        if (workflow == null) {
+            boolean explicitVendorCli = explicitAgent != null
+                    && !KompileNativeTaskRunner.supports(requestedAgent);
+            if (!explicitVendorCli) {
+                scheduledRoute = ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveForTask(
+                        workDir, taskType, model, provider, roleName,
+                        desc + " " + prompt, localOnly, minFreeVramMb, null).orElse(null);
+                if (scheduledRoute != null) {
+                    requestedAgent = "kompile";
+                    provider = scheduledRoute.provider();
+                    model = scheduledRoute.model();
+                    System.err.println("\u001B[36m  ⇄ PeerScheduler [" + scheduledRoute.category().id()
+                            + "] → peer=" + scheduledRoute.peer()
+                            + " model=" + scheduledRoute.model()
+                            + " provider=" + scheduledRoute.provider()
+                            + " (" + scheduledRoute.reason() + ")\u001B[0m");
+                }
+            }
         }
 
         String displayName = requestedAgent.substring(0, 1).toUpperCase(Locale.ROOT) + requestedAgent.substring(1);
@@ -335,6 +367,9 @@ public class StdioTaskTool {
             if (workflow != null) {
                 metadata.put("workflow", workflow.team().name());
                 metadata.put("workflowParticipant", participant);
+            }
+            if (scheduledRoute != null) {
+                metadata.putAll(scheduledRoute.toMetadataMap());
             }
             registerInWorkerPool(workDir, desc, requestedAgent,
                     ownedRunner.lastResumableChildId() != null

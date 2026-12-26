@@ -103,6 +103,34 @@
 .floor-fail { border-color: rgba(211, 47, 47, 0.6); color: #d32f2f; background: rgba(211, 47, 47, 0.12); }
 .whatif-box { margin-top: 14px; padding: 12px; border-radius: 8px; border: 1px solid rgba(128, 128, 128, 0.24); }
 .mini-btn { font-size: 11px; line-height: 24px; min-height: 26px; padding: 0 8px; }
+.section-gap { margin-top: 14px; }
+.record-form-card { margin-bottom: 14px; }
+
+.category-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin: 12px 0; }
+.category-card { padding: 12px; border-radius: 8px; border: 1px solid rgba(128, 128, 128, 0.24); cursor: pointer; display: flex; flex-direction: column; gap: 6px; transition: border-color 0.15s ease; }
+.category-card:hover { border-color: rgba(37, 99, 235, 0.55); }
+.category-card.selected { border-color: #2563eb; background: rgba(37, 99, 235, 0.08); }
+.category-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.category-desc { margin: 0; line-height: 1.35; }
+.category-card-stats { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+.category-card-best { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid rgba(128, 128, 128, 0.16); }
+.category-card-actions { display: flex; justify-content: flex-end; margin-top: auto; }
+
+.scheduler-grid { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(380px, 1.3fr); gap: 16px; align-items: start; }
+@media (max-width: 960px) {
+  .scheduler-grid { grid-template-columns: 1fr; }
+}
+.recommendation-box { padding: 12px; border-radius: 8px; border: 1px solid rgba(46, 125, 50, 0.45); background: rgba(46, 125, 50, 0.08); }
+.rec-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+.rec-title { margin: 2px 0 4px; font-size: 16px; }
+.rec-score-pill { display: flex; flex-direction: column; align-items: flex-end; }
+
+.peer-resource-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+.peer-card { padding: 12px; border-radius: 8px; border: 1px solid rgba(128, 128, 128, 0.24); display: flex; flex-direction: column; gap: 6px; }
+.avail-bar-wrap { height: 6px; border-radius: 4px; background: rgba(128, 128, 128, 0.2); overflow: hidden; }
+.avail-bar { height: 100%; background: #2563eb; border-radius: 4px; transition: width 0.2s ease; }
+.peer-metrics { display: flex; flex-direction: column; gap: 3px; }
+.status-busy { background: rgba(237, 108, 2, 0.18); color: #ed6c02; }
 
 @media (max-width: 768px) {
   .evals-page { padding: 12px 10px; overflow-x: hidden; }

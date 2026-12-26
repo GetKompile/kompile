@@ -17,7 +17,7 @@ import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuth
 import { WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult } from '../workspace-folder-dialog/workspace-folder-dialog.component';
 
 /** framework/model are the launch selection; route is where the chat runs now, after any vendor switch. */
-export interface WorkspaceChat { id: string; name: string; framework?: string | null; model?: string | null; nativeSource?: string | null; route?: string | null; }
+export interface WorkspaceChat { id: string; name: string; framework?: string | null; model?: string | null; nativeSource?: string | null; nativeSessionId?: string | null; route?: string | null; }
 interface NativeChat {
   sessionId: string;
   title: string;
@@ -27,13 +27,21 @@ interface NativeChat {
   thinkingLevel?: string | null;
 }
 interface NativeSource { source: string; name: string; }
-interface NativeFolder extends NativeSource { chats: NativeChat[]; error?: string | null; loading: boolean; }
+interface NativeFolder extends NativeSource { chats: NativeChat[]; error?: string | null; loading: boolean; activeSessionReasons?: Record<string, string>; }
 interface NativeFramework { id: string; displayName: string; available: boolean; }
 export interface WorkspaceProject { id: string; name: string; workingDirectory: string; chats: WorkspaceChat[]; available?: boolean; }
 export interface DiscoveredProject { name: string; workingDirectory: string; source: string; registered: boolean; lastActivityMillis?: number; }
 interface BrowseEntry { name: string; path: string; gitRepo: boolean; }
 interface DirectoryBrowse { path: string; parent?: string | null; directories: BrowseEntry[]; }
-interface WorkspaceView { enabled: boolean; workingDirectory?: string; projects: WorkspaceProject[]; discoveredProjects?: DiscoveredProject[]; activeCliSessions?: string[]; }
+interface WorkspaceView {
+  enabled: boolean;
+  workingDirectory?: string;
+  projects: WorkspaceProject[];
+  discoveredProjects?: DiscoveredProject[];
+  activeCliSessions?: string[];
+  activeProcessSessions?: Record<string, number>;
+  activeSessionReasons?: Record<string, string>;
+}
 interface OpenChat { project: WorkspaceProject; chat: WorkspaceChat; }
 export interface PeerSource {
   name: string;
@@ -280,7 +288,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
         <div class="open-chats-section" *ngIf="opened.length">
           <div class="sidebar-group-heading">Open chats ({{ opened.length }})</div>
           <nav aria-label="Open chats" class="left-chat-tabs">
-            <span *ngFor="let item of opened" class="open-tab-item" [class.selected-tab]="activeId === item.chat.id">
+            <span *ngFor="let item of orderedOpened; trackBy: trackChat" class="open-tab-item" [class.selected-tab]="activeId === item.chat.id">
               <button mat-button type="button" class="tab-btn" (click)="open(item.project, item.chat)" [class.selected]="activeId === item.chat.id"
                 [title]="item.project.name + ' / ' + item.chat.name + ' (' + item.project.workingDirectory + ')'">
                 <span class="tab-text">
@@ -394,6 +402,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                       <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
                       <span class="chat-subline" *ngIf="nativeChatMetaLabel(chat) as meta" data-testid="native-chat-meta">{{ meta }}</span>
                     </span>
+                    <app-chat-activity-indicator *ngIf="nativeChatActivity(folder, chat).active" [activity]="nativeChatActivity(folder, chat)"></app-chat-activity-indicator>
                   </button>
                   <button mat-button type="button" class="show-more-chats-btn"
                     *ngIf="hiddenNativeChatCount(project.id, folder) > 0"
@@ -1244,7 +1253,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private titleTimer?: ReturnType<typeof setInterval>;
   private titleReadPending = false;
   private titleRefreshTick = 0;
+  private hadActivePane = false;
   private activeCliSessions = new Set<string>();
+  private activeProcessSessions: Record<string, number> = {};
+  private activeSessionReasons: Record<string, string> = {};
   constructor(private http: HttpClient, private cdr: ChangeDetectorRef, private dialogs: MatDialog,
               private zone: NgZone, @Optional() private mainPanelNav?: MainPanelNavigationService) { super(); }
   ngOnInit(): void {
@@ -1260,7 +1272,9 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     // never trigger unnecessary full-tree change detection cycles.
     this.zone.runOutsideAngular(() => {
       this.statusTimer = setInterval(() => {
-        if (this.opened.length && this.panes?.some(pane => pane.busy || pane.activity.active)) {
+        const hasActivePane = !!(this.opened.length && this.panes?.some(pane => pane.busy || pane.activity.active));
+        if (hasActivePane || this.hadActivePane) {
+          this.hadActivePane = hasActivePane;
           this.zone.run(() => this.cdr.markForCheck());
         }
       }, 1000);
@@ -1276,7 +1290,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         this.enabled = view.enabled;
         this.projects = this.dedupeProjects(view.projects || []);
         this.discoveredProjects = view.discoveredProjects || [];
-        this.activeCliSessions = new Set(view.activeCliSessions || []);
+        this.applyActiveSessionMetadata(view);
         this.parentDirectory = view.workingDirectory || '';
         this.loading = false;
         if (this.enabled) {
@@ -1293,6 +1307,11 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         }
       }, error: err => { this.loading = false; this.fail(err); }
     }));
+  }
+  private applyActiveSessionMetadata(view: WorkspaceView): void {
+    this.activeCliSessions = new Set(view.activeCliSessions || []);
+    this.activeProcessSessions = { ...(view.activeProcessSessions || {}) };
+    this.activeSessionReasons = { ...(view.activeSessionReasons || {}) };
   }
   ngOnDestroy(): void {
     this.mainPanelNav?.setMobileChatsOpen(false);
@@ -1368,7 +1387,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           return project;
         });
         if (view.discoveredProjects) this.discoveredProjects = view.discoveredProjects;
-        this.activeCliSessions = new Set(view.activeCliSessions || []);
+        this.applyActiveSessionMetadata(view);
         this.syncNativeProjects();
         // Every 4th visible tick (~60s), quietly refresh vendor chat lists for expanded projects
         // so newly started or updated external vendor chats appear without thrashing vendor stores.
@@ -1421,7 +1440,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
             { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }).subscribe({
             next: result => {
               // Preserve the last successful list on failure, and keep live panes mounted.
-              if (!result.error) folder.chats = result.chats;
+              if (!result.error) {
+                folder.chats = result.chats;
+                folder.activeSessionReasons = result.activeSessionReasons || {};
+              }
               folder.error = result.error; folder.loading = false;
               this.inFlightNativeFolders.delete(key);
               this.completeNativeFolderFetch();
@@ -1457,6 +1479,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
             next: result => {
               if (!result.error && Array.isArray(result.chats)) {
                 folder.chats = result.chats;
+                folder.activeSessionReasons = result.activeSessionReasons || {};
                 folder.error = '';
               }
               this.inFlightNativeFolders.delete(key);
@@ -1518,16 +1541,36 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     const total = this.nativeChats(folder).length;
     return Math.max(0, total - this.folderVisibleLimit(projectId, folder.source));
   }
+  get orderedOpened(): OpenChat[] {
+    if (this.opened.length <= 1) return this.opened;
+    return [...this.opened].sort((a, b) => {
+      const aActive = this.isChatActive(a.chat.id) ? 1 : 0;
+      const bActive = this.isChatActive(b.chat.id) ? 1 : 0;
+      return bActive - aActive;
+    });
+  }
   workspaceChats(project: WorkspaceProject): WorkspaceChat[] {
     const query = this.titleSearch.trim().toLocaleLowerCase();
-    return project.chats.filter(chat => !chat.nativeSource && chat.name.toLocaleLowerCase().includes(query));
+    const filtered = project.chats.filter(chat => !chat.nativeSource && chat.name.toLocaleLowerCase().includes(query));
+    if (filtered.length <= 1) return filtered;
+    return filtered.sort((a, b) => {
+      const aActive = this.isChatActive(a.id) ? 1 : 0;
+      const bActive = this.isChatActive(b.id) ? 1 : 0;
+      return bActive - aActive;
+    });
   }
   workspaceChatCount(project: WorkspaceProject): number {
     return project.chats.filter(chat => !chat.nativeSource).length;
   }
   nativeChats(folder: NativeFolder): NativeChat[] {
     const query = this.titleSearch.trim().toLocaleLowerCase();
-    return folder.chats.filter(chat => (chat.title || chat.sessionId).toLocaleLowerCase().includes(query));
+    const filtered = folder.chats.filter(chat => (chat.title || chat.sessionId).toLocaleLowerCase().includes(query));
+    if (filtered.length <= 1) return filtered;
+    return filtered.sort((a, b) => {
+      const aActive = this.nativeChatActivity(folder, a).active ? 1 : 0;
+      const bActive = this.nativeChatActivity(folder, b).active ? 1 : 0;
+      return bActive - aActive;
+    });
   }
   vendorCollapsed(projectId: string, source: string): boolean {
     return !!this.collapsedVendors[projectId]?.[source];
@@ -2043,13 +2086,49 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     this.saveOpen();
   }
   busy(id: string): boolean { return !!this.panes?.find(p => p.chat.id === id)?.busy; }
+  isChatActive(id: string): boolean {
+    return this.busy(id) || this.activity(id).active;
+  }
   activity(id: string): ChatActivity {
     const paneActivity = this.panes?.find(p => p.chat.id === id)?.activity;
-    if (paneActivity && paneActivity.active) return paneActivity;
-    if (this.activeCliSessions.has(id)) {
-      return { active: true, label: 'CLI active', tone: 'agent' };
+    const procCount = this.activeProcessSessions[id] || 0;
+    const reason = this.activeSessionReasons[id];
+    const cliActive = this.activeCliSessions.has(id);
+    if (paneActivity && paneActivity.active) {
+      if (procCount > 0 && !/process/i.test(paneActivity.label || '')) {
+        const procLabel = `${procCount} process${procCount === 1 ? '' : 'es'}`;
+        return {
+          active: true,
+          label: paneActivity.label ? `${paneActivity.label} · ${procLabel}` : `Running ${procLabel}`,
+          tone: 'work'
+        };
+      }
+      return paneActivity;
+    }
+    if (reason || cliActive || procCount > 0) {
+      const label = reason
+        || (procCount > 0 ? `${procCount} active process${procCount === 1 ? '' : 'es'}` : 'CLI active');
+      return { active: true, label, tone: procCount > 0 ? 'work' : 'agent' };
     }
     return paneActivity || IDLE_CHAT_ACTIVITY;
+  }
+  nativeChatActivity(folder: NativeFolder, chat: NativeChat): ChatActivity {
+    const openedMatch = this.opened.find(
+      item => item.chat.nativeSource === folder.source && item.chat.nativeSessionId === chat.sessionId);
+    if (openedMatch) {
+      const openedActivity = this.activity(openedMatch.chat.id);
+      if (openedActivity.active) return openedActivity;
+    }
+    const sid = chat.sessionId;
+    const procCount = this.activeProcessSessions[sid] || 0;
+    const reason = folder.activeSessionReasons?.[sid] || this.activeSessionReasons[sid];
+    const cliActive = this.activeCliSessions.has(sid);
+    if (reason || cliActive || procCount > 0) {
+      const label = reason
+        || (procCount > 0 ? `${procCount} active process${procCount === 1 ? '' : 'es'}` : 'CLI active');
+      return { active: true, label, tone: procCount > 0 ? 'work' : 'agent' };
+    }
+    return IDLE_CHAT_ACTIVITY;
   }
   trackChat(_: number, item: OpenChat): string { return item.chat.id; }
   /** Open tabs and the one in front survive a reload, a closed tab and a restarted phone browser. */

@@ -117,6 +117,13 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
   maxGradNorm = 1.0;
   weightDecay = 0.01;
   maxSeqLength = 512;
+  maxTokensPerBatch = 0;
+  dspEnabled = true;
+  dspExecutionMode = 'AUTO';
+  bucketStrategy = 'BUCKETED';
+  seqBucketSize = 64;
+  dspPlanManagement = 'BUCKET_GROUPED';
+  maxCachedPlans = 3;
   chatTemplate = 'AUTO';
   maskPromptTokens = true;
   valSplitRatio = 0.1;
@@ -437,6 +444,13 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       postTrainOptions['valSplitRatio'] = this.valSplitRatio;
       postTrainOptions['deduplicate'] = this.deduplicate;
       if (this.saveEverySteps > 0) postTrainOptions['saveEverySteps'] = this.saveEverySteps;
+      postTrainOptions['dspEnabled'] = this.dspEnabled;
+      postTrainOptions['dspExecutionMode'] = this.dspExecutionMode;
+      if (this.maxTokensPerBatch > 0) postTrainOptions['maxTokensPerBatch'] = this.maxTokensPerBatch;
+      postTrainOptions['bucketStrategy'] = this.bucketStrategy;
+      postTrainOptions['seqBucketSize'] = this.seqBucketSize;
+      postTrainOptions['dspPlanManagement'] = this.dspPlanManagement;
+      postTrainOptions['maxCachedPlans'] = this.maxCachedPlans;
     }
 
     const req: StartModelWorkflowRequest = {
@@ -572,13 +586,28 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       this.notify('Add at least one stage to the post-training recipe.');
       return;
     }
+    const enrichedStages = this.pipelineStages.map(st => {
+      if (['finetune', 'align', 'distill', 'pretrain'].includes(st.workflowType)) {
+        return {
+          ...st,
+          dspEnabled: st.dspEnabled ?? this.dspEnabled,
+          dspExecutionMode: st.dspExecutionMode ?? this.dspExecutionMode,
+          maxTokensPerBatch: st.maxTokensPerBatch ?? (this.maxTokensPerBatch > 0 ? this.maxTokensPerBatch : undefined),
+          bucketStrategy: st.bucketStrategy ?? this.bucketStrategy,
+          seqBucketSize: st.seqBucketSize ?? this.seqBucketSize,
+          dspPlanManagement: st.dspPlanManagement ?? this.dspPlanManagement,
+          maxCachedPlans: st.maxCachedPlans ?? this.maxCachedPlans
+        };
+      }
+      return st;
+    });
     this.submitting = true;
     this.workflowsApi.startPipeline({
       name: this.pipelineName.trim() || 'posttrain-recipe',
       baseModelId: this.baseModelId.trim(),
       saveToCatalog: this.saveToCatalog,
       dryRun: this.dryRun,
-      stages: this.pipelineStages
+      stages: enrichedStages
     })
       .pipe(finalize(() => { this.submitting = false; }))
       .subscribe({

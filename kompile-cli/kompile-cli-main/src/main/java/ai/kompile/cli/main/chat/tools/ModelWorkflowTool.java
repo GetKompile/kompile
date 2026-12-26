@@ -102,6 +102,20 @@ public final class ModelWorkflowTool implements CliTool {
                 .put("description", "run (finetune/align/distill/pretrain): adam | sgd | nadam | rmsprop.");
         props.putObject("maxSeqLength").put("type", "integer")
                 .put("description", "run: maximum token sequence length for training/abliteration/evaluation.");
+        props.putObject("maxTokensPerBatch").put("type", "integer")
+                .put("description", "run (finetune/align/distill/pretrain): token budget cap per batch across bucketed sequences (0 = auto batchSize * maxSeqLength).");
+        props.putObject("dspEnabled").put("type", "boolean").put("default", true)
+                .put("description", "run: enable DynamicShapePlan (DSP) native execution during training (default: true).");
+        props.putObject("dspExecutionMode").put("type", "string")
+                .put("description", "run: DSP GraphExecutionMode (AUTO | SLOT_BY_SLOT | CUDA_GRAPHS | TRITON | VULKAN | METAL | ONEDNN | PORTABLE_REPLAY).");
+        props.putObject("bucketStrategy").put("type", "string")
+                .put("description", "run: sequence bucketing strategy for DSP plan reuse across batches (BUCKETED | FIXED | DYNAMIC).");
+        props.putObject("seqBucketSize").put("type", "integer")
+                .put("description", "run: token stride for BUCKETED sequence bucketing (default: 64).");
+        props.putObject("dspPlanManagement").put("type", "string")
+                .put("description", "run: DSP plan lifecycle policy across batch shapes (BUCKET_GROUPED | STRICT_SINGLE_PLAN | AUTO).");
+        props.putObject("maxCachedPlans").put("type", "integer")
+                .put("description", "run: max cached DSP shape plans before resetting on shape switch (default: 3).");
         props.putObject("abliterationMethod").put("type", "string")
                 .put("description", "run (abliterate): PROJECTED | DIFF_IN_MEANS | PCA.");
         props.putObject("layerSelection").put("type", "string")
@@ -249,6 +263,22 @@ public final class ModelWorkflowTool implements CliTool {
     private static ModelWorkflowService.WorkflowRequest toRequest(JsonNode p) {
         boolean adapterOnly = p.path("adapterOnly").asBoolean(false);
         boolean merge = !adapterOnly && p.path("mergeAdapter").asBoolean(true);
+        Map<String, Object> ptOpts = readObjectMap(p.path("postTrainOptions"));
+        Map<String, Object> mergedPtOpts = ptOpts != null ? new java.util.LinkedHashMap<>(ptOpts) : new java.util.LinkedHashMap<>();
+        Integer maxTok = optionalInt(p, "maxTokensPerBatch");
+        if (maxTok == null) maxTok = optionalInt(p, "maxTokens");
+        if (maxTok != null) mergedPtOpts.putIfAbsent("maxTokensPerBatch", maxTok);
+        if (p.has("dspEnabled") && !p.path("dspEnabled").isNull()) mergedPtOpts.putIfAbsent("dspEnabled", p.path("dspEnabled").asBoolean());
+        String dspMode = optionalText(p, "dspExecutionMode");
+        if (dspMode != null) mergedPtOpts.putIfAbsent("dspExecutionMode", dspMode);
+        String bucketStrat = optionalText(p, "bucketStrategy");
+        if (bucketStrat != null) mergedPtOpts.putIfAbsent("bucketStrategy", bucketStrat);
+        Integer bucketSize = optionalInt(p, "seqBucketSize");
+        if (bucketSize != null) mergedPtOpts.putIfAbsent("seqBucketSize", bucketSize);
+        String planMgmt = optionalText(p, "dspPlanManagement");
+        if (planMgmt != null) mergedPtOpts.putIfAbsent("dspPlanManagement", planMgmt);
+        Integer maxCached = optionalInt(p, "maxCachedPlans");
+        if (maxCached != null) mergedPtOpts.putIfAbsent("maxCachedPlans", maxCached);
         return new ModelWorkflowService.WorkflowRequest(
                 requiredText(p, "workflowType"),
                 requiredText(p, "baseModelId"),
@@ -294,7 +324,7 @@ public final class ModelWorkflowTool implements CliTool {
                 optionalText(p, "javaExecutable"),
                 optionalText(p, "placement"),
                 readStringMap(p.path("environment")),
-                readObjectMap(p.path("postTrainOptions"))
+                mergedPtOpts.isEmpty() ? null : mergedPtOpts
         );
     }
 

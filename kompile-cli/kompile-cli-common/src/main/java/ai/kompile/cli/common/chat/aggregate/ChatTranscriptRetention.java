@@ -962,6 +962,7 @@ public class ChatTranscriptRetention {
         if (data == null || !data.isObject() || (data.has("sessions") && !data.path("sessions").isArray()))
             throw new IOException("Invalid session registry; refusing cleanup");
         for (JsonNode node : data.path("sessions")) {
+            if (isTerminalRegistryStatus(node.path("status").asText(""))) continue;
             long pid = node.path("pid").asLong(0);
             if (pid > 0 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) {
                 active.add(node.path("kompileSessionId").asText());
@@ -969,6 +970,222 @@ public class ChatTranscriptRetention {
             }
         }
         return active;
+    }
+
+    /**
+     * Best-effort map of live CLI session IDs to their registered project directories from
+     * {@code sessions/registry.json}, used to surface active sessions before their first
+     * transcript turn flushes to disk.
+     */
+    public static Map<String, LiveRegistrySession> liveRegistrySessions(Path conversationsDir) {
+        if (conversationsDir == null) return Map.of();
+        Path root = conversationsDir.toAbsolutePath().normalize();
+        Path parent = root.getParent();
+        if (parent == null) return Map.of();
+        Path registry = parent.resolve("sessions/registry.json");
+        Map<String, LiveRegistrySession> out = new LinkedHashMap<>();
+        try {
+            safe(registry);
+            if (!Files.isRegularFile(registry, NOFOLLOW_LINKS)) return out;
+            JsonNode data = JsonUtils.standardMapper().readTree(registry.toFile());
+            if (data == null || !data.isObject() || !data.path("sessions").isArray()) return out;
+            for (JsonNode node : data.path("sessions")) {
+                if (isTerminalRegistryStatus(node.path("status").asText(""))) continue;
+                long pid = node.path("pid").asLong(0);
+                if (pid <= 0 || !ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) continue;
+                String id = node.path("kompileSessionId").asText("").trim();
+                if (!safeId(id)) continue;
+                String dir = node.path("projectDirectory").asText("").trim();
+                String title = node.path("title").asText("").trim();
+                String agent = node.path("agent").asText("").trim();
+                String convId = node.path("conversationId").asText("").trim();
+                out.put(id, new LiveRegistrySession(id, dir, title, agent, convId));
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort probe.
+        }
+        return out;
+    }
+
+    public record LiveRegistrySession(String sessionId, String projectDirectory, String title,
+                                      String agent, String conversationId) { }
+
+    private static boolean isTerminalRegistryStatus(String status) {
+        if (status == null || status.isBlank()) return false;
+        return switch (status.trim().toLowerCase(Locale.ROOT)) {
+            case "exited", "stopped", "ended", "completed", "failed", "cancelled", "canceled" -> true;
+            default -> false;
+        };
+    }
+
+    private static final Set<String> TERMINAL_PROCESS_STATES = Set.of(
+            "COMPLETED", "FAILED", "KILLED", "CANCELLED", "CANCELED", "EXITED", "TIMED_OUT", "STOPPED");
+
+    /**
+     * Best-effort map of session IDs to the count of live OS background processes currently
+     * owned by that session (or a child subagent whose {@code parentSessionId} points to it),
+     * scanning both project coordination stores ({@code .kompile/coordination/processes/*.proc.json})
+     * and per-session process histories ({@code process-output/<sessionId>/processes.json}).
+     */
+    public static Map<String, Integer> activeProcessSessionCounts(Path kompileHome, Collection<Path> projectDirs) {
+        Map<String, Set<Long>> pidsBySession = new LinkedHashMap<>();
+        Set<Path> scannedCoordDirs = new HashSet<>();
+        Set<Path> scannedOutputRoots = new HashSet<>();
+        if (projectDirs != null) {
+            for (Path dir : projectDirs) {
+                if (dir == null) continue;
+                Path norm = dir.toAbsolutePath().normalize();
+                Path dotKompile = norm.resolve(".kompile");
+                if (Files.isDirectory(dotKompile, NOFOLLOW_LINKS)) {
+                    scanCoordinationProcesses(dotKompile.resolve("coordination").resolve("processes"),
+                            null, pidsBySession, scannedCoordDirs);
+                    scanAllProcessOutputHistories(dotKompile.resolve("process-output"),
+                            pidsBySession, scannedOutputRoots);
+                }
+            }
+        }
+        if (kompileHome != null) {
+            Path home = kompileHome.toAbsolutePath().normalize();
+            scanCoordinationProcesses(home.resolve("coordination").resolve("processes"),
+                    null, pidsBySession, scannedCoordDirs);
+            scanAllProcessOutputHistories(home.resolve("process-output"),
+                    pidsBySession, scannedOutputRoots);
+        }
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (Map.Entry<String, Set<Long>> entry : pidsBySession.entrySet()) {
+            if (!entry.getValue().isEmpty()) {
+                counts.put(entry.getKey(), entry.getValue().size());
+            }
+        }
+        return counts;
+    }
+
+    /**
+     * Targeted count of live OS background processes owned by {@code sessionId} in either
+     * {@code projectDir/.kompile} or {@code kompileHome}.
+     */
+    public static int runningProcessCountForSession(Path kompileHome, Path projectDir, String sessionId) {
+        if (!safeId(sessionId)) return 0;
+        Map<String, Set<Long>> pidsBySession = new LinkedHashMap<>();
+        Set<Path> scannedCoordDirs = new HashSet<>();
+        if (projectDir != null) {
+            Path norm = projectDir.toAbsolutePath().normalize();
+            Path dotKompile = norm.resolve(".kompile");
+            if (Files.isDirectory(dotKompile, NOFOLLOW_LINKS)) {
+                scanCoordinationProcesses(dotKompile.resolve("coordination").resolve("processes"),
+                        sessionId, pidsBySession, scannedCoordDirs);
+                scanSingleSessionProcessHistory(
+                        dotKompile.resolve("process-output").resolve(sessionId).resolve("processes.json"),
+                        sessionId, pidsBySession);
+            }
+        }
+        if (kompileHome != null) {
+            Path home = kompileHome.toAbsolutePath().normalize();
+            scanCoordinationProcesses(home.resolve("coordination").resolve("processes"),
+                    sessionId, pidsBySession, scannedCoordDirs);
+            scanSingleSessionProcessHistory(
+                    home.resolve("process-output").resolve(sessionId).resolve("processes.json"),
+                    sessionId, pidsBySession);
+        }
+        Set<Long> pids = pidsBySession.get(sessionId);
+        return pids == null ? 0 : pids.size();
+    }
+
+    private static void scanCoordinationProcesses(Path processesDir, String filterSessionId,
+                                                  Map<String, Set<Long>> pidsBySession,
+                                                  Set<Path> scannedCoordDirs) {
+        if (processesDir == null || !scannedCoordDirs.add(processesDir)) return;
+        if (!Files.isDirectory(processesDir, NOFOLLOW_LINKS)) return;
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(processesDir, "*.proc.json")) {
+            for (Path file : stream) {
+                if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) continue;
+                try {
+                    JsonNode node = JsonUtils.standardMapper().readTree(file.toFile());
+                    if (node == null || !node.isObject()) continue;
+                    String state = node.path("state").asText("").trim().toUpperCase(Locale.ROOT);
+                    if (TERMINAL_PROCESS_STATES.contains(state)) continue;
+                    if (!node.path("endedAt").isMissingNode() && !node.path("endedAt").isNull()
+                            && !node.path("endedAt").asText("").isBlank()) continue;
+                    long pid = node.path("pid").asLong(0L);
+                    String owner = node.path("sessionId").asText("").trim();
+                    String parent = node.path("parentSessionId").asText("").trim();
+                    if (filterSessionId != null && !filterSessionId.equals(owner) && !filterSessionId.equals(parent)) {
+                        continue;
+                    }
+                    if (!isProcessAlive(pid, null)) continue;
+                    if (safeId(owner) && (filterSessionId == null || filterSessionId.equals(owner))) {
+                        pidsBySession.computeIfAbsent(owner, ignored -> new HashSet<>()).add(pid);
+                    }
+                    if (safeId(parent) && !parent.equals(owner)
+                            && (filterSessionId == null || filterSessionId.equals(parent))) {
+                        pidsBySession.computeIfAbsent(parent, ignored -> new HashSet<>()).add(pid);
+                    }
+                } catch (IOException | RuntimeException ignored) {
+                    // Best-effort probe.
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort probe.
+        }
+    }
+
+    private static void scanAllProcessOutputHistories(Path outputRoot,
+                                                      Map<String, Set<Long>> pidsBySession,
+                                                      Set<Path> scannedOutputRoots) {
+        if (outputRoot == null || !scannedOutputRoots.add(outputRoot)) return;
+        if (!Files.isDirectory(outputRoot, NOFOLLOW_LINKS)) return;
+        try (Stream<Path> dirs = Files.list(outputRoot)) {
+            for (Path dir : dirs.toList()) {
+                if (!Files.isDirectory(dir, NOFOLLOW_LINKS)) continue;
+                String id = dir.getFileName() == null ? "" : dir.getFileName().toString();
+                if (!safeId(id)) continue;
+                scanSingleSessionProcessHistory(dir.resolve("processes.json"), id, pidsBySession);
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort probe.
+        }
+    }
+
+    private static void scanSingleSessionProcessHistory(Path historyFile, String sessionId,
+                                                        Map<String, Set<Long>> pidsBySession) {
+        if (historyFile == null || !Files.isRegularFile(historyFile, NOFOLLOW_LINKS)) return;
+        try {
+            JsonNode root = JsonUtils.standardMapper().readTree(historyFile.toFile());
+            if (root == null || !root.isObject() || !root.path("processes").isArray()) return;
+            for (JsonNode record : root.path("processes")) {
+                String state = record.path("state").asText("").trim().toUpperCase(Locale.ROOT);
+                if (TERMINAL_PROCESS_STATES.contains(state)) continue;
+                if (!record.path("endTime").isMissingNode() && !record.path("endTime").isNull()
+                        && !record.path("endTime").asText("").isBlank()) continue;
+                if (!record.path("endedAt").isMissingNode() && !record.path("endedAt").isNull()
+                        && !record.path("endedAt").asText("").isBlank()) continue;
+                long pid = record.path("pid").asLong(0L);
+                String osStart = record.path("osStart").asText("").trim();
+                if (isProcessAlive(pid, osStart)) {
+                    pidsBySession.computeIfAbsent(sessionId, ignored -> new HashSet<>()).add(pid);
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort probe.
+        }
+    }
+
+    private static boolean isProcessAlive(long pid, String osStartText) {
+        if (pid <= 0L) return false;
+        Optional<ProcessHandle> handleOpt = ProcessHandle.of(pid);
+        if (handleOpt.isEmpty() || !handleOpt.get().isAlive()) return false;
+        if (osStartText != null && !osStartText.isBlank()) {
+            try {
+                Instant expected = Instant.parse(osStartText);
+                Optional<Instant> actual = handleOpt.get().info().startInstant();
+                if (actual.isPresent() && Math.abs(Duration.between(expected, actual.get()).toMillis()) > 2_000L) {
+                    return false;
+                }
+            } catch (Exception ignored) {
+                // Ignore unparseable timestamp; PID is alive.
+            }
+        }
+        return true;
     }
 
     private static Path writerLock(Path root, String id) {

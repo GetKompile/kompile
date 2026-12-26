@@ -1146,4 +1146,64 @@ class ChatWorkspaceControllerTest {
         assertEquals(4, resumed.turnsImported());
         assertFalse(resumed.reused());
     }
+
+    @Test void workspaceSortsActiveCliAndRunningProcessChatsToTopAndSyncsProcessStatus() throws Exception {
+        Path root = Files.createDirectories(temp.resolve("active-sort-project"));
+        Path homeDir = Files.createDirectories(temp.resolve("kompile-home-sort"));
+        Path conversations = Files.createDirectories(homeDir.resolve("conversations"));
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(homeDir.resolve("chat-workspace.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of()),
+                homeDir);
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        // Create 3 chats in order: old-proc, old-cli, newest-idle
+        var procChat = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Running Build"));
+        var cliChat = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Live CLI"));
+        var newestIdle = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Newest Idle"));
+
+        long now = System.currentTimeMillis();
+        Path procFile = conversations.resolve(procChat.id() + ".txt");
+        Path cliFile = conversations.resolve(cliChat.id() + ".txt");
+        Path idleFile = conversations.resolve(newestIdle.id() + ".txt");
+        Files.writeString(procFile, "CWD: " + root.toRealPath() + "\n> run build\n\n< launched\n");
+        Files.writeString(cliFile, "CWD: " + root.toRealPath() + "\n> check\n\n< working\n");
+        Files.writeString(idleFile, "CWD: " + root.toRealPath() + "\n> hi\n\n< bye\n");
+        // Make newestIdle have the freshest mtime, while procChat is oldest on disk.
+        Files.setLastModifiedTime(procFile, java.nio.file.attribute.FileTime.fromMillis(now - 600_000L));
+        Files.setLastModifiedTime(cliFile, java.nio.file.attribute.FileTime.fromMillis(now - 300_000L));
+        Files.setLastModifiedTime(idleFile, java.nio.file.attribute.FileTime.fromMillis(now - 60_000L));
+
+        // Mark cliChat active via owner.pid and procChat active via a running background process in project .kompile
+        long alivePid = ProcessHandle.current().pid();
+        Files.createDirectories(conversations.resolve(cliChat.id()));
+        Files.writeString(conversations.resolve(cliChat.id()).resolve("owner.pid"), Long.toString(alivePid));
+        Path coordProcs = Files.createDirectories(root.resolve(".kompile/coordination/processes"));
+        new com.fasterxml.jackson.databind.ObjectMapper().writeValue(
+                coordProcs.resolve(procChat.id() + "-bg1.proc.json").toFile(),
+                java.util.Map.of(
+                        "processId", "bg1",
+                        "sessionId", procChat.id(),
+                        "pid", alivePid,
+                        "state", "RUNNING"));
+
+        var view = controller.workspace();
+        var ids = view.projects().get(0).chats().stream().map(ChatWorkspaceStore.Chat::id).toList();
+        assertEquals(List.of(cliChat.id(), procChat.id(), newestIdle.id()), ids,
+                "Active CLI and active-process chats must sort ahead of newer idle chats");
+        assertTrue(view.activeCliSessions().contains(cliChat.id()));
+        assertTrue(view.activeCliSessions().contains(procChat.id()));
+        assertEquals(Integer.valueOf(1), view.activeProcessSessions().get(procChat.id()));
+        assertEquals("1 active process", view.activeSessionReasons().get(procChat.id()));
+
+        // transcriptStatus must report the running-process chat as externallyActive so live SSE stays attached.
+        var procStatus = controller.transcriptStatus(root.toString(), procChat.id());
+        assertTrue(procStatus.externallyActive());
+        assertEquals("1 active process", procStatus.activeReason());
+        assertTrue(procStatus.fingerprint().contains("|p:1"));
+
+        var idleStatus = controller.transcriptStatus(root.toString(), newestIdle.id());
+        assertFalse(idleStatus.externallyActive());
+    }
 }

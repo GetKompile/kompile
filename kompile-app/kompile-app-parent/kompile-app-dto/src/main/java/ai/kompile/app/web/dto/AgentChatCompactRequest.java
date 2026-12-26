@@ -38,4 +38,10 @@ public class AgentChatCompactRequest {
 
     /** Optional user hint about what the summary must preserve. */
     private String focusInstruction;
+
+    /** Optional harness/browser session id for durable CLI harness compaction. */
+    private String sessionId;
+
+    /** Optional workspace working directory for CLI harness session resolution. */
+    private String workingDirectory;
 }

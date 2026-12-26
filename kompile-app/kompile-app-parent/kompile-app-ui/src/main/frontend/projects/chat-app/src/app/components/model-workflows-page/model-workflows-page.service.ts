@@ -109,6 +109,13 @@ export interface RecipeStageSpec {
   batchSize?: number;
   learningRate?: number;
   maxSeqLength?: number;
+  maxTokensPerBatch?: number;
+  dspEnabled?: boolean;
+  dspExecutionMode?: string;
+  bucketStrategy?: string;
+  seqBucketSize?: number;
+  dspPlanManagement?: string;
+  maxCachedPlans?: number;
   alignmentAlgorithm?: string;
   alignmentBeta?: number;
   groupSize?: number;
@@ -241,6 +248,9 @@ export interface ModelWorkflowCatalogResponse {
   evalBenchmarks: string[];
   chatTemplates?: string[];
   lrSchedules?: string[];
+  dspExecutionModes?: string[];
+  bucketStrategies?: string[];
+  planManagementModes?: string[];
   verifierTypes?: string[];
   environmentTypes?: string[];
   rubricCriterionTypes?: string[];

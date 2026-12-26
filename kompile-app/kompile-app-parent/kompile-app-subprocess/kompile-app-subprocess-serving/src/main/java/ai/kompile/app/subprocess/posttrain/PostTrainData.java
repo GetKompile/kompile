@@ -34,6 +34,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Post-training dataset pipeline: schema detection, chat-template rendering,
@@ -776,55 +777,147 @@ public final class PostTrainData {
                                                    int batchSize,
                                                    DataType inputDtype,
                                                    int padTokenId) {
+        return collateSftBatches(samples, batchSize, inputDtype, padTokenId, Integer.MAX_VALUE, null);
+    }
+
+    /**
+     * Collates SFT samples into DSP-friendly mini-batches honoring {@code maxSeqLen},
+     * {@code maxTokensPerBatch}, sequence-length bucketing, and shape-grouped batch ordering.
+     */
+    public static List<SftBatch> collateSftBatches(List<TokenizedSample> samples,
+                                                   int batchSize,
+                                                   DataType inputDtype,
+                                                   int padTokenId,
+                                                   int maxSeqLen,
+                                                   DspTrainingPlanManager planManager) {
         if (samples == null || samples.isEmpty()) return Collections.emptyList();
         int step = Math.max(1, batchSize);
         DataType inType = inputDtype != null ? inputDtype : DataType.INT32;
         List<SftBatch> batches = new ArrayList<>();
 
+        if (planManager != null) {
+            int maxCap = maxSeqLen > 0 && maxSeqLen < Integer.MAX_VALUE
+                    ? planManager.effectiveMaxSeqLen(maxSeqLen, 1)
+                    : maxSampleLength(samples);
+            if (planManager.config().shouldGroupBatchesByShape()) {
+                TreeMap<Integer, List<TokenizedSample>> byBucket = new TreeMap<>();
+                for (TokenizedSample s : samples) {
+                    int bLen = planManager.resolveBucketLength(s.inputIds().length, maxCap);
+                    byBucket.computeIfAbsent(bLen, k -> new ArrayList<>()).add(s);
+                }
+                for (Map.Entry<Integer, List<TokenizedSample>> entry : byBucket.entrySet()) {
+                    int bucketLen = entry.getKey();
+                    List<TokenizedSample> group = entry.getValue();
+                    int effBatch = planManager.effectiveBatchSizeForBucket(step, bucketLen, 1);
+                    for (int i = 0; i < group.size(); i += effBatch) {
+                        int end = Math.min(group.size(), i + effBatch);
+                        SftBatch batch = buildPaddedSftBatch(group.subList(i, end), bucketLen, inType, padTokenId);
+                        if (batch != null) batches.add(batch);
+                    }
+                }
+                return batches;
+            }
+
+            // Dynamic (unbucketed) mode with optional maxTokensPerBatch cap
+            int maxTokens = planManager.config().maxTokensPerBatch();
+            int idx = 0;
+            while (idx < samples.size()) {
+                List<TokenizedSample> chunk = new ArrayList<>(step);
+                int chunkMaxLen = 1;
+                while (idx < samples.size() && chunk.size() < step) {
+                    TokenizedSample cand = samples.get(idx);
+                    int candLen = Math.min(Math.max(1, cand.inputIds().length), maxCap);
+                    int nextMax = Math.max(chunkMaxLen, candLen);
+                    if (!chunk.isEmpty() && maxTokens > 0 && (long) (chunk.size() + 1) * nextMax > maxTokens) {
+                        break;
+                    }
+                    chunk.add(cand);
+                    chunkMaxLen = nextMax;
+                    idx++;
+                }
+                SftBatch batch = buildPaddedSftBatch(chunk, chunkMaxLen, inType, padTokenId);
+                if (batch != null) batches.add(batch);
+            }
+            return batches;
+        }
+
         for (int i = 0; i < samples.size(); i += step) {
             int end = Math.min(samples.size(), i + step);
-            int bSize = end - i;
             int maxLen = 1;
             for (int r = i; r < end; r++) {
                 maxLen = Math.max(maxLen, samples.get(r).inputIds().length);
             }
-
-            long[][] inMat = new long[bSize][maxLen];
-            int[][] tgtMat = new int[bSize][maxLen];
-            float[][] maskMat = new float[bSize][maxLen];
-            long[][] attnMat = new long[bSize][maxLen];
-            int activeTokens = 0;
-
-            for (int r = 0; r < bSize; r++) {
-                TokenizedSample s = samples.get(i + r);
-                int len = s.inputIds().length;
-                for (int t = 0; t < maxLen; t++) {
-                    if (t < len) {
-                        inMat[r][t] = s.inputIds()[t];
-                        tgtMat[r][t] = s.targetIds()[t];
-                        maskMat[r][t] = s.lossMask()[t];
-                        attnMat[r][t] = 1L;
-                        if (s.lossMask()[t] > 0.5f) activeTokens++;
-                    } else {
-                        inMat[r][t] = padTokenId;
-                        tgtMat[r][t] = 0;
-                        maskMat[r][t] = 0.0f;
-                        attnMat[r][t] = 0L;
-                    }
-                }
+            if (maxSeqLen > 0 && maxSeqLen < Integer.MAX_VALUE) {
+                maxLen = Math.min(maxLen, maxSeqLen);
             }
-            if (activeTokens == 0) continue;
-
-            batches.add(new SftBatch(
-                    Nd4j.createFromArray(inMat).castTo(inType),
-                    Nd4j.createFromArray(tgtMat).castTo(DataType.INT32),
-                    Nd4j.createFromArray(maskMat).castTo(DataType.FLOAT),
-                    Nd4j.createFromArray(attnMat).castTo(DataType.INT64),
-                    activeTokens,
-                    bSize * maxLen
-            ));
+            SftBatch batch = buildPaddedSftBatch(samples.subList(i, end), maxLen, inType, padTokenId);
+            if (batch != null) batches.add(batch);
         }
         return batches;
+    }
+
+    /**
+     * Collates a single group of samples (e.g., an RLVR rollout group) padded to a specific
+     * DSP bucket sequence length {@code targetSeqLen}.
+     */
+    public static SftBatch collateSingleSftBatchPaddedTo(List<TokenizedSample> samples,
+                                                         DataType inputDtype,
+                                                         int padTokenId,
+                                                         int targetSeqLen) {
+        if (samples == null || samples.isEmpty()) return null;
+        int maxLen = Math.max(1, targetSeqLen);
+        DataType inType = inputDtype != null ? inputDtype : DataType.INT32;
+        return buildPaddedSftBatch(samples, maxLen, inType, padTokenId);
+    }
+
+    private static SftBatch buildPaddedSftBatch(List<TokenizedSample> chunk,
+                                                int targetSeqLen,
+                                                DataType inType,
+                                                int padTokenId) {
+        int bSize = chunk.size();
+        int maxLen = Math.max(1, targetSeqLen);
+        long[][] inMat = new long[bSize][maxLen];
+        int[][] tgtMat = new int[bSize][maxLen];
+        float[][] maskMat = new float[bSize][maxLen];
+        long[][] attnMat = new long[bSize][maxLen];
+        int activeTokens = 0;
+
+        for (int r = 0; r < bSize; r++) {
+            TokenizedSample s = chunk.get(r);
+            int len = Math.min(s.inputIds().length, maxLen);
+            for (int t = 0; t < maxLen; t++) {
+                if (t < len) {
+                    inMat[r][t] = s.inputIds()[t];
+                    tgtMat[r][t] = s.targetIds()[t];
+                    maskMat[r][t] = s.lossMask()[t];
+                    attnMat[r][t] = 1L;
+                    if (s.lossMask()[t] > 0.5f) activeTokens++;
+                } else {
+                    inMat[r][t] = padTokenId;
+                    tgtMat[r][t] = 0;
+                    maskMat[r][t] = 0.0f;
+                    attnMat[r][t] = 0L;
+                }
+            }
+        }
+        if (activeTokens == 0) return null;
+
+        return new SftBatch(
+                Nd4j.createFromArray(inMat).castTo(inType),
+                Nd4j.createFromArray(tgtMat).castTo(DataType.INT32),
+                Nd4j.createFromArray(maskMat).castTo(DataType.FLOAT),
+                Nd4j.createFromArray(attnMat).castTo(DataType.INT64),
+                activeTokens,
+                bSize * maxLen
+        );
+    }
+
+    private static int maxSampleLength(List<TokenizedSample> samples) {
+        int max = 1;
+        for (TokenizedSample s : samples) {
+            if (s != null && s.inputIds().length > max) max = s.inputIds().length;
+        }
+        return max;
     }
 
     /**
@@ -834,9 +927,73 @@ public final class PostTrainData {
                                                                  int batchSize,
                                                                  DataType inputDtype,
                                                                  int padTokenId) {
+        return collatePreferenceBatches(examples, batchSize, inputDtype, padTokenId, Integer.MAX_VALUE, null);
+    }
+
+    /**
+     * Collates preference pairs into DSP-friendly mini-batches honoring {@code maxSeqLen},
+     * {@code maxTokensPerBatch} (accounting for 2 sequences per pair), bucketing, and shape grouping.
+     * Chosen and rejected tensors in a batch are padded to the same bucket length so
+     * concatenation along axis 0 requires no extra per-step padding and preserves exact plan shapes.
+     */
+    public static List<PreferenceBatch> collatePreferenceBatches(List<PreferenceExample> examples,
+                                                                 int batchSize,
+                                                                 DataType inputDtype,
+                                                                 int padTokenId,
+                                                                 int maxSeqLen,
+                                                                 DspTrainingPlanManager planManager) {
         if (examples == null || examples.isEmpty()) return Collections.emptyList();
         int step = Math.max(1, batchSize);
+        DataType inType = inputDtype != null ? inputDtype : DataType.INT32;
         List<PreferenceBatch> batches = new ArrayList<>();
+
+        if (planManager != null) {
+            int maxCap = maxSeqLen > 0 && maxSeqLen < Integer.MAX_VALUE
+                    ? planManager.effectiveMaxSeqLen(maxSeqLen, 2)
+                    : maxPreferenceLength(examples);
+            if (planManager.config().shouldGroupBatchesByShape()) {
+                TreeMap<Integer, List<PreferenceExample>> byBucket = new TreeMap<>();
+                for (PreferenceExample ex : examples) {
+                    int pairLen = Math.max(ex.chosen().inputIds().length, ex.rejected().inputIds().length);
+                    int bLen = planManager.resolveBucketLength(pairLen, maxCap);
+                    byBucket.computeIfAbsent(bLen, k -> new ArrayList<>()).add(ex);
+                }
+                for (Map.Entry<Integer, List<PreferenceExample>> entry : byBucket.entrySet()) {
+                    int bucketLen = entry.getKey();
+                    List<PreferenceExample> group = entry.getValue();
+                    int effBatch = planManager.effectiveBatchSizeForBucket(step, bucketLen, 2);
+                    for (int i = 0; i < group.size(); i += effBatch) {
+                        int end = Math.min(group.size(), i + effBatch);
+                        PreferenceBatch pb = buildPaddedPreferenceBatch(group.subList(i, end), bucketLen, inType, padTokenId);
+                        if (pb != null) batches.add(pb);
+                    }
+                }
+                return batches;
+            }
+
+            int maxTokens = planManager.config().maxTokensPerBatch();
+            int idx = 0;
+            while (idx < examples.size()) {
+                List<PreferenceExample> chunk = new ArrayList<>(step);
+                int chunkMaxLen = 1;
+                while (idx < examples.size() && chunk.size() < step) {
+                    PreferenceExample ex = examples.get(idx);
+                    int pairLen = Math.min(maxCap, Math.max(1,
+                            Math.max(ex.chosen().inputIds().length, ex.rejected().inputIds().length)));
+                    int nextMax = Math.max(chunkMaxLen, pairLen);
+                    if (!chunk.isEmpty() && maxTokens > 0 && (long) (chunk.size() + 1) * 2L * nextMax > maxTokens) {
+                        break;
+                    }
+                    chunk.add(ex);
+                    chunkMaxLen = nextMax;
+                    idx++;
+                }
+                PreferenceBatch pb = buildPaddedPreferenceBatch(chunk, chunkMaxLen, inType, padTokenId);
+                if (pb != null) batches.add(pb);
+            }
+            return batches;
+        }
+
         for (int i = 0; i < examples.size(); i += step) {
             int end = Math.min(examples.size(), i + step);
             List<TokenizedSample> chosenList = new ArrayList<>(end - i);
@@ -845,13 +1002,45 @@ public final class PostTrainData {
                 chosenList.add(examples.get(r).chosen());
                 rejectedList.add(examples.get(r).rejected());
             }
-            SftBatch cBatch = collateSftBatches(chosenList, chosenList.size(), inputDtype, padTokenId).get(0);
-            SftBatch rBatch = collateSftBatches(rejectedList, rejectedList.size(), inputDtype, padTokenId).get(0);
+            SftBatch cBatch = collateSftBatches(chosenList, chosenList.size(), inType, padTokenId).get(0);
+            SftBatch rBatch = collateSftBatches(rejectedList, rejectedList.size(), inType, padTokenId).get(0);
             batches.add(new PreferenceBatch(
                     cBatch.inputIds(), cBatch.targetIds(), cBatch.lossMask(), cBatch.attentionMask(),
                     rBatch.inputIds(), rBatch.targetIds(), rBatch.lossMask(), rBatch.attentionMask()));
         }
         return batches;
+    }
+
+    private static PreferenceBatch buildPaddedPreferenceBatch(List<PreferenceExample> chunk,
+                                                              int bucketLen,
+                                                              DataType inType,
+                                                              int padTokenId) {
+        List<TokenizedSample> chosenList = new ArrayList<>(chunk.size());
+        List<TokenizedSample> rejectedList = new ArrayList<>(chunk.size());
+        for (PreferenceExample ex : chunk) {
+            chosenList.add(ex.chosen());
+            rejectedList.add(ex.rejected());
+        }
+        SftBatch cBatch = buildPaddedSftBatch(chosenList, bucketLen, inType, padTokenId);
+        SftBatch rBatch = buildPaddedSftBatch(rejectedList, bucketLen, inType, padTokenId);
+        if (cBatch == null || rBatch == null) {
+            if (cBatch != null) cBatch.close();
+            if (rBatch != null) rBatch.close();
+            return null;
+        }
+        return new PreferenceBatch(
+                cBatch.inputIds(), cBatch.targetIds(), cBatch.lossMask(), cBatch.attentionMask(),
+                rBatch.inputIds(), rBatch.targetIds(), rBatch.lossMask(), rBatch.attentionMask());
+    }
+
+    private static int maxPreferenceLength(List<PreferenceExample> examples) {
+        int max = 1;
+        for (PreferenceExample ex : examples) {
+            if (ex != null) {
+                max = Math.max(max, Math.max(ex.chosen().inputIds().length, ex.rejected().inputIds().length));
+            }
+        }
+        return max;
     }
 
     /**
@@ -861,9 +1050,69 @@ public final class PostTrainData {
                                                    int batchSize,
                                                    DataType inputDtype,
                                                    int padTokenId) {
+        return collateKtoBatches(examples, batchSize, inputDtype, padTokenId, Integer.MAX_VALUE, null);
+    }
+
+    /**
+     * Collates unpaired binary feedback into DSP-friendly mini-batches for KTO honoring
+     * {@code maxSeqLen}, {@code maxTokensPerBatch}, bucketing, and shape grouping.
+     */
+    public static List<KtoBatch> collateKtoBatches(List<KtoExample> examples,
+                                                   int batchSize,
+                                                   DataType inputDtype,
+                                                   int padTokenId,
+                                                   int maxSeqLen,
+                                                   DspTrainingPlanManager planManager) {
         if (examples == null || examples.isEmpty()) return Collections.emptyList();
         int step = Math.max(1, batchSize);
+        DataType inType = inputDtype != null ? inputDtype : DataType.INT32;
         List<KtoBatch> batches = new ArrayList<>();
+
+        if (planManager != null) {
+            int maxCap = maxSeqLen > 0 && maxSeqLen < Integer.MAX_VALUE
+                    ? planManager.effectiveMaxSeqLen(maxSeqLen, 1)
+                    : maxKtoLength(examples);
+            if (planManager.config().shouldGroupBatchesByShape()) {
+                TreeMap<Integer, List<KtoExample>> byBucket = new TreeMap<>();
+                for (KtoExample ex : examples) {
+                    int bLen = planManager.resolveBucketLength(ex.sample().inputIds().length, maxCap);
+                    byBucket.computeIfAbsent(bLen, k -> new ArrayList<>()).add(ex);
+                }
+                for (Map.Entry<Integer, List<KtoExample>> entry : byBucket.entrySet()) {
+                    int bucketLen = entry.getKey();
+                    List<KtoExample> group = entry.getValue();
+                    int effBatch = planManager.effectiveBatchSizeForBucket(step, bucketLen, 1);
+                    for (int i = 0; i < group.size(); i += effBatch) {
+                        int end = Math.min(group.size(), i + effBatch);
+                        KtoBatch kb = buildPaddedKtoBatch(group.subList(i, end), bucketLen, inType, padTokenId);
+                        if (kb != null) batches.add(kb);
+                    }
+                }
+                return batches;
+            }
+
+            int maxTokens = planManager.config().maxTokensPerBatch();
+            int idx = 0;
+            while (idx < examples.size()) {
+                List<KtoExample> chunk = new ArrayList<>(step);
+                int chunkMaxLen = 1;
+                while (idx < examples.size() && chunk.size() < step) {
+                    KtoExample ex = examples.get(idx);
+                    int candLen = Math.min(maxCap, Math.max(1, ex.sample().inputIds().length));
+                    int nextMax = Math.max(chunkMaxLen, candLen);
+                    if (!chunk.isEmpty() && maxTokens > 0 && (long) (chunk.size() + 1) * nextMax > maxTokens) {
+                        break;
+                    }
+                    chunk.add(ex);
+                    chunkMaxLen = nextMax;
+                    idx++;
+                }
+                KtoBatch kb = buildPaddedKtoBatch(chunk, chunkMaxLen, inType, padTokenId);
+                if (kb != null) batches.add(kb);
+            }
+            return batches;
+        }
+
         for (int i = 0; i < examples.size(); i += step) {
             int end = Math.min(examples.size(), i + step);
             List<TokenizedSample> toks = new ArrayList<>(end - i);
@@ -872,12 +1121,37 @@ public final class PostTrainData {
                 toks.add(examples.get(r).sample());
                 des[r - i] = examples.get(r).desirable() ? 1.0f : 0.0f;
             }
-            SftBatch b = collateSftBatches(toks, toks.size(), inputDtype, padTokenId).get(0);
+            SftBatch b = collateSftBatches(toks, toks.size(), inType, padTokenId).get(0);
             batches.add(new KtoBatch(
                     b.inputIds(), b.targetIds(), b.lossMask(), b.attentionMask(),
                     Nd4j.createFromArray(des).castTo(DataType.FLOAT)));
         }
         return batches;
+    }
+
+    private static KtoBatch buildPaddedKtoBatch(List<KtoExample> chunk,
+                                                int bucketLen,
+                                                DataType inType,
+                                                int padTokenId) {
+        List<TokenizedSample> toks = new ArrayList<>(chunk.size());
+        float[] des = new float[chunk.size()];
+        for (int r = 0; r < chunk.size(); r++) {
+            toks.add(chunk.get(r).sample());
+            des[r] = chunk.get(r).desirable() ? 1.0f : 0.0f;
+        }
+        SftBatch b = buildPaddedSftBatch(toks, bucketLen, inType, padTokenId);
+        if (b == null) return null;
+        return new KtoBatch(
+                b.inputIds(), b.targetIds(), b.lossMask(), b.attentionMask(),
+                Nd4j.createFromArray(des).castTo(DataType.FLOAT));
+    }
+
+    private static int maxKtoLength(List<KtoExample> examples) {
+        int max = 1;
+        for (KtoExample ex : examples) {
+            if (ex != null && ex.sample().inputIds().length > max) max = ex.sample().inputIds().length;
+        }
+        return max;
     }
 
     /**

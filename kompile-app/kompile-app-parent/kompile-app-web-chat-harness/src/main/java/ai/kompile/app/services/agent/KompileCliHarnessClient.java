@@ -333,6 +333,21 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     }
 
     @Override
+    public java.util.Set<String> activeSessionIds() {
+        java.util.Set<String> ids = new java.util.LinkedHashSet<>();
+        for (ActiveRun run : activeRuns.values()) {
+            if (run == null || run.terminal.get() || run.cancelled.get()) continue;
+            if (run.browserSessionId != null && !run.browserSessionId.isBlank()) {
+                ids.add(run.browserSessionId);
+            }
+            if (run.sessionId != null && !run.sessionId.isBlank()) {
+                ids.add(run.sessionId);
+            }
+        }
+        return java.util.Set.copyOf(ids);
+    }
+
+    @Override
     public Map<String, Object> activeRun(String browserSessionId, String workingDirectory) {
         if (browserSessionId == null || browserSessionId.isBlank() || browserSessionId.length() > MAX_IDENTIFIER_CHARS)
             throw new IllegalArgumentException("A valid browser session id is required");
@@ -601,7 +616,14 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
 
     @Override
     public Map<String, Object> contextBudget(String agentName, String workingDirectory) {
-        JsonNode capability = capabilities(workingDirectory, false);
+        return contextBudget(agentName, workingDirectory, null);
+    }
+
+    @Override
+    public Map<String, Object> contextBudget(String agentName, String workingDirectory, String sessionId) {
+        JsonNode capability = (sessionId == null || sessionId.isBlank())
+                ? capabilities(workingDirectory, false)
+                : capabilities(workingDirectory, false, sessionId);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("agentName", agentName == null ? "coder" : agentName);
         result.put("model", capability.path("model").asText(""));
@@ -614,6 +636,100 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             result.put("error", capability.path("status").asText("Harness unavailable"));
         }
         return result;
+    }
+
+    @Override
+    public Map<String, Object> compact(String browserSessionId, String workingDirectory, String focusInstruction) {
+        if (browserSessionId == null || browserSessionId.isBlank()) {
+            return Map.of(
+                    "compacted", false,
+                    "managedBy", "kompile-cli-main",
+                    "reason", "Session ID is required to compact a harness conversation");
+        }
+        Path workDir;
+        String harnessSessionId;
+        try {
+            workDir = resolveWorkingDirectory(workingDirectory);
+            harnessSessionId = harnessSessionId(workDir, browserSessionId);
+        } catch (IOException | IllegalArgumentException invalid) {
+            return Map.of(
+                    "compacted", false,
+                    "managedBy", "kompile-cli-main",
+                    "reason", invalid.getMessage() == null ? "Invalid session or directory" : invalid.getMessage());
+        }
+        Process process = null;
+        StringBuffer stdout = new StringBuffer();
+        StringBuffer stderr = new StringBuffer();
+        Thread outReader = null;
+        Thread errReader = null;
+        try {
+            List<String> command = new ArrayList<>(oneShotCommand(workDir));
+            command.add("--resume");
+            process = processStarter.start(command, workDir);
+            ObjectNode input = mapper.createObjectNode();
+            input.put("version", 1);
+            String focus = focusInstruction == null ? "" : focusInstruction.strip();
+            input.put("rawInput", focus.isEmpty() ? "/compact" : "/compact " + focus);
+            input.put("sessionId", harnessSessionId);
+            try (var stdin = process.getOutputStream()) {
+                stdin.write(mapper.writeValueAsBytes(input));
+                stdin.write('\n');
+            }
+            outReader = drain(process.getInputStream(), stdout, "web-chat-compact-stdout", MAX_REPORT_CHARS);
+            errReader = drain(process.getErrorStream(), stderr, "web-chat-compact-stderr");
+            if (!process.waitFor(120, TimeUnit.SECONDS)) {
+                terminate(process);
+                return Map.of("compacted", false, "managedBy", "kompile-cli-main",
+                        "reason", "Compaction timed out");
+            }
+            join(outReader, 2_000L);
+            join(errReader, 2_000L);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("compacted", false);
+            body.put("managedBy", "kompile-cli-main");
+            JsonNode compactionNode = null;
+            JsonNode commandNode = null;
+            for (String line : stdout.toString().split("\n")) {
+                String trimmed = line.trim();
+                if (!trimmed.startsWith("{")) continue;
+                try {
+                    JsonNode event = mapper.readTree(trimmed);
+                    String type = event.path("type").asText("");
+                    if ("compaction".equals(type)) compactionNode = event;
+                    else if ("command".equals(type)) commandNode = event;
+                } catch (Exception ignored) { }
+            }
+            JsonNode source = compactionNode != null ? compactionNode
+                    : (commandNode != null && commandNode.path("data").isObject() ? commandNode.path("data") : null);
+            if (source != null) {
+                boolean compacted = compactionNode != null || source.path("compacted").asBoolean(false);
+                body.put("compacted", compacted);
+                body.put("tokensBefore", source.path("tokensBefore").asInt(0));
+                body.put("tokensAfter", source.path("tokensAfter").asInt(0));
+                body.put("contextWindow", source.path("contextWindow").asInt(0));
+                body.put("model", source.path("model").asText(""));
+                body.put("usedFallback", source.path("usedFallback").asBoolean(false));
+                if (source.hasNonNull("summary")) {
+                    body.put("summary", source.path("summary").asText(""));
+                }
+                if (source.hasNonNull("reason")) {
+                    body.put("reason", source.path("reason").asText(""));
+                } else if (commandNode != null && !compacted) {
+                    body.put("reason", commandNode.path("text").asText("Nothing to compact"));
+                }
+                return body;
+            }
+            String diag = lastDiagnostic(stderr);
+            body.put("reason", diag == null || diag.isBlank() ? "Compaction returned no result" : diag);
+            return body;
+        } catch (Exception failure) {
+            if (process != null) terminate(process);
+            return Map.of("compacted", false, "managedBy", "kompile-cli-main",
+                    "reason", failure.getMessage() == null ? "Compaction failed" : failure.getMessage());
+        } finally {
+            join(outReader, 500L);
+            join(errReader, 500L);
+        }
     }
 
     /**
@@ -1585,6 +1701,20 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 yield false;
             }
             case "stats" -> { run.sink.send("stats", event.get("stats")); yield false; }
+            case "compaction" -> {
+                Map<String, Object> compaction = new LinkedHashMap<>();
+                compaction.put("tokensBefore", event.path("tokensBefore").asInt(0));
+                compaction.put("tokensAfter", event.path("tokensAfter").asInt(0));
+                compaction.put("contextWindow", event.path("contextWindow").asInt(0));
+                compaction.put("model", event.path("model").asText(""));
+                compaction.put("summary", event.path("summary").asText(""));
+                compaction.put("usedFallback", event.path("usedFallback").asBoolean(false));
+                if (event.hasNonNull("strategy")) {
+                    compaction.put("strategy", event.path("strategy").asText(""));
+                }
+                run.sink.send("compaction", compaction);
+                yield false;
+            }
             case "command" -> {
                 run.commandOutcome = event.deepCopy();
                 run.sink.send("command", event);
@@ -1597,6 +1727,9 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                     completed.put("processId", run.runId);
                     completed.put("sessionId", run.sessionId);
                     completed.put("content", event.path("text").asText(""));
+                    if (event.path("hasMoreOutput").asBoolean(false)) {
+                        completed.put("hasMoreOutput", true);
+                    }
                     if (run.commandOutcome != null) {
                         // A rejected command is a useful outcome, not a failed model turn.
                         completed.put("commandOutcome", run.commandOutcome);

@@ -264,6 +264,274 @@ public class HarnessEvalsWebService {
         return runJson(args, DEFAULT_TIMEOUT_SECONDS);
     }
 
+    public record RecordEvalRequest(
+            String category,
+            String model,
+            Double score,
+            String provider,
+            String suite,
+            String family,
+            String arm,
+            String metric,
+            Integer passedCases,
+            Integer totalCases,
+            Integer errorCount,
+            Double latencyP50Ms,
+            Double tokensPerSec,
+            Double costPer1MTokensUsd,
+            Boolean localModel,
+            String reportId,
+            List<String> tags,
+            String workingDirectory
+    ) { }
+
+    public record ScheduleTaskRequest(
+            String taskType,
+            Boolean localOnly,
+            String preferredModel,
+            String requiredProvider,
+            List<String> allowedPeers,
+            List<String> excludedPeers,
+            Double minQualityScore,
+            Long minFreeVramMb,
+            Long minFreeRamMb,
+            Double maxCpuLoad,
+            Double weightQuality,
+            Double weightAvailability,
+            Double weightPerformance,
+            Integer limit,
+            String workingDirectory
+    ) { }
+
+    public ObjectNode categories(String workingDirectory, String peer) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> args = new ArrayList<>(List.of(
+                "eval", "categories",
+                "--working-dir", dir.toString(),
+                "--json"));
+        addOpt(args, "--peer", peer, 128);
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode tracker(
+            String workingDirectory,
+            String peer,
+            String category,
+            String family,
+            String suite,
+            String model,
+            String provider,
+            String source,
+            String query,
+            Double minScore,
+            String sortBy,
+            Integer limit,
+            Integer offset) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> args = new ArrayList<>(List.of(
+                "eval", "tracker",
+                "--working-dir", dir.toString(),
+                "--json"));
+        addOpt(args, "--peer", peer, 128);
+        addOpt(args, "--category", category, 64);
+        addOpt(args, "--family", family, 64);
+        addOpt(args, "--suite", suite, 128);
+        addOpt(args, "--model", model, 160);
+        addOpt(args, "--provider", provider, 64);
+        addOpt(args, "--source", source, 64);
+        addOpt(args, "--query", query, 200);
+        addOpt(args, "--sort", sortBy, 32);
+        if (minScore != null) {
+            args.add("--min-score");
+            args.add(String.valueOf(minScore));
+        }
+        if (limit != null && limit > 0) {
+            args.add("--limit");
+            args.add(String.valueOf(Math.min(limit, 500)));
+        }
+        if (offset != null && offset > 0) {
+            args.add("--offset");
+            args.add(String.valueOf(offset));
+        }
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode recordEval(RecordEvalRequest req) throws IOException {
+        if (req == null) {
+            throw new IllegalArgumentException("Request body is required");
+        }
+        if (req.category() == null || req.category().isBlank()) {
+            throw new IllegalArgumentException("category is required");
+        }
+        if (req.model() == null || req.model().isBlank()) {
+            throw new IllegalArgumentException("model is required");
+        }
+        if (req.score() == null) {
+            throw new IllegalArgumentException("score is required");
+        }
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(req.workingDirectory());
+        List<String> args = new ArrayList<>(List.of(
+                "eval", "tracker", "record",
+                "--category", cleanText(req.category(), "category", 64),
+                "--model", cleanText(req.model(), "model", 200),
+                "--score", String.valueOf(req.score()),
+                "--working-dir", dir.toString(),
+                "--json"));
+        addOpt(args, "--provider", req.provider(), 64);
+        addOpt(args, "--suite", req.suite(), 128);
+        addOpt(args, "--family", req.family(), 64);
+        addOpt(args, "--arm", req.arm(), 64);
+        addOpt(args, "--metric", req.metric(), 64);
+        if (req.passedCases() != null) {
+            args.add("--passed");
+            args.add(String.valueOf(Math.max(0, req.passedCases())));
+        }
+        if (req.totalCases() != null) {
+            args.add("--total");
+            args.add(String.valueOf(Math.max(0, req.totalCases())));
+        }
+        if (req.errorCount() != null) {
+            args.add("--errors");
+            args.add(String.valueOf(Math.max(0, req.errorCount())));
+        }
+        if (req.latencyP50Ms() != null && req.latencyP50Ms() > 0) {
+            args.add("--latency-ms");
+            args.add(String.valueOf(req.latencyP50Ms()));
+        }
+        if (req.tokensPerSec() != null && req.tokensPerSec() > 0) {
+            args.add("--tok-per-sec");
+            args.add(String.valueOf(req.tokensPerSec()));
+        }
+        if (req.costPer1MTokensUsd() != null && req.costPer1MTokensUsd() >= 0) {
+            args.add("--cost-per-1m");
+            args.add(String.valueOf(req.costPer1MTokensUsd()));
+        }
+        if (Boolean.TRUE.equals(req.localModel())) {
+            args.add("--local");
+        }
+        addOpt(args, "--report-id", req.reportId(), 160);
+        if (req.tags() != null && !req.tags().isEmpty()) {
+            List<String> cleaned = new ArrayList<>();
+            for (String t : req.tags()) {
+                if (t != null && !t.isBlank()) cleaned.add(cleanText(t, "tag", 64));
+            }
+            if (!cleaned.isEmpty()) {
+                args.add("--tag");
+                args.add(String.join(",", cleaned));
+            }
+        }
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode leaderboard(String workingDirectory, String category, String peer, Integer limit) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> args = new ArrayList<>(List.of(
+                "eval", "leaderboard",
+                "--working-dir", dir.toString(),
+                "--json"));
+        addOpt(args, "--category", category, 64);
+        addOpt(args, "--peer", peer, 128);
+        if (limit != null && limit > 0) {
+            args.add("--limit");
+            args.add(String.valueOf(Math.min(limit, 200)));
+        }
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode peerResources(String workingDirectory, String peer) throws IOException {
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> args = new ArrayList<>(List.of(
+                "eval", "peers-resources",
+                "--working-dir", dir.toString(),
+                "--json"));
+        addOpt(args, "--peer", peer, 128);
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode getPeerReport(String peer, String reportId, String workingDirectory, String evalsDir) throws IOException {
+        String validPeer = validateId(peer, "peer");
+        if ("local".equalsIgnoreCase(validPeer)) {
+            return getReport(reportId, workingDirectory, evalsDir);
+        }
+        String validReportId = validateId(reportId, "reportId");
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> args = new ArrayList<>(List.of(
+                "peer", "eval-report", validPeer,
+                "--report-id", validReportId,
+                "--project", dir.toString()));
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode scheduleTask(ScheduleTaskRequest req) throws IOException {
+        if (req == null || req.taskType() == null || req.taskType().isBlank()) {
+            throw new IllegalArgumentException("taskType is required");
+        }
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(req.workingDirectory());
+        List<String> args = new ArrayList<>(List.of(
+                "eval", "schedule",
+                "--task-type", cleanText(req.taskType(), "taskType", 64),
+                "--working-dir", dir.toString(),
+                "--json"));
+        if (Boolean.TRUE.equals(req.localOnly())) {
+            args.add("--local-only");
+        }
+        addOpt(args, "--model", req.preferredModel(), 160);
+        addOpt(args, "--provider", req.requiredProvider(), 64);
+        if (req.allowedPeers() != null && !req.allowedPeers().isEmpty()) {
+            List<String> cleaned = new ArrayList<>();
+            for (String p : req.allowedPeers()) {
+                if (p != null && !p.isBlank()) cleaned.add(validateId(p, "allowedPeer"));
+            }
+            if (!cleaned.isEmpty()) {
+                args.add("--peer");
+                args.add(String.join(",", cleaned));
+            }
+        }
+        if (req.excludedPeers() != null && !req.excludedPeers().isEmpty()) {
+            List<String> cleaned = new ArrayList<>();
+            for (String p : req.excludedPeers()) {
+                if (p != null && !p.isBlank()) cleaned.add(validateId(p, "excludedPeer"));
+            }
+            if (!cleaned.isEmpty()) {
+                args.add("--exclude-peer");
+                args.add(String.join(",", cleaned));
+            }
+        }
+        if (req.minQualityScore() != null) {
+            args.add("--min-score");
+            args.add(String.valueOf(req.minQualityScore()));
+        }
+        if (req.minFreeVramMb() != null && req.minFreeVramMb() > 0) {
+            args.add("--min-vram-mb");
+            args.add(String.valueOf(req.minFreeVramMb()));
+        }
+        if (req.minFreeRamMb() != null && req.minFreeRamMb() > 0) {
+            args.add("--min-ram-mb");
+            args.add(String.valueOf(req.minFreeRamMb()));
+        }
+        if (req.maxCpuLoad() != null && req.maxCpuLoad() > 0) {
+            args.add("--max-cpu-load");
+            args.add(String.valueOf(req.maxCpuLoad()));
+        }
+        if (req.weightQuality() != null) {
+            args.add("--weight-quality");
+            args.add(String.valueOf(req.weightQuality()));
+        }
+        if (req.weightAvailability() != null) {
+            args.add("--weight-availability");
+            args.add(String.valueOf(req.weightAvailability()));
+        }
+        if (req.weightPerformance() != null) {
+            args.add("--weight-performance");
+            args.add(String.valueOf(req.weightPerformance()));
+        }
+        if (req.limit() != null && req.limit() > 0) {
+            args.add("--limit");
+            args.add(String.valueOf(Math.min(req.limit(), 100)));
+        }
+        return runJson(args, DEFAULT_TIMEOUT_SECONDS);
+    }
+
     /**
      * Discovers selectable models for both local Kompile serving ({@code local-models list/status})
      * and remote providers (configured accounts + live/day-one custom ID support), along with

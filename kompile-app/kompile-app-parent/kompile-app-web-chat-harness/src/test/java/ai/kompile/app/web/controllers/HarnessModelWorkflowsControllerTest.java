@@ -160,4 +160,44 @@ class HarnessModelWorkflowsControllerTest {
         assertEquals(2, controller.getJobTrajectories("wf-rl-1").path("count").asInt());
         assertTrue(recorded.get(4).containsAll(List.of("local-models", "trajectories", "wf-rl-1", "--json")));
     }
+
+    @Test
+    void forwardsDspMaxTokensAndPlanManagementPostTrainOptionsToCliBridge() throws Exception {
+        List<List<String>> recorded = new ArrayList<>();
+        HarnessModelWorkflowsWebService service = new HarnessModelWorkflowsWebService((args, timeout) -> {
+            recorded.add(List.copyOf(args));
+            return new HarnessModelWorkflowsWebService.CommandOutcome(
+                    0, "{\"ok\":true,\"jobId\":\"wf-dsp-1\",\"workflowType\":\"FINETUNE\",\"dryRun\":true}", "");
+        });
+        HarnessModelWorkflowsController controller = new HarnessModelWorkflowsController(service);
+
+        var req = new HarnessModelWorkflowsWebService.StartWorkflowRequest(
+                "finetune", "qwen-base", "qwen-dsp", null, null, "/tmp/train.jsonl", null,
+                "LORA", 8, 16.0, true, false, 2, 4, 2e-4, "adamw", 512,
+                null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
+                "sdz", true, false, true, List.of(),
+                java.util.Map.of(
+                        "maxTokensPerBatch", 2048,
+                        "dspEnabled", true,
+                        "dspExecutionMode", "AUTO",
+                        "bucketStrategy", "BUCKETED",
+                        "seqBucketSize", 64,
+                        "dspPlanManagement", "BUCKET_GROUPED",
+                        "maxCachedPlans", 3));
+
+        var res = controller.startWorkflow(req);
+        assertEquals("wf-dsp-1", res.path("jobId").asText());
+        List<String> cli = recorded.get(0);
+        int jsonIdx = cli.indexOf("--post-train-json");
+        assertTrue(jsonIdx >= 0 && jsonIdx + 1 < cli.size(), "Expected --post-train-json in CLI args: " + cli);
+        var ptNode = ai.kompile.cli.common.util.JsonUtils.standardMapper().readTree(cli.get(jsonIdx + 1));
+        assertEquals(2048, ptNode.path("maxTokensPerBatch").asInt());
+        assertTrue(ptNode.path("dspEnabled").asBoolean());
+        assertEquals("AUTO", ptNode.path("dspExecutionMode").asText());
+        assertEquals("BUCKETED", ptNode.path("bucketStrategy").asText());
+        assertEquals(64, ptNode.path("seqBucketSize").asInt());
+        assertEquals("BUCKET_GROUPED", ptNode.path("dspPlanManagement").asText());
+        assertEquals(3, ptNode.path("maxCachedPlans").asInt());
+    }
 }

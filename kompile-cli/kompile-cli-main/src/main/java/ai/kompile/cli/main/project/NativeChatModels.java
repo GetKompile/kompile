@@ -245,13 +245,16 @@ public final class NativeChatModels {
         String canonical = selected.routeProvider();
         selected.setChatMode("standard");
         ChatProvider descriptor = ChatProviderRegistry.find(canonical);
-        // The configurable OpenAI-compatible endpoint is a ChatConfig built-in, not an SPI provider.
-        if (descriptor == null && !"custom".equals(canonical)) throw new IOException("Unknown native chat provider: " + canonical);
+        // The configurable OpenAI-compatible endpoint and mTLS peer route are ChatConfig built-ins, not SPI providers.
+        if (descriptor == null && !"custom".equals(canonical) && !"kompile-peer".equals(canonical)) {
+            throw new IOException("Unknown native chat provider: " + canonical);
+        }
         if (selected.isKompileLocalServing()) throw new IOException(
                 "CHAT_MODEL cannot run local artifacts. Use UNIFIED_PIPELINE for local serving models");
         if (selected.isKompileServer() || selected.isOpenCodeNative()) throw new IOException(
                 "CHAT_MODEL requires a direct native chat provider, not a managed server or CLI runtime");
-        if ((selected.getBaseUrl() == null || selected.getBaseUrl().isBlank())
+        if (!selected.isKompilePeerServing()
+                && (selected.getBaseUrl() == null || selected.getBaseUrl().isBlank())
                 && (ChatConfig.getDefaultBaseUrl(canonical) == null || ChatConfig.getDefaultBaseUrl(canonical).isBlank())) {
             throw new IOException("CHAT_MODEL provider requires an endpoint in its matching chat configuration");
         }
@@ -280,7 +283,8 @@ public final class NativeChatModels {
         if (normalized == null || Set.of("kompile", "kompile-local", "opencode").contains(normalized)) {
             return false;
         }
-        if ("custom".equals(normalized) || ChatConfig.GEMINI_CODE_ASSIST.equals(normalized)
+        if ("custom".equals(normalized) || "kompile-peer".equals(normalized)
+                || ChatConfig.GEMINI_CODE_ASSIST.equals(normalized)
                 || ChatConfig.OPENAI_SUBSCRIPTION_ROUTE.equals(normalized)) {
             return true;
         }
@@ -474,7 +478,7 @@ public final class NativeChatModels {
     private static void requireInHostHttp(DirectLlmClient.WireProtocol protocol) throws IOException {
         if (!Set.of(DirectLlmClient.WireProtocol.OPENAI_CHAT, DirectLlmClient.WireProtocol.OPENAI_RESPONSES,
                 DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES, DirectLlmClient.WireProtocol.PI_MESSAGES,
-                DirectLlmClient.WireProtocol.CODE_ASSIST).contains(protocol))
+                DirectLlmClient.WireProtocol.CODE_ASSIST, DirectLlmClient.WireProtocol.KOMPILE_PEER).contains(protocol))
             throw new IOException("Product CHAT_MODEL requires an in-host HTTP route, not " + protocol);
     }
 

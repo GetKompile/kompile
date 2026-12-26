@@ -243,6 +243,20 @@ public final class KompileLocalModels {
     }
 
     /**
+     * Whether {@code modelId}'s local chat template declares tool-calling support.
+     * Models like EXAONE-3.5-Instruct have a plain user/assistant template with no {@code tools}
+     * block and cannot emit native tool calls.
+     */
+    public static boolean supportsToolCalling(String modelId) {
+        if (modelId == null || modelId.isBlank()) return true;
+        try {
+            return LocalModelThinking.supportsToolCalling(modelId, new KompileModelManager());
+        } catch (RuntimeException unavailable) {
+            return true;
+        }
+    }
+
+    /**
      * Chat-template arguments for the configured local model and thinking choice, probing an
      * active local serving endpoint before falling back to the staging server when artifacts are
      * not on standard local disk paths.

@@ -171,6 +171,18 @@ public class CrawlSourceTool implements CliTool {
         props.putObject("timeoutSeconds")
                 .put("type", "integer")
                 .put("description", "Max seconds to wait for completion (default 900).");
+        props.putObject("taskType")
+                .put("type", "string")
+                .put("description", "Optional eval category / task type (e.g. grounding, structured-data, coding, long-context). "
+                        + "When set without explicit provider+model (or when model/provider='auto'), PeerTaskScheduler automatically selects the best available peer and model for extraction.");
+        props.putObject("localOnly")
+                .put("type", "boolean")
+                .put("default", false)
+                .put("description", "When using peer-scheduled taskType/auto model selection, restrict to locally hosted models on local or paired peers.");
+        props.putObject("autoSchedule")
+                .put("type", "boolean")
+                .put("default", false)
+                .put("description", "Automatically infer crawl task type (coding/structured-data/grounding) and schedule the best peer+model via PeerTaskScheduler.");
         return schema;
     }
 
@@ -199,19 +211,38 @@ public class CrawlSourceTool implements CliTool {
             return ToolResult.error("Provide only one of: path, url, or text.");
         }
 
+        // ── Optional peer-based automatic model scheduling for crawl extraction ──
+        JsonNode effectiveParams = params;
+        String rawProv = params.path("provider").asText(params.path("graphExtraction").path("llmProvider").asText(null));
+        String rawMod = params.path("model").asText(params.path("graphExtraction").path("modelName").asText(null));
+        var scheduledRoute = ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveForCrawl(
+                context != null ? context.getWorkingDirectory() : null, params, rawProv, rawMod);
+        if (scheduledRoute.isPresent() && params.isObject()) {
+            var route = scheduledRoute.get();
+            ObjectNode copy = ((ObjectNode) params).deepCopy();
+            copy.put("provider", route.crawlProvider());
+            copy.put("model", route.crawlModel());
+            copy.remove("taskType");
+            copy.remove("task_type");
+            copy.remove("localOnly");
+            copy.remove("local_only");
+            copy.remove("autoSchedule");
+            effectiveParams = copy;
+        }
+
         boolean localOnlyRequested = (InstalledCliExtensions.isLocalRuntimePresent()
-                && LocalProjectGraphBackend.usesNativeChat(params))
-                || params.hasNonNull("graphExtraction")
-                || params.hasNonNull("processingRoute");
+                && LocalProjectGraphBackend.usesNativeChat(effectiveParams))
+                || effectiveParams.hasNonNull("graphExtraction")
+                || effectiveParams.hasNonNull("processingRoute");
         if (localOnlyRequested || !client.isAvailable()) {
             if (!InstalledCliExtensions.isLocalRuntimePresent()) {
                 return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
             }
-            return localBackend().crawlSource(params, context);
+            return localBackend().crawlSource(effectiveParams, context);
         }
 
         // ── Timeout ───────────────────────────────────────────────────────
-        int timeoutSeconds = params.path("timeoutSeconds").asInt(0);
+        int timeoutSeconds = effectiveParams.path("timeoutSeconds").asInt(0);
         if (timeoutSeconds <= 0) {
             timeoutSeconds = 900;
         }
@@ -227,35 +258,35 @@ public class CrawlSourceTool implements CliTool {
             } else {
                 // text / inline content
                 body.put("content", text);
-                String title = params.path("title").asText(null);
+                String title = effectiveParams.path("title").asText(null);
                 if (title != null && !title.isBlank()) {
                     body.put("label", title);
                 }
             }
 
-            boolean dryRun = params.path("dryRun").asBoolean(false);
+            boolean dryRun = effectiveParams.path("dryRun").asBoolean(false);
             body.put("dryRun", dryRun);
             body.put("waitTimeoutSeconds", timeoutSeconds);
 
             // Optional steps array
-            JsonNode stepsNode = params.path("steps");
+            JsonNode stepsNode = effectiveParams.path("steps");
             if (stepsNode.isArray() && stepsNode.size() > 0) {
                 ArrayNode stepsArr = body.putArray("steps");
                 stepsNode.forEach(s -> stepsArr.add(s.asText()));
             }
 
             // Optional factSheetId
-            JsonNode fsNode = params.path("factSheetId");
+            JsonNode fsNode = effectiveParams.path("factSheetId");
             if (!fsNode.isMissingNode() && !fsNode.isNull()) {
                 body.put("factSheetId", fsNode.asLong());
             }
 
-            // Optional model override
-            String model = params.path("model").asText(null);
+            // Optional model override (includes peer-scheduled route if resolved)
+            String model = effectiveParams.path("model").asText(null);
             if (model != null && !model.isBlank()) {
                 body.put("modelName", model);
             }
-            String provider = params.path("provider").asText(null);
+            String provider = effectiveParams.path("provider").asText(null);
             if (provider != null && !provider.isBlank()) {
                 body.put("llmProvider", provider);
             }

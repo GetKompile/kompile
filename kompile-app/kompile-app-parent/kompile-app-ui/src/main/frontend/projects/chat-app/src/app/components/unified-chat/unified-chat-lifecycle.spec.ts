@@ -513,6 +513,27 @@ describe('Browser conversation lifecycle', () => {
     expect((component as any).lastTranscriptFingerprint).toBe('k:123:0');
   });
 
+  it('still attaches live transcript stream right after a local web turn when active processes are running', () => {
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    const attachSpy = spyOn<any>(component, 'attachLiveTranscriptStream');
+    (component as any).lastLocalTurnEndedAt = Date.now();
+    (component as any).lastTranscriptFingerprint = 'k:missing';
+
+    (component as any).pollTranscriptStatus(workspaceId);
+    const statusReq = http.expectOne(request => request.url.endsWith('/agents/chat/workspace/transcript/status'));
+    statusReq.flush({
+      sessionId: workspaceId,
+      source: 'kompile',
+      fingerprint: 'k:123:0|p:1',
+      lastModifiedMillis: Date.now(),
+      externallyActive: true,
+      activeReason: '1 active process'
+    });
+
+    expect(attachSpy).toHaveBeenCalled();
+    expect(component.externalUpdateLabel).toBe('1 active process');
+  });
+
   it('preserves cached workspace error turns across reload until disk history advances', () => {
     openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
     component.messages = [

@@ -693,6 +693,16 @@
         </mat-select>
       </mat-form-field>
       <mat-form-field appearance="outline" style="width: 155px;">
+        <mat-label>Max Context (KV)</mat-label>
+        <input matInput [(ngModel)]="localRuntimeKvInput" placeholder="auto (e.g. 32k)"
+               data-testid="runtime-max-kv-input">
+      </mat-form-field>
+      <mat-form-field appearance="outline" style="width: 155px;">
+        <mat-label>Max Output Tokens</mat-label>
+        <input matInput [(ngModel)]="localRuntimeMaxNewTokensInput" placeholder="auto (8192)"
+               data-testid="runtime-max-output-tokens-input">
+      </mat-form-field>
+      <mat-form-field appearance="outline" style="width: 155px;">
         <mat-label>Max Streams</mat-label>
         <input matInput [(ngModel)]="localRuntimeStreamsInput" placeholder="auto (4)"
                data-testid="runtime-max-streams-input">

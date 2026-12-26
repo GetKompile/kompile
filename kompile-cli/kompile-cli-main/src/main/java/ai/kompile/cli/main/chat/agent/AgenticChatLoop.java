@@ -39,6 +39,7 @@ import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.IdleTimeoutInputStream;
+import ai.kompile.cli.main.chat.config.KompileLocalModels;
 import ai.kompile.cli.main.chat.config.ModelContextResolver;
 import ai.kompile.cli.main.chat.config.ProviderCompactionCapabilities;
 import ai.kompile.cli.main.chat.config.ProviderConnectivityPolicy;
@@ -354,6 +355,18 @@ public class AgenticChatLoop {
     private volatile Long diagnosticSystemChars;
     private volatile LocalContextInventory.SchemaSize diagnosticToolSchemas;
     private volatile java.util.function.Consumer<PromptInjectionBudget.Report> promptContextListener;
+    private volatile java.util.function.Consumer<CompactionEvent> compactionEventListener;
+    private volatile boolean lastTurnHasMoreOutput;
+
+    /** Structured compaction event emitted whenever auto, overflow, or manual compaction commits. */
+    public record CompactionEvent(
+            int tokensBefore,
+            int tokensAfter,
+            int contextWindow,
+            String model,
+            String summary,
+            boolean usedFallback,
+            String strategy) { }
     private volatile PromptInjectionBudget.SystemPromptAssembly lastSystemPromptAssembly;
     private volatile String lastEmittedPromptContextSignature;
 
@@ -1577,6 +1590,31 @@ public class AgenticChatLoop {
         this.promptContextListener = listener;
     }
 
+    public void setCompactionEventListener(java.util.function.Consumer<CompactionEvent> listener) {
+        this.compactionEventListener = listener;
+    }
+
+    /** True when the most recent turn still had more output after auto-continuations ran out. */
+    public boolean lastTurnHasMoreOutput() {
+        return lastTurnHasMoreOutput;
+    }
+
+    private void emitCompactionEvent(int tokensBefore, int tokensAfter, String model,
+                                     String summary, boolean usedFallback, String strategy) {
+        java.util.function.Consumer<CompactionEvent> listener = compactionEventListener;
+        if (listener == null) return;
+        int window = resolvedContextWindowTokens();
+        if (window <= 0) window = compactionService.getMaxTokens();
+        try {
+            listener.accept(new CompactionEvent(
+                    tokensBefore, tokensAfter, window,
+                    model == null ? activeModelForBudget() : model,
+                    summary, usedFallback, strategy));
+        } catch (RuntimeException ignored) {
+            // Best-effort telemetry callback; never disrupt compaction commit.
+        }
+    }
+
     PromptInjectionBudget.Policy activePromptBudgetPolicy() {
         String model = activeModelForBudget();
         int window = compactionService.getMaxTokens();
@@ -2264,6 +2302,22 @@ public class AgenticChatLoop {
             return ForceCompactResult.failed("Compaction was cancelled; history unchanged.");
         }
 
+        boolean usedDeterministicFallback = "deterministic-fast-local".equals(strategy);
+        if (summary.isEmpty() || looksLikeFailedSummary(summary.getSummary())) {
+            if (isLocalProviderRoute() && !nativeResult.applied()) {
+                // Local models may fail or return empty on tight windows: fall back cleanly
+                // to the deterministic VCC digest so manual /compact stays reliable.
+                String fallbackDigest = vccBundle.deterministicDigest();
+                if (fallbackDigest.isBlank()) {
+                    fallbackDigest = compactionService.renderDigest(toSummarize);
+                }
+                if (!fallbackDigest.isBlank()) {
+                    summary = new ConversationSummarizer.SummaryResult(fallbackDigest, 0L, 0L, true);
+                    strategy = "deterministic-local-fallback";
+                    usedDeterministicFallback = true;
+                }
+            }
+        }
         if (summary.isEmpty() || looksLikeFailedSummary(summary.getSummary())) {
             if (nativeResult.applied()) rebuildDirectHistoryForProviderSwitch();
             return ForceCompactResult.failed("Summarization returned empty output; history unchanged.");
@@ -2289,6 +2343,28 @@ public class AgenticChatLoop {
         // Opaque native payload occupancy cannot be measured by its portable digest.
         // Only textual compactions must demonstrate a reduction in this estimate.
         boolean opaqueNativeCheckpoint = nativeResult.applied() && nativeResult.nativePayload() != null;
+        if (!opaqueNativeCheckpoint && tokensAfter >= tokensBefore && isLocalProviderRoute() && !usedDeterministicFallback) {
+            // If the local LLM summary was too verbose to shrink context, try deterministic digest.
+            String fallbackDigest = vccBundle.deterministicDigest();
+            if (fallbackDigest.isBlank() || estimateCompactedTokens(fallbackDigest, toPreserve) >= tokensBefore) {
+                fallbackDigest = compactionService.renderDigest(toSummarize);
+            }
+            if (!fallbackDigest.isBlank()) {
+                fallbackDigest = withCompactionReload(fallbackDigest, toSummarize, toPreserve, tokensBefore);
+                fallbackDigest = withVccRecoveryBlock(fallbackDigest, vccBundle, toPreserve, tokensBefore);
+                List<CompactionService.ConversationEntry> fallbackCandidate = new ArrayList<>();
+                fallbackCandidate.add(CompactionService.ConversationEntry.system(
+                        ConversationLedger.SUMMARY_MARKER + fallbackDigest));
+                fallbackCandidate.addAll(toPreserve);
+                int fallbackTokens = compactionService.estimateTokens(fallbackCandidate);
+                if (fallbackTokens < tokensBefore) {
+                    summary = new ConversationSummarizer.SummaryResult(fallbackDigest, 0L, 0L, true);
+                    tokensAfter = fallbackTokens;
+                    strategy = "deterministic-local-fallback";
+                    usedDeterministicFallback = true;
+                }
+            }
+        }
         if (!opaqueNativeCheckpoint && tokensAfter >= tokensBefore) {
             if (nativeResult.applied()) rebuildDirectHistoryForProviderSwitch();
             return ForceCompactResult.failed(
@@ -2329,9 +2405,11 @@ public class AgenticChatLoop {
 
         // The provider-reported prompt size described the pre-compaction history.
         resetReportedContextUsage();
+        emitCompactionEvent(tokensBefore, tokensAfter, effectiveModel,
+                summary.getSummary(), usedDeterministicFallback, strategy);
 
         return ForceCompactResult.ok(tokensBefore, tokensAfter, toPreserve.size(),
-                summary.getSummary());
+                summary.getSummary(), usedDeterministicFallback);
     }
 
     /** Explicit user maintenance only: prepare, then apply a bound semantic review. */
@@ -2529,7 +2607,9 @@ public class AgenticChatLoop {
             }
         }
         resetReportedContextUsage();
-        return ForceCompactResult.ok(tokensBefore, tokensAfter, tail.size(), summaryText);
+        boolean usedFallback = !"overflow-recovery".equals(strategy);
+        emitCompactionEvent(tokensBefore, tokensAfter, effectiveModel, summaryText, usedFallback, strategy);
+        return ForceCompactResult.ok(tokensBefore, tokensAfter, tail.size(), summaryText, usedFallback);
     }
 
     /**
@@ -2754,6 +2834,61 @@ public class AgenticChatLoop {
         }
     }
 
+    /**
+     * Pre-flight validation that the incoming user message can fit inside the active model's
+     * context window. Runs after turn-start auto-compaction so compactable history is already
+     * shrunk; rejects only messages that cannot fit even on their own, giving the user clear
+     * token counts and actionable guidance before dispatching to the local runner or API.
+     */
+    private void validateInputFitsContext(String pendingMessage, String systemPrompt) {
+        if (!isDirectMode() || directLlmClient == null
+                || pendingMessage == null || pendingMessage.isBlank()
+                || DirectLlmClient.isProviderFollowUp(pendingMessage)) {
+            return;
+        }
+        int contextWindow = compactionService.getMaxTokens();
+        if (contextWindow <= 0) return;
+
+        long messageTokens = compactionService.estimateTextTokens(pendingMessage);
+        if (pendingAttachments != null && !pendingAttachments.isEmpty()) {
+            for (AttachmentInput att : pendingAttachments) {
+                if (att == null) continue;
+                if (att.isImage()) {
+                    messageTokens += 1_000L;
+                } else if (att.textContent() != null) {
+                    messageTokens += compactionService.estimateTextTokens(att.textContent());
+                }
+            }
+        }
+        String modelLabel = activeModelForBudget();
+        if (modelLabel.isBlank()) modelLabel = "the active model";
+        boolean localRoute = isLocalProviderRoute();
+
+        if (messageTokens >= contextWindow) {
+            String detail = "Input message is too long (~" + messageTokens + " tokens) for "
+                    + modelLabel + "'s context window (" + contextWindow + " tokens). "
+                    + "Shorten your message"
+                    + (localRoute
+                            ? ", reduce attachments, or raise the local limit (/local-runtime prefill <tokens|auto>)."
+                            : ", reduce attachments, or switch to a model with a larger context window.");
+            emitLine(renderer.red("  ✗ " + detail));
+            throw new ProviderChatFailure(detail, FailureKind.CONTEXT_OVERFLOW, 400, true);
+        }
+
+        if (localRoute && !hasAutoCompactableHistory()) {
+            long systemTokens = compactionService.estimateTextTokens(systemPrompt);
+            long totalBase = saturatingAdd(messageTokens, systemTokens);
+            if (totalBase >= contextWindow) {
+                String detail = "Input message (~" + messageTokens + " tokens) plus system prompt (~"
+                        + systemTokens + " tokens) exceeds " + modelLabel
+                        + "'s active context window (" + contextWindow + " tokens). "
+                        + "Shorten your message or raise the local limit (/local-runtime prefill <tokens|auto>).";
+                emitLine(renderer.red("  ✗ " + detail));
+                throw new ProviderChatFailure(detail, FailureKind.CONTEXT_OVERFLOW, 400, true);
+            }
+        }
+    }
+
     private void compactHistoryBeforeTurn(
             String pendingMessage, String systemPrompt, ArrayNode toolDefs,
             String modelOverride) {
@@ -2955,6 +3090,8 @@ public class AgenticChatLoop {
             }
             autoProgress.complete(tokensBefore, tokensAfter, tail.size());
             resetReportedContextUsage();
+            emitCompactionEvent(tokensBefore, tokensAfter, directLlmClient.getConfiguredModel(),
+                    digest, true, "deterministic");
         } catch (RuntimeException autoCompactFailure) {
             autoProgress.failed(AgenticChatLoop.describeThrowable(autoCompactFailure));
             throw autoCompactFailure;
@@ -3086,7 +3223,8 @@ public class AgenticChatLoop {
         if (directLlmClient == null) return false;
         ChatConfig cfg = directLlmClient.getChatConfig();
         String provider = cfg != null ? cfg.routeProvider() : directLlmClient.getConfiguredProvider();
-        return "kompile-local".equalsIgnoreCase(provider);
+        return "kompile-local".equalsIgnoreCase(provider)
+                || DirectLlmClient.isLocalOpenAiProvider(provider);
     }
 
     private boolean isFastLocalCompactionMode() {
@@ -3230,31 +3368,39 @@ public class AgenticChatLoop {
         private final int tokensAfter;
         private final int preservedTurns;
         private final String summary;
+        private final boolean usedFallback;
 
         private ForceCompactResult(Status status, String message, int tokensBefore,
-                                   int tokensAfter, int preservedTurns, String summary) {
+                                   int tokensAfter, int preservedTurns, String summary,
+                                   boolean usedFallback) {
             this.status = status;
             this.message = message;
             this.tokensBefore = tokensBefore;
             this.tokensAfter = tokensAfter;
             this.preservedTurns = preservedTurns;
             this.summary = summary;
+            this.usedFallback = usedFallback;
         }
 
         public static ForceCompactResult ok(int before, int after, int preserved, String summary) {
-            return new ForceCompactResult(Status.OK, null, before, after, preserved, summary);
+            return new ForceCompactResult(Status.OK, null, before, after, preserved, summary, false);
+        }
+
+        public static ForceCompactResult ok(int before, int after, int preserved, String summary,
+                                            boolean usedFallback) {
+            return new ForceCompactResult(Status.OK, null, before, after, preserved, summary, usedFallback);
         }
 
         public static ForceCompactResult noop(String msg) {
-            return new ForceCompactResult(Status.NOOP, msg, 0, 0, 0, null);
+            return new ForceCompactResult(Status.NOOP, msg, 0, 0, 0, null, false);
         }
 
         public static ForceCompactResult unsupported(String msg) {
-            return new ForceCompactResult(Status.UNSUPPORTED, msg, 0, 0, 0, null);
+            return new ForceCompactResult(Status.UNSUPPORTED, msg, 0, 0, 0, null, false);
         }
 
         public static ForceCompactResult failed(String msg) {
-            return new ForceCompactResult(Status.FAILED, msg, 0, 0, 0, null);
+            return new ForceCompactResult(Status.FAILED, msg, 0, 0, 0, null, false);
         }
 
         public Status getStatus() { return status; }
@@ -3263,6 +3409,7 @@ public class AgenticChatLoop {
         public int getTokensAfter() { return tokensAfter; }
         public int getPreservedTurns() { return preservedTurns; }
         public String getSummary() { return summary; }
+        public boolean isUsedFallback() { return usedFallback; }
         public boolean isSuccess() { return status == Status.OK; }
     }
 
@@ -3307,6 +3454,7 @@ public class AgenticChatLoop {
         }
         compileFixAttempts = 0;
         compileFixFindings[0] = null;
+        lastTurnHasMoreOutput = false;
         resetTurnThinking();
         boolean recordLive = sessionId != null && !sessionId.isBlank() && !SubagentDelegationGuard.isSubagent();
         if (recordLive) {
@@ -3341,6 +3489,16 @@ public class AgenticChatLoop {
         // A session without the memory tool cannot satisfy the mandate.
         if (toolRegistry != null && toolRegistry.get(MemoryResponseMandate.MEMORY_TOOL) == null) {
             return false;
+        }
+        // Local instruct models whose chat template declares no tool-calling support (e.g.
+        // EXAONE-3.5) cannot invoke `memory`; holding and retrying their reply wastes tokens
+        // and causes them to print inline fake memoryRecall blocks.
+        if (directLlmClient != null) {
+            ChatConfig cfg = directLlmClient.getChatConfig();
+            if (cfg != null && "kompile-local".equalsIgnoreCase(cfg.routeProvider())
+                    && !KompileLocalModels.supportsToolCalling(cfg.getModel())) {
+                return false;
+            }
         }
         return MemoryResponseMandate.Settings.load(workingDirectory).enabled();
     }
@@ -3715,6 +3873,7 @@ public class AgenticChatLoop {
         refreshCompactionBudget(agent);
         maybeAutoCompactBeforeTurn(
                 message, systemPrompt, initialToolDefs, activeModelOverride());
+        validateInputFitsContext(message, systemPrompt);
         resumeClaudeNativeSessionIfCurrent();
         resumeAgyNativeSessionIfCurrent(sessionId);
 
@@ -4059,6 +4218,11 @@ public class AgenticChatLoop {
                 fullResponse.append(result.text);
                 conversationLedger.append(
                         CompactionService.ConversationEntry.assistant(result.text));
+            }
+            if (result.hasMoreOutput && result.toolCalls.isEmpty()) {
+                lastTurnHasMoreOutput = true;
+                emitLine("\n" + renderer.yellow(
+                        "  ⋯ Output reached the model's per-turn limit; send 'continue' to keep generating."));
             }
             if (result.claudeNativeSession != null) {
                 // The Claude Code session now holds everything the ledger does.
@@ -7061,6 +7225,7 @@ public class AgenticChatLoop {
         result.claudeNativeSession = directResult.claudeNativeSession;
         result.agyNativeSession = directResult.agyNativeSession;
         result.contextInputTokens = contextInputTokens;
+        result.hasMoreOutput = directResult.hasMoreOutput;
         for (ToolCallOutput tc : directResult.toolCalls) {
             ToolCallRequest req = new ToolCallRequest();
             req.id = tc.id;
@@ -7571,6 +7736,8 @@ public class AgenticChatLoop {
         DirectLlmClient.ClaudeNativeSession claudeNativeSession;
         String agyNativeSession;
         long contextInputTokens;
+        /** True when the model hit output length limits even after automatic continuations. */
+        boolean hasMoreOutput;
         /** Model requests of the agent loop the provider ran for this call; 0 when none reported. */
         int providerSteps;
     }

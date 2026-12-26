@@ -108,6 +108,9 @@ public final class PostTrainEngines {
         double maxGradNorm = nonNegDouble(trainCfg, "maxGradNorm", 1.0);
         double weightDecay = nonNegDouble(trainCfg, "weightDecay", 0.01);
         int maxSeqLen = posInt(trainCfg, "maxSeqLength", 512);
+        DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+        planManager.configureGraph(sd);
+        int effectiveMaxSeqLen = planManager.effectiveMaxSeqLen(maxSeqLen, 1);
         double valSplit = nonNegDouble(trainCfg, "valSplitRatio", 0.1);
         int evalEvery = posInt(trainCfg, "evalEverySteps", 0);
         int saveEvery = posInt(trainCfg, "saveEverySteps", 0);
@@ -119,18 +122,23 @@ public final class PostTrainEngines {
 
         reporter.phase("DATASET", 22.0,
                 "Preparing " + (maskPromptTokens ? "assistant-masked SFT" : "pretraining")
-                        + " dataset (template=" + templateStyle + ")");
+                        + " dataset (template=" + templateStyle
+                        + ", dsp=" + planManager.config().dspEnabled()
+                        + ", bucket=" + planManager.config().bucketStrategy()
+                        + ", maxTokens=" + planManager.config().maxTokensPerBatch() + ")");
 
         PostTrainData.SplitResult<PostTrainData.TokenizedSample> split = PostTrainData.prepareSftDataset(
-                Path.of(args.datasetPath()), tokenizer, templateStyle, maxSeqLen,
+                Path.of(args.datasetPath()), tokenizer, templateStyle, effectiveMaxSeqLen,
                 maskPromptTokens, deduplicate, valSplit, maxSamples, seed);
         if (split.train().isEmpty()) {
             throw new IllegalArgumentException("Dataset produced 0 trainable samples after formatting/masking: " + args.datasetPath());
         }
 
         DataType inDtype = resolveInputDtype(sd, inputVar);
-        List<PostTrainData.SftBatch> trainBatches = PostTrainData.collateSftBatches(split.train(), batchSize, inDtype, 0);
-        List<PostTrainData.SftBatch> valBatches = PostTrainData.collateSftBatches(split.val(), batchSize, inDtype, 0);
+        List<PostTrainData.SftBatch> trainBatches = PostTrainData.collateSftBatches(
+                split.train(), batchSize, inDtype, 0, effectiveMaxSeqLen, planManager);
+        List<PostTrainData.SftBatch> valBatches = PostTrainData.collateSftBatches(
+                split.val(), batchSize, inDtype, 0, effectiveMaxSeqLen, planManager);
         if (trainBatches.isEmpty()) {
             throw new IllegalArgumentException("Dataset produced 0 SFT mini-batches");
         }
@@ -139,9 +147,13 @@ public final class PostTrainEngines {
         long totalResponseTokens = split.train().stream().mapToLong(PostTrainData.TokenizedSample::responseTokens).sum();
         reporter.log("INFO", String.format(Locale.ROOT,
                 "Dataset ready: train=%d val=%d (dedupDropped=%d, filtered=%d), batches=%d, batchSize=%d, "
+                        + "maxSeqLen=%d, maxTokensPerBatch=%d, bucket=%s/%d, dsp=%s(%s), "
                         + "promptTokensMasked=%d, assistantTokensTrained=%d, template=%s",
                 split.train().size(), split.val().size(), split.deduplicatedDropped(), split.filteredDropped(),
-                trainBatches.size(), batchSize, totalPromptTokens, totalResponseTokens, templateStyle));
+                trainBatches.size(), batchSize, effectiveMaxSeqLen, planManager.config().maxTokensPerBatch(),
+                planManager.config().bucketStrategy(), planManager.config().seqBucketSize(),
+                planManager.config().dspEnabled(), planManager.config().executionMode(),
+                totalPromptTokens, totalResponseTokens, templateStyle));
 
         SDVariable logits = sd.getVariable(logitsVar);
         SDVariable targetIds = getOrCreatePlaceholder(sd, PT_TARGETS, DataType.INT32, -1, -1);
@@ -166,7 +178,7 @@ public final class PostTrainEngines {
         long startNs = System.nanoTime();
         int checkpointsSaved = 0;
 
-        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(sd, lossVar.name(), optOpts, null)) {
+        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(sd, lossVar.name(), optOpts, null, planManager)) {
             reporter.phase("TRAINING", 30.0,
                     "Training " + epochs + " epoch(s), " + totalMicroSteps + " step(s), gradAccum=" + gradAccum
                             + ", schedule=" + lrSchedule);
@@ -216,6 +228,8 @@ public final class PostTrainEngines {
                     extra.put("gradNorm", lastGradNorm);
                     extra.put("tokensPerSec", tokensProcessed / elapsedSec);
                     extra.put("activeTokens", batch.activeTokens());
+                    extra.put("batchTokens", batch.totalTokens());
+                    extra.putAll(planManager.toStepTelemetry());
                     if (valLossNow != null && Double.isFinite(valLossNow)) {
                         extra.put("valLoss", valLossNow);
                         if (valLossNow < 50.0) extra.put("valPerplexity", Math.exp(valLossNow));
@@ -244,6 +258,7 @@ public final class PostTrainEngines {
         extraMetrics.put("assistantTokensTrained", totalResponseTokens);
         extraMetrics.put("finalGradNorm", lastGradNorm);
         extraMetrics.put("checkpointsSaved", checkpointsSaved);
+        extraMetrics.putAll(planManager.toSummaryMetrics());
         if (Double.isFinite(lastValLoss)) {
             extraMetrics.put("valLoss", lastValLoss);
             extraMetrics.put("bestValLoss", bestValLoss);
@@ -339,6 +354,9 @@ public final class PostTrainEngines {
         double maxGradNorm = nonNegDouble(trainCfg, "maxGradNorm", 1.0);
         double weightDecay = nonNegDouble(trainCfg, "weightDecay", 0.01);
         int maxSeqLen = posInt(trainCfg, "maxSeqLength", 512);
+        DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+        planManager.configureGraph(policyGraph);
+        int effectiveMaxSeqLen = planManager.effectiveMaxSeqLen(maxSeqLen, 2);
         double valSplit = nonNegDouble(trainCfg, "valSplitRatio", 0.1);
         int maxSamples = posInt(trainCfg, "maxSamples", PostTrainData.DEFAULT_MAX_SAMPLES);
         boolean deduplicate = boolVal(trainCfg, "deduplicate", true);
@@ -347,14 +365,16 @@ public final class PostTrainEngines {
 
         reporter.phase("DATASET", 20.0, "Loading preference pairs (prompt/chosen/rejected) for " + algorithm);
         PostTrainData.SplitResult<PostTrainData.PreferenceExample> split = PostTrainData.preparePreferenceDataset(
-                Path.of(args.datasetPath()), tokenizer, templateStyle, maxSeqLen, deduplicate, valSplit, maxSamples, 42L);
+                Path.of(args.datasetPath()), tokenizer, templateStyle, effectiveMaxSeqLen, deduplicate, valSplit, maxSamples, 42L);
         if (split.train().isEmpty()) {
             throw new IllegalArgumentException(algorithm + " requires preference pairs with non-empty distinct 'chosen' and 'rejected' fields: " + args.datasetPath());
         }
 
         DataType inDtype = resolveInputDtype(policyGraph, inputVar);
-        List<PostTrainData.PreferenceBatch> trainBatches = PostTrainData.collatePreferenceBatches(split.train(), batchSize, inDtype, 0);
-        List<PostTrainData.PreferenceBatch> valBatches = PostTrainData.collatePreferenceBatches(split.val(), batchSize, inDtype, 0);
+        List<PostTrainData.PreferenceBatch> trainBatches = PostTrainData.collatePreferenceBatches(
+                split.train(), batchSize, inDtype, 0, effectiveMaxSeqLen, planManager);
+        List<PostTrainData.PreferenceBatch> valBatches = PostTrainData.collatePreferenceBatches(
+                split.val(), batchSize, inDtype, 0, effectiveMaxSeqLen, planManager);
 
         boolean needsRefModel = "DPO".equals(algorithm);
         List<INDArray> refChosenLps = new ArrayList<>();
@@ -363,14 +383,18 @@ public final class PostTrainEngines {
         if (needsRefModel) {
             reporter.phase("REF_LOGPROBS", 28.0, "Precomputing frozen reference log-probabilities (then freeing reference model)");
             SameDiff refModel = SameDiff.load(baseModelFile, false);
+            DspTrainingPlanManager refPlanManager = new DspTrainingPlanManager(planManager.config());
+            refPlanManager.configureGraph(refModel);
             try {
                 for (PostTrainData.PreferenceBatch batch : trainBatches) {
                     Map<String, INDArray> cFeed = buildLlmFeedMap(refModel, inputVar, batch.chosenInputIds(), batch.chosenAttentionMask());
+                    refPlanManager.prepareForStep(refModel, cFeed);
                     INDArray cLogits = refModel.outputSingle(cFeed, logitsVar);
                     refChosenLps.add(PostTrainOptimizerLoop.computeExternalMaskedLogProbs(
                             cLogits, batch.chosenTargetIds(), batch.chosenLossMask(), false));
 
                     Map<String, INDArray> rFeed = buildLlmFeedMap(refModel, inputVar, batch.rejectedInputIds(), batch.rejectedAttentionMask());
+                    refPlanManager.prepareForStep(refModel, rFeed);
                     INDArray rLogits = refModel.outputSingle(rFeed, logitsVar);
                     refRejectedLps.add(PostTrainOptimizerLoop.computeExternalMaskedLogProbs(
                             rLogits, batch.rejectedTargetIds(), batch.rejectedLossMask(), false));
@@ -477,7 +501,7 @@ public final class PostTrainEngines {
         double lastGradNorm = 0.0;
         long step = 0;
 
-        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(policyGraph, lossName, optOpts, null)) {
+        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(policyGraph, lossName, optOpts, null, planManager)) {
             reporter.phase("TRAINING", 35.0,
                     "Running " + algorithm + " alignment (" + epochs + " epoch(s), " + totalMicroSteps
                             + " step(s), beta=" + beta + ", refModel=" + needsRefModel + ")");
@@ -542,6 +566,7 @@ public final class PostTrainEngines {
                         extra.put("rejectedReward", lastRejectedRew);
                         extra.put("rewardAccuracy", totalAccHits / Math.max(1L, totalAccCount));
                         extra.put("gradNorm", lastGradNorm);
+                        extra.putAll(planManager.toStepTelemetry());
 
                         double pct = 35.0 + (47.0 * step / Math.max(1L, totalMicroSteps));
                         reporter.metrics(epoch, epochs, step, totalMicroSteps,
@@ -581,6 +606,7 @@ public final class PostTrainEngines {
         extraMetrics.put("finalRejectedReward", lastRejectedRew);
         extraMetrics.put("rewardAccuracy", totalAccCount > 0 ? totalAccHits / totalAccCount : 0.0);
         extraMetrics.put("finalGradNorm", lastGradNorm);
+        extraMetrics.putAll(planManager.toSummaryMetrics());
         return new EngineOutcome(
                 Double.isFinite(initialLoss) ? initialLoss : 0.0,
                 Double.isFinite(lastLoss) ? lastLoss : 0.0,
@@ -608,25 +634,32 @@ public final class PostTrainEngines {
         int batchSize = posInt(trainCfg, "batchSize", 2);
         double lr = posDouble(trainCfg, "learningRate", 5e-5);
         int maxSeqLen = posInt(trainCfg, "maxSeqLength", 512);
+        DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+        planManager.configureGraph(policyGraph);
+        int effectiveMaxSeqLen = planManager.effectiveMaxSeqLen(maxSeqLen, 1);
         PostTrainData.TemplateStyle templateStyle = PostTrainData.resolveTemplateStyle(
                 strVal(trainCfg, "chatTemplate", "AUTO"), modelDir);
 
         reporter.phase("DATASET", 20.0, "Loading binary feedback dataset for KTO");
         PostTrainData.SplitResult<PostTrainData.KtoExample> split = PostTrainData.prepareKtoDataset(
-                Path.of(args.datasetPath()), tokenizer, templateStyle, maxSeqLen, true, 0.0, PostTrainData.DEFAULT_MAX_SAMPLES, 42L);
+                Path.of(args.datasetPath()), tokenizer, templateStyle, effectiveMaxSeqLen, true, 0.0, PostTrainData.DEFAULT_MAX_SAMPLES, 42L);
         if (split.train().isEmpty()) {
             throw new IllegalArgumentException("KTO dataset produced 0 samples: " + args.datasetPath());
         }
 
         DataType inDtype = resolveInputDtype(policyGraph, inputVar);
-        List<PostTrainData.KtoBatch> batches = PostTrainData.collateKtoBatches(split.train(), batchSize, inDtype, 0);
+        List<PostTrainData.KtoBatch> batches = PostTrainData.collateKtoBatches(
+                split.train(), batchSize, inDtype, 0, effectiveMaxSeqLen, planManager);
 
         reporter.phase("REF_LOGPROBS", 28.0, "Precomputing reference log-probabilities for KTO");
         List<INDArray> refLps = new ArrayList<>(batches.size());
         SameDiff refModel = SameDiff.load(baseModelFile, false);
+        DspTrainingPlanManager refPlanManager = new DspTrainingPlanManager(planManager.config());
+        refPlanManager.configureGraph(refModel);
         try {
             for (PostTrainData.KtoBatch b : batches) {
                 Map<String, INDArray> feed = buildLlmFeedMap(refModel, inputVar, b.inputIds(), b.attentionMask());
+                refPlanManager.prepareForStep(refModel, feed);
                 INDArray refLogits = refModel.outputSingle(feed, logitsVar);
                 refLps.add(PostTrainOptimizerLoop.computeExternalMaskedLogProbs(
                         refLogits, b.targetIds(), b.lossMask(), false));
@@ -667,7 +700,7 @@ public final class PostTrainEngines {
         double lastKl = 0.0;
         long step = 0;
 
-        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(policyGraph, lossVar.name(), optOpts, null)) {
+        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(policyGraph, lossVar.name(), optOpts, null, planManager)) {
             reporter.phase("TRAINING", 35.0, "Running KTO alignment (" + totalSteps + " step(s))");
             for (int epoch = 1; epoch <= epochs; epoch++) {
                 for (int bIdx = 0; bIdx < batches.size(); bIdx++) {
@@ -693,9 +726,13 @@ public final class PostTrainEngines {
                             lastLoss = st.loss();
                         }
                         double pct = 35.0 + (47.0 * step / Math.max(1L, totalSteps));
+                        Map<String, Object> ktoExtra = new LinkedHashMap<>();
+                        ktoExtra.put("algorithm", "KTO");
+                        ktoExtra.put("kl", klMean);
+                        ktoExtra.put("gradNorm", st.gradNorm());
+                        ktoExtra.putAll(planManager.toStepTelemetry());
                         reporter.metrics(epoch, epochs, step, totalSteps,
-                                Double.isFinite(st.loss()) ? st.loss() : null, st.learningRate(), pct,
-                                Map.of("algorithm", "KTO", "kl", klMean, "gradNorm", st.gradNorm()));
+                                Double.isFinite(st.loss()) ? st.loss() : null, st.learningRate(), pct, ktoExtra);
                     } finally {
                         closeQuietly(curLp);
                         closeQuietly(klArr);
@@ -707,11 +744,18 @@ public final class PostTrainEngines {
             for (INDArray a : refLps) closeQuietly(a);
         }
 
+        Map<String, Object> ktoSummary = new LinkedHashMap<>();
+        ktoSummary.put("algorithm", "KTO");
+        ktoSummary.put("beta", beta);
+        ktoSummary.put("lossAversion", lossAversion);
+        ktoSummary.put("finalKl", lastKl);
+        ktoSummary.put("trainSamples", split.train().size());
+        ktoSummary.putAll(planManager.toSummaryMetrics());
         return new EngineOutcome(
                 Double.isFinite(initialLoss) ? initialLoss : 0.0,
                 Double.isFinite(lastLoss) ? lastLoss : 0.0,
                 step,
-                Map.of("algorithm", "KTO", "beta", beta, "lossAversion", lossAversion, "finalKl", lastKl, "trainSamples", split.train().size()));
+                ktoSummary);
     }
 
     private static final ObjectMapper JSON_MAPPER = JsonUtils.standardMapper();
@@ -749,6 +793,9 @@ public final class PostTrainEngines {
         int groupSize = Math.max(2, posInt(alignCfg, "groupSize", "PPO".equals(algorithm) ? 2 : 4));
         int maxNewTokens = Math.max(4, posInt(alignCfg, "maxNewTokens", 32));
         int maxSeqLen = Math.max(32, posInt(trainCfg, "maxSeqLength", 256));
+        DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+        planManager.configureGraph(policyGraph);
+        maxSeqLen = Math.max(32, planManager.effectiveMaxSeqLen(maxSeqLen, groupSize));
         int maxPromptLen = Math.max(8, maxSeqLen - maxNewTokens);
         double temperature = posDouble(alignCfg, "temperature", 0.8);
         double klPenalty = nonNegDouble(alignCfg, "klPenalty", posDouble(alignCfg, "beta", 0.04));
@@ -795,11 +842,14 @@ public final class PostTrainEngines {
 
         // Load frozen reference model for KL penalty (and optional SameDiff reward model)
         SameDiff refModel = SameDiff.load(baseModelFile, false);
+        DspTrainingPlanManager refPlanManager = new DspTrainingPlanManager(planManager.config());
+        refPlanManager.configureGraph(refModel);
         SameDiff rewardModel = null;
         if (args.rewardModelPath() != null && !args.rewardModelPath().isBlank()) {
             File rf = new File(args.rewardModelPath());
             if (rf.isFile()) {
                 rewardModel = SameDiff.load(rf, false);
+                planManager.configureGraph(rewardModel);
                 reporter.log("INFO", "Loaded SameDiff reward model: " + rf.getName());
             }
         }
@@ -903,7 +953,7 @@ public final class PostTrainEngines {
         double lastPassRate = 0.0;
         long step = 0;
 
-        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(policyGraph, totalLoss.name(), optOpts, null)) {
+        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(policyGraph, totalLoss.name(), optOpts, null, planManager)) {
             reporter.phase("TRAINING", 30.0,
                     "Running online " + algorithm + " RLE (" + prompts.size() + " prompts x G=" + groupSize
                             + ", env=" + envAdapter.type() + ", maxTurns=" + maxTurns
@@ -1030,9 +1080,17 @@ public final class PostTrainEngines {
                         }
                     }
 
-                    // 3. Collate group rollouts & precompute frozen old_log_probs + ref_log_probs
-                    PostTrainData.SftBatch groupBatch = PostTrainData.collateSftBatches(
-                            samplesForUpdate, samplesForUpdate.size(), inDtype, 0).get(0);
+                    // 3. Collate group rollouts to a DSP-bucketed sequence length & precompute old/ref log-probs
+                    int rawGroupMax = 1;
+                    for (PostTrainData.TokenizedSample s : samplesForUpdate) {
+                        if (s != null && s.inputIds().length > rawGroupMax) rawGroupMax = s.inputIds().length;
+                    }
+                    int bucketGroupLen = planManager.resolveBucketLength(rawGroupMax, maxSeqLen);
+                    PostTrainData.SftBatch groupBatch = PostTrainData.collateSingleSftBatchPaddedTo(
+                            samplesForUpdate, inDtype, 0, bucketGroupLen);
+                    if (groupBatch == null) {
+                        continue;
+                    }
                     INDArray oldLpArr = null;
                     INDArray refLpArr = null;
                     INDArray advInd = tokenLevelRatio
@@ -1046,6 +1104,7 @@ public final class PostTrainEngines {
                                 : PostTrainOptimizerLoop.computeExternalMaskedLogProbs(oldLogits, groupBatch.targetIds(), groupBatch.lossMask(), true);
 
                         Map<String, INDArray> refFeed = buildLlmFeedMap(refModel, inputVar, groupBatch.inputIds(), groupBatch.attentionMask());
+                        refPlanManager.prepareForStep(refModel, refFeed);
                         INDArray refLogits = refModel.outputSingle(refFeed, logitsVar);
                         refLpArr = tokenLevelRatio
                                 ? PostTrainOptimizerLoop.computeExternalMaskedTokenLogProbs(refLogits, groupBatch.targetIds(), groupBatch.lossMask())
@@ -1082,6 +1141,7 @@ public final class PostTrainEngines {
                                 extra.put("truncationRate", (double) totalTruncated / Math.max(1L, totalRollouts));
                                 extra.put("skippedZeroVarGroups", skippedZeroVarGroups);
                                 extra.put("kl", lastKl);
+                                extra.putAll(planManager.toStepTelemetry());
                                 extra.put("gradNorm", st.gradNorm());
 
                                 double pct = 30.0 + (52.0 * step / Math.max(1L, totalSteps));
@@ -1147,6 +1207,7 @@ public final class PostTrainEngines {
         if (trajPath != null) extraMetrics.put("trajectoriesPath", trajPath);
         int inlineLimit = Math.min(12, trajMaps.size());
         extraMetrics.put("recentTrajectories", trajMaps.subList(Math.max(0, trajMaps.size() - inlineLimit), trajMaps.size()));
+        extraMetrics.putAll(planManager.toSummaryMetrics());
 
         return new EngineOutcome(
                 Double.isFinite(initialLoss) ? initialLoss : 0.0,
@@ -1574,17 +1635,25 @@ public final class PostTrainEngines {
         Map<String, Object> distillCfg = safeMap(args.distillationConfig());
         Map<String, Object> trainCfg = safeMap(args.trainingConfig());
         double temperature = posDouble(distillCfg, "temperature", 2.0);
+        boolean tempAnnealing = boolVal(distillCfg, "temperatureAnnealing", false);
+        double initialTemp = posDouble(distillCfg, "initialTemperature", temperature);
+        double finalTemp = posDouble(distillCfg, "finalTemperature", 1.0);
         double alpha = Math.max(0.0, Math.min(1.0, nonNegDouble(distillCfg, "alpha", 0.5)));
         int epochs = posInt(trainCfg, "epochs", posInt(distillCfg, "epochs", 1));
         int batchSize = posInt(trainCfg, "batchSize", 2);
         double lr = posDouble(trainCfg, "learningRate", 1e-4);
         int maxSeqLen = posInt(trainCfg, "maxSeqLength", 256);
+        DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(trainCfg, args.options());
+        planManager.configureGraph(student);
+        DspTrainingPlanManager teacherPlanManager = new DspTrainingPlanManager(planManager.config());
+        teacherPlanManager.configureGraph(teacher);
+        int effectiveMaxSeqLen = planManager.effectiveMaxSeqLen(maxSeqLen, 1);
         PostTrainData.TemplateStyle templateStyle = PostTrainData.resolveTemplateStyle(
                 strVal(trainCfg, "chatTemplate", "AUTO"), modelDir);
 
         reporter.phase("DATASET", 22.0, "Preparing dataset for logit KL distillation (T=" + temperature + ", alpha=" + alpha + ")");
         PostTrainData.SplitResult<PostTrainData.TokenizedSample> split = PostTrainData.prepareSftDataset(
-                Path.of(args.datasetPath()), tokenizer, templateStyle, maxSeqLen,
+                Path.of(args.datasetPath()), tokenizer, templateStyle, effectiveMaxSeqLen,
                 true, true, nonNegDouble(trainCfg, "valSplitRatio", 0.0),
                 posInt(trainCfg, "maxSamples", PostTrainData.DEFAULT_MAX_SAMPLES), 42L);
         if (split.train().isEmpty()) {
@@ -1592,24 +1661,28 @@ public final class PostTrainEngines {
         }
 
         DataType inDtype = resolveInputDtype(student, studentInVar);
-        List<PostTrainData.SftBatch> batches = PostTrainData.collateSftBatches(split.train(), batchSize, inDtype, 0);
+        List<PostTrainData.SftBatch> batches = PostTrainData.collateSftBatches(
+                split.train(), batchSize, inDtype, 0, effectiveMaxSeqLen, planManager);
 
-        // Build in-graph masked KL + masked CE loss
+        // Build in-graph masked KL + masked CE loss using a scalar temperature placeholder so
+        // dynamic temperature annealing never invalidates or recompiles the native DSP plan.
         SDVariable sLogits = student.getVariable(studentLogitsVar);
         SDVariable sLogitsFp32 = sLogits.dataType() == DataType.FLOAT ? sLogits : sLogits.castTo("_kd_s_fp32", DataType.FLOAT);
         SDVariable tLogitsPh = student.placeHolder("_kd_teacher_logits", DataType.FLOAT, -1, -1, studentVocab);
         SDVariable targetsPh = student.placeHolder("_kd_targets", DataType.INT32, -1, -1);
         SDVariable maskPh = student.placeHolder("_kd_mask", DataType.FLOAT, -1, -1);
+        SDVariable tempPh = student.placeHolder("_kd_temperature", DataType.FLOAT, 1);
 
         // Softened log-probs / probs at temperature T: KL(p_T || q_T) = sum_v p_T * (log p_T - log q_T)
-        SDVariable sLogP = student.nn().logSoftmax("_kd_s_logp", sLogitsFp32.div("_kd_s_temp", temperature), -1);
-        SDVariable tLogP = student.nn().logSoftmax("_kd_t_logp", tLogitsPh.div("_kd_t_temp", temperature), -1);
+        SDVariable sLogP = student.nn().logSoftmax("_kd_s_logp", sLogitsFp32.div("_kd_s_temp", tempPh), -1);
+        SDVariable tLogP = student.nn().logSoftmax("_kd_t_logp", tLogitsPh.div("_kd_t_temp", tempPh), -1);
         SDVariable tProb = student.math().exp("_kd_t_prob", tLogP);
         SDVariable tokKl = tProb.mul("_kd_kl_term", tLogP.sub("_kd_lp_diff", sLogP)).sum("_kd_tok_kl", false, -1);
         SDVariable activeCount = maskPh.sum("_kd_active").add("_kd_eps", 1e-8);
+        SDVariable tempSq = tempPh.mul("_kd_temp_sq", tempPh);
         SDVariable klLoss = tokKl.mul("_kd_masked_kl", maskPh).sum("_kd_kl_sum")
                 .div("_kd_kl_mean", activeCount)
-                .mul("_kd_kl_scaled", temperature * temperature);
+                .mul("_kd_kl_scaled", tempSq);
 
         SDVariable ceLoss = PostTrainOptimizerLoop.buildMaskedCausalLmLoss(
                 student, "_kd_ce", sLogitsFp32, targetsPh, maskPh, studentVocab);
@@ -1630,19 +1703,26 @@ public final class PostTrainEngines {
         double lastCe = 0.0;
         long step = 0;
 
-        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(student, totalLoss.name(), optOpts, null)) {
+        try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(student, totalLoss.name(), optOpts, null, planManager)) {
             reporter.phase("TRAINING", 32.0, "Running masked KL+CE distillation (" + totalSteps + " step(s))");
             for (int epoch = 1; epoch <= epochs; epoch++) {
                 for (int bIdx = 0; bIdx < batches.size(); bIdx++) {
                     PostTrainData.SftBatch batch = batches.get(bIdx);
+                    double progress = totalSteps > 1 ? (double) step / (totalSteps - 1) : 1.0;
+                    double effectiveTemp = tempAnnealing
+                            ? Math.max(1e-3, initialTemp + (finalTemp - initialTemp) * progress)
+                            : temperature;
                     Map<String, INDArray> tFeed = buildLlmFeedMap(teacher, teacherInVar, batch.inputIds(), batch.attentionMask());
+                    teacherPlanManager.prepareForStep(teacher, tFeed);
                     INDArray tLogits = teacher.outputSingle(tFeed, teacherLogitsVar);
                     INDArray tLogitsFp32 = tLogits.dataType() == DataType.FLOAT ? tLogits.dup() : tLogits.castTo(DataType.FLOAT);
+                    INDArray tempArr = Nd4j.create(new float[]{(float) effectiveTemp}, new long[]{1});
                     try {
                         Map<String, INDArray> sFeed = buildLlmFeedMap(student, studentInVar, batch.inputIds(), batch.attentionMask());
                         sFeed.put("_kd_teacher_logits", tLogitsFp32);
                         sFeed.put("_kd_targets", batch.targetIds());
                         sFeed.put("_kd_mask", batch.lossMask());
+                        sFeed.put("_kd_temperature", tempArr);
 
                         PostTrainOptimizerLoop.StepStats st = opt.microStep(
                                 sFeed, List.of(klLoss.name(), ceLoss.name()), epoch, bIdx == batches.size() - 1);
@@ -1654,11 +1734,17 @@ public final class PostTrainEngines {
                         lastKl = st.extraOutputs().getOrDefault(klLoss.name(), 0.0);
                         lastCe = st.extraOutputs().getOrDefault(ceLoss.name(), 0.0);
                         double pct = 32.0 + (50.0 * step / Math.max(1L, totalSteps));
+                        Map<String, Object> kdExtra = new LinkedHashMap<>();
+                        kdExtra.put("klLoss", lastKl);
+                        kdExtra.put("ceLoss", lastCe);
+                        kdExtra.put("temperature", effectiveTemp);
+                        kdExtra.put("gradNorm", st.gradNorm());
+                        kdExtra.putAll(planManager.toStepTelemetry());
                         reporter.metrics(epoch, epochs, step, totalSteps,
-                                Double.isFinite(st.loss()) ? st.loss() : null, st.learningRate(), pct,
-                                Map.of("klLoss", lastKl, "ceLoss", lastCe, "gradNorm", st.gradNorm()));
+                                Double.isFinite(st.loss()) ? st.loss() : null, st.learningRate(), pct, kdExtra);
                     } finally {
                         closeQuietly(tLogitsFp32);
+                        closeQuietly(tempArr);
                     }
                 }
             }
@@ -1666,12 +1752,20 @@ public final class PostTrainEngines {
             closeAll(batches);
         }
 
+        Map<String, Object> kdSummary = new LinkedHashMap<>();
+        kdSummary.put("temperature", temperature);
+        kdSummary.put("temperatureAnnealing", tempAnnealing);
+        kdSummary.put("alpha", alpha);
+        kdSummary.put("finalKlLoss", lastKl);
+        kdSummary.put("finalCeLoss", lastCe);
+        kdSummary.put("vocabSize", studentVocab);
+        kdSummary.put("trainSamples", split.train().size());
+        kdSummary.putAll(planManager.toSummaryMetrics());
         return new EngineOutcome(
                 Double.isFinite(initialLoss) ? initialLoss : 0.0,
                 Double.isFinite(lastLoss) ? lastLoss : 0.0,
                 step,
-                Map.of("temperature", temperature, "alpha", alpha, "finalKlLoss", lastKl, "finalCeLoss", lastCe,
-                        "vocabSize", studentVocab, "trainSamples", split.train().size()));
+                kdSummary);
     }
 
     // ==================== 4. Real Benchmark, Verifiable & Base-Comparison Evaluation ====================
@@ -1684,6 +1778,8 @@ public final class PostTrainEngines {
                                                        Path modelDir,
                                                        ModelWorkflowProgressReporter reporter) throws Exception {
         Map<String, Object> evalCfg = safeMap(args.evaluationConfig());
+        DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(safeMap(args.trainingConfig()), args.options());
+        planManager.configureGraph(sd);
         String benchmark = strVal(evalCfg, "benchmark", "perplexity").toLowerCase(Locale.ROOT).replace('-', '_');
         int maxSamples = posInt(evalCfg, "limit", 32);
         int contextLen = posInt(evalCfg, "contextLength", 256);

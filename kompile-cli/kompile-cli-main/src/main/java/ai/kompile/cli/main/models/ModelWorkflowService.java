@@ -65,7 +65,13 @@ public final class ModelWorkflowService {
     private static final Pattern SAFE_JOB_ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$");
 
     private static final List<String> PEFT_TYPES = List.of(
-            "FULL", "LORA", "QLORA", "DORA", "ADALORA", "DYLORA", "IA3", "PROMPT_TUNING", "PREFIX_TUNING");
+            "FULL", "LORA", "QLORA", "DORA", "LOHA", "LOKR", "ADALORA", "DYLORA", "IA3", "PROMPT_TUNING", "PREFIX_TUNING");
+    private static final List<String> DSP_EXECUTION_MODES = List.of(
+            "AUTO", "SLOT_BY_SLOT", "CUDA_GRAPHS", "TRITON", "VULKAN", "METAL", "ONEDNN", "PORTABLE_REPLAY");
+    private static final List<String> BUCKET_STRATEGIES = List.of(
+            "BUCKETED", "FIXED", "DYNAMIC");
+    private static final List<String> PLAN_MANAGEMENT_MODES = List.of(
+            "BUCKET_GROUPED", "STRICT_SINGLE_PLAN", "AUTO");
     private static final List<String> ALIGNMENT_ALGORITHMS = List.of(
             "DPO", "ORPO", "KTO", "SIMPO", "GRPO", "DRGRPO", "DAPO", "GSPO", "PPO");
     private static final List<String> ABLITERATION_METHODS = List.of(
@@ -339,6 +345,9 @@ public final class ModelWorkflowService {
         out.set("evalBenchmarks", MAPPER.valueToTree(EVAL_BENCHMARKS));
         out.set("chatTemplates", MAPPER.valueToTree(CHAT_TEMPLATES));
         out.set("lrSchedules", MAPPER.valueToTree(LR_SCHEDULES));
+        out.set("dspExecutionModes", MAPPER.valueToTree(DSP_EXECUTION_MODES));
+        out.set("bucketStrategies", MAPPER.valueToTree(BUCKET_STRATEGIES));
+        out.set("planManagementModes", MAPPER.valueToTree(PLAN_MANAGEMENT_MODES));
         out.set("verifierTypes", MAPPER.valueToTree(VERIFIER_TYPES));
         out.set("environmentTypes", MAPPER.valueToTree(PostTrainEnvironmentService.environmentTypes()));
         out.set("rubricCriterionTypes", MAPPER.valueToTree(PostTrainEnvironmentService.rubricCriterionTypes()));
@@ -925,6 +934,10 @@ public final class ModelWorkflowService {
                 if (req.epochs() != null) body.put("epochs", req.epochs());
                 if (req.batchSize() != null) body.put("batchSize", req.batchSize());
                 if (req.learningRate() != null) body.put("learningRate", req.learningRate());
+                if (req.maxSeqLength() != null) body.put("maxSeqLength", req.maxSeqLength());
+                copyOpt(req.postTrainOptions(), body,
+                        "maxTokensPerBatch", "maxTokens", "dspEnabled", "dspExecutionMode",
+                        "bucketStrategy", "seqBucketSize", "dspPlanManagement", "maxCachedPlans");
             }
         }
 
@@ -1144,7 +1157,9 @@ public final class ModelWorkflowService {
         Map<String, Object> pt = req.postTrainOptions() != null ? req.postTrainOptions() : Map.of();
         copyOpt(pt, trainCfg, "chatTemplate", "maskPromptTokens", "lrSchedule", "warmupRatio",
                 "gradientAccumulationSteps", "maxGradNorm", "weightDecay", "valSplitRatio",
-                "evalEverySteps", "saveEverySteps", "maxSamples", "deduplicate", "seed");
+                "evalEverySteps", "saveEverySteps", "maxSamples", "deduplicate", "seed",
+                "maxTokensPerBatch", "maxTokens", "dspEnabled", "dspExecutionMode",
+                "bucketStrategy", "seqBucketSize", "dspPlanManagement", "planManagement", "maxCachedPlans");
 
         ObjectNode ablitCfg = root.putObject("abliterationConfig");
         if (req.abliterationMethod() != null) ablitCfg.put("method", req.abliterationMethod());
@@ -1200,6 +1215,7 @@ public final class ModelWorkflowService {
         ObjectNode distillCfg = root.putObject("distillationConfig");
         if (req.distillationTemperature() != null) distillCfg.put("temperature", req.distillationTemperature());
         if (req.distillationAlpha() != null) distillCfg.put("alpha", req.distillationAlpha());
+        copyOpt(pt, distillCfg, "temperatureAnnealing", "initialTemperature", "finalTemperature");
 
         ObjectNode optCfg = root.putObject("optimizationConfig");
         if (req.optimizationProfile() != null) optCfg.put("profile", req.optimizationProfile());

@@ -1112,6 +1112,19 @@
             <span class="toggle-slider"></span>
           </label>
         </div>
+
+        <div class="setting-row toggle-row">
+          <label for="no-details-mode-toggle">No Details Mode</label>
+          <label class="toggle-switch">
+            <input id="no-details-mode-toggle" type="checkbox"
+              data-testid="no-details-settings-toggle"
+              [ngModel]="noDetailsMode"
+              (ngModelChange)="setNoDetailsMode($event)"
+              [ngModelOptions]="{standalone: true}">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <p class="setting-hint">Keep tool call results collapsed by default; click any tool row to expand</p>
       </div>
 
     </div>
@@ -1425,6 +1438,17 @@
                   title="Regenerate response" [disabled]="isStreaming || isLoading">
                   <mat-icon>refresh</mat-icon>
                 </button>
+
+                <!-- Continue generating button when model hit output limit -->
+                <button mat-stroked-button type="button" class="action-btn continue-output-btn"
+                  *ngIf="message.role === 'assistant' && message.hasMoreOutput"
+                  (click)="continueAssistantMessage(i)"
+                  [disabled]="isStreaming || isLoading || isCompacting"
+                  title="Continue generating and merge into this response"
+                  data-testid="continue-output-btn">
+                  <mat-icon>play_arrow</mat-icon>
+                  Continue
+                </button>
               </div>
             </div>
           </div>
@@ -1448,9 +1472,9 @@
                   <div class="thinking-content" [innerHTML]="segment.renderedContent"></div>
                 </details>
 
-                <!-- Tool use blocks: collapsed by default when content exceeds ~10 lines -->
+                <!-- Tool use blocks: collapsed by default in no-details mode or when content exceeds ~10 lines -->
                 <details *ngIf="segment.type === 'tool_use'" class="tool-use-block tool-use-collapsible"
-                  [attr.open]="(segment.toolInput && (segment.toolInput.split('\n').length <= 10)) ? '' : null">
+                  [attr.open]="(!noDetailsMode && segment.toolInput && (segment.toolInput.split('\n').length <= 10)) ? '' : null">
                   <summary class="tool-use-summary">
                     <span class="tool-use-icon">&#9881;</span>
                     <span class="tool-use-name">{{ segment.toolName }}</span>
@@ -1472,7 +1496,7 @@
 
                 <!-- Kompile harness tool calls: the CLI's row, then its bounded detail sections -->
                 <details *ngIf="segment.type === 'tool_call' && segment.toolCall as call" class="tool-call-card"
-                  [ngClass]="'tool-call-' + call.state" [attr.open]="call.sections.length ? '' : null"
+                  [ngClass]="'tool-call-' + call.state" [attr.open]="(!noDetailsMode && call.sections.length) ? '' : null"
                   data-testid="tool-call-card">
                   <summary class="tool-call-row">
                     <span *ngIf="call.state === 'running'" class="tool-call-spinner" aria-hidden="true"></span>
@@ -2233,6 +2257,16 @@
           <mat-icon>stop</mat-icon>
         </button>
       </div>
+      <div class="input-validation-warning"
+        *ngIf="inputValidationError || inputExceedsContextWindow"
+        role="alert"
+        data-testid="input-length-warning">
+        <mat-icon>warning</mat-icon>
+        <span *ngIf="inputValidationError">{{ inputValidationError }}</span>
+        <span *ngIf="!inputValidationError && contextBudget">
+          Draft (~{{ formatTokenCount(draftEstimatedTokens) }} tokens) exceeds {{ contextBudget.model || 'this model' }}'s input limit (~{{ formatTokenCount(contextBudget.inputBudgetTokens) }} tokens / {{ formatTokenCount(contextBudget.contextWindow) }} context window). Shorten your message or pick a larger-context model.
+        </span>
+      </div>
       <div class="input-hints">
         <span class="hint" *ngIf="!isStreaming">Press Enter to send, Shift+Enter for new line</span>
         <span class="hint" *ngIf="managedEmbedding && isStreaming">Enter queues a follow-up. Escape stops this run and its work.</span>
@@ -2381,6 +2415,15 @@
             <ng-container *ngIf="contextUsagePercent !== null">({{ contextUsagePercent }}%)</ng-container>
           </span>
 
+          <button mat-button type="button" class="text-btn no-details-toggle-btn"
+            (click)="toggleNoDetailsMode()"
+            [class.active]="noDetailsMode"
+            [attr.aria-pressed]="noDetailsMode"
+            data-testid="no-details-toggle-btn"
+            title="Collapse tool call results by default (click any tool row to expand)">
+            <mat-icon>{{ noDetailsMode ? 'unfold_more' : 'unfold_less' }}</mat-icon>
+            No details
+          </button>
           <button mat-button type="button" class="text-btn" (click)="showVendorUsage()"
             *ngIf="selectedAgent" [disabled]="vendorUsageLoading || transcriptReadOnly"
             data-testid="vendor-usage-btn"

@@ -588,6 +588,13 @@ public final class CrawlDocumentsTool implements CliTool {
                 .putArray("enum").add("SINGLE_PASS").add("DECOMPOSED");
         addStringArray(graphProperties, "entityTypes", "Entity types to extract.");
         addStringArray(graphProperties, "relationshipTypes", "Relationship types to extract.");
+        props.putObject("taskType").put("type", "string")
+                .put("description", "Optional eval category / task type (e.g. grounding, structured-data, coding, long-context). "
+                        + "When supplied without explicit graphExtraction.llmProvider+modelName (or when either is 'auto'), PeerTaskScheduler picks the best available peer and model.");
+        props.putObject("localOnly").put("type", "boolean").put("default", false)
+                .put("description", "When peer-scheduling crawl extraction via taskType/autoSchedule, restrict to locally hosted models.");
+        props.putObject("autoSchedule").put("type", "boolean").put("default", false)
+                .put("description", "Automatically infer crawl task type (coding/structured-data/grounding) and pick the best peer+model via PeerTaskScheduler.");
 
         ObjectNode processingRoute = props.putObject("processingRoute");
         processingRoute.put("type", "object");
@@ -665,14 +672,38 @@ public final class CrawlDocumentsTool implements CliTool {
         if (config != null && !config.isNull() && !config.isObject()) {
             return ToolResult.error("config must be an object.");
         }
+
+        // ── Optional peer-based automatic model scheduling for crawl extraction ──
+        JsonNode effectiveParams = params;
+        String rawProv = text(params.path("graphExtraction"), "llmProvider");
+        String rawMod = text(params.path("graphExtraction"), "modelName");
+        var scheduledRoute = ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveForCrawl(
+                context != null ? context.getWorkingDirectory() : null, params, rawProv, rawMod);
+        if (scheduledRoute.isPresent() && params.isObject()) {
+            var route = scheduledRoute.get();
+            ObjectNode copy = ((ObjectNode) params).deepCopy();
+            ObjectNode ge = copy.path("graphExtraction").isObject()
+                    ? ((ObjectNode) copy.path("graphExtraction")).deepCopy()
+                    : mapper.createObjectNode();
+            ge.put("llmProvider", route.crawlProvider());
+            ge.put("modelName", route.crawlModel());
+            copy.set("graphExtraction", ge);
+            copy.remove("taskType");
+            copy.remove("task_type");
+            copy.remove("localOnly");
+            copy.remove("local_only");
+            copy.remove("autoSchedule");
+            effectiveParams = copy;
+        }
+
         // A dry-run must use the local backend even when an application client is reachable:
         // the local path is the only one that guarantees no remote knowledge-base mutation and
         // validates the same request-scoped pipeline that a real local crawl would execute.
-        if (requiresLocalExecution(params) || !client.isAvailable()) {
+        if (requiresLocalExecution(effectiveParams) || !client.isAvailable()) {
             if (!hasLocalBackend()) {
                 return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
             }
-            return localBackend().crawlDocuments(params, context);
+            return localBackend().crawlDocuments(effectiveParams, context);
         }
 
         try {
@@ -774,7 +805,7 @@ public final class CrawlDocumentsTool implements CliTool {
                     "strictSteps", "deriveOntology", "defaultPipelineId", "maxValidationRetries",
                     "graphExtraction", "chunking", "vectorIndex", "processingRoute",
                     "pipelineRegistry", "runtimeConfig", "preprocessing", "hydration", "distribution")) {
-                copyIfPresent(params, request, field);
+                copyIfPresent(effectiveParams, request, field);
             }
             String embeddingError = applyEmbeddingTraining(params.get("embeddingTraining"), request);
             if (embeddingError != null) {

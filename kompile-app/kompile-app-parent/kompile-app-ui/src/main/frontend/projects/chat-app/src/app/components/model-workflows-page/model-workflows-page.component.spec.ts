@@ -401,4 +401,69 @@ describe('ModelWorkflowsPageComponent', () => {
     expect(component.activeTrajectories.length).toBe(1);
     expect(component.activeTrajectories[0].turns.length).toBe(2);
   });
+
+  it('sends DSP training, maxTokensPerBatch, and cross-batch plan management options in launch and pipeline, and renders DSP telemetry', () => {
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush({
+      ...sampleCatalog,
+      dspExecutionModes: ['AUTO', 'CUDA_GRAPHS', 'TRITON', 'SLOT_BY_SLOT'],
+      bucketStrategies: ['BUCKETED', 'FIXED', 'DYNAMIC'],
+      planManagementModes: ['BUCKET_GROUPED', 'STRICT_SINGLE_PLAN', 'AUTO']
+    });
+    http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
+
+    component.selectWorkflow('finetune');
+    component.datasetMode = 'file';
+    component.datasetPath = '/tmp/sft.jsonl';
+    component.maxSeqLength = 1024;
+    component.maxTokensPerBatch = 4096;
+    component.dspEnabled = true;
+    component.dspExecutionMode = 'CUDA_GRAPHS';
+    component.bucketStrategy = 'FIXED';
+    component.seqBucketSize = 128;
+    component.dspPlanManagement = 'STRICT_SINGLE_PLAN';
+    component.maxCachedPlans = 2;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const runReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(runReq.request.body.maxSeqLength).toBe(1024);
+    expect(runReq.request.body.postTrainOptions.maxTokensPerBatch).toBe(4096);
+    expect(runReq.request.body.postTrainOptions.dspEnabled).toBeTrue();
+    expect(runReq.request.body.postTrainOptions.dspExecutionMode).toBe('CUDA_GRAPHS');
+    expect(runReq.request.body.postTrainOptions.bucketStrategy).toBe('FIXED');
+    expect(runReq.request.body.postTrainOptions.seqBucketSize).toBe(128);
+    expect(runReq.request.body.postTrainOptions.dspPlanManagement).toBe('STRICT_SINGLE_PLAN');
+    expect(runReq.request.body.postTrainOptions.maxCachedPlans).toBe(2);
+    runReq.flush({
+      ok: true,
+      jobId: 'wf-dsp-ui-1',
+      workflowType: 'FINETUNE',
+      status: 'COMPLETED',
+      dryRun: true,
+      metrics: {
+        dspEnabled: true,
+        dspExecutionMode: 'CUDA_GRAPHS',
+        dspActive: true,
+        dspPlanReuses: 12,
+        dspPlanCompilations: 1,
+        dspShapeSwitches: 0,
+        dspDistinctShapes: 1,
+        bucketStrategy: 'FIXED',
+        maxTokensPerBatch: 4096
+      }
+    });
+
+    // Pipeline stages inherit DSP & maxTokensPerBatch settings
+    component.pipelineName = 'dsp-recipe';
+    component.launchPipeline();
+    const pipeReq = http.expectOne('/api/agents/chat/models/workflows/pipeline');
+    expect(pipeReq.request.body.stages[0].dspEnabled).toBeTrue();
+    expect(pipeReq.request.body.stages[0].dspExecutionMode).toBe('CUDA_GRAPHS');
+    expect(pipeReq.request.body.stages[0].maxTokensPerBatch).toBe(4096);
+    expect(pipeReq.request.body.stages[0].bucketStrategy).toBe('FIXED');
+    expect(pipeReq.request.body.stages[0].dspPlanManagement).toBe('STRICT_SINGLE_PLAN');
+    pipeReq.flush({ ok: true, jobId: 'wf-dsp-pipe-1', workflowType: 'PIPELINE', status: 'COMPLETED', dryRun: true });
+  });
 });

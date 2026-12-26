@@ -269,4 +269,55 @@ describe('UnifiedChatComponent - Compaction indicator', () => {
       expect(bubbles[1].textContent).toContain('Monitor');
     });
   });
+
+  describe('input length validation and continue-output merging', () => {
+    it('blocks sending a draft that exceeds the local model input budget and preserves draft text', () => {
+      component.selectedAgent = { name: 'coder', agentType: 'HARNESS' } as any;
+      component.contextBudget = {
+        agentName: 'coder',
+        model: 'local/qwen3-4b',
+        contextWindow: 4096,
+        maxOutputTokens: 1024,
+        inputBudgetTokens: 2560,
+        source: 'kompile-cli-main',
+        compactTriggerRatio: 0.85
+      };
+      const hugeDraft = 'x'.repeat(12000); // ~3000 tokens > 2560 input budget
+      component.userInput = hugeDraft;
+      fixture.detectChanges();
+
+      expect(component.inputExceedsContextWindow).toBeTrue();
+      const warning = fixture.nativeElement.querySelector('[data-testid="input-length-warning"]');
+      expect(warning).toBeTruthy();
+
+      component.sendMessage();
+      expect(component.inputValidationError).toContain('too long');
+      expect(component.userInput).toBe(hugeDraft);
+      expect(component.messages.length).toBe(0);
+
+      // Editing clears validation error
+      component.onUserInputChange('short question');
+      expect(component.inputValidationError).toBeNull();
+      expect(component.inputExceedsContextWindow).toBeFalse();
+    });
+
+    it('merges continuation segments cleanly without duplicating overlap or leaking DONE', () => {
+      expect(component.mergeContinuationText('Hello brave', 'brave world!')).toBe('Hello brave world!');
+      expect(component.mergeContinuationText('All done.', 'DONE')).toBe('All done.');
+      expect(component.mergeContinuationText('First paragraph.', 'Second paragraph.'))
+        .toBe('First paragraph.\n\nSecond paragraph.');
+    });
+
+    it('renders Continue button when an assistant message hasMoreOutput', () => {
+      component.messages = [
+        { id: 'u1', role: 'user', content: 'write a long guide', timestamp: new Date() },
+        { id: 'a1', role: 'assistant', content: 'Part 1...', hasMoreOutput: true, timestamp: new Date() }
+      ] as any[];
+      fixture.detectChanges();
+
+      const btn = fixture.nativeElement.querySelector('[data-testid="continue-output-btn"]');
+      expect(btn).toBeTruthy();
+      expect(btn.textContent).toContain('Continue');
+    });
+  });
 });

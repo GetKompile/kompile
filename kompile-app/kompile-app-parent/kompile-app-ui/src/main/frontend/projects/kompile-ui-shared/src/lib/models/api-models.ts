@@ -3212,6 +3212,9 @@ export interface LocalAgentMessage extends CommandMessageMetadata {
   /** Whether this message is currently streaming */
   streaming?: boolean;
 
+  /** True when the model hit its per-turn output limit and has more output available. */
+  hasMoreOutput?: boolean;
+
   /** Error flag */
   error?: boolean;
 

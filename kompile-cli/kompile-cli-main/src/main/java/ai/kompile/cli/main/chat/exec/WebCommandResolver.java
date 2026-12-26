@@ -325,6 +325,14 @@ public final class WebCommandResolver {
                     return WebMaintenanceCommands.memory(rest, input.sessionId(), directory,
                             managementAllowed(directory, permissions, configOverride));
                 }
+                case "compact" -> {
+                    ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+                    data.put("action", "compact");
+                    if (rest != null && !rest.isBlank()) {
+                        data.put("focus", rest.strip());
+                    }
+                    return new Resolution(Status.COMPLETED, command, "Compacting conversation…", null, data);
+                }
                 case "auto-compact" -> {
                     // Shown from this chat's route; saved only into a file the user saved (savedConfig), never
                     // an env-derived or flag-overridden copy that would persist a route nobody chose.

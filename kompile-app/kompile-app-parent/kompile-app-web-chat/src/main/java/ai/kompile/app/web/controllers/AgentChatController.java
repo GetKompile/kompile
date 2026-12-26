@@ -466,13 +466,23 @@ public class AgentChatController {
      * reservation, and the resulting input budget. The chat window uses this to
      * show context usage and decide when to compact.
      */
+    public ResponseEntity<Map<String, Object>> contextBudget(
+            String agentName,
+            String workingDirectory,
+            HttpServletRequest servletRequest) {
+        return contextBudget(agentName, workingDirectory, null, servletRequest);
+    }
+
     @GetMapping("/context-budget")
     public ResponseEntity<Map<String, Object>> contextBudget(
             @RequestParam String agentName,
             @RequestParam(required = false) String workingDirectory,
+            @RequestParam(required = false) String sessionId,
             HttpServletRequest servletRequest) {
         if (harnessClient != null) {
-            return ResponseEntity.ok(harnessClient.contextBudget(agentName, workingDirectory));
+            return ResponseEntity.ok(sessionId == null || sessionId.isBlank()
+                    ? harnessClient.contextBudget(agentName, workingDirectory)
+                    : harnessClient.contextBudget(agentName, workingDirectory, sessionId));
         }
         Optional<AgentProvider> agent = agentRegistryService.getAgent(agentName);
         if (agent.isEmpty()) {
@@ -503,10 +513,10 @@ public class AgentChatController {
     @PostMapping("/compact")
     public ResponseEntity<Map<String, Object>> compact(@RequestBody AgentChatCompactRequest request) {
         if (harnessClient != null) {
-            return ResponseEntity.ok(Map.of(
-                    "compacted", false,
-                    "managedBy", "kompile-cli-main",
-                    "reason", "The CLI harness owns transcript compaction automatically"));
+            return ResponseEntity.ok(harnessClient.compact(
+                    request == null ? null : request.getSessionId(),
+                    request == null ? null : request.getWorkingDirectory(),
+                    request == null ? null : request.getFocusInstruction()));
         }
         Optional<AgentProvider> agent = agentRegistryService.getAgent(request.getAgentName());
         if (agent.isEmpty()) {

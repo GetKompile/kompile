@@ -82,7 +82,7 @@ public class LlmGenerateController {
 
     private static final Logger logger = LoggerFactory.getLogger(LlmGenerateController.class);
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
-    static final int MAX_REQUEST_MAX_TOKENS = 4096;
+    static final int MAX_REQUEST_MAX_TOKENS = 32768;
 
     private final SameDiffLanguageModelImpl languageModel;
 
@@ -160,6 +160,12 @@ public class LlmGenerateController {
                     generatedText, totalTimeMs, languageModel.getLastGenerationMetrics()));
         } catch (ContinuousBatchScheduler.QueueFullException qfe) {
             return queueFullResponse(qfe);
+        } catch (StructuredChatLanguageModel.ContextLengthExceededException contextExceeded) {
+            Map<String, Object> body = errorResponse(contextExceeded.getMessage());
+            body.put("errorKind", "CONTEXT_LENGTH_EXCEEDED");
+            body.put("promptTokens", contextExceeded.promptTokens());
+            body.put("maxContextLength", contextExceeded.maxContextLength());
+            return ResponseEntity.ok(body);
         } catch (Exception e) {
             logger.error("POST /api/llm/generate: generation failed for model '{}'",
                     languageModel.getLoadedModelId(), e);
@@ -346,6 +352,15 @@ public class LlmGenerateController {
             // here: any other UnsupportedOperationException is a backend failure.
             Map<String, Object> body = structuredErrorResponse(imageUnsupported.getMessage());
             body.put("errorKind", "IMAGE_INPUT_UNSUPPORTED");
+            if (request.get("correlation") != null) {
+                body.put("correlation", request.get("correlation"));
+            }
+            return ResponseEntity.ok(body);
+        } catch (StructuredChatLanguageModel.ContextLengthExceededException contextExceeded) {
+            Map<String, Object> body = structuredErrorResponse(contextExceeded.getMessage());
+            body.put("errorKind", "CONTEXT_LENGTH_EXCEEDED");
+            body.put("promptTokens", contextExceeded.promptTokens());
+            body.put("maxContextLength", contextExceeded.maxContextLength());
             if (request.get("correlation") != null) {
                 body.put("correlation", request.get("correlation"));
             }

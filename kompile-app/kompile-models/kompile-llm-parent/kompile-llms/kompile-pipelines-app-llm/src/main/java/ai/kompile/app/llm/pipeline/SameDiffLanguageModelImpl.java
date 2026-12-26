@@ -2956,7 +2956,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         }
     }
 
-    private static final class GenerationPipelineBackend
+    static final class GenerationPipelineBackend
             implements StructuredChatInferenceBackend {
         private final GenerationPipeline pipeline;
         private final Tokenizer tokenizer;
@@ -3143,20 +3143,62 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 BatchRequestOptions batchOptions,
                 Consumer<String> deltaCallback) throws Exception {
             requireOpen();
+            String prompt = tokenizer.applyChatTemplate(request, chatTemplate);
+            int effectiveMaxNewTokens = validateAndClampEncodedPrompt(prompt, requestedMaxNewTokens);
             SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                     ? thinkingSampling : pipeline.getSamplingConfig();
             SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
-                    ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                    ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                     : baseSampling;
             BatchRequestOptions effectiveOpts = mergeStopSequences(batchOptions, overrides);
-            String prompt = tokenizer.applyChatTemplate(request, chatTemplate);
             ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
-                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
+                    requestId, prompt, effectiveMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
             GenerationResult result = submission.future().get();
             validateGenerationResult(result);
             this.lastMetrics = LastGenerationMetrics.from(result);
             String rawText = result.getText() == null ? "" : result.getText();
             return pipeline.parseChatOutput(request, rawText);
+        }
+
+        private int validateAndClampChatRequest(ChatTemplate.Request request, int requestedMaxNewTokens) {
+            int maxContext = contextWindow();
+            if (maxContext <= 0 || tokenizer == null || request == null) {
+                return requestedMaxNewTokens;
+            }
+            String rendered = tokenizer.applyChatTemplate(request, chatTemplate);
+            return validateAndClampEncodedPrompt(rendered, requestedMaxNewTokens);
+        }
+
+        private int validateAndClampRawPrompt(String prompt, int requestedMaxNewTokens) {
+            int maxContext = contextWindow();
+            if (maxContext <= 0 || tokenizer == null || prompt == null || prompt.isBlank()) {
+                return requestedMaxNewTokens;
+            }
+            int[] tokenIds = tokenizer.encodePrompt(prompt, chatTemplate).getIds();
+            int promptTokens = tokenIds == null ? 0 : tokenIds.length;
+            return enforceContextBudget(promptTokens, maxContext, requestedMaxNewTokens);
+        }
+
+        private int validateAndClampEncodedPrompt(String renderedPrompt, int requestedMaxNewTokens) {
+            int maxContext = contextWindow();
+            if (maxContext <= 0 || tokenizer == null || renderedPrompt == null || renderedPrompt.isEmpty()) {
+                return requestedMaxNewTokens;
+            }
+            int[] tokenIds = tokenizer.encode(renderedPrompt, true).getIds();
+            int promptTokens = tokenIds == null ? 0 : tokenIds.length;
+            return enforceContextBudget(promptTokens, maxContext, requestedMaxNewTokens);
+        }
+
+        static int enforceContextBudget(int promptTokens, int maxContext, int requestedMaxNewTokens) {
+            if (maxContext <= 0) {
+                return requestedMaxNewTokens;
+            }
+            if (promptTokens >= maxContext) {
+                throw new StructuredChatLanguageModel.ContextLengthExceededException(
+                        null, promptTokens, maxContext);
+            }
+            int remaining = maxContext - promptTokens;
+            return Math.min(requestedMaxNewTokens, Math.max(1, remaining));
         }
 
         private static BatchRequestOptions mergeStopSequences(
@@ -3226,24 +3268,25 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
+            int effectiveMaxNewTokens = validateAndClampRawPrompt(prompt, requestedMaxNewTokens);
             cancelRequested.set(false);
             SamplingConfig previousSampling = pipeline.getSamplingConfig();
             boolean overridden = overrides != null && overrides.hasSamplingOverrides();
             SamplingConfig effectiveSampling = overridden
-                    ? overrides.applyTo(previousSampling, requestedMaxNewTokens)
+                    ? overrides.applyTo(previousSampling, effectiveMaxNewTokens)
                     : previousSampling;
             if (overridden) {
                 pipeline.setSamplingConfig(effectiveSampling);
             }
             try {
                 if (continuationEnabled
-                        && requestedMaxNewTokens > continuationChunkTokens) {
-                    return generateWithContinuation(prompt, requestedMaxNewTokens);
+                        && effectiveMaxNewTokens > continuationChunkTokens) {
+                    return generateWithContinuation(prompt, effectiveMaxNewTokens);
                 }
 
                 GenerationResult result = overridden
-                        ? pipeline.generate(prompt, requestedMaxNewTokens, effectiveSampling)
-                        : pipeline.generate(prompt, requestedMaxNewTokens);
+                        ? pipeline.generate(prompt, effectiveMaxNewTokens, effectiveSampling)
+                        : pipeline.generate(prompt, effectiveMaxNewTokens);
                 validateGenerationResult(result);
                 this.lastMetrics = LastGenerationMetrics.from(result);
                 return result.getText();
@@ -3276,15 +3319,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
+            int effectiveMaxNewTokens = validateAndClampChatRequest(request, requestedMaxNewTokens);
             cancelRequested.set(false);
             try {
                 SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                         ? thinkingSampling : pipeline.getSamplingConfig();
                 SamplingConfig requestSampling = overrides != null && overrides.hasSamplingOverrides()
-                        ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                        ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                         : baseSampling;
                 ChatGenerationResult result = pipeline.generateChat(
-                        request, requestedMaxNewTokens, requestSampling);
+                        request, effectiveMaxNewTokens, requestSampling);
                 this.lastMetrics = result == null ? null : LastGenerationMetrics.from(result.getGeneration());
                 return result;
             } finally {
@@ -3303,16 +3347,17 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
+            int effectiveMaxNewTokens = validateAndClampChatRequest(request, requestedMaxNewTokens);
             cancelRequested.set(false);
             try {
                 SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                         ? thinkingSampling : pipeline.getSamplingConfig();
                 SamplingConfig requestSampling = overrides != null && overrides.hasSamplingOverrides()
-                        ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                        ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                         : baseSampling;
                 BooleanSupplier cancelled = cancelRequested::get;
                 ChatGenerationResult result = pipeline.generateChatStream(
-                        request, requestedMaxNewTokens, requestSampling, deltaCallback, cancelled);
+                        request, effectiveMaxNewTokens, requestSampling, deltaCallback, cancelled);
                 this.lastMetrics = result == null ? null : LastGenerationMetrics.from(result.getGeneration());
                 return result;
             } finally {
@@ -3472,7 +3517,24 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                                    List<BufferedImage> images,
                                                    int maxNewTokens) {
             requireOpen();
-            GenerationResult result = model.generateChat(messages, images, sampling(maxNewTokens));
+            int effectiveMaxNewTokens = maxNewTokens;
+            int maxContext = contextWindow();
+            if (maxContext > 0 && messages != null && model.getTokenizer() != null) {
+                StringBuilder combined = new StringBuilder();
+                for (ChatTemplate.Message msg : messages) {
+                    if (msg != null && msg.getContent() != null && !msg.getContent().isEmpty()) {
+                        if (combined.length() > 0) combined.append('\n');
+                        combined.append(msg.getContent());
+                    }
+                }
+                if (combined.length() > 0) {
+                    int[] ids = model.getTokenizer().encodePrompt(combined.toString()).getIds();
+                    int textTokens = ids == null ? 0 : ids.length;
+                    effectiveMaxNewTokens = GenerationPipelineBackend.enforceContextBudget(
+                            textTokens, maxContext, maxNewTokens);
+                }
+            }
+            GenerationResult result = model.generateChat(messages, images, sampling(effectiveMaxNewTokens));
             this.lastMetrics = LastGenerationMetrics.from(result);
             return result;
         }

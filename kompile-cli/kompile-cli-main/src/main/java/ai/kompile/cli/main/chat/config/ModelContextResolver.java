@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.models.LocalModelRuntimeConfig;
 import ai.kompile.core.llm.ModelContextWindows;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -162,12 +164,34 @@ public class ModelContextResolver {
             }
         }
 
-        // Before a kompile-local serving child starts (e.g. /model or setup), read the model's
+        // Before a kompile-local serving child starts (e.g. /model, setup, or web context-budget),
+        // honor persisted LocalModelRuntimeConfig sizing overrides first, then read the model's
         // declared context length from config.json or GGUF header rather than falling back to 128K.
-        if (context == 0 && KOMPILE_LOCAL.equals(provider) && model != null && !model.isBlank()) {
-            int localCtx = KompileLocalModels.localContextLength(model);
-            if (localCtx > 0) {
-                context = localCtx;
+        if (KOMPILE_LOCAL.equals(provider) && model != null && !model.isBlank()) {
+            try {
+                LocalModelRuntimeConfig.RuntimeOverrides overrides =
+                        LocalModelRuntimeConfig.resolveForModel(KompileHome.homeDirectory().toPath(), model);
+                if (context == 0) {
+                    if (overrides.maxKvCacheLength() != null && overrides.maxKvCacheLength() > 0) {
+                        context = overrides.maxKvCacheLength();
+                    } else if (overrides.maxPrefillLength() != null && overrides.maxPrefillLength() > 0) {
+                        context = overrides.maxPrefillLength();
+                    }
+                }
+                if (output == 0 && overrides.maxNewTokens() != null && overrides.maxNewTokens() > 0) {
+                    output = overrides.maxNewTokens();
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort override lookup.
+            }
+            if (context == 0) {
+                int localCtx = KompileLocalModels.localContextLength(model);
+                if (localCtx > 0) {
+                    context = localCtx;
+                }
+            }
+            if (output == 0) {
+                output = 8192;
             }
         }
 

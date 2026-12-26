@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -97,5 +98,34 @@ class TrainingSubprocessLauncherDistillationTest {
                 () -> launcher.createDistillationArgs("distill-sub-10", request));
 
         assertTrue(error.getMessage().contains("datasetId"));
+    }
+
+    @Test
+    void trainingAndDistillationArgsForwardDspMaxTokensAndPlanManagement() throws Exception {
+        TrainingConfigRequest training = TrainingConfigRequest.builder()
+                .modelId("base-model")
+                .datasetId("/tmp/train.jsonl")
+                .epochs(2)
+                .batchSize(4)
+                .maxSeqLength(1024)
+                .maxTokensPerBatch(4096)
+                .dspEnabled(true)
+                .dspExecutionMode("CUDA_GRAPHS")
+                .bucketStrategy("FIXED")
+                .seqBucketSize(128)
+                .dspPlanManagement("STRICT_SINGLE_PLAN")
+                .maxCachedPlans(2)
+                .build();
+
+        TrainingSubprocessArgs trainArgs = launcher.createTrainingArgs("train-sub-99", training);
+        assertNotNull(trainArgs.options());
+        assertEquals(1024, trainArgs.options().get("maxSeqLength"));
+        assertEquals(4096, trainArgs.options().get("maxTokensPerBatch"));
+        assertEquals(true, trainArgs.options().get("dspEnabled"));
+        assertEquals("CUDA_GRAPHS", trainArgs.options().get("dspExecutionMode"));
+        assertEquals("FIXED", trainArgs.options().get("bucketStrategy"));
+        assertEquals(128, trainArgs.options().get("seqBucketSize"));
+        assertEquals("STRICT_SINGLE_PLAN", trainArgs.options().get("dspPlanManagement"));
+        assertEquals(2, trainArgs.options().get("maxCachedPlans"));
     }
 }

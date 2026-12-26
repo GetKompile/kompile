@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -256,5 +257,60 @@ class ModelWorkflowServiceAndToolTest {
         ObjectNode delEnv = ModelWorkflowService.deleteEnvironment(tempDir, "my-coding-rle");
         assertTrue(delEnv.path("deleted").asBoolean());
         assertEquals(0, ModelWorkflowService.listEnvironments(tempDir).path("count").asInt());
+    }
+
+    @Test
+    void catalogAndToolPropagateDspMaxTokensAndPlanManagement(@TempDir Path tempDir) throws Exception {
+        Path modelDir = tempDir.resolve("src-dsp");
+        Files.createDirectories(modelDir);
+        Path modelFile = modelDir.resolve("model.sdz");
+        Files.writeString(modelFile, "stub-model");
+        Path dsFile = tempDir.resolve("sft.jsonl");
+        Files.writeString(dsFile, "{\"prompt\":\"hi\",\"completion\":\"hello\"}\n");
+
+        ModelWorkflowService.registerModel(tempDir, tempDir, "dsp-base", modelFile, null, "IMPORTED", false, List.of());
+
+        ObjectNode cat = ModelWorkflowService.catalog(tempDir, tempDir);
+        assertTrue(cat.path("dspExecutionModes").isArray() && cat.path("dspExecutionModes").size() >= 4);
+        assertTrue(cat.path("bucketStrategies").isArray() && cat.path("bucketStrategies").size() == 3);
+        assertTrue(cat.path("planManagementModes").isArray() && cat.path("planManagementModes").size() == 3);
+
+        // Verify MCP ModelWorkflowTool forwards top-level DSP, maxTokensPerBatch, and plan management options
+        ModelWorkflowTool tool = new ModelWorkflowTool(MAPPER);
+        JsonNode schemaProps = tool.parameterSchema().path("properties");
+        assertTrue(schemaProps.has("maxTokensPerBatch"));
+        assertTrue(schemaProps.has("dspEnabled"));
+        assertTrue(schemaProps.has("dspExecutionMode"));
+        assertTrue(schemaProps.has("bucketStrategy"));
+        assertTrue(schemaProps.has("seqBucketSize"));
+        assertTrue(schemaProps.has("dspPlanManagement"));
+        assertTrue(schemaProps.has("maxCachedPlans"));
+
+        ModelWorkflowService.WorkflowRequest req = new ModelWorkflowService.WorkflowRequest(
+                "finetune", "dsp-base", "dsp-out", null, null, dsFile.toString(), null,
+                "LORA", 8, 16.0, true, 2, 4, 1e-4, "adamw", 512,
+                null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
+                "sdz", true, false, false, true, List.of(),
+                null, null, null, null,
+                Map.of(
+                        "maxTokensPerBatch", 2048,
+                        "dspEnabled", true,
+                        "dspExecutionMode", "CUDA_GRAPHS",
+                        "bucketStrategy", "BUCKETED",
+                        "seqBucketSize", 128,
+                        "dspPlanManagement", "STRICT_SINGLE_PLAN",
+                        "maxCachedPlans", 2
+                ));
+        ObjectNode dry = ModelWorkflowService.startWorkflow(tempDir, tempDir, req, null);
+        assertTrue(dry.path("ok").asBoolean());
+        JsonNode trainCfg = dry.path("args").path("trainingConfig");
+        assertEquals(2048, trainCfg.path("maxTokensPerBatch").asInt());
+        assertTrue(trainCfg.path("dspEnabled").asBoolean());
+        assertEquals("CUDA_GRAPHS", trainCfg.path("dspExecutionMode").asText());
+        assertEquals("BUCKETED", trainCfg.path("bucketStrategy").asText());
+        assertEquals(128, trainCfg.path("seqBucketSize").asInt());
+        assertEquals("STRICT_SINGLE_PLAN", trainCfg.path("dspPlanManagement").asText());
+        assertEquals(2, trainCfg.path("maxCachedPlans").asInt());
     }
 }

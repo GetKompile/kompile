@@ -369,4 +369,180 @@ describe('EvalsPageComponent', () => {
     expect(rows.length).toBe(1);
     expect(rows[0].marginPct).toBeGreaterThan(50);
   });
+
+  it('loads federated categories, tracker records, leaderboard, and remote peer reports', () => {
+    component.onTabChange(3);
+    httpMock.expectOne('/api/agents/chat/evals/categories?peer=all').flush({
+      ok: true,
+      totalCategories: 10,
+      populatedCategories: 1,
+      totalRecords: 1,
+      peersQueried: ['local', 'gpu-box'],
+      categories: [
+        {
+          id: 'coding',
+          label: 'Coding & Software Engineering',
+          description: 'Code tasks',
+          aliases: ['code'],
+          families: ['core'],
+          suiteCount: 1,
+          recordCount: 1,
+          modelCount: 1,
+          peers: ['gpu-box'],
+          bestModel: 'qwen3-coder-32b',
+          bestProvider: 'kompile-serving',
+          bestPeer: 'gpu-box',
+          bestScore: 0.94
+        }
+      ]
+    });
+    httpMock.expectOne('/api/agents/chat/evals/tracker?peer=all&sortBy=recent&limit=100').flush({
+      ok: true,
+      total: 1,
+      returned: 1,
+      offset: 0,
+      limit: 100,
+      peersQueried: ['local', 'gpu-box'],
+      records: [
+        {
+          recordId: 'builtin:coding-1:default',
+          source: 'builtin-report',
+          category: 'coding',
+          tags: [],
+          family: 'core',
+          suiteId: 'coding',
+          arm: 'default',
+          model: 'qwen3-coder-32b',
+          provider: 'kompile-serving',
+          peer: 'gpu-box',
+          localModel: true,
+          score: 0.94,
+          primaryMetricName: 'pass_rate',
+          primaryMetricRaw: 0.94,
+          passedCases: 47,
+          totalCases: 50,
+          errorCount: 0,
+          tokensPerSec: 82.0,
+          reportId: 'coding-1',
+          recordedAt: '2026-12-26T00:00:00Z'
+        }
+      ]
+    });
+    httpMock.expectOne('/api/agents/chat/evals/leaderboard?peer=all&limit=30').flush({
+      ok: true,
+      count: 1,
+      rankings: [
+        {
+          category: 'coding',
+          model: 'qwen3-coder-32b',
+          provider: 'kompile-serving',
+          peer: 'gpu-box',
+          localModel: true,
+          meanScore: 0.94,
+          confidenceAdjustedScore: 0.80,
+          sampleCount: 1,
+          totalCases: 50,
+          totalErrors: 0,
+          errorRate: 0,
+          avgTokensPerSec: 82.0
+        }
+      ]
+    });
+
+    expect(component.categorySummaries.length).toBe(1);
+    expect(component.trackerRecords[0].peer).toBe('gpu-box');
+    expect(component.leaderboardRows[0].model).toBe('qwen3-coder-32b');
+
+    component.openTrackedReport(component.trackerRecords[0]);
+    httpMock.expectOne('/api/agents/chat/evals/peers/gpu-box/reports/coding-1').flush({
+      ok: true,
+      reportId: 'coding-1',
+      jsonPath: '/remote/coding-1-compare.json',
+      modifiedAt: '2026-12-26T00:00:00Z',
+      report: { track: 'coding', arms: [] }
+    });
+    expect(component.activeTabIndex).toBe(2);
+    expect(component.selectedReport?.reportId).toBe('coding-1');
+  });
+
+  it('probes live peer resources and schedules a task by category', () => {
+    component.onTabChange(4);
+    httpMock.expectOne('/api/agents/chat/evals/peers/resources?peer=all').flush({
+      ok: true,
+      peerCount: 2,
+      onlineCount: 2,
+      peers: [
+        {
+          peer: 'gpu-box',
+          hostname: 'gpu-host',
+          online: true,
+          allowModels: true,
+          allowEvals: true,
+          allowHostControl: false,
+          cpuCores: 20,
+          cpuLoad: 0.1,
+          loadAverage1m: 0.5,
+          ramTotalMb: 128000,
+          ramFreeMb: 100000,
+          totalVramMb: 65536,
+          freeVramMb: 48000,
+          gpus: [],
+          activeAgents: 0,
+          runningEvalJobs: 0,
+          runningModels: ['qwen3-coder-32b'],
+          installedModels: ['qwen3-coder-32b'],
+          availabilityScore: 0.91,
+          status: 'idle',
+          sampledAt: '2026-12-26T00:00:00Z'
+        }
+      ]
+    });
+    httpMock.expectOne('/api/agents/chat/evals/categories?peer=all').flush({
+      ok: true,
+      totalCategories: 10,
+      populatedCategories: 0,
+      totalRecords: 0,
+      categories: []
+    });
+    expect(component.peerResources.length).toBe(1);
+
+    component.scheduleTaskType = 'coding';
+    component.scheduleLocalOnly = true;
+    component.runPeerSchedule();
+    const schedReq = httpMock.expectOne('/api/agents/chat/evals/schedule');
+    expect(schedReq.request.method).toBe('POST');
+    expect(schedReq.request.body.taskType).toBe('coding');
+    expect(schedReq.request.body.localOnly).toBeTrue();
+    schedReq.flush({
+      ok: true,
+      category: { id: 'coding', label: 'Coding & Software Engineering', description: 'Code tasks' },
+      hasRecommendation: true,
+      candidateCount: 1,
+      recommended: {
+        peer: 'gpu-box',
+        hostname: 'gpu-host',
+        model: 'qwen3-coder-32b',
+        provider: 'kompile-serving',
+        localModel: true,
+        warmModel: true,
+        dispatchTarget: 'peer://gpu-box/qwen3-coder-32b',
+        compositeScore: 0.91,
+        qualityScore: 0.90,
+        availabilityScore: 0.91,
+        performanceScore: 0.95,
+        evidenceSource: 'category-eval',
+        evalSampleCount: 2,
+        evalMeanScore: 0.94,
+        peerStatus: 'idle',
+        peerFreeVramMb: 48000,
+        peerFreeRamMb: 100000,
+        peerCpuLoad: 0.1,
+        reason: 'coding quality 90%'
+      },
+      rankedCandidates: [],
+      rejectedCandidates: [],
+      peerResources: []
+    });
+    expect(component.scheduleDecision?.recommended?.dispatchTarget).toBe('peer://gpu-box/qwen3-coder-32b');
+  });
 });

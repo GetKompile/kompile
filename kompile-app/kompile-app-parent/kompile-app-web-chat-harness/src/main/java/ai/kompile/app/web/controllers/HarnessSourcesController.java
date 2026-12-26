@@ -190,7 +190,8 @@ public class HarnessSourcesController {
             String enableAsyncDetokenization,
             String enableRuntimeLoraHooks,
             String idleUnloadMinutes,
-            String maxResidentServers) {
+            String maxResidentServers,
+            String maxNewTokens) {
         public LocalModelRuntimeConfigRequest(
                 String modelId,
                 String maxPrefillLength,
@@ -199,7 +200,7 @@ public class HarnessSourcesController {
                 boolean reset) {
             this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
                     null, null, null, null, null, null, null, null, null, null,
-                    null, null, null, null, null, null);
+                    null, null, null, null, null, null, null);
         }
 
         public LocalModelRuntimeConfigRequest(
@@ -227,7 +228,37 @@ public class HarnessSourcesController {
                     pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
                     enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
                     activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
-                    null, null);
+                    null, null, null);
+        }
+
+        public LocalModelRuntimeConfigRequest(
+                String modelId,
+                String maxPrefillLength,
+                String maxKvCacheLength,
+                String prefillChunkSize,
+                boolean reset,
+                String maxStreams,
+                String pagedKvBlockSize,
+                String failClosedMemoryAdmission,
+                String decodePipelineDepth,
+                String pagedKvAttention,
+                String maxQueueDepth,
+                String enableNgramSpeculation,
+                String enableKvPreemption,
+                String enableKvHostSwap,
+                String enablePersistentPrefixCache,
+                String kvCacheQuantFormat,
+                String activeKvQuantFormat,
+                String enableAsyncDetokenization,
+                String enableRuntimeLoraHooks,
+                String idleUnloadMinutes,
+                String maxResidentServers) {
+            this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                    maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth,
+                    pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
+                    enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
+                    activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                    idleUnloadMinutes, maxResidentServers, null);
         }
     }
 
@@ -580,7 +611,7 @@ public class HarnessSourcesController {
                 req.enableKvHostSwap(), req.enablePersistentPrefixCache(),
                 req.kvCacheQuantFormat(), req.activeKvQuantFormat(),
                 req.enableAsyncDetokenization(), req.enableRuntimeLoraHooks(),
-                req.idleUnloadMinutes(), req.maxResidentServers()));
+                req.idleUnloadMinutes(), req.maxResidentServers(), req.maxNewTokens()));
     }
 
     public record LocalModelAdapterLoadRequest(String modelId, String adapterId, String path) {}

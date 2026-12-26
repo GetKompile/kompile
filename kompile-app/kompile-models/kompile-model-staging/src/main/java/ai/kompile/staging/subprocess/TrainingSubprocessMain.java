@@ -39,6 +39,9 @@ import org.nd4j.autodiff.samediff.config.QLoraConfig;
 import org.nd4j.autodiff.samediff.config.SimPOConfig;
 import org.nd4j.autodiff.samediff.config.TaskType;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.peft.PeftModel;
 import org.nd4j.autodiff.samediff.rl.DPOTrainer;
 import org.nd4j.autodiff.samediff.rl.GRPOTrainer;
@@ -209,8 +212,20 @@ public class TrainingSubprocessMain {
     private static void initializeNd4j(TrainingSubprocessArgs args, TrainingSubprocessProgressReporter reporter) {
         reporter.reportLog("INFO", "Initializing ND4J environment...");
         try {
+            boolean dspEnabled = configuredDspEnabled(args);
+            GraphExecutionMode dspMode = configuredDspExecutionMode(args);
+            InferenceSession.setDynamicShapePlanEnabled(dspEnabled);
             Nd4j.getBackend();
-            reporter.reportLog("INFO", "ND4J backend initialized: " + Nd4j.getBackend().getClass().getSimpleName());
+            reporter.reportLog("INFO", String.format(
+                    "ND4J backend initialized: %s | DSP=%s (%s) | maxSeqLen=%d | maxTokensPerBatch=%d | bucket=%s/%d | planMgmt=%s(maxCached=%d)",
+                    Nd4j.getBackend().getClass().getSimpleName(),
+                    dspEnabled, dspMode,
+                    configuredMaximumSequenceLength(),
+                    configuredMaxTokensPerBatch(),
+                    configuredBucketStrategy(),
+                    configuredSeqBucketSize(),
+                    configuredPlanManagement(),
+                    configuredMaxCachedPlans()));
         } catch (Exception e) {
             reporter.reportLog("WARN", "ND4J initialization warning: " + e.getMessage());
         }
@@ -291,6 +306,7 @@ public class TrainingSubprocessMain {
                     peftModel.getTotalParameterCount(),
                     peftModel.getTrainablePercentage()));
 
+            configureGraphDsp(peftModel.getModel(), args);
             runSameDiffTraining(peftModel.getModel(), args, reporter, "lora", peftConfig, peftModel);
         } finally {
             if (peftModel != null) {
@@ -768,6 +784,12 @@ public class TrainingSubprocessMain {
             long globalStep = 0;
             double lastLoss = Double.NaN;
             DataType inType = resolveVariableDataType(sd, inputVar);
+            String prevAlignShapeSig = null;
+            Set<String> seenAlignShapes = new LinkedHashSet<>();
+            String alignPlanMgmt = configuredPlanManagement();
+            int alignMaxCached = configuredMaxCachedPlans();
+            int sequencesPerAlignItem = ("KTO".equals(algorithm) || "GRPO".equals(algorithm)
+                    || "DRGRPO".equals(algorithm) || "DAPO".equals(algorithm) || "PPO".equals(algorithm)) ? 1 : 2;
 
             reporter.reportLog("INFO", String.format(
                     "Starting real %s alignment via %s: %d epoch(s), %d steps/epoch, batchSize=%d, beta=%.3f",
@@ -783,7 +805,22 @@ public class TrainingSubprocessMain {
                     globalStep++;
 
                     List<TrainingSample> batch = nextDatasetBatch(dataset, "alignment", batchSize);
-                    Map<String, INDArray> rawInputs = buildAlignmentBatchInputs(algorithm, inputVar, inType, batch);
+                    Map<String, INDArray> rawInputs = buildAlignmentBatchInputs(algorithm, inputVar, inType, batch, sequencesPerAlignItem);
+                    String shapeSig = alignmentShapeSignature(rawInputs);
+                    if (prevAlignShapeSig != null && !prevAlignShapeSig.equals(shapeSig)) {
+                        boolean mustReset = "STRICT_SINGLE_PLAN".equals(alignPlanMgmt)
+                                || ("BUCKET_GROUPED".equals(alignPlanMgmt)
+                                && !seenAlignShapes.contains(shapeSig)
+                                && seenAlignShapes.size() >= alignMaxCached);
+                        if (mustReset) {
+                            resetGraphDspExecutors(sd);
+                            if (refModel != null) resetGraphDspExecutors(refModel);
+                            seenAlignShapes.clear();
+                        }
+                    }
+                    prevAlignShapeSig = shapeSig;
+                    seenAlignShapes.add(shapeSig);
+
                     double loss;
                     try {
                         loss = trainer.trainStep(rawInputs);
@@ -848,10 +885,28 @@ public class TrainingSubprocessMain {
     private static Map<String, INDArray> buildAlignmentBatchInputs(String algorithm,
                                                                    String inputVar,
                                                                    DataType inType,
-                                                                   List<TrainingSample> batch) {
+                                                                   List<TrainingSample> batch,
+                                                                   int sequencesPerItem) {
         Map<String, INDArray> inputs = new LinkedHashMap<>();
-        int bSize = batch.size();
-        int seqLen = 32;
+        int maxSeqCap = effectiveMaximumSequenceLength(sequencesPerItem);
+        int rawMax = 1;
+        for (TrainingSample s : batch) {
+            if ("KTO".equals(algorithm)) {
+                String text = s.chosenValue() != null ? String.valueOf(s.chosenValue())
+                        : (s.labelValue() != null ? String.valueOf(s.labelValue()) : String.valueOf(s.inputValue()));
+                rawMax = Math.max(rawMax, sequenceLength(text));
+            } else if ("GRPO".equals(algorithm) || "DRGRPO".equals(algorithm) || "DAPO".equals(algorithm) || "PPO".equals(algorithm)) {
+                rawMax = Math.max(rawMax, sequenceLength(s.inputValue() != null ? String.valueOf(s.inputValue()) : ""));
+            } else {
+                String prompt = s.inputValue() != null ? String.valueOf(s.inputValue()) + "\n" : "";
+                String cText = s.chosenValue() != null ? String.valueOf(s.chosenValue())
+                        : (s.labelValue() != null ? String.valueOf(s.labelValue()) : "");
+                String rText = s.rejectedValue() != null ? String.valueOf(s.rejectedValue()) : "";
+                rawMax = Math.max(rawMax, Math.max(sequenceLength(prompt + cText), sequenceLength(prompt + rText)));
+            }
+        }
+        int seqLen = bucketSequenceLength(Math.max(4, rawMax), maxSeqCap);
+        int bSize = enforceMaxTokensBatchSize(batch.size(), seqLen, sequencesPerItem);
         if ("KTO".equals(algorithm)) {
             long[][] ids = new long[bSize][seqLen];
             float[] des = new float[bSize];
@@ -1291,6 +1346,7 @@ public class TrainingSubprocessMain {
             File modelFile = resolveModelFile(args.modelId());
             if (modelFile != null && modelFile.exists()) {
                 SameDiff sd = SameDiff.load(modelFile, true);
+                configureGraphDsp(sd, args);
                 reporter.reportLog("INFO", "Loaded SameDiff model from: " + modelFile.getAbsolutePath());
                 reporter.reportLog("INFO", "Model variables: " + sd.variables().size() +
                         ", inputs: " + sd.inputs() + ", outputs: " + sd.outputs());
@@ -1946,7 +2002,7 @@ public class TrainingSubprocessMain {
     }
 
     private static int inferSequenceWidth(String variableName, List<TrainingSample> batch) {
-        int configuredMaximum = configuredMaximumSequenceLength();
+        int configuredMaximum = effectiveMaximumSequenceLength(1);
         int width = 1;
         for (TrainingSample sample : batch) {
             Object value = sampleValue(sample, variableName, true);
@@ -1955,7 +2011,7 @@ public class TrainingSubprocessMain {
                 width = Math.max(width, Math.min(candidate, configuredMaximum));
             }
         }
-        return width;
+        return bucketSequenceLength(width, configuredMaximum);
     }
 
     private static int configuredMaximumSequenceLength() {
@@ -1969,6 +2025,175 @@ public class TrainingSubprocessMain {
             }
         }
         return 512;
+    }
+
+    private static int configuredMaxTokensPerBatch() {
+        TrainingSubprocessArgs args = currentArgs;
+        if (args != null && args.options() != null) {
+            for (String key : List.of("maxTokensPerBatch", "maxTokens")) {
+                Object value = args.options().get(key);
+                if (value instanceof Number number && number.intValue() > 0) {
+                    return number.intValue();
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static int effectiveMaximumSequenceLength(int sequencesPerItem) {
+        int base = Math.max(2, configuredMaximumSequenceLength());
+        int maxTokens = configuredMaxTokensPerBatch();
+        if (maxTokens <= 0) return base;
+        return Math.min(base, Math.max(2, maxTokens / Math.max(1, sequencesPerItem)));
+    }
+
+    private static int enforceMaxTokensBatchSize(int batchSize, int seqLen, int sequencesPerItem) {
+        int base = Math.max(MIN_TRAINING_BATCH_SIZE, batchSize);
+        int maxTokens = configuredMaxTokensPerBatch();
+        if (maxTokens <= 0) return base;
+        int tokensPerItem = Math.max(1, seqLen * Math.max(1, sequencesPerItem));
+        return Math.max(MIN_TRAINING_BATCH_SIZE, Math.min(base, Math.max(1, maxTokens / tokensPerItem)));
+    }
+
+    private static boolean configuredDspEnabled(TrainingSubprocessArgs args) {
+        if (args != null && args.options() != null && args.options().containsKey("dspEnabled")) {
+            Object v = args.options().get("dspEnabled");
+            if (v instanceof Boolean b) return b;
+            if (v != null) return Boolean.parseBoolean(String.valueOf(v));
+        }
+        return true;
+    }
+
+    private static GraphExecutionMode configuredDspExecutionMode(TrainingSubprocessArgs args) {
+        if (args != null && args.options() != null) {
+            Object v = args.options().get("dspExecutionMode");
+            if (v != null) {
+                String norm = String.valueOf(v).trim().toUpperCase(Locale.ROOT).replace('-', '_');
+                if ("NATIVE".equals(norm) || "NATIVE_OPS".equals(norm) || "LEGACY".equals(norm)) {
+                    return GraphExecutionMode.SLOT_BY_SLOT;
+                }
+                try {
+                    return GraphExecutionMode.valueOf(norm);
+                } catch (IllegalArgumentException ignored) {
+                    // fall back to AUTO
+                }
+            }
+        }
+        return GraphExecutionMode.AUTO;
+    }
+
+    private static String configuredBucketStrategy() {
+        TrainingSubprocessArgs args = currentArgs;
+        if (args != null && args.options() != null) {
+            Object v = args.options().get("bucketStrategy");
+            if (v != null) {
+                String norm = String.valueOf(v).trim().toUpperCase(Locale.ROOT).replace('-', '_');
+                if ("FIXED".equals(norm) || "FIXED_MAX_LENGTH".equals(norm) || "PAD_TO_MAX".equals(norm)) return "FIXED";
+                if ("DYNAMIC".equals(norm) || "NONE".equals(norm) || "EXACT".equals(norm)) return "DYNAMIC";
+                return "BUCKETED";
+            }
+        }
+        return "BUCKETED";
+    }
+
+    private static int configuredSeqBucketSize() {
+        TrainingSubprocessArgs args = currentArgs;
+        if (args != null && args.options() != null) {
+            Object v = args.options().get("seqBucketSize");
+            if (v instanceof Number n && n.intValue() > 0) {
+                return Math.max(8, n.intValue());
+            }
+        }
+        return 64;
+    }
+
+    private static String configuredPlanManagement() {
+        TrainingSubprocessArgs args = currentArgs;
+        if (args != null && args.options() != null) {
+            Object v = args.options().get("dspPlanManagement");
+            if (v != null) {
+                String norm = String.valueOf(v).trim().toUpperCase(Locale.ROOT).replace('-', '_');
+                if ("STRICT_SINGLE_PLAN".equals(norm) || "RESET_ON_SHAPE_CHANGE".equals(norm)) return "STRICT_SINGLE_PLAN";
+                if ("AUTO".equals(norm)) return "AUTO";
+                return "BUCKET_GROUPED";
+            }
+        }
+        return "BUCKET_GROUPED";
+    }
+
+    private static int configuredMaxCachedPlans() {
+        TrainingSubprocessArgs args = currentArgs;
+        if (args != null && args.options() != null) {
+            Object v = args.options().get("maxCachedPlans");
+            if (v instanceof Number n && n.intValue() > 0) {
+                return n.intValue();
+            }
+        }
+        return 3;
+    }
+
+    static int bucketSequenceLength(int rawLen, int maxCap) {
+        int cap = Math.max(1, maxCap);
+        int clamped = Math.max(1, Math.min(rawLen, cap));
+        String strategy = configuredBucketStrategy();
+        if ("FIXED".equals(strategy)) return cap;
+        if ("DYNAMIC".equals(strategy)) return clamped;
+        int stride = Math.max(1, Math.min(configuredSeqBucketSize(), cap));
+        int rounded = ((clamped + stride - 1) / stride) * stride;
+        return Math.min(cap, Math.max(stride, rounded));
+    }
+
+    private static void configureGraphDsp(SameDiff sd, TrainingSubprocessArgs args) {
+        if (sd == null) return;
+        boolean enabled = configuredDspEnabled(args);
+        InferenceSession.setDynamicShapePlanEnabled(enabled);
+        GraphExecutionMode mode = configuredDspExecutionMode(args);
+        sd.setGraphExecutionMode(mode);
+        SameDiff gradFn = sd.getFunction("grad");
+        if (gradFn != null && gradFn != sd) {
+            gradFn.setGraphExecutionMode(mode);
+        }
+    }
+
+    private static String alignmentShapeSignature(Map<String, INDArray> inputs) {
+        if (inputs == null || inputs.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, INDArray> e : inputs.entrySet()) {
+            if (e.getValue() != null) {
+                if (sb.length() > 0) sb.append(';');
+                sb.append(e.getKey()).append('=').append(Arrays.toString(e.getValue().shape()));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void resetGraphDspExecutors(SameDiff sd) {
+        if (sd == null) return;
+        try {
+            InferenceSession lastTs = sd.getLastTrainingSession();
+            if (lastTs != null && lastTs.getDynamicShapePlanExecutor() != null) {
+                lastTs.getDynamicShapePlanExecutor().resetForNextPage();
+            }
+        } catch (Throwable ignored) {}
+        try {
+            SameDiff gradFn = sd.getFunction("grad");
+            if (gradFn != null && gradFn.getSessions() != null) {
+                for (InferenceSession s : gradFn.getSessions().values()) {
+                    if (s != null && s.getDynamicShapePlanExecutor() != null) {
+                        s.getDynamicShapePlanExecutor().resetForNextPage();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (sd.getSessions() != null) {
+                for (InferenceSession s : sd.getSessions().values()) {
+                    if (s != null && s.getDynamicShapePlanExecutor() != null) {
+                        s.getDynamicShapePlanExecutor().resetForNextPage();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static int sequenceLength(Object value) {
@@ -2528,7 +2753,19 @@ public class TrainingSubprocessMain {
         long coloringSaved = 0;
         if (sd != null) {
             try {
-                DspHandle dsp = sd.dsp();
+                // During training (fit / RLAlignmentTrainer / DistillationTrainer), DSP executes
+                // primarily on the grad function or lastTrainingSession rather than parent inference.
+                DspHandle dsp = null;
+                SameDiff gradFn = sd.getFunction("grad");
+                if (gradFn != null) {
+                    DspHandle gradDsp = gradFn.dsp();
+                    if (gradDsp.getNativePlanHandle() != null && !gradDsp.getNativePlanHandle().isNull()) {
+                        dsp = gradDsp;
+                    }
+                }
+                if (dsp == null) {
+                    dsp = sd.dsp();
+                }
                 segWarmup = Math.max(0, dsp.lastExecSegmentsWarmup());
                 segReplayed = Math.max(0, dsp.lastExecSegmentsReplayed());
                 segCaptured = Math.max(0, dsp.lastExecSegmentsCaptured());

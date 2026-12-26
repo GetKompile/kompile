@@ -1192,11 +1192,14 @@ public final class BuiltinEvalService {
             String track = root.path("track").asText("");
             String baseline = root.path("baseline").asText("");
             String family = inferFamily(track, jsonFile);
+            EvalCategory category = EvalCategory.forSuiteAndFamily(track, family);
 
             ObjectNode node = MAPPER.createObjectNode();
             node.put("reportId", reportId);
             node.put("track", track);
             node.put("family", family);
+            node.put("category", category.id());
+            node.put("categoryLabel", category.label());
             node.put("baseline", baseline);
             node.put("jsonPath", jsonFile.toString());
             Path mdFile = jsonFile.resolveSibling(reportId + "-compare.md");

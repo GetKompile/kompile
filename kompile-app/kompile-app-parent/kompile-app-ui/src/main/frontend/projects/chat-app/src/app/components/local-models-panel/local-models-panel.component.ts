@@ -105,6 +105,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   localRuntimeStreamsInput = 'auto';
   localRuntimeIdleUnloadInput = 'auto';
   localRuntimeMaxResidentInput = 'auto';
+  localRuntimeMaxNewTokensInput = 'auto';
   localRuntimePagedBlockInput = 'auto';
   localRuntimeDecodeDepthInput = 'auto';
   localRuntimeFailClosedInput = 'auto';
@@ -823,6 +824,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     this.localRuntimeStreamsInput = overrides?.maxStreams == null ? 'auto' : String(overrides.maxStreams);
     this.localRuntimeIdleUnloadInput = overrides?.idleUnloadMinutes == null ? 'auto' : String(overrides.idleUnloadMinutes);
     this.localRuntimeMaxResidentInput = overrides?.maxResidentServers == null ? 'auto' : String(overrides.maxResidentServers);
+    this.localRuntimeMaxNewTokensInput = overrides?.maxNewTokens == null ? 'auto' : String(overrides.maxNewTokens);
     this.localRuntimePagedBlockInput = overrides?.pagedKvBlockSize == null ? 'auto' : String(overrides.pagedKvBlockSize);
     this.localRuntimeDecodeDepthInput = overrides?.decodePipelineDepth == null ? 'auto' : String(overrides.decodePipelineDepth);
     this.localRuntimeFailClosedInput = overrides?.failClosedMemoryAdmission == null ? 'auto' : (overrides.failClosedMemoryAdmission ? 'on' : 'off');
@@ -852,6 +854,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           maxStreams: this.localRuntimeStreamsInput.trim() || 'auto',
           idleUnloadMinutes: this.localRuntimeIdleUnloadInput.trim() || 'auto',
           maxResidentServers: !modelId ? (this.localRuntimeMaxResidentInput.trim() || 'auto') : undefined,
+          maxNewTokens: this.localRuntimeMaxNewTokensInput.trim() || 'auto',
           pagedKvBlockSize: this.localRuntimePagedBlockInput.trim() || 'auto',
           decodePipelineDepth: this.localRuntimeDecodeDepthInput.trim() || 'auto',
           failClosedMemoryAdmission: this.localRuntimeFailClosedInput || 'auto',

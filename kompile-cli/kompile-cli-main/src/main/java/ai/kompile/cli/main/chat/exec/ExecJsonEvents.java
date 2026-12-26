@@ -195,12 +195,22 @@ public final class ExecJsonEvents {
                     n.set("data", event.data());
                 }
             }
+            case COMPACTION -> {
+                n.put("type", "compaction");
+                n.put("session_id", event.sessionId());
+                if (event.data() != null && event.data().isObject()) {
+                    event.data().fields().forEachRemaining(e -> n.set(e.getKey(), e.getValue()));
+                }
+            }
             case RUN_COMPLETED -> {
                 n.put("type", "result");
                 n.put("text", event.text());
                 n.put("session_id", event.sessionId());
                 n.put("tools", parseInt(event.message()));
                 n.put("exit", event.exitCode());
+                if ("true".equalsIgnoreCase(event.metadata().get("hasMoreOutput"))) {
+                    n.put("hasMoreOutput", true);
+                }
             }
             case RUN_FAILED -> {
                 n.put("type", "error");

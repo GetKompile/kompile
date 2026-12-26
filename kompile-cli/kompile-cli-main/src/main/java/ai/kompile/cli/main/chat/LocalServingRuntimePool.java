@@ -57,6 +57,7 @@ public final class LocalServingRuntimePool {
     public static final String ACTIVE_KV_QUANT_FORMAT_PROPERTY = "kompile.local.serving.activeKvQuantFormat";
     public static final String ASYNC_DETOKENIZATION_PROPERTY = "kompile.local.serving.enableAsyncDetokenization";
     public static final String RUNTIME_LORA_HOOKS_PROPERTY = "kompile.local.serving.enableRuntimeLoraHooks";
+    public static final String MAX_NEW_TOKENS_PROPERTY = "kompile.local.serving.maxNewTokens";
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 1;
@@ -381,6 +382,9 @@ public final class LocalServingRuntimePool {
         if (effective.enableRuntimeLoraHooks() != null) {
             options.put("enableRuntimeLoraHooks", effective.enableRuntimeLoraHooks());
         }
+        if (effective.maxNewTokens() != null) {
+            options.put("maxNewTokens", effective.maxNewTokens());
+        }
     }
 
     /**
@@ -437,12 +441,16 @@ public final class LocalServingRuntimePool {
         Boolean enableRuntimeLoraHooks = resolveNullableBoolean(
                 options, "enableRuntimeLoraHooks", RUNTIME_LORA_HOOKS_PROPERTY,
                 persisted.enableRuntimeLoraHooks());
+        Integer maxNewTokens = resolveNullablePositiveInt(
+                options, "maxNewTokens", MAX_NEW_TOKENS_PROPERTY,
+                persisted.maxNewTokens());
         return new LocalModelRuntimeConfig.RuntimeOverrides(
                 maxPrefill, maxKv, prefillChunk,
                 maxStreams, pagedKvBlockSize, failClosed, decodePipelineDepth, pagedKvAttention,
                 maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
                 enablePersistentPrefixCache,
-                kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks);
+                kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                null, null, maxNewTokens);
     }
 
     /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */

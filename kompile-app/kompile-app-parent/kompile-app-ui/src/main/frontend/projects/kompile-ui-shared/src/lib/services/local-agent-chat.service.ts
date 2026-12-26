@@ -407,6 +407,7 @@ export interface HarnessReconnectBookmark {
   currentMessageId?: string;
   lastMessageId?: string;
   messageStartIndex?: number;
+  thinkingBuffer?: string;
   agent: AgentProvider;
 }
 export interface HarnessControlReply {
@@ -630,7 +631,8 @@ export class LocalAgentChatService extends BaseService {
       backendUrl: this.backendUrl, expiresAt: Date.now() + 33 * 60_000, seed: session,
       messageStart: this.liveMessageStart, agent: this.liveAgent, cursor: this.lastEventId, turnId: this.liveTurnId,
       currentMessageId: this.currentStreamingMessage?.id, lastMessageId: this.lastLiveMessage?.id,
-      messageStartIndex: this.visibleMessageStart };
+      messageStartIndex: this.visibleMessageStart,
+      thinkingBuffer: this.thinkingBuffer || undefined };
     try {
       const json = JSON.stringify(value, (key, field) => key === 'agent' && field
         ? { name: field.name, displayName: field.displayName, agentType: field.agentType }
@@ -754,8 +756,10 @@ export class LocalAgentChatService extends BaseService {
       ? session.messages.find(message => message.id === saved.currentMessageId) || null
       : session.messages[session.messages.length - 1];
     this.resetContentBuffer();
+    this.thinkingBuffer = typeof saved.thinkingBuffer === 'string' ? saved.thinkingBuffer : '';
+    this.thinkingBoundary = false;
     this.accumulateContent(this.currentStreamingMessage?.content || '');
-    this.streamingContent$.next(this.getCurrentContent());
+    this.streamingContent$.next(this.renderThinkingPrefix() + this.getCurrentContent());
     this.currentAbortController = new AbortController(); this.isStreaming$.next(true);
     const owner = this.currentAbortController;
     // The page was reloaded or away: the saved seed is a snapshot, the transcript is the record.
@@ -918,7 +922,7 @@ export class LocalAgentChatService extends BaseService {
   private startLiveTurn(session: LocalAgentSession, data: { turnId: number; source: string; text: string }): void {
     if (!Number.isSafeInteger(data.turnId) || data.turnId <= this.liveTurnId || !this.liveAgent) return;
     if (data.turnId !== this.liveTurnId + 1 && !this.transcriptStale) throw new Error('Missing live turn boundary');
-    this.thinkingBuffer = ''; // thinking is per-turn chrome; never leaks across turns
+    this.resetThinkingBuffer(); // thinking is per-turn chrome; never leaks across turns
     if (data.source !== 'initial') {
       const input = createUserMessage(session.id, data.text || '');
       input.id = `${this.currentProcessId}-turn-${data.turnId}-input`;
@@ -1092,20 +1096,42 @@ export class LocalAgentChatService extends BaseService {
 
   /** Accumulated model reasoning for the current turn (display-only). */
   private thinkingBuffer = '';
+  private thinkingBoundary = false;
+
+  private appendThinking(delta: string): void {
+    if (!delta) return;
+    if (this.thinkingBoundary && this.thinkingBuffer.length > 0) {
+      this.thinkingBuffer += '\n\n';
+    }
+    this.thinkingBoundary = false;
+    this.thinkingBuffer += delta;
+  }
+
+  private markThinkingBoundary(): void {
+    if (this.thinkingBuffer.length > 0) {
+      this.thinkingBoundary = true;
+    }
+  }
+
+  private resetThinkingBuffer(): void {
+    this.thinkingBuffer = '';
+    this.thinkingBoundary = false;
+  }
 
   /** <thinking> block renderer prefix; empty when no reasoning has streamed. */
   private renderThinkingPrefix(closed = false, hasBody?: boolean): string {
     if (this.thinkingBuffer.length === 0) return '';
+    const safeThinking = this.thinkingBuffer.replace(/<\/thinking>/g, '&lt;/thinking&gt;');
     if (closed) {
       return hasBody
-        ? '<thinking>' + this.thinkingBuffer + '</thinking>\n\n'
-        : '<thinking>' + this.thinkingBuffer + '</thinking>';
+        ? '<thinking>' + safeThinking + '</thinking>\n\n'
+        : '<thinking>' + safeThinking + '</thinking>';
     }
     // While thinking is the only content the block is still open (renderer
     // shows a live cursor); once answer text or a tool call follows, close it.
     return this.getCurrentContent().length === 0 && !this.currentStreamingMessage?.toolUses?.length
-      ? '<thinking>' + this.thinkingBuffer
-      : '<thinking>' + this.thinkingBuffer + '</thinking>\n\n';
+      ? '<thinking>' + safeThinking
+      : '<thinking>' + safeThinking + '</thinking>\n\n';
   }
 
   /**
@@ -1272,8 +1298,12 @@ export class LocalAgentChatService extends BaseService {
       .filter(m => m.role === 'USER' || m.role === 'ASSISTANT')
       .map(m => ({
         role: m.role,
-        content: m.content
-      }));
+        // Keep thinking visible in the UI transcript without sending display-only chrome back to the model.
+        content: m.role === 'ASSISTANT'
+          ? m.content.replace(/<thinking>[\s\S]*?<\/thinking>\s*/g, '')
+          : m.content
+      }))
+      .filter(m => m.role === 'USER' || m.content.trim().length > 0);
   }
 
   /**
@@ -1298,7 +1328,7 @@ export class LocalAgentChatService extends BaseService {
       this.harnessActivity = null;
       this.setRunStatus(null);
       this.liveTurnTexts = [];
-      this.thinkingBuffer = '';
+      this.resetThinkingBuffer();
       this.liveInputHistory = [];
       this.saveReconnectBookmark(session); // Publish identity before a navigation or Stop can race the acknowledgement.
 
@@ -1579,6 +1609,7 @@ export class LocalAgentChatService extends BaseService {
               case 'chunk':
                 if (typeof parsed === 'string') {
                   if (this.runStatus) this.setRunStatus(null);
+                  this.markThinkingBoundary();
                   this.accumulateContent(parsed);
                   emitContentUpdate();
                 }
@@ -1590,7 +1621,7 @@ export class LocalAgentChatService extends BaseService {
                 // renderer shows the same collapsible thinking UI as the CLI REPL.
                 if (typeof parsed === 'string' && parsed.length > 0) {
                   if (this.runStatus) this.setRunStatus(null);
-                  this.thinkingBuffer += parsed;
+                  this.appendThinking(parsed);
                   if (this.currentStreamingMessage) emitContentUpdate();
                 }
                 break;
@@ -1620,6 +1651,7 @@ export class LocalAgentChatService extends BaseService {
                 const call = this.toToolCall(parsed);
                 this.toolUse$.next(call);
                 this.recordToolCall(call);
+                this.markThinkingBoundary();
                 if (this.thinkingBuffer) emitContentUpdate(); // closes the reasoning block above the call
                 break;
               }
@@ -1822,13 +1854,15 @@ export class LocalAgentChatService extends BaseService {
         // The run's result text carries no reasoning: keep the streamed block above it, closed.
         this.currentStreamingMessage.content = this.renderThinkingPrefix(true, true) + data.content;
       } else if (this.thinkingBuffer.length > 0) {
-        // Thinking streamed but no answer text (e.g. turn ended during reasoning):
-        // keep the reasoning visible and closed instead of dropping it.
-        this.currentStreamingMessage.content = this.renderThinkingPrefix(true, false);
+        // Thinking streamed with no terminal content (e.g. turn ended during reasoning or transcript fallback):
+        // keep any streamed body and close the reasoning block instead of dropping either.
+        const body = this.getCurrentContent();
+        this.currentStreamingMessage.content = this.renderThinkingPrefix(true, body.length > 0) + body;
       }
       if (data.rawResponse) {
         this.currentStreamingMessage.rawResponse = data.rawResponse;
       }
+      this.currentStreamingMessage.hasMoreOutput = data.hasMoreOutput === true;
 
       this.storageService.updateSession(session);
       const completed = this.currentStreamingMessage;
@@ -1949,7 +1983,8 @@ export class LocalAgentChatService extends BaseService {
       if (diagnostics) {
         this.currentStreamingMessage.errorDiagnostics = diagnostics;
       }
-      this.currentStreamingMessage.content = this.getCurrentContent() || `Error: ${errorMessage}`;
+      const body = this.getCurrentContent() || `Error: ${errorMessage}`;
+      this.currentStreamingMessage.content = this.renderThinkingPrefix(true, body.length > 0) + body;
       this.currentStreamingMessage.latencyMs = Date.now() - this.streamStartTime;
 
       this.storageService.updateSession(session);
@@ -2003,7 +2038,9 @@ export class LocalAgentChatService extends BaseService {
     // Update current message
     if (this.currentStreamingMessage) {
       this.currentStreamingMessage.streaming = false;
-      this.currentStreamingMessage.content = this.getCurrentContent() + '\n\n[Stopped]';
+      const body = this.getCurrentContent();
+      const stoppedBody = body ? `${body}\n\n[Stopped]` : '[Stopped]';
+      this.currentStreamingMessage.content = this.renderThinkingPrefix(true, true) + stoppedBody;
       this.currentStreamingMessage.latencyMs = Date.now() - this.streamStartTime;
     }
 
@@ -2441,9 +2478,10 @@ export class LocalAgentChatService extends BaseService {
   // ═══════════════════════════════════════════════════════════════════════════════
 
   /** The context budget of the model behind an agent (window, output cap, input budget). */
-  getContextBudget(agentName: string, workingDirectory?: string): Observable<ContextBudget> {
+  getContextBudget(agentName: string, workingDirectory?: string, sessionId?: string): Observable<ContextBudget> {
     const params: { [key: string]: string } = { agentName };
     if (workingDirectory) params['workingDirectory'] = workingDirectory;
+    if (sessionId) params['sessionId'] = sessionId;
     return this.http.get<ContextBudget>(
       `${this.backendUrl}/agents/chat/context-budget`,
       { params });
@@ -2454,10 +2492,14 @@ export class LocalAgentChatService extends BaseService {
    * the agent's own lane and returns the compacted history to adopt.
    */
   compactChat(agentName: string, chatHistory: ChatHistoryEntry[],
-              focusInstruction?: string): Observable<CompactChatResponse> {
+              focusInstruction?: string, sessionId?: string,
+              workingDirectory?: string): Observable<CompactChatResponse> {
+    const body: Record<string, unknown> = { agentName, chatHistory, focusInstruction };
+    if (sessionId) body['sessionId'] = sessionId;
+    if (workingDirectory) body['workingDirectory'] = workingDirectory;
     return this.http.post<CompactChatResponse>(
       `${this.backendUrl}/agents/chat/compact`,
-      { agentName, chatHistory, focusInstruction });
+      body);
   }
 
   /**

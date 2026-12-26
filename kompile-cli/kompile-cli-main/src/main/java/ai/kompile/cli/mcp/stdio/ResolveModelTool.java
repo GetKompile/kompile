@@ -28,6 +28,7 @@ import java.util.function.Supplier;
 /** Route discovery shared by direct chat, stdio MCP, and daemon MCP. Never runs a model turn. */
 public class ResolveModelTool implements CliTool {
     private final ObjectMapper mapper;
+    private final Path workDir;
     private final Supplier<ChatConfig> configuration;
 
     public ResolveModelTool(ObjectMapper mapper, Path workDir) {
@@ -39,6 +40,7 @@ public class ResolveModelTool implements CliTool {
 
     public ResolveModelTool(ObjectMapper mapper, Path workDir, Supplier<ChatConfig> configuration) {
         this.mapper = mapper == null ? JsonUtils.standardMapper() : mapper;
+        this.workDir = workDir;
         this.configuration = configuration;
     }
 
@@ -64,12 +66,20 @@ public class ResolveModelTool implements CliTool {
         schema.put("type", "object");
         var props = schema.putObject("properties");
         props.putObject("action").put("type", "string").putArray("enum")
-                .add("providers").add("families").add("models");
-        props.putObject("provider").put("type", "string").put("description", "Required for models; registered provider id.");
+                .add("providers").add("families").add("models").add("schedule");
+        props.putObject("provider").put("type", "string").put("description", "Required for models; registered provider id (optional filter for schedule).");
         props.putObject("authentication_method").put("type", "string").put("description",
                 "Auth route: " + ChatConfig.ANTHROPIC_AUTH_ROUTES + ". Same-provider omission inherits the selected route.")
                 .putArray("enum").add("oauth").add("native").add("api-key");
-        props.putObject("query").put("type", "string").put("description", "Case-insensitive model-id substring.");
+        props.putObject("query").put("type", "string").put("description", "Case-insensitive model-id substring (or preferred model filter for schedule).");
+        props.putObject("task_type").put("type", "string").put("description",
+                "Required for action=schedule: canonical eval category or task type (coding, reasoning, grounding, long-context, memory, computer-use, structured-data, multilingual, throughput, general).");
+        props.putObject("local_only").put("type", "boolean").put("description",
+                "For action=schedule: restrict candidates to locally hosted models on local or paired peers.");
+        props.putObject("min_free_vram_mb").put("type", "integer").put("minimum", 0).put("description",
+                "For action=schedule: minimum free GPU VRAM (MB) required on the selected peer.");
+        props.putObject("min_quality_score").put("type", "number").put("minimum", 0).put("maximum", 1).put("description",
+                "For action=schedule: minimum eval quality score [0.0..1.0].");
         schema.putArray("required").add("action");
         return schema;
     }
@@ -80,7 +90,7 @@ public class ResolveModelTool implements CliTool {
     }
 
     public ToolResult execute(Map<String, Object> arguments) {
-        for (String selector : List.of("action", "provider", "authentication_method", "query")) {
+        for (String selector : List.of("action", "provider", "authentication_method", "query", "task_type")) {
             if (arguments.containsKey(selector) && !(arguments.get(selector) instanceof String)) {
                 return ToolResult.error(selector + " must be a string");
             }
@@ -91,12 +101,49 @@ public class ResolveModelTool implements CliTool {
                 case "families" -> ToolResult.success(id(), mapper.createObjectNode()
                         .set("families", mapper.valueToTree(ModelRouting.familyCatalog())).toString());
                 case "models" -> modelsResult(arguments);
-                default -> ToolResult.error("action must be providers, families, or models");
+                case "schedule" -> scheduleResult(arguments);
+                default -> ToolResult.error("action must be providers, families, models, or schedule");
             };
         } catch (Exception failure) {
             return ToolResult.error("Route discovery failed: " + failure.getMessage()
                     + ". Correct provider/authentication_method; no account fallback was attempted.");
         }
+    }
+
+    private ToolResult scheduleResult(Map<String, Object> arguments) {
+        String taskType = text(arguments, "task_type");
+        if (taskType.isEmpty()) {
+            return ToolResult.error("task_type is required for action=schedule (e.g. coding, reasoning, grounding, long-context, computer-use, structured-data, throughput).");
+        }
+        boolean localOnly = Boolean.TRUE.equals(arguments.get("local_only"));
+        Long minVram = arguments.get("min_free_vram_mb") instanceof Number n ? n.longValue() : null;
+        Double minScore = arguments.get("min_quality_score") instanceof Number n ? n.doubleValue() : null;
+        String prefModel = text(arguments, "query");
+        String reqProvider = text(arguments, "provider");
+
+        ai.kompile.cli.main.sync.PeerTaskScheduler.ScheduleRequest req =
+                new ai.kompile.cli.main.sync.PeerTaskScheduler.ScheduleRequest(
+                        taskType, localOnly,
+                        prefModel.isEmpty() ? null : prefModel,
+                        reqProvider.isEmpty() ? null : reqProvider,
+                        List.of(), List.of(), minScore, minVram, null, null, null, null, null, 10);
+        ai.kompile.cli.main.sync.PeerTaskScheduler.ScheduleDecision decision =
+                ai.kompile.cli.main.sync.PeerTaskRouteResolver.scheduleDirect(workDir, req);
+
+        ObjectNode out = ai.kompile.cli.main.sync.PeerTaskScheduler.toJson(decision);
+        if (decision.recommended() != null) {
+            ai.kompile.cli.main.sync.PeerTaskRouteResolver.ResolvedRoute route =
+                    ai.kompile.cli.main.sync.PeerTaskRouteResolver.toResolvedRoute(
+                            decision.category(), decision.recommended(), decision);
+            out.set("taskArguments", route.toTaskArgumentsJson(mapper));
+            out.set("crawlArguments", route.toCrawlArgumentsJson(mapper));
+            out.put("guidance", "Pass task_type=\"" + decision.category().id()
+                    + "\" directly to task/multi_task/quorum_task/crawl_source/crawl_documents for automatic peer scheduling, "
+                    + "or copy taskArguments / crawlArguments explicitly.");
+        } else {
+            out.put("guidance", "No peer/model matched the scheduling constraints. Relax filters or record/run evals for this category.");
+        }
+        return ToolResult.success(id(), out.toString());
     }
 
     private ToolResult providersResult() {

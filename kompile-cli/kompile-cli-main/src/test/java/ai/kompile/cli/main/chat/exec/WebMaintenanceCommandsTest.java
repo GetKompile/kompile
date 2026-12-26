@@ -57,12 +57,16 @@ class WebMaintenanceCommandsTest {
         assertTrue(resolve("/passthrough").text().contains("agent menu"));
         assertTrue(resolve("/image").text().contains("attach button"));
         assertTrue(resolve("/resume").text().contains("/sessions"));
-        for (String name : new String[]{"compact", "auto-dequeue", "direction", "deflection", "rag"}) {
+        for (String name : new String[]{"auto-dequeue", "direction", "deflection", "rag"}) {
             WebCommandResolver.Resolution answer = resolve("/" + name);
             assertEquals(WebCommandResolver.Status.LIVE_SESSION_REQUIRED, answer.status(), name);
             assertFalse(answer.text().contains("durable live-session runtime"), answer.text());
         }
-        assertTrue(resolve("/compact").text().contains("/auto-compact"));
+        assertEquals(ChatCommandCatalog.WebSupport.SUPPORTED, ChatCommandCatalog.webSupport("compact"));
+        WebCommandResolver.Resolution compactRes = resolve("/compact preserve tests");
+        assertEquals(WebCommandResolver.Status.COMPLETED, compactRes.status());
+        assertEquals("compact", compactRes.data().path("action").asText());
+        assertEquals("preserve tests", compactRes.data().path("focus").asText());
         assertTrue(ChatCommandCatalog.answersInPassthrough("title"));
     }
 

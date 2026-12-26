@@ -9,6 +9,7 @@
  */
 package ai.kompile.app.subprocess;
 
+import ai.kompile.app.subprocess.posttrain.DspTrainingPlanManager;
 import ai.kompile.app.subprocess.posttrain.PostTrainData;
 import ai.kompile.app.subprocess.posttrain.PostTrainVerifiers;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -678,6 +679,152 @@ class ModelWorkflowSubprocessMainTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void tokenBudgetedBucketedCollationBoundsTokensAndGroupsShapesForDsp() {
+        DspTrainingPlanManager planManager = DspTrainingPlanManager.fromConfig(Map.of(
+                "dspEnabled", true,
+                "dspExecutionMode", "AUTO",
+                "maxTokensPerBatch", 32,
+                "bucketStrategy", "BUCKETED",
+                "seqBucketSize", 8,
+                "dspPlanManagement", "BUCKET_GROUPED",
+                "maxCachedPlans", 2
+        ), null);
+
+        List<PostTrainData.TokenizedSample> samples = List.of(
+                sampleOfLen(5), sampleOfLen(6), sampleOfLen(14), sampleOfLen(7),
+                sampleOfLen(15), sampleOfLen(13), sampleOfLen(20), sampleOfLen(4));
+
+        List<PostTrainData.SftBatch> batches = PostTrainData.collateSftBatches(
+                samples, 4, DataType.INT32, 0, 32, planManager);
+        try {
+            assertFalse(batches.isEmpty());
+            long prevSeqLen = 0;
+            for (PostTrainData.SftBatch b : batches) {
+                long bSize = b.inputIds().size(0);
+                long seqLen = b.inputIds().size(1);
+                assertEquals(0, seqLen % 8, "Bucketed sequence length must be aligned to seqBucketSize=8, got " + seqLen);
+                assertTrue(bSize * seqLen <= 32,
+                        "Batch tokens (" + (bSize * seqLen) + ") exceeded maxTokensPerBatch=32");
+                assertTrue(seqLen >= prevSeqLen,
+                        "Shape-grouped batches must be ordered by bucket length (" + prevSeqLen + " -> " + seqLen + ")");
+                prevSeqLen = seqLen;
+            }
+        } finally {
+            batches.forEach(PostTrainData.SftBatch::close);
+        }
+
+        // Preference pairs account for 2 sequences per pair (chosen + rejected concatenated along batch dim)
+        List<PostTrainData.PreferenceExample> pairs = List.of(
+                new PostTrainData.PreferenceExample("p1", sampleOfLen(6), sampleOfLen(7)),
+                new PostTrainData.PreferenceExample("p2", sampleOfLen(5), sampleOfLen(8)),
+                new PostTrainData.PreferenceExample("p3", sampleOfLen(14), sampleOfLen(12)),
+                new PostTrainData.PreferenceExample("p4", sampleOfLen(13), sampleOfLen(15)));
+        List<PostTrainData.PreferenceBatch> prefBatches = PostTrainData.collatePreferenceBatches(
+                pairs, 4, DataType.INT32, 0, 32, planManager);
+        try {
+            assertFalse(prefBatches.isEmpty());
+            for (PostTrainData.PreferenceBatch pb : prefBatches) {
+                assertEquals(pb.chosenInputIds().size(1), pb.rejectedInputIds().size(1),
+                        "Chosen & rejected tensors must share bucket sequence length");
+                long totalPairTokens = 2L * pb.chosenInputIds().size(0) * pb.chosenInputIds().size(1);
+                assertTrue(totalPairTokens <= 32,
+                        "Preference batch pair tokens (" + totalPairTokens + ") exceeded maxTokensPerBatch=32");
+            }
+        } finally {
+            prefBatches.forEach(PostTrainData.PreferenceBatch::close);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void llmFinetuneAndDistillationReuseDspPlansAcrossBucketedBatches(@TempDir Path tempDir) throws Exception {
+        Path baseDir = tempDir.resolve("base-dsp-llm");
+        Path baseModel = createMiniLlm(baseDir, "mini-dsp", 256, 8);
+        Path sftDs = tempDir.resolve("dsp-sft.jsonl");
+        Files.writeString(sftDs, """
+                {"prompt":"Short Q1","completion":"Short A1"}
+                {"prompt":"Short Q2","completion":"Short A2"}
+                {"prompt":"Short Q3","completion":"Short A3"}
+                {"prompt":"Short Q4","completion":"Short A4"}
+                {"prompt":"A somewhat longer prompt for bucket testing Q5","completion":"A longer assistant answer for bucket testing A5"}
+                {"prompt":"A somewhat longer prompt for bucket testing Q6","completion":"A longer assistant answer for bucket testing A6"}
+                """, StandardCharsets.UTF_8);
+
+        // 1. Fixed-length bucketed SFT with DSP enabled -> 1 shape across all steps, DSP plan reused!
+        Path sftOut = tempDir.resolve("out-dsp-sft");
+        Map<String, Object> sftRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                "job-dsp-sft", "FINETUNE", "mini-dsp", baseModel.toString(), baseDir.toString(), null,
+                null, null, null, null, sftDs.toString(), "jsonl",
+                "mini-dsp-sft", sftOut.toString(), "sdz", true, "LORA",
+                Map.of("rank", 4, "alpha", 8, "targetModules", List.of("blk.0.attn_output.weight", "blk.0.ffn_down.weight")),
+                null, null, null, null, null,
+                Map.ofEntries(
+                        Map.entry("epochs", 2),
+                        Map.entry("batchSize", 2),
+                        Map.entry("learningRate", 0.01),
+                        Map.entry("maxSeqLength", 32),
+                        Map.entry("maxTokensPerBatch", 64),
+                        Map.entry("dspEnabled", true),
+                        Map.entry("dspExecutionMode", "AUTO"),
+                        Map.entry("bucketStrategy", "FIXED"),
+                        Map.entry("dspPlanManagement", "BUCKET_GROUPED"),
+                        Map.entry("valSplitRatio", 0.0)),
+                null, null, null, null, null), null);
+        assertEquals(true, sftRes.get("ok"));
+        Map<String, Object> sftMetrics = (Map<String, Object>) sftRes.get("metrics");
+        assertEquals(true, sftMetrics.get("dspEnabled"));
+        assertEquals("AUTO", sftMetrics.get("dspExecutionMode"));
+        assertEquals("FIXED", sftMetrics.get("bucketStrategy"));
+        assertEquals(64, ((Number) sftMetrics.get("maxTokensPerBatch")).intValue());
+        assertEquals(true, sftMetrics.get("dspActive"), "LoRA SFT must execute through DSP");
+        assertTrue(((Number) sftMetrics.get("dspPlanReuses")).intValue() >= 2,
+                "Fixed-length bucketed SFT must reuse native DSP plan across batches: " + sftMetrics);
+        assertEquals(1, ((Number) sftMetrics.get("dspDistinctShapes")).intValue(),
+                "FIXED bucketing with even batch size must produce exactly 1 distinct shape");
+
+        // 2. Causal distillation with temperature annealing -> single DSP plan reused without recompilation!
+        Path teacherDir = tempDir.resolve("teacher-dsp-llm");
+        Path teacherModel = createMiniLlm(teacherDir, "teacher-dsp", 256, 8);
+        Path kdOut = tempDir.resolve("out-dsp-kd");
+        Map<String, Object> kdRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                "job-dsp-kd", "DISTILL", "mini-dsp", baseModel.toString(), baseDir.toString(), null,
+                "teacher-dsp", teacherModel.toString(), null, null, sftDs.toString(), "jsonl",
+                "mini-dsp-kd", kdOut.toString(), "sdz", true, "FULL",
+                null, null, null,
+                Map.of("temperature", 3.0, "alpha", 0.7, "temperatureAnnealing", true,
+                        "initialTemperature", 4.0, "finalTemperature", 1.0),
+                null, null,
+                Map.ofEntries(
+                        Map.entry("epochs", 2),
+                        Map.entry("batchSize", 2),
+                        Map.entry("learningRate", 0.005),
+                        Map.entry("maxSeqLength", 32),
+                        Map.entry("maxTokensPerBatch", 64),
+                        Map.entry("dspEnabled", true),
+                        Map.entry("bucketStrategy", "FIXED"),
+                        Map.entry("dspPlanManagement", "STRICT_SINGLE_PLAN")),
+                null, null, null, null, null), null);
+        assertEquals(true, kdRes.get("ok"));
+        Map<String, Object> kdMetrics = (Map<String, Object>) kdRes.get("metrics");
+        assertEquals(true, kdMetrics.get("dspActive"), "Causal distillation must execute through DSP");
+        assertEquals(true, kdMetrics.get("temperatureAnnealing"));
+        assertTrue(((Number) kdMetrics.get("dspPlanReuses")).intValue() >= 2,
+                "Distillation with temperature annealing must reuse DSP plan: " + kdMetrics);
+    }
+
+    private static PostTrainData.TokenizedSample sampleOfLen(int len) {
+        int[] ids = new int[len];
+        int[] tgts = new int[len];
+        float[] mask = new float[len];
+        for (int i = 0; i < len; i++) {
+            ids[i] = (i % 50) + 1;
+            tgts[i] = ((i + 1) % 50) + 1;
+            mask[i] = 1.0f;
+        }
+        return new PostTrainData.TokenizedSample(ids, tgts, mask, 0, len, "sample-" + len);
     }
 
     private Path createMiniLlm(Path dir, String name, int vocabSize, int hiddenSize) throws Exception {

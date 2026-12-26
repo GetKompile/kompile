@@ -47,7 +47,7 @@
     </div>
   </div>
 
-  <mat-tab-group [(selectedIndex)]="activeTabIndex">
+  <mat-tab-group [selectedIndex]="activeTabIndex" (selectedIndexChange)="onTabChange($event)">
     <!-- TAB 1: RUN EVAL -->
     <mat-tab label="Run Eval">
       <div class="tab-body">
@@ -774,6 +774,415 @@
             </mat-card-content>
           </mat-card>
         </div>
+      </div>
+    </mat-tab>
+
+    <!-- TAB 4: PEER TRACKER & CATEGORIES BROWSER -->
+    <mat-tab [label]="'Tracker & Categories' + (trackerTotal ? ' (' + trackerTotal + ')' : '')">
+      <div class="tab-body">
+        <div class="filter-row">
+          <mat-form-field appearance="outline" class="field-sm">
+            <mat-label>Peer Scope</mat-label>
+            <mat-select [(ngModel)]="trackerPeerScope" (selectionChange)="onTrackerScopeChange()">
+              <mat-option value="all">All Peers (Federated)</mat-option>
+              <mat-option value="local">Local Only</mat-option>
+              <mat-option *ngFor="let p of trackerPeersQueried" [value]="p" [disabled]="p === 'local'">
+                Peer: {{ p }}
+              </mat-option>
+            </mat-select>
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="field-sm">
+            <mat-label>Category</mat-label>
+            <mat-select [(ngModel)]="trackerCategoryFilter" (selectionChange)="loadTracker(); loadLeaderboard()">
+              <mat-option value="all">All Categories</mat-option>
+              <mat-option *ngFor="let c of categorySummaries" [value]="c.id">
+                {{ c.label }} ({{ c.recordCount }})
+              </mat-option>
+            </mat-select>
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="field-sm">
+            <mat-label>Sort By</mat-label>
+            <mat-select [(ngModel)]="trackerSortBy" (selectionChange)="loadTracker()">
+              <mat-option value="recent">Most Recent</mat-option>
+              <mat-option value="score">Highest Score</mat-option>
+              <mat-option value="throughput">Highest Tok/s</mat-option>
+              <mat-option value="latency">Lowest Latency</mat-option>
+            </mat-select>
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="field-grow">
+            <mat-label>Search tracked runs</mat-label>
+            <input matInput [(ngModel)]="trackerSearch" (keyup.enter)="loadTracker()" placeholder="model, suite, peer, provider..." />
+          </mat-form-field>
+
+          <button mat-stroked-button (click)="refreshTrackerAndCategories()" [disabled]="loadingTracker">
+            <mat-icon>refresh</mat-icon> Refresh
+          </button>
+          <button mat-flat-button color="primary" (click)="showRecordForm = !showRecordForm">
+            <mat-icon>{{ showRecordForm ? 'close' : 'add' }}</mat-icon> Record Eval
+          </button>
+        </div>
+
+        <div *ngIf="trackerPeerErrors.length > 0" class="banner warning">
+          <mat-icon>warning</mat-icon>
+          <span>Some peers unreachable: {{ trackerPeerErrors.join(' · ') }}</span>
+        </div>
+
+        <mat-card *ngIf="showRecordForm" class="panel-card record-form-card">
+          <mat-card-title>Record Evaluation Result</mat-card-title>
+          <mat-card-content>
+            <div class="form-grid">
+              <mat-form-field appearance="outline">
+                <mat-label>Category</mat-label>
+                <mat-select [(ngModel)]="recordCategory">
+                  <mat-option *ngFor="let c of categorySummaries" [value]="c.id">{{ c.label }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Model ID</mat-label>
+                <input matInput [(ngModel)]="recordModel" placeholder="e.g. qwen3-coder-32b" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Provider</mat-label>
+                <input matInput [(ngModel)]="recordProvider" placeholder="kompile-serving / anthropic / openai" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Suite</mat-label>
+                <input matInput [(ngModel)]="recordSuite" placeholder="coding / custom" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Score (0.0 – 1.0)</mat-label>
+                <input matInput type="number" step="0.01" min="0" max="1" [(ngModel)]="recordScore" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Latency p50 (ms)</mat-label>
+                <input matInput type="number" [(ngModel)]="recordLatencyMs" />
+              </mat-form-field>
+              <mat-form-field appearance="outline">
+                <mat-label>Throughput (tok/s)</mat-label>
+                <input matInput type="number" [(ngModel)]="recordTokPerSec" />
+              </mat-form-field>
+            </div>
+            <div class="toggles-row">
+              <mat-slide-toggle [(ngModel)]="recordLocalModel">Locally Hosted Model</mat-slide-toggle>
+            </div>
+            <div class="form-actions">
+              <button mat-flat-button color="primary" (click)="submitRecordEval()" [disabled]="recordingEval">
+                <mat-icon>save</mat-icon> Save to Tracker
+              </button>
+              <button mat-stroked-button (click)="showRecordForm = false">Cancel</button>
+            </div>
+          </mat-card-content>
+        </mat-card>
+
+        <!-- Category Browser Grid -->
+        <div class="category-grid" *ngIf="categorySummaries.length > 0">
+          <div
+            *ngFor="let cat of categorySummaries"
+            class="category-card"
+            [class.selected]="trackerCategoryFilter === cat.id"
+            (click)="selectTrackerCategory(cat.id)">
+            <div class="category-card-head">
+              <strong>{{ cat.label }}</strong>
+              <span class="badge">{{ cat.id }}</span>
+            </div>
+            <p class="small muted category-desc">{{ cat.description }}</p>
+            <div class="category-card-stats">
+              <span><strong>{{ cat.recordCount }}</strong> runs</span>
+              <span><strong>{{ cat.suiteCount }}</strong> suites</span>
+              <span *ngIf="cat.peers?.length"><strong>{{ cat.peers.length }}</strong> peer(s)</span>
+            </div>
+            <div class="category-card-best" *ngIf="cat.bestModel">
+              <span class="small">Top: <strong class="mono">{{ cat.bestModel }}</strong></span>
+              <span class="badge floor-pass">{{ formatPercent(cat.bestScore || 0) }} · {{ cat.bestPeer }}</span>
+            </div>
+            <div class="category-card-actions">
+              <button mat-stroked-button class="mini-btn" (click)="$event.stopPropagation(); scheduleForCategory(cat.id)">
+                <mat-icon>schedule_send</mat-icon> Schedule
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Per-Category Model Leaderboard -->
+        <mat-card class="panel-card section-gap">
+          <mat-card-title>
+            Category Leaderboard
+            <span class="title-chip" *ngIf="trackerCategoryFilter !== 'all'">{{ trackerCategoryFilter }}</span>
+          </mat-card-title>
+          <mat-card-content>
+            <table class="data-table" *ngIf="leaderboardRows.length > 0; else emptyLeaderboard">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Category</th>
+                  <th>Model</th>
+                  <th>Provider</th>
+                  <th>Peer</th>
+                  <th>Mean Score</th>
+                  <th>Adj. Score</th>
+                  <th>Samples</th>
+                  <th>Tok/s</th>
+                  <th>Latency</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr *ngFor="let row of leaderboardRows; let i = index">
+                  <td>{{ i + 1 }}</td>
+                  <td><span class="badge">{{ row.category }}</span></td>
+                  <td class="mono"><strong>{{ row.model }}</strong></td>
+                  <td class="small">{{ row.provider || '-' }}</td>
+                  <td><span class="badge">{{ row.peer }}</span></td>
+                  <td><strong>{{ formatPercent(row.meanScore) }}</strong></td>
+                  <td>{{ formatPercent(row.confidenceAdjustedScore) }}</td>
+                  <td>{{ row.sampleCount }}</td>
+                  <td>{{ row.avgTokensPerSec ? row.avgTokensPerSec.toFixed(1) : '-' }}</td>
+                  <td>{{ row.avgLatencyMs ? row.avgLatencyMs.toFixed(0) + ' ms' : '-' }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <ng-template #emptyLeaderboard>
+              <p class="muted empty-msg">No benchmarked models yet for this filter. Run an eval or click "Record Eval" above.</p>
+            </ng-template>
+          </mat-card-content>
+        </mat-card>
+
+        <!-- Tracked Runs Browser -->
+        <mat-card class="panel-card section-gap">
+          <mat-card-title>Tracked Eval Runs ({{ trackerRecords.length }} / {{ trackerTotal }})</mat-card-title>
+          <mat-card-content>
+            <table class="data-table" *ngIf="trackerRecords.length > 0; else emptyTracker">
+              <thead>
+                <tr>
+                  <th>Peer</th>
+                  <th>Category</th>
+                  <th>Model</th>
+                  <th>Suite / Arm</th>
+                  <th>Score</th>
+                  <th>Cases</th>
+                  <th>Tok/s</th>
+                  <th>Source</th>
+                  <th>Recorded</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr *ngFor="let rec of trackerRecords">
+                  <td><span class="badge">{{ rec.peer }}</span></td>
+                  <td><span class="badge">{{ rec.category }}</span></td>
+                  <td class="mono">{{ rec.model }}</td>
+                  <td class="small mono">{{ rec.suiteId }} <span class="muted" *ngIf="rec.arm">({{ rec.arm }})</span></td>
+                  <td><strong>{{ formatPercent(rec.score) }}</strong></td>
+                  <td class="small">{{ rec.passedCases }}/{{ rec.totalCases }}</td>
+                  <td class="small">{{ rec.tokensPerSec ? rec.tokensPerSec.toFixed(1) : '-' }}</td>
+                  <td class="small muted">{{ rec.source }}</td>
+                  <td class="small muted">{{ rec.recordedAt | slice:0:19 }}</td>
+                  <td>
+                    <button *ngIf="rec.reportId" mat-stroked-button class="mini-btn" (click)="openTrackedReport(rec)">
+                      Inspect
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <ng-template #emptyTracker>
+              <p class="muted empty-msg">No tracked evaluation records found for the current peer/category filter.</p>
+            </ng-template>
+          </mat-card-content>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- TAB 5: PEER TASK SCHEDULER & LIVE RESOURCES -->
+    <mat-tab label="Peer Scheduler">
+      <div class="tab-body">
+        <div class="scheduler-grid">
+          <!-- Scheduler Request Panel -->
+          <mat-card class="panel-card">
+            <mat-card-title>Schedule Task Across Peers</mat-card-title>
+            <mat-card-subtitle>Pick the best peer &amp; model for a task type given live resource availability and eval scores</mat-card-subtitle>
+            <mat-card-content>
+              <div class="form-grid">
+                <mat-form-field appearance="outline" class="field-span-2">
+                  <mat-label>Task Type / Eval Category</mat-label>
+                  <mat-select [(ngModel)]="scheduleTaskType">
+                    <mat-option value="coding">Coding &amp; Software Engineering (coding)</mat-option>
+                    <mat-option value="reasoning">Reasoning, Planning &amp; Verification (reasoning)</mat-option>
+                    <mat-option value="grounding">Grounding, QA &amp; Retrieval (grounding)</mat-option>
+                    <mat-option value="long-context">Long-Context &amp; KV Economics (long-context)</mat-option>
+                    <mat-option value="memory">Long-Term Agent Memory (memory)</mat-option>
+                    <mat-option value="computer-use">Computer Use, Vision &amp; GUI (computer-use)</mat-option>
+                    <mat-option value="structured-data">Structured Data, Finance &amp; Legal (structured-data)</mat-option>
+                    <mat-option value="multilingual">Multilingual &amp; Cross-Script (multilingual)</mat-option>
+                    <mat-option value="throughput">Serving Throughput &amp; Low Latency (throughput)</mat-option>
+                    <mat-option value="general">General Purpose (general)</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Preferred Model (optional)</mat-label>
+                  <input matInput [(ngModel)]="schedulePreferredModel" placeholder="substring filter" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Required Provider (optional)</mat-label>
+                  <input matInput [(ngModel)]="scheduleRequiredProvider" placeholder="kompile-serving / anthropic" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Min Quality Score (0–1)</mat-label>
+                  <input matInput type="number" step="0.05" min="0" max="1" [(ngModel)]="scheduleMinQuality" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Min Free VRAM (MB)</mat-label>
+                  <input matInput type="number" [(ngModel)]="scheduleMinVramMb" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Min Free RAM (MB)</mat-label>
+                  <input matInput type="number" [(ngModel)]="scheduleMinRamMb" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Max CPU Load (0–1)</mat-label>
+                  <input matInput type="number" step="0.05" min="0" max="1" [(ngModel)]="scheduleMaxCpuLoad" />
+                </mat-form-field>
+              </div>
+
+              <div class="toggles-row">
+                <mat-slide-toggle [(ngModel)]="scheduleLocalOnly">Local / Peer-Hosted Models Only</mat-slide-toggle>
+              </div>
+
+              <div class="form-actions">
+                <button mat-flat-button color="primary" (click)="runPeerSchedule()" [disabled]="schedulingTask">
+                  <mat-icon>auto_awesome</mat-icon> Find Best Peer &amp; Model
+                </button>
+                <button mat-stroked-button (click)="loadPeerResources()" [disabled]="loadingPeerResources">
+                  <mat-icon>refresh</mat-icon> Probe Peer Resources
+                </button>
+              </div>
+            </mat-card-content>
+          </mat-card>
+
+          <!-- Recommendation Result Card -->
+          <mat-card class="panel-card" *ngIf="scheduleDecision as dec">
+            <mat-card-title>
+              Scheduling Decision
+              <span class="title-chip">{{ dec.category.id }}</span>
+            </mat-card-title>
+            <mat-card-content>
+              <div *ngIf="dec.recommended as rec; else noScheduleMatch" class="recommendation-box">
+                <div class="rec-header">
+                  <div>
+                    <div class="small muted">Recommended Placement</div>
+                    <h3 class="mono rec-title">{{ rec.peer }} · {{ rec.model }}</h3>
+                    <div class="small mono muted">Dispatch Target: <strong>{{ rec.dispatchTarget }}</strong></div>
+                  </div>
+                  <div class="rec-score-pill">
+                    <span class="kpi-value">{{ formatPercent(rec.compositeScore) }}</span>
+                    <span class="small">Composite</span>
+                  </div>
+                </div>
+                <div class="kpi-strip">
+                  <div class="kpi-pill">
+                    <span class="kpi-value">{{ formatPercent(rec.qualityScore) }}</span>
+                    <span class="kpi-label">Quality ({{ rec.evidenceSource }})</span>
+                  </div>
+                  <div class="kpi-pill">
+                    <span class="kpi-value">{{ formatPercent(rec.availabilityScore) }}</span>
+                    <span class="kpi-label">Peer Availability</span>
+                  </div>
+                  <div class="kpi-pill">
+                    <span class="kpi-value">{{ formatPercent(rec.performanceScore) }}</span>
+                    <span class="kpi-label">Perf{{ rec.warmModel ? ' (Warm)' : '' }}</span>
+                  </div>
+                </div>
+                <p class="small">{{ rec.reason }}</p>
+              </div>
+              <ng-template #noScheduleMatch>
+                <div class="banner warning">
+                  <mat-icon>info</mat-icon>
+                  <span>No eligible peer/model matched the requested constraints.</span>
+                </div>
+              </ng-template>
+
+              <table class="data-table section-gap" *ngIf="dec.rankedCandidates.length > 0">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Peer</th>
+                    <th>Model</th>
+                    <th>Composite</th>
+                    <th>Quality</th>
+                    <th>Avail</th>
+                    <th>Perf</th>
+                    <th>Target</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr *ngFor="let c of dec.rankedCandidates; let i = index" [class.selected]="i === 0">
+                    <td>{{ i + 1 }}</td>
+                    <td><span class="badge">{{ c.peer }}</span></td>
+                    <td class="mono">{{ c.model }}</td>
+                    <td><strong>{{ formatPercent(c.compositeScore) }}</strong></td>
+                    <td>{{ formatPercent(c.qualityScore) }}</td>
+                    <td>{{ formatPercent(c.availabilityScore) }}</td>
+                    <td>{{ formatPercent(c.performanceScore) }}</td>
+                    <td class="small mono">{{ c.dispatchTarget }}</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <div *ngIf="dec.rejectedCandidates.length > 0" class="section-gap">
+                <div class="section-label">Filtered Out ({{ dec.rejectedCandidates.length }})</div>
+                <div *ngFor="let rej of dec.rejectedCandidates" class="small muted">
+                  <span class="mono">{{ rej.peer }}/{{ rej.model }}</span> — {{ rej.reason }}
+                </div>
+              </div>
+            </mat-card-content>
+          </mat-card>
+        </div>
+
+        <!-- Live Peer Resource Availability Grid -->
+        <mat-card class="panel-card section-gap">
+          <mat-card-title>Live Peer Resource Availability ({{ peerResources.length }})</mat-card-title>
+          <mat-card-content>
+            <div *ngIf="peerResourceErrors.length > 0" class="banner warning">
+              <mat-icon>warning</mat-icon>
+              <span>{{ peerResourceErrors.join(' · ') }}</span>
+            </div>
+            <div class="peer-resource-grid" *ngIf="peerResources.length > 0; else emptyPeerResources">
+              <div *ngFor="let p of peerResources" class="peer-card">
+                <div class="category-card-head">
+                  <div>
+                    <strong class="mono">{{ p.peer }}</strong>
+                    <span class="small muted" *ngIf="p.hostname"> ({{ p.hostname }})</span>
+                  </div>
+                  <span class="status-pill" [ngClass]="peerStatusClass(p.status)">{{ p.status }}</span>
+                </div>
+                <div class="avail-bar-wrap">
+                  <div class="avail-bar" [style.width.%]="(p.availabilityScore || 0) * 100"></div>
+                </div>
+                <div class="small muted">Availability: <strong>{{ formatPercent(p.availabilityScore) }}</strong></div>
+                <div class="peer-metrics small">
+                  <div>CPU: {{ p.cpuCores }} cores · {{ p.cpuLoad >= 0 ? formatPercent(p.cpuLoad) : 'n/a' }}</div>
+                  <div>RAM: {{ p.ramFreeMb }} / {{ p.ramTotalMb }} MB free</div>
+                  <div *ngIf="p.totalVramMb > 0">VRAM: {{ p.freeVramMb }} / {{ p.totalVramMb }} MB free ({{ p.gpus.length }} GPU)</div>
+                  <div>Workloads: {{ p.activeAgents }} agent(s), {{ p.runningEvalJobs }} eval job(s)</div>
+                  <div>Warm models: <span class="mono">{{ p.runningModels.length ? p.runningModels.join(', ') : 'none' }}</span></div>
+                  <div *ngIf="p.installedModels.length">Installed: {{ p.installedModels.length }} local model(s)</div>
+                  <div *ngIf="p.error" class="err-count">{{ p.error }}</div>
+                </div>
+              </div>
+            </div>
+            <ng-template #emptyPeerResources>
+              <p class="muted empty-msg">Click "Probe Peer Resources" to inspect live CPU, RAM, GPU VRAM, and warm models across peers.</p>
+            </ng-template>
+          </mat-card-content>
+        </mat-card>
       </div>
     </mat-tab>
   </mat-tab-group>

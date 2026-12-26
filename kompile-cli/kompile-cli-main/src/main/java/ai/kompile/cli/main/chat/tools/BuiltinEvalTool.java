@@ -9,8 +9,13 @@
  */
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.harness.eval.BuiltinEvalService;
+import ai.kompile.cli.main.chat.harness.eval.EvalTrackerStore;
+import ai.kompile.cli.main.coordination.CoordinationStateManager;
+import ai.kompile.cli.main.sync.PeerEvalClient;
+import ai.kompile.cli.main.sync.PeerTaskScheduler;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -50,10 +55,11 @@ public class BuiltinEvalTool implements CliTool {
 
     @Override
     public String description() {
-        return "Run and inspect Kompile's built-in pure-Java evaluation benchmarks (83+ suites: "
-                + "graph, qa/halueval, retrieval, coding, longmemeval, locomo, beam-100k..10m, "
-                + "officeqa/tatqa/finqa/wikitableqa, hotpotqa/musique/squadv1/ragbench/legal/multilingual). "
-                + "Actions: list_suites, run, list_jobs, status, logs, cancel, list_reports, show_report.";
+        return "Run and inspect Kompile's built-in pure-Java evaluation benchmarks (83+ suites) plus "
+                + "peer-accessible eval categories, tracker browser, per-category leaderboards, live peer resource "
+                + "availability, and peer-based task scheduling by task type. "
+                + "Actions: list_suites, run, list_jobs, status, logs, cancel, list_reports, show_report, "
+                + "categories, tracker, record_eval, leaderboard, peer_resources, schedule_task.";
     }
 
     @Override
@@ -63,7 +69,30 @@ public class BuiltinEvalTool implements CliTool {
 
         ObjectNode props = schema.putObject("properties");
         addStringProp(props, "action",
-                "Action: list_suites, run, list_jobs, status, logs, cancel, list_reports, show_report");
+                "Action: list_suites, run, list_jobs, status, logs, cancel, list_reports, show_report, categories, tracker, record_eval, leaderboard, peer_resources, schedule_task");
+        addStringProp(props, "category",
+                "Canonical eval category / task type (coding, reasoning, grounding, long-context, memory, computer-use, structured-data, multilingual, throughput, general)");
+        addStringProp(props, "task_type",
+                "Task type or eval category for schedule_task (alias of category)");
+        addStringProp(props, "peer",
+                "Peer scope for categories/tracker/leaderboard/peer_resources/show_report (all, local, or a paired peer name)");
+        addStringProp(props, "sort_by",
+                "Sort order for tracker (recent, score, latency, throughput)");
+        addBoolProp(props, "local_only",
+                "For schedule_task: restrict to locally hosted models on local or paired peers");
+        addBoolProp(props, "local_model",
+                "For record_eval: mark evaluated model as locally hosted");
+        addNumProp(props, "score", "For record_eval: normalized score [0.0..1.0] or percentage [0..100]");
+        addNumProp(props, "min_score", "Minimum quality score [0.0..1.0] for tracker/schedule_task");
+        addIntProp(props, "min_free_vram_mb", "Minimum free GPU VRAM (MB) for schedule_task");
+        addIntProp(props, "min_free_ram_mb", "Minimum free host RAM (MB) for schedule_task");
+        addNumProp(props, "max_cpu_load", "Maximum peer CPU load [0.0..1.0] for schedule_task");
+        addNumProp(props, "latency_ms", "Median latency in ms for record_eval");
+        addNumProp(props, "tokens_per_sec", "Throughput tok/s for record_eval");
+        addIntProp(props, "passed_cases", "Passed cases for record_eval");
+        addIntProp(props, "total_cases", "Total cases for record_eval");
+        addIntProp(props, "error_count", "Error count for record_eval");
+        addIntProp(props, "offset", "Pagination offset for tracker");
         addStringProp(props, "suite",
                 "Built-in suite ID or alias for run (e.g. graph, qa, hotpotqa, officeqa, longmemeval, locomo, beam-100k, ragbench, squadv1)");
         addStringProp(props, "family",
@@ -190,11 +219,116 @@ public class BuiltinEvalTool implements CliTool {
                     if (reportId == null || reportId.isBlank()) {
                         throw new IllegalArgumentException("report_id is required for show_report");
                     }
+                    String peer = text(params, "peer");
+                    if (peer != null && !peer.isBlank() && !"local".equalsIgnoreCase(peer.trim())) {
+                        yield PeerEvalClient.fetchReport(KompileHome.homeDirectory().toPath(), wd, peer.trim(), reportId);
+                    }
                     yield service.getReport(reportId);
+                }
+                case "categories" -> PeerEvalClient.listCategories(
+                        KompileHome.homeDirectory().toPath(), wd, text(params, "peer"));
+                case "tracker", "browse" -> {
+                    int limit = params.has("limit") && params.get("limit").isNumber() ? params.get("limit").asInt(100) : 100;
+                    int offset = params.has("offset") && params.get("offset").isNumber() ? params.get("offset").asInt(0) : 0;
+                    Double minScore = numOrNull(params, "min_score");
+                    EvalTrackerStore.QueryFilter filter = new EvalTrackerStore.QueryFilter(
+                            text(params, "category"),
+                            text(params, "family"),
+                            text(params, "suite"),
+                            text(params, "model"),
+                            text(params, "provider"),
+                            null,
+                            null,
+                            text(params, "query"),
+                            minScore,
+                            text(params, "sort_by"),
+                            limit,
+                            offset);
+                    yield PeerEvalClient.browseTracker(
+                            KompileHome.homeDirectory().toPath(), wd, text(params, "peer"), filter);
+                }
+                case "record_eval" -> {
+                    String cat = text(params, "category");
+                    if (cat == null || cat.isBlank()) cat = text(params, "task_type");
+                    String mdl = text(params, "model");
+                    Double score = numOrNull(params, "score");
+                    if (mdl == null || mdl.isBlank() || score == null) {
+                        throw new IllegalArgumentException("model and score are required for record_eval");
+                    }
+                    EvalTrackerStore store = new EvalTrackerStore(KompileHome.homeDirectory().toPath(), wd);
+                    EvalTrackerStore.TrackedEvalRecord rec = new EvalTrackerStore.TrackedEvalRecord();
+                    rec.source = "manual";
+                    rec.category = cat != null ? cat : "general";
+                    rec.family = text(params, "family") != null ? text(params, "family") : "custom";
+                    rec.suiteId = text(params, "suite") != null ? text(params, "suite") : "custom";
+                    rec.arm = "default";
+                    rec.model = mdl;
+                    rec.provider = text(params, "provider") != null ? text(params, "provider") : "";
+                    rec.localModel = Boolean.TRUE.equals(boolOrNull(params, "local_model"));
+                    rec.score = score;
+                    rec.primaryMetricName = "score";
+                    rec.primaryMetricRaw = score;
+                    Integer passed = intOrNull(params, "passed_cases");
+                    Integer total = intOrNull(params, "total_cases");
+                    Integer errs = intOrNull(params, "error_count");
+                    if (passed != null) rec.passedCases = passed;
+                    if (total != null) rec.totalCases = total;
+                    if (errs != null) rec.errorCount = errs;
+                    Double lat = numOrNull(params, "latency_ms");
+                    Double tokS = numOrNull(params, "tokens_per_sec");
+                    if (lat != null) rec.latencyP50Ms = lat;
+                    if (tokS != null) rec.tokensPerSec = tokS;
+                    rec.reportId = text(params, "report_id");
+                    EvalTrackerStore.TrackedEvalRecord saved = store.record(rec);
+                    ObjectNode res = JSON_MAPPER.createObjectNode();
+                    res.put("ok", true);
+                    res.set("record", EvalTrackerStore.recordToJson(saved, JSON_MAPPER));
+                    yield res;
+                }
+                case "leaderboard" -> {
+                    int limit = params.has("limit") && params.get("limit").isNumber() ? params.get("limit").asInt(50) : 50;
+                    yield PeerEvalClient.leaderboard(
+                            KompileHome.homeDirectory().toPath(), wd,
+                            text(params, "category"), text(params, "peer"), limit);
+                }
+                case "peer_resources", "resources" -> {
+                    CoordinationStateManager coord = new CoordinationStateManager(wd, "builtin-eval-tool", JSON_MAPPER);
+                    var res = PeerEvalClient.probeAllResources(
+                            KompileHome.homeDirectory().toPath(), wd, coord, text(params, "peer"));
+                    yield PeerEvalClient.resourcesToJson(res);
+                }
+                case "schedule_task", "schedule" -> {
+                    String taskType = text(params, "task_type");
+                    if (taskType == null || taskType.isBlank()) taskType = text(params, "category");
+                    if (taskType == null || taskType.isBlank()) {
+                        throw new IllegalArgumentException("task_type (or category) is required for schedule_task");
+                    }
+                    CoordinationStateManager coord = new CoordinationStateManager(wd, "builtin-eval-schedule", JSON_MAPPER);
+                    String peer = text(params, "peer");
+                    List<String> allowed = (peer != null && !peer.isBlank() && !"all".equalsIgnoreCase(peer.trim()))
+                            ? List.of(peer.trim()) : List.of();
+                    Integer minVram = intOrNull(params, "min_free_vram_mb");
+                    Integer minRam = intOrNull(params, "min_free_ram_mb");
+                    Integer limit = intOrNull(params, "limit");
+                    PeerTaskScheduler.ScheduleRequest req = new PeerTaskScheduler.ScheduleRequest(
+                            taskType,
+                            Boolean.TRUE.equals(boolOrNull(params, "local_only")),
+                            text(params, "model"),
+                            text(params, "provider"),
+                            allowed,
+                            List.of(),
+                            numOrNull(params, "min_score"),
+                            minVram == null ? null : minVram.longValue(),
+                            minRam == null ? null : minRam.longValue(),
+                            numOrNull(params, "max_cpu_load"),
+                            null, null, null,
+                            limit == null ? 10 : limit);
+                    yield PeerTaskScheduler.toJson(PeerTaskScheduler.schedule(
+                            KompileHome.homeDirectory().toPath(), wd, coord, req));
                 }
                 default -> throw new IllegalArgumentException(
                         "Unknown builtin_eval action: " + action
-                                + ". Valid actions: list_suites, run, list_jobs, status, logs, cancel, list_reports, show_report");
+                                + ". Valid actions: list_suites, run, list_jobs, status, logs, cancel, list_reports, show_report, categories, tracker, record_eval, leaderboard, peer_resources, schedule_task");
             };
             return ToolResult.success(id(), JSON_MAPPER.writeValueAsString(result));
         } catch (IllegalArgumentException e) {
@@ -258,6 +392,13 @@ public class BuiltinEvalTool implements CliTool {
         return node.get(field).asInt();
     }
 
+    private static Double numOrNull(JsonNode node, String field) {
+        if (node == null || !node.has(field) || node.get(field).isNull() || !node.get(field).isNumber()) {
+            return null;
+        }
+        return node.get(field).asDouble();
+    }
+
     private static Boolean boolOrNull(JsonNode node, String field) {
         if (node == null || !node.has(field) || node.get(field).isNull()) {
             return null;
@@ -296,6 +437,12 @@ public class BuiltinEvalTool implements CliTool {
     private static void addIntProp(ObjectNode props, String name, String desc) {
         ObjectNode prop = props.putObject(name);
         prop.put("type", "integer");
+        prop.put("description", desc);
+    }
+
+    private static void addNumProp(ObjectNode props, String name, String desc) {
+        ObjectNode prop = props.putObject(name);
+        prop.put("type", "number");
         prop.put("description", desc);
     }
 

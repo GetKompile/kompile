@@ -596,7 +596,11 @@
                 </mat-form-field>
                 <mat-form-field appearance="outline">
                   <mat-label>Max Sequence Length</mat-label>
-                  <input matInput type="number" [(ngModel)]="maxSeqLength" min="16" max="8192" />
+                  <input matInput type="number" [(ngModel)]="maxSeqLength" min="16" max="8192" data-testid="max-seq-length-input" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Max Tokens / Batch (0 = auto)</mat-label>
+                  <input matInput type="number" [(ngModel)]="maxTokensPerBatch" min="0" max="131072" step="128" data-testid="max-tokens-per-batch-input" />
                 </mat-form-field>
                 <mat-form-field appearance="outline">
                   <mat-label>Validation Split Ratio</mat-label>
@@ -605,6 +609,41 @@
                 <div class="toggle-cell">
                   <mat-slide-toggle [(ngModel)]="deduplicate">SHA-256 Deduplicate rows</mat-slide-toggle>
                 </div>
+              </div>
+
+              <div class="subsection-title" style="margin-top: 12px;">DSP Training &amp; Batch Plan Management</div>
+              <div class="form-grid">
+                <div class="toggle-cell">
+                  <mat-slide-toggle [(ngModel)]="dspEnabled" data-testid="dsp-enabled-toggle">
+                    Enable DSP Training Plans
+                  </mat-slide-toggle>
+                </div>
+                <mat-form-field appearance="outline">
+                  <mat-label>DSP Execution Mode</mat-label>
+                  <mat-select [(ngModel)]="dspExecutionMode" [disabled]="!dspEnabled" data-testid="dsp-execution-mode-select">
+                    <mat-option *ngFor="let m of catalog?.dspExecutionModes || ['AUTO','SLOT_BY_SLOT','CUDA_GRAPHS','TRITON','VULKAN','METAL','ONEDNN','PORTABLE_REPLAY']" [value]="m">{{ m }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Sequence Bucketing</mat-label>
+                  <mat-select [(ngModel)]="bucketStrategy" data-testid="bucket-strategy-select">
+                    <mat-option *ngFor="let b of catalog?.bucketStrategies || ['BUCKETED','FIXED','DYNAMIC']" [value]="b">{{ b }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" *ngIf="bucketStrategy === 'BUCKETED'">
+                  <mat-label>Bucket Stride (tokens)</mat-label>
+                  <input matInput type="number" [(ngModel)]="seqBucketSize" min="8" max="2048" step="8" data-testid="seq-bucket-size-input" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Cross-Batch Plan Policy</mat-label>
+                  <mat-select [(ngModel)]="dspPlanManagement" [disabled]="!dspEnabled" data-testid="dsp-plan-management-select">
+                    <mat-option *ngFor="let pm of catalog?.planManagementModes || ['BUCKET_GROUPED','STRICT_SINGLE_PLAN','AUTO']" [value]="pm">{{ pm }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" *ngIf="dspEnabled && dspPlanManagement === 'BUCKET_GROUPED'">
+                  <mat-label>Max Cached Shape Plans</mat-label>
+                  <input matInput type="number" [(ngModel)]="maxCachedPlans" min="1" max="32" data-testid="max-cached-plans-input" />
+                </mat-form-field>
               </div>
             </div>
 
@@ -1049,6 +1088,18 @@
                           [attr.points]="buildSeriesPolyline(selectedJob.metricsHistory, $any(rewardSelector))"></polyline>
               </svg>
             </div>
+          </div>
+
+          <!-- DSP Plan Telemetry Banner -->
+          <div class="inspection-stats" *ngIf="selectedJob.metrics?.['dspEnabled'] !== undefined" data-testid="dsp-telemetry-bar" style="margin-bottom: 10px;">
+            <span class="stat-chip"><strong>DSP:</strong> {{ selectedJob.metrics!['dspEnabled'] ? (selectedJob.metrics!['dspExecutionMode'] || 'AUTO') : 'DISABLED' }}</span>
+            <span class="stat-chip" *ngIf="selectedJob.metrics?.['dspActive'] !== undefined"><strong>Native Plan Active:</strong> {{ selectedJob.metrics!['dspActive'] ? 'yes' : 'no' }}</span>
+            <span class="stat-chip" *ngIf="selectedJob.metrics?.['dspPlanReuses'] != null"><strong>Plan Reuses:</strong> {{ selectedJob.metrics!['dspPlanReuses'] }}</span>
+            <span class="stat-chip" *ngIf="selectedJob.metrics?.['dspPlanCompilations'] != null"><strong>Plan Compilations:</strong> {{ selectedJob.metrics!['dspPlanCompilations'] }}</span>
+            <span class="stat-chip" *ngIf="selectedJob.metrics?.['dspShapeSwitches'] != null"><strong>Shape Switches:</strong> {{ selectedJob.metrics!['dspShapeSwitches'] }}</span>
+            <span class="stat-chip" *ngIf="selectedJob.metrics?.['dspDistinctShapes'] != null"><strong>Distinct Shapes:</strong> {{ selectedJob.metrics!['dspDistinctShapes'] }}</span>
+            <span class="stat-chip" *ngIf="selectedJob.metrics?.['bucketStrategy']"><strong>Bucketing:</strong> {{ selectedJob.metrics!['bucketStrategy'] }}<ng-container *ngIf="selectedJob.metrics?.['seqBucketSize']"> ({{ selectedJob.metrics!['seqBucketSize'] }})</ng-container></span>
+            <span class="stat-chip" *ngIf="selectedJob.metrics?.['maxTokensPerBatch']"><strong>Max Tokens/Batch:</strong> {{ selectedJob.metrics!['maxTokensPerBatch'] }}</span>
           </div>
 
           <!-- Summary Metrics -->

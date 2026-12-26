@@ -66,6 +66,23 @@ describe('UnifiedChat streaming render cache', () => {
     expect(completed[0].isStreaming).not.toBeTrue();
   });
 
+  it('closes unclosed thinking tags on stop/error and escapes literal closing tags from transcript turns', () => {
+    const closed = (component as any).closeUnclosedThinking('<thinking>Working through options');
+    expect(closed).toBe('<thinking>Working through options</thinking>');
+    const segments = component.getMessageSegments(message(closed, false));
+    expect(segments.length).toBe(1);
+    expect(segments[0].type).toBe('thinking');
+    expect(segments[0].content).toBe('Working through options');
+
+    const mapped = (component as any).mapTranscriptTurns([
+      { role: 'assistant', content: 'Short final answer.', thinking: 'Mentioned </thinking> while reasoning.' }
+    ]);
+    const mappedSegments = component.getMessageSegments({ ...mapped[0], isStreaming: false });
+    expect(mappedSegments.map(s => s.type)).toEqual(['thinking', 'text']);
+    expect(mappedSegments[0].content).toBe('Mentioned &lt;/thinking&gt; while reasoning.');
+    expect(mappedSegments[1].content).toBe('Short final answer.');
+  });
+
   it('only renders changed segments when more content arrives', () => {
     const render = spyOn(renderer, 'renderMarkdownSafe').and.callThrough();
     const prefix = 'Intro\n\n<thinking>Done</thinking>\n\n';

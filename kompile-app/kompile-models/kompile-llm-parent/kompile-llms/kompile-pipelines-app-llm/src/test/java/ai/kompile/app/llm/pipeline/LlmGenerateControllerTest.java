@@ -499,6 +499,47 @@ class LlmGenerateControllerTest {
         assertEquals(8, fullResp.getBody().get("maxQueueDepth"));
     }
 
+    @Test
+    void contextLengthExceededReturnsStructuredErrorKindAndTokenCounts() {
+        when(languageModel.isLoaded()).thenReturn(true);
+        when(languageModel.generateChat(any(StructuredChatLanguageModel.Request.class), eq(128)))
+                .thenThrow(new StructuredChatLanguageModel.ContextLengthExceededException(
+                        "qwen3-4b", 5200, 4096));
+
+        ResponseEntity<Map<String, Object>> chatResp = controller.chat(Map.of(
+                "request", Map.of("messages", List.of(Map.of("role", "user", "content", "huge input"))),
+                "maxTokens", 128));
+        assertOkWithErrorFinishReason(chatResp);
+        assertEquals("CONTEXT_LENGTH_EXCEEDED", chatResp.getBody().get("errorKind"));
+        assertEquals(5200, chatResp.getBody().get("promptTokens"));
+        assertEquals(4096, chatResp.getBody().get("maxContextLength"));
+        assertTrue(((String) chatResp.getBody().get("finishReason")).contains("context_length_exceeded"));
+
+        when(languageModel.generateResponse(eq("huge prompt"), eq(List.of())))
+                .thenThrow(new StructuredChatLanguageModel.ContextLengthExceededException(
+                        "qwen3-4b", 4500, 4096));
+        ResponseEntity<Map<String, Object>> genResp = controller.generate(Map.of("prompt", "huge prompt"));
+        assertOkWithErrorFinishReason(genResp);
+        assertEquals("CONTEXT_LENGTH_EXCEEDED", genResp.getBody().get("errorKind"));
+        assertEquals(4500, genResp.getBody().get("promptTokens"));
+        assertEquals(4096, genResp.getBody().get("maxContextLength"));
+    }
+
+    @Test
+    void enforceContextBudgetRejectsOverflowAndClampsOutputToRemainingWindow() {
+        assertEquals(256, SameDiffLanguageModelImpl.GenerationPipelineBackend
+                .enforceContextBudget(1000, 4096, 256));
+        assertEquals(96, SameDiffLanguageModelImpl.GenerationPipelineBackend
+                .enforceContextBudget(4000, 4096, 256));
+        StructuredChatLanguageModel.ContextLengthExceededException ex = assertThrows(
+                StructuredChatLanguageModel.ContextLengthExceededException.class,
+                () -> SameDiffLanguageModelImpl.GenerationPipelineBackend
+                        .enforceContextBudget(4096, 4096, 128));
+        assertEquals(4096, ex.promptTokens());
+        assertEquals(4096, ex.maxContextLength());
+        assertTrue(ex.getMessage().contains("context_length_exceeded"));
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private static void assertOkWithErrorFinishReason(ResponseEntity<Map<String, Object>> resp) {

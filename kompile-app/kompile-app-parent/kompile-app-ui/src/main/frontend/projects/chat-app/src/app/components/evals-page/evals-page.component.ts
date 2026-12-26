@@ -27,8 +27,12 @@ import { Subscription } from 'rxjs';
 import { finalize } from 'rxjs/operators';
 import {
   EvalCatalogResponse,
+  EvalCategoriesResponse,
+  EvalCategorySummary,
   EvalFamilyInfo,
   EvalJobEntry,
+  EvalLeaderboardResponse,
+  EvalLeaderboardRow,
   EvalQuickPreset,
   EvalReportDetailResponse,
   EvalReportSummary,
@@ -36,10 +40,15 @@ import {
   EvalSelectableModel,
   EvalSuiteSpec,
   EvalTcoPreset,
+  EvalTrackerResponse,
   HarnessEvalsService,
   LongContextArmEconomics,
   LongContextEconomicsReport,
-  LongContextParetoPoint
+  LongContextParetoPoint,
+  PeerResourceNode,
+  PeerResourcesResponse,
+  ScheduleDecisionResponse,
+  TrackedEvalRecord
 } from './evals-page.service';
 
 @Component({
@@ -174,6 +183,46 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
   loadingReportDetail = false;
   showReportMarkdown = false;
 
+  // Peer-Accessible Tracker & Categories Browser state
+  trackerPeerScope = 'all';
+  trackerCategoryFilter = 'all';
+  trackerSearch = '';
+  trackerSortBy = 'recent';
+  loadingTracker = false;
+  categoriesLoaded = false;
+  categorySummaries: EvalCategorySummary[] = [];
+  trackerRecords: TrackedEvalRecord[] = [];
+  trackerTotal = 0;
+  trackerPeersQueried: string[] = [];
+  trackerPeerErrors: string[] = [];
+  leaderboardRows: EvalLeaderboardRow[] = [];
+  showRecordForm = false;
+  recordingEval = false;
+  recordCategory = 'coding';
+  recordModel = '';
+  recordProvider = 'kompile-serving';
+  recordSuite = 'custom';
+  recordScore = 0.85;
+  recordLatencyMs: number | null = null;
+  recordTokPerSec: number | null = null;
+  recordLocalModel = true;
+
+  // Peer Task Scheduler & Live Resource Availability state
+  loadingPeerResources = false;
+  peerResourcesLoaded = false;
+  peerResources: PeerResourceNode[] = [];
+  peerResourceErrors: string[] = [];
+  scheduleTaskType = 'coding';
+  scheduleLocalOnly = false;
+  schedulePreferredModel = '';
+  scheduleRequiredProvider = '';
+  scheduleMinQuality: number | null = null;
+  scheduleMinVramMb: number | null = null;
+  scheduleMinRamMb: number | null = null;
+  scheduleMaxCpuLoad: number | null = null;
+  schedulingTask = false;
+  scheduleDecision: ScheduleDecisionResponse | null = null;
+
   constructor(
     private readonly evalsService: HarnessEvalsService,
     @Optional() private readonly snackBar?: MatSnackBar,
@@ -244,6 +293,206 @@ export class EvalsPageComponent implements OnInit, OnDestroy {
     this.loadCatalog();
     this.loadJobs();
     this.loadReports();
+    if (this.activeTabIndex === 3 || this.categoriesLoaded) {
+      this.refreshTrackerAndCategories();
+    }
+    if (this.activeTabIndex === 4 || this.peerResourcesLoaded) {
+      this.loadPeerResources();
+    }
+  }
+
+  onTabChange(index: number): void {
+    this.activeTabIndex = index;
+    if (index === 3 && !this.categoriesLoaded) {
+      this.refreshTrackerAndCategories();
+    } else if (index === 4 && !this.peerResourcesLoaded) {
+      this.loadPeerResources();
+      if (!this.categoriesLoaded) {
+        this.loadCategories();
+      }
+    }
+  }
+
+  refreshTrackerAndCategories(): void {
+    this.loadCategories();
+    this.loadTracker();
+    this.loadLeaderboard();
+  }
+
+  loadCategories(): void {
+    this.evalsService.categories(this.trackerPeerScope)
+      .subscribe({
+        next: (res: EvalCategoriesResponse) => {
+          this.categoriesLoaded = true;
+          this.categorySummaries = res.categories || [];
+          this.trackerPeersQueried = res.peersQueried || [];
+          this.trackerPeerErrors = res.peerErrors || [];
+        },
+        error: () => {
+          this.categoriesLoaded = true;
+        }
+      });
+  }
+
+  loadTracker(): void {
+    this.loadingTracker = true;
+    this.evalsService.tracker({
+      peer: this.trackerPeerScope,
+      category: this.trackerCategoryFilter,
+      query: this.trackerSearch.trim() || undefined,
+      sortBy: this.trackerSortBy,
+      limit: 100
+    })
+      .pipe(finalize(() => { this.loadingTracker = false; }))
+      .subscribe({
+        next: (res: EvalTrackerResponse) => {
+          this.trackerRecords = res.records || [];
+          this.trackerTotal = res.total ?? this.trackerRecords.length;
+          if (res.peersQueried?.length) this.trackerPeersQueried = res.peersQueried;
+          if (res.peerErrors) this.trackerPeerErrors = res.peerErrors;
+        },
+        error: err => {
+          this.error = err?.error?.message || err?.message || 'Failed to load peer eval tracker';
+        }
+      });
+  }
+
+  loadLeaderboard(): void {
+    this.evalsService.leaderboard(this.trackerCategoryFilter, this.trackerPeerScope, 30)
+      .subscribe({
+        next: (res: EvalLeaderboardResponse) => {
+          this.leaderboardRows = res.rankings || [];
+        },
+        error: () => {
+          this.leaderboardRows = [];
+        }
+      });
+  }
+
+  selectTrackerCategory(categoryId: string): void {
+    this.trackerCategoryFilter = this.trackerCategoryFilter === categoryId ? 'all' : categoryId;
+    this.loadTracker();
+    this.loadLeaderboard();
+  }
+
+  onTrackerScopeChange(): void {
+    this.refreshTrackerAndCategories();
+  }
+
+  submitRecordEval(): void {
+    if (!this.recordModel.trim()) {
+      this.error = 'Model ID is required to record an evaluation.';
+      return;
+    }
+    this.recordingEval = true;
+    this.error = '';
+    this.evalsService.recordEval({
+      category: this.recordCategory,
+      model: this.recordModel.trim(),
+      provider: this.recordProvider.trim() || undefined,
+      suite: this.recordSuite.trim() || 'custom',
+      score: Number(this.recordScore),
+      latencyP50Ms: this.recordLatencyMs ?? undefined,
+      tokensPerSec: this.recordTokPerSec ?? undefined,
+      localModel: this.recordLocalModel
+    })
+      .pipe(finalize(() => { this.recordingEval = false; }))
+      .subscribe({
+        next: () => {
+          this.showRecordForm = false;
+          this.recordModel = '';
+          this.snackBar?.open('Evaluation recorded in peer-accessible tracker', 'Dismiss', { duration: 3000 });
+          this.refreshTrackerAndCategories();
+        },
+        error: err => {
+          this.error = err?.error?.message || err?.message || 'Failed to record evaluation';
+        }
+      });
+  }
+
+  openTrackedReport(rec: TrackedEvalRecord): void {
+    if (!rec.reportId) return;
+    this.activeTabIndex = 2;
+    this.loadingReportDetail = true;
+    this.showReportMarkdown = false;
+    const req$ = rec.peer && rec.peer !== 'local'
+      ? this.evalsService.getPeerReport(rec.peer, rec.reportId)
+      : this.evalsService.getReport(rec.reportId);
+    req$.pipe(finalize(() => { this.loadingReportDetail = false; }))
+      .subscribe({
+        next: detail => {
+          this.selectedReport = detail;
+          if (detail.economics) {
+            this.syncWhatIfFromReport(detail.economics);
+          }
+        },
+        error: err => {
+          this.error = err?.error?.message || err?.message || `Failed to load report from ${rec.peer || 'local'}`;
+        }
+      });
+  }
+
+  loadPeerResources(): void {
+    this.loadingPeerResources = true;
+    this.evalsService.peerResources('all')
+      .pipe(finalize(() => { this.loadingPeerResources = false; }))
+      .subscribe({
+        next: (res: PeerResourcesResponse) => {
+          this.peerResourcesLoaded = true;
+          this.peerResources = res.peers || [];
+          this.peerResourceErrors = res.peerErrors || [];
+        },
+        error: err => {
+          this.peerResourcesLoaded = true;
+          this.error = err?.error?.message || err?.message || 'Failed to probe peer resources';
+        }
+      });
+  }
+
+  runPeerSchedule(): void {
+    this.schedulingTask = true;
+    this.error = '';
+    this.evalsService.scheduleTask({
+      taskType: this.scheduleTaskType,
+      localOnly: this.scheduleLocalOnly,
+      preferredModel: this.schedulePreferredModel.trim() || null,
+      requiredProvider: this.scheduleRequiredProvider.trim() || null,
+      minQualityScore: this.scheduleMinQuality,
+      minFreeVramMb: this.scheduleMinVramMb,
+      minFreeRamMb: this.scheduleMinRamMb,
+      maxCpuLoad: this.scheduleMaxCpuLoad,
+      limit: 10
+    })
+      .pipe(finalize(() => { this.schedulingTask = false; }))
+      .subscribe({
+        next: (res: ScheduleDecisionResponse) => {
+          this.scheduleDecision = res;
+          if (res.peerResources?.length) {
+            this.peerResources = res.peerResources;
+            this.peerResourcesLoaded = true;
+          }
+        },
+        error: err => {
+          this.error = err?.error?.message || err?.message || 'Failed to schedule task across peers';
+        }
+      });
+  }
+
+  scheduleForCategory(categoryId: string): void {
+    this.scheduleTaskType = categoryId;
+    this.activeTabIndex = 4;
+    this.runPeerSchedule();
+  }
+
+  peerStatusClass(status: string): string {
+    switch ((status || '').toLowerCase()) {
+      case 'idle': return 'status-completed';
+      case 'available': return 'status-running';
+      case 'busy': return 'status-busy';
+      case 'saturated':
+      case 'offline': return 'status-failed';
+      default: return 'status-cancelled';
+    }
   }
 
   loadCatalog(): void {

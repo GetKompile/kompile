@@ -18,6 +18,7 @@ public final class PeerTool implements CliTool {
     private final Path kompileHomeOverride;
     private static final Set<String> ACTIONS = Set.of("init", "listen", "stop", "add", "list", "remove", "status",
             "local_status", "discover", "artifacts", "models", "logs", "log", "chats", "chat_read", "chat_resume",
+            "evals", "eval_categories", "eval_leaderboard", "eval_report", "resources", "schedule",
             "agents", "sync", "search", "read", "send", "inbox", "ack", "judge", "host_computer");
     private static final Set<String> HOST_COMPUTER_SUB_ACTIONS = Set.of("status", "screenshot", "zoom",
             "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "wait", "batch");
@@ -58,10 +59,13 @@ public final class PeerTool implements CliTool {
                 "targetSessionId", "message", "messageId", "replyTo", "prompt", "output", "backend", "fromRepo",
                 "query", "component", "path", "scope", "memoryType", "agent", "project", "since", "until",
                 "logId", "mode", "pattern", "chatSessionId", "source", "projectFilter", "workingDirectory",
-                "text", "key"))
+                "text", "key", "category", "taskType", "family", "suite", "model", "provider", "reportId", "sortBy"))
             props.putObject(field).put("type", "string");
-        for (String field : Set.of("x", "y", "end_x", "end_y", "width", "height", "delta_x", "delta_y"))
+        for (String field : Set.of("x", "y", "end_x", "end_y", "width", "height", "delta_x", "delta_y",
+                "minScore", "maxCpuLoad", "weightQuality", "weightAvailability", "weightPerformance"))
             props.putObject(field).put("type", "number");
+        for (String field : Set.of("minFreeVramMb", "minFreeRamMb"))
+            props.putObject(field).put("type", "integer").put("minimum", 0);
         props.putObject("click_count").put("type", "integer").put("minimum", 1).put("maximum", 3);
         props.putObject("ms").put("type", "integer").put("minimum", 0).put("maximum", 10_000);
         props.putObject("port").put("type", "integer").put("minimum", 0).put("maximum", 65535);
@@ -74,10 +78,12 @@ public final class PeerTool implements CliTool {
         props.putObject("offset").put("type", "integer").put("minimum", 0).put("maximum", 10_000_000);
         props.putObject("before").put("type", "integer").put("minimum", 0).put("maximum", 10_000_000);
         for (String field : Set.of("confirmed", "dryRun", "allowDelete", "allowJudge", "allowArtifacts",
-                "allowModels", "allowSearch", "allowLogs", "allowHostControl", "withScreenshot",
-                "broadcast", "includeLocal", "artifactsOnly",
+                "allowModels", "allowSearch", "allowLogs", "allowEvals", "allowHostControl", "withScreenshot",
+                "broadcast", "includeLocal", "artifactsOnly", "localOnly",
                 "regex", "caseSensitive", "caseInsensitive", "includeNative", "forceNew", "expectReply"))
             props.putObject(field).put("type", "boolean");
+        props.putObject("allowedPeers").put("type", "array").putObject("items").put("type", "string");
+        props.putObject("excludedPeers").put("type", "array").putObject("items").put("type", "string");
         props.putObject("direction").put("type", "string").putArray("enum").add("both").add("push").add("pull");
         props.putObject("conflict").put("type", "string").putArray("enum").add("abort").add("local").add("remote");
         var components = props.putObject("components").put("type", "array").putObject("items").put("type", "string").putArray("enum");

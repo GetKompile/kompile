@@ -313,4 +313,69 @@ class ChatTranscriptRetentionTest {
             pool.shutdownNow();
         }
     }
+
+    @Test void exitedRegistrySessionWithReusedPidIsNotReportedAsLive() throws Exception {
+        Path root = root();
+        Files.createDirectories(home.resolve("sessions"));
+        long alivePid = ProcessHandle.current().pid();
+        JsonUtils.standardMapper().writeValue(home.resolve("sessions/registry.json").toFile(),
+                Map.of("sessions", List.of(
+                        Map.of("kompileSessionId", "exited-chat", "status", "exited", "pid", alivePid),
+                        Map.of("kompileSessionId", "running-chat", "status", "running", "pid", alivePid,
+                                "projectDirectory", home.toString(), "title", "Running CLI"))));
+        var liveIds = ChatTranscriptRetention.liveCliSessionIds(root);
+        assertFalse(liveIds.contains("exited-chat"), "Exited session must not be treated as live on PID reuse");
+        assertTrue(liveIds.contains("running-chat"));
+        var reg = ChatTranscriptRetention.liveRegistrySessions(root);
+        assertTrue(reg.containsKey("running-chat"));
+        assertFalse(reg.containsKey("exited-chat"));
+    }
+
+    @Test void activeProcessSessionScannerDetectsCoordinationAndHistoryProcessesWithoutDoubleCounting() throws Exception {
+        Path projectDir = Files.createDirectories(home.resolve("project-a"));
+        long alivePid = ProcessHandle.current().pid();
+        String osStart = ProcessHandle.current().info().startInstant().map(Instant::toString).orElse("");
+
+        // 1. Project coordination entry (child subagent with parentSessionId)
+        Path coordDir = Files.createDirectories(projectDir.resolve(".kompile/coordination/processes"));
+        JsonUtils.standardMapper().writeValue(coordDir.resolve("sub-1-p1.proc.json").toFile(), Map.of(
+                "processId", "p1",
+                "sessionId", "sub-1",
+                "parentSessionId", "chat-parent",
+                "pid", alivePid,
+                "state", "RUNNING"));
+        // Terminal coordination entry should be ignored even with live PID
+        JsonUtils.standardMapper().writeValue(coordDir.resolve("done-p2.proc.json").toFile(), Map.of(
+                "processId", "p2",
+                "sessionId", "chat-done",
+                "pid", alivePid,
+                "state", "COMPLETED"));
+
+        // 2. Per-session process-output history (same PID on chat-parent must deduplicate; different session detected)
+        Path histDirParent = Files.createDirectories(projectDir.resolve(".kompile/process-output/chat-parent"));
+        JsonUtils.standardMapper().writeValue(histDirParent.resolve("processes.json").toFile(), Map.of(
+                "version", 1,
+                "processes", List.of(Map.of(
+                        "id", "proc-1",
+                        "pid", alivePid,
+                        "state", "BACKGROUNDED",
+                        "osStart", osStart))));
+        Path histDirHome = Files.createDirectories(home.resolve("process-output/chat-home"));
+        JsonUtils.standardMapper().writeValue(histDirHome.resolve("processes.json").toFile(), Map.of(
+                "version", 1,
+                "processes", List.of(Map.of(
+                        "id", "proc-2",
+                        "pid", alivePid,
+                        "state", "RUNNING",
+                        "osStart", osStart))));
+
+        var counts = ChatTranscriptRetention.activeProcessSessionCounts(home, List.of(projectDir));
+        assertEquals(1, counts.get("chat-parent"), "Same PID across coordination and history must not double-count");
+        assertEquals(1, counts.get("sub-1"));
+        assertEquals(1, counts.get("chat-home"));
+        assertFalse(counts.containsKey("chat-done"));
+        assertEquals(1, ChatTranscriptRetention.runningProcessCountForSession(home, projectDir, "chat-parent"));
+        assertEquals(1, ChatTranscriptRetention.runningProcessCountForSession(home, projectDir, "chat-home"));
+        assertEquals(0, ChatTranscriptRetention.runningProcessCountForSession(home, projectDir, "chat-done"));
+    }
 }

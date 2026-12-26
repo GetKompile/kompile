@@ -34,6 +34,7 @@ import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY, runStatusShortLabel } f
 import { groupHarnessProcesses, HarnessProcessGroup, HarnessProcessView, harnessAgentIdentity, harnessAgentUsage, harnessAgentDetails, isHarnessAgent } from './harness-processes';
 import { ChatHostContext, ChatHostEvent, ChatHostEventDetail, snapshotChatHostContext } from './chat-host-context';
 import { progressReportPosted } from './progress-report-notice';
+import { StickyBottomScrollDirective } from './sticky-bottom-scroll.directive';
 export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 
 // Services
@@ -149,6 +150,8 @@ interface UnifiedMessage extends CommandMessageMetadata {
   content: string;
   timestamp: Date;
   isStreaming?: boolean;
+  /** True when the model hit its per-turn output limit and still has more output to generate. */
+  hasMoreOutput?: boolean;
   error?: boolean;
   errorDiagnostics?: ChatErrorDiagnostics;
   diagnosticsExpanded?: boolean;
@@ -527,9 +530,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   onRouteStateChanged(state: { vendor?: string; vendorDisplay?: string; model?: string; thinking?: string }): void {
+    const prevVendor = this.selectedRouteState?.vendor || '';
+    const prevModel = this.selectedRouteState?.model || '';
     this.selectedRouteState = state;
     if (!this.managedEmbedding && (this.isKompileLocalRoute(state?.vendor) || this.activeLocalServers.length > 0)) {
       this.refreshActiveLocalServers();
+    }
+    if ((state?.vendor || '') !== prevVendor || (state?.model || '') !== prevModel) {
+      this.refreshContextBudget();
     }
     this.cdr.markForCheck();
   }
@@ -578,6 +586,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return { label, tooltip: tooltipParts.join(' · ') };
   }
 
+  private closeUnclosedThinking(content: string): string {
+    if (!content) return content;
+    const lastOpen = content.lastIndexOf('<thinking>');
+    if (lastOpen < 0) return content;
+    const closeAfter = content.indexOf('</thinking>', lastOpen + '<thinking>'.length);
+    return closeAfter < 0 ? content + '</thinking>' : content;
+  }
+
   thinkingSummaryPreview(content: string | null | undefined): string {
     if (!content) return '';
     const firstLine = content
@@ -610,13 +626,23 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.refreshComputerPermission();
     }
     if (this.viewActive) {
+      const currentBudgetSession = this.sessionChat?.id || this.currentSession?.id || undefined;
+      if (!this.wasViewActiveForBudget || currentBudgetSession !== this.lastContextBudgetSessionId) {
+        this.wasViewActiveForBudget = true;
+        this.lastContextBudgetSessionId = currentBudgetSession;
+        if (this.selectedAgent && !this.isStreaming) {
+          this.refreshContextBudget();
+        }
+      }
       this.registerSessionConfigOpener();
+      this.stickyScroll?.scrollIfPinned();
       if (!this.managedEmbedding && !this.harnessViewDestroyed && this.sessionChat
           && !this.workspaceTranscriptLoading && !this.isStreaming
-          && !this.transcriptPollTimer && !this.liveTranscriptSource) {
-        this.scheduleTranscriptPoll(this.sessionChat.id, this.isThirdPartyWorkspaceChat ? 1_500 : 3_000);
+          && !this.liveTranscriptSource) {
+        this.scheduleTranscriptPoll(this.sessionChat.id, 200);
       }
     } else {
+      this.wasViewActiveForBudget = false;
       this.unregisterSessionConfigOpener();
     }
   }
@@ -626,6 +652,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   @ViewChild('conversationArea') private conversationArea!: ElementRef;
+  @ViewChild(StickyBottomScrollDirective) private stickyScroll?: StickyBottomScrollDirective;
   @ViewChild(ChatModelSelectorComponent) private modelSelector?: ChatModelSelectorComponent;
 
   // Destroy subject for cleanup
@@ -705,6 +732,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   // Scroll
   private shouldScrollToBottom: boolean = false;
+  private scrollForcePin: boolean = false;
 
   // ═══════════════════════════════════════════════════════════════════════════════
   // RAG CONFIGURATION
@@ -762,9 +790,51 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   showAdvancedRerankerSettings: boolean = false;
 
   // Display toggles
+  static readonly NO_DETAILS_MODE_KEY = 'kompile.chat.no-details-mode';
   showDocuments: boolean = true;
   showMetrics: boolean = true;
   showQueryInfo: boolean = false;
+  noDetailsMode: boolean = false;
+
+  toggleNoDetailsMode(): void {
+    this.setNoDetailsMode(!this.noDetailsMode);
+  }
+
+  setNoDetailsMode(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.noDetailsMode = next;
+    if (!this.managedEmbedding) {
+      try {
+        if (next) {
+          localStorage.setItem(UnifiedChatComponent.NO_DETAILS_MODE_KEY, 'true');
+        } else {
+          localStorage.removeItem(UnifiedChatComponent.NO_DETAILS_MODE_KEY);
+        }
+      } catch {
+        // Ignore storage failures in restricted contexts.
+      }
+    }
+    if (next && this.conversationArea?.nativeElement) {
+      const openCards = this.conversationArea.nativeElement.querySelectorAll(
+        'details.tool-call-card[open], details.tool-use-block[open]'
+      );
+      openCards.forEach((el: Element) => el.removeAttribute('open'));
+    }
+    if (this.isDetached) {
+      this.cdr.detectChanges();
+    } else {
+      this.cdr.markForCheck();
+    }
+    this.stickyScroll?.scrollIfPinned();
+  }
+
+  private loadNoDetailsMode(): void {
+    try {
+      this.noDetailsMode = localStorage.getItem(UnifiedChatComponent.NO_DETAILS_MODE_KEY) === 'true';
+    } catch {
+      this.noDetailsMode = false;
+    }
+  }
 
   // ═══════════════════════════════════════════════════════════════════════════════
   // AGENT CONFIGURATION
@@ -780,6 +850,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   // Context budget of the selected agent's model (staging metadata for local models,
   // model catalogs otherwise) — drives the usage indicator and auto-compaction.
   contextBudget: ContextBudget | null = null;
+  /** Inline user-facing validation error shown when a draft message exceeds the model's context limit. */
+  inputValidationError: string | null = null;
+  /** Latest post-compaction token count reported by the CLI harness so context % reflects compaction immediately. */
+  private harnessCompactedTokens: number | null = null;
+  private wasViewActiveForBudget = false;
+  private lastContextBudgetSessionId: string | undefined;
   isCompacting: boolean = false;
 
   // API Agent configuration UI state
@@ -1248,6 +1324,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (reloads) this.subscriptions.push(reloads.subscribe(sessionId => this.reloadAfterRun(sessionId)));
       return;
     }
+    this.loadNoDetailsMode();
     this.initOneOffModeFromQuery();
     this.registerSessionConfigOpener();
     this.loadSessions();
@@ -1307,6 +1384,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     // surface it as the same in-flow divider banner as a client-initiated compact.
     this.subscriptions.push(
       this.agentChatService.getCompaction().subscribe(event => {
+        if (typeof event.tokensAfter === 'number' && event.tokensAfter > 0) {
+          this.harnessCompactedTokens = event.tokensAfter;
+        }
         this.addCompactionNotice({
           tokensBefore: event.tokensBefore || 0,
           tokensAfter: event.tokensAfter || 0,
@@ -1566,14 +1646,15 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         : turn.role.toLowerCase() === 'assistant' ? 'assistant' as const : 'system' as const;
       const body = turn.content ?? '';
       const thinking = typeof turn.thinking === 'string' ? turn.thinking.trim() : '';
+      const safeThinking = thinking.replace(/<\/thinking>/g, '&lt;/thinking&gt;');
       const streaming = Boolean(turn.streaming);
       const richTools = Array.isArray(turn.toolUses) && turn.toolUses.length > 0 ? turn.toolUses : undefined;
       let content = body;
-      if (thinking) {
+      if (safeThinking) {
         if (streaming && !body.trim() && !richTools) {
-          content = `<thinking>${thinking}`;
+          content = `<thinking>${safeThinking}`;
         } else {
-          content = body ? `<thinking>${thinking}</thinking>\n\n${body}` : `<thinking>${thinking}</thinking>`;
+          content = body ? `<thinking>${safeThinking}</thinking>\n\n${body}` : `<thinking>${safeThinking}</thinking>`;
         }
       }
       const toolUses = richTools
@@ -1787,7 +1868,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       clearTimeout(this.transcriptPollTimer);
       this.transcriptPollTimer = undefined;
     }
-    const loadedWindow = Math.min(Math.max(WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 10), 500);
+    const loadedWindow = Math.min(Math.max(WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 50), 500);
     const params = new URLSearchParams({
       workingDirectory: dir,
       sessionId,
@@ -1826,12 +1907,29 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         });
       });
 
-      es.addEventListener('idle', () => {
+      es.addEventListener('idle', (event: MessageEvent) => {
         this.ngZone.run(() => {
           this.closeLiveTranscriptStream();
-          if (!this.harnessViewDestroyed && this.sessionChat?.id === sessionId) {
-            this.scheduleTranscriptPoll(sessionId, this.viewActive === false ? 12_000 : 5_000);
+          if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+            return;
           }
+          let payload: { reason?: string; externallyActive?: boolean } | null = null;
+          try {
+            if (typeof event?.data === 'string' && event.data) {
+              payload = JSON.parse(event.data);
+            }
+          } catch {
+            // Ignore malformed idle payload.
+          }
+          if (payload?.reason === 'reconnect' && payload.externallyActive && !this.isStreaming) {
+            this.scheduleTranscriptPoll(sessionId, 250);
+            return;
+          }
+          if (payload && payload.externallyActive === false && this.externalUpdateLabel) {
+            this.externalUpdateLabel = null;
+            this.cdr.markForCheck();
+          }
+          this.scheduleTranscriptPoll(sessionId, payload?.externallyActive === false ? 1_500 : (this.viewActive === false ? 12_000 : 5_000));
         });
       });
 
@@ -1894,7 +1992,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         }
         const recentLocalTurn = this.lastLocalTurnEndedAt > 0
           && (Date.now() - this.lastLocalTurnEndedAt) < 12_000;
-        const effectiveExternallyActive = status.externallyActive && !recentLocalTurn;
+        const reasonText = (status.activeReason || '').toLowerCase();
+        const hasActiveExternalWork = reasonText.includes('process')
+          || reasonText.includes('responding')
+          || reasonText.startsWith('running');
+        const isLocalTurnEcho = recentLocalTurn && !hasActiveExternalWork;
+        const effectiveExternallyActive = status.externallyActive && !isLocalTurnEcho;
         const nextLabel = effectiveExternallyActive ? (status.activeReason || 'Updating') : null;
         if (nextLabel !== this.externalUpdateLabel) {
           this.externalUpdateLabel = nextLabel;
@@ -1903,11 +2006,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         const changed = this.lastTranscriptFingerprint !== null
           && status.fingerprint !== this.lastTranscriptFingerprint;
         this.lastTranscriptFingerprint = status.fingerprint;
-        if (effectiveExternallyActive && !this.isStreaming && typeof EventSource !== 'undefined') {
-          this.attachLiveTranscriptStream(sessionId, dir, revision);
-          return;
+        if (effectiveExternallyActive && !this.isStreaming) {
+          if (status.activeReason?.startsWith('Running') && !this.discoveringRun
+              && typeof this.agentChatService.discoverRun === 'function') {
+            void this.discoverCurrentRun();
+          }
+          if (typeof EventSource !== 'undefined') {
+            this.attachLiveTranscriptStream(sessionId, dir, revision);
+            return;
+          }
         }
-        if (changed && !this.isStreaming && !recentLocalTurn) {
+        if (changed && !this.isStreaming && !isLocalTurnEcho) {
           this.refreshTranscriptSilently(sessionId, dir, revision, effectiveExternallyActive);
         } else {
           const nextDelay = effectiveExternallyActive ? 2_500 : (this.viewActive === false ? 12_000 : 6_000);
@@ -1959,8 +2068,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const prevScrollTop = container ? container.scrollTop : 0;
 
     const mapped = this.mapTranscriptTurns(transcript.turns || []);
-    for (let i = 0; i < mapped.length && i < this.messages.length; i++) {
-      const prev = this.messages[i];
+    const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : mapped.length;
+    const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
+    const prevStartIndex = this.workspaceTranscriptStartIndex;
+    for (let i = 0; i < mapped.length; i++) {
+      const prevIdx = (startIndex + i) - prevStartIndex;
+      if (prevIdx < 0 || prevIdx >= this.messages.length) continue;
+      const prev = this.messages[prevIdx];
       const next = mapped[i];
       if (prev.role === next.role
           && prev.content === next.content
@@ -1972,8 +2086,6 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         mapped[i] = { ...next, id: prev.id };
       }
     }
-    const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : mapped.length;
-    const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
     this.messages = this.mergeTranscriptWithLocalErrors(mapped, this.messages, false, totalTurns);
     this.workspaceTranscriptTotalTurns = totalTurns;
     this.workspaceTranscriptStartIndex = startIndex;
@@ -2128,6 +2240,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.selectedAgent = this.agents.find(a => a.name === activeSession.agentName) || this.selectedAgent;
       }
       this.shouldScrollToBottom = true;
+      this.scrollForcePin = true;
       this.resumeSavedRun();
     }
 
@@ -2237,20 +2350,27 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         }
         const recentLocalTurn = this.lastLocalTurnEndedAt > 0
           && (Date.now() - this.lastLocalTurnEndedAt) < 12_000;
-        if (transcript.externallyActive && !recentLocalTurn) {
+        const reasonText = (transcript.activeReason || '').toLowerCase();
+        const hasActiveExternalWork = reasonText.includes('process')
+          || reasonText.includes('responding')
+          || reasonText.startsWith('running');
+        const isLocalTurnEcho = recentLocalTurn && !hasActiveExternalWork;
+        const effectiveExternallyActive = Boolean(transcript.externallyActive) && !isLocalTurnEcho;
+        if (effectiveExternallyActive) {
           this.externalUpdateLabel = transcript.activeReason || 'Updating';
         }
         session.messages = [...this.messages];
         session.messageCount = totalTurns;
         this.saveSessions();
         this.shouldScrollToBottom = true;
+        this.scrollForcePin = true;
         this.cdr.markForCheck();
         this.emitHostEvent({ type: 'session', status: 'ready' });
         if (!this.harnessViewDestroyed) {
           this.resumeSavedRun();
           if (!this.managedEmbedding) {
             const dir = this.agentWorkingDirectory();
-            if (transcript.externallyActive && !recentLocalTurn && dir && !this.isStreaming && typeof EventSource !== 'undefined') {
+            if (effectiveExternallyActive && dir && !this.isStreaming && typeof EventSource !== 'undefined') {
               this.attachLiveTranscriptStream(chat.id, dir, revision);
             } else {
               this.scheduleTranscriptPoll(chat.id, 3_000);
@@ -2584,6 +2704,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.agentSession = null;
         this.pendingAttachments = [];
         this.shouldScrollToBottom = true;
+        this.scrollForcePin = true;
         this.updateMonitorSubscription();
         this.cdr.markForCheck();
       },
@@ -2701,6 +2822,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     // Reset agent session when loading a different session
     this.agentSession = null;
     this.shouldScrollToBottom = true;
+    this.scrollForcePin = true;
     this.updateMonitorSubscription();
     this.resumeSavedRun();
   }
@@ -3401,6 +3523,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.harnessControlMessage = 'Reconnect or stop the saved run before starting another.';
       return;
     }
+
+    if (this.inputExceedsContextWindow) {
+      const budget = this.contextBudget!;
+      const modelLabel = budget.model || this.selectedAgent?.name || 'the selected model';
+      const draftTokens = this.draftEstimatedTokens;
+      this.inputValidationError = `Message is too long (~${this.formatTokenCount(draftTokens)} tokens) for ${modelLabel}'s input limit (~${this.formatTokenCount(budget.inputBudgetTokens)} tokens, ${this.formatTokenCount(budget.contextWindow)} context window). Shorten your message, reduce attachments, or select a model with a larger context window.`;
+      this.cdr.markForCheck();
+      return;
+    }
+    this.inputValidationError = null;
+    this.harnessCompactedTokens = null;
+
     const content = this.userInput;
     this.userInput = '';
 
@@ -3425,14 +3559,25 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.messages.push(userMessage);
     this.updateCurrentSession();
     this.shouldScrollToBottom = true;
+    this.scrollForcePin = true;
     this.cdr.detectChanges();
+    this.stickyScroll?.pinToBottom();
 
     // Send to agent (with optional RAG augmentation)
     this.sendAgentMessage(content, attachments);
   }
 
-  private async sendAgentMessage(content: string, attachments?: MessageAttachment[], reconnect = false): Promise<void> {
+  private async sendAgentMessage(
+    content: string,
+    attachments?: MessageAttachment[],
+    reconnect = false,
+    continueTargetIndex?: number
+  ): Promise<void> {
     if (!this.selectedAgent || this.transcriptReadOnly || this.lifecycleBusy || this.workspaceTranscriptFailed) return;
+    const isContinuationMerge = continueTargetIndex !== undefined
+      && continueTargetIndex >= 0 && continueTargetIndex < this.messages.length;
+    const continueBaseContent = isContinuationMerge ? (this.messages[continueTargetIndex!].content || '') : '';
+    const continueBaseMetrics = isContinuationMerge ? this.messages[continueTargetIndex!].tokenMetrics : undefined;
     const saved = reconnect ? this.reconnectBookmark : null;
     if (!reconnect && this.reconnectBookmark) {
       this.harnessControlMessage = 'Reconnect or stop the saved run before starting another.';
@@ -3489,6 +3634,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.streamingUpdateInterval = setInterval(() => {
       if (this.isStreaming) {
         this.cdr.detectChanges();
+        this.stickyScroll?.scrollIfPinned();
       }
     }, STREAMING_UPDATE_INTERVAL_MS);
 
@@ -3498,6 +3644,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const liveMessagesSub = this.agentChatService.getLiveMessages?.().subscribe(messages => {
       if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
       if (this.managedEmbedding) this.emitHostToolCompletions(messages.flatMap(message => message.toolUses || []));
+      if (isContinuationMerge) {
+        const target = this.messages[continueTargetIndex!];
+        const latestAssistant = [...messages].reverse().find(m => m.role === 'ASSISTANT');
+        if (target && latestAssistant) {
+          target.content = this.mergeContinuationText(continueBaseContent, latestAssistant.content || '');
+          target.isStreaming = latestAssistant.streaming;
+          this.updateCurrentSession();
+          this.shouldScrollToBottom = true;
+        }
+        return;
+      }
       this.messages = this.messages.slice(0, runStartIndex).concat(messages.map(msg => ({
         ...msg, role: msg.role === 'USER' ? 'user' as const : msg.role === 'SYSTEM' ? 'system' as const : 'assistant' as const,
         timestamp: new Date(msg.timestamp), isStreaming: msg.streaming,
@@ -3511,6 +3668,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const contentSub = this.agentChatService.getStreamingContent().subscribe((content: string) => {
       if (!this.streamIsCurrent(revision)) return;
       this.observeHostRun();
+      if (isContinuationMerge) {
+        const target = this.messages[continueTargetIndex!];
+        if (target && target.role === 'assistant' && target.isStreaming) {
+          target.content = this.mergeContinuationText(continueBaseContent, content);
+          this.shouldScrollToBottom = true;
+        }
+        return;
+      }
       // Update the last assistant message
       const lastMsg = this.messages[this.messages.length - 1];
       if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
@@ -3562,6 +3727,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (lastMsg && lastMsg.role === 'assistant') {
         lastMsg.promptContext = { ...ctx, expanded: ctx.severity === 'warning' };
         this.cdr.detectChanges();
+        this.stickyScroll?.scrollIfPinned();
       }
     });
 
@@ -3581,9 +3747,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (this.hostRunId) this.emitHostEvent({ type: 'run', runId: this.hostRunId,
         status: msg.stopped ? 'cancelled' : 'completed' });
       // Update last message with final content
-      const lastMsg = this.messages[this.messages.length - 1];
+      const lastMsg = isContinuationMerge
+        ? this.messages[continueTargetIndex!]
+        : this.messages[this.messages.length - 1];
       if (lastMsg && lastMsg.role === 'assistant') {
-        lastMsg.content = msg.content;
+        lastMsg.content = isContinuationMerge
+          ? this.mergeContinuationText(continueBaseContent, msg.content || '')
+          : msg.content;
+        lastMsg.hasMoreOutput = msg.hasMoreOutput === true;
         lastMsg.role = msg.role === 'SYSTEM' ? 'system' : 'assistant';
         lastMsg.commandOnly = msg.commandOnly;
         lastMsg.commandOutcome = msg.commandOutcome;
@@ -3630,7 +3801,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           lastMsg.toolUses = msg.toolUses;
         }
         if (msg.role !== 'SYSTEM' && msg.tokenMetrics) {
-          lastMsg.tokenMetrics = msg.tokenMetrics;
+          lastMsg.tokenMetrics = isContinuationMerge && continueBaseMetrics
+            ? {
+              ...msg.tokenMetrics,
+              inputTokens: msg.tokenMetrics.inputTokens || continueBaseMetrics.inputTokens,
+              outputTokens: (continueBaseMetrics.outputTokens || 0) + (msg.tokenMetrics.outputTokens || 0),
+              totalGenerationMs: (continueBaseMetrics.totalGenerationMs || 0) + (msg.tokenMetrics.totalGenerationMs || 0)
+            }
+            : msg.tokenMetrics;
         }
         if (msg.ragMetrics) {
           lastMsg.ragMetrics = msg.ragMetrics;
@@ -3683,7 +3861,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           && (lastMsg.isStreaming || lastMsg.error || !lastMsg.content?.trim())) {
         lastMsg.error = true;
         lastMsg.errorDiagnostics = diagnostics ?? lastMsg.errorDiagnostics;
-        lastMsg.content = (lastMsg.content ? lastMsg.content + '\n\n' : '') + displayError;
+        const existing = lastMsg.content ? this.closeUnclosedThinking(lastMsg.content) : '';
+        lastMsg.content = (existing ? existing + '\n\n' : '') + displayError;
         lastMsg.isStreaming = false;
       } else {
         this.messages.push({ id: this.generateId(), role: 'system', kind: 'notice',
@@ -3711,16 +3890,24 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (runStatusSub) this.activeStreamingSubs.push(runStatusSub);
     if (promptContextSub) this.activeStreamingSubs.push(promptContextSub);
 
-    // Add placeholder assistant message
-    const assistantMessage: UnifiedMessage = {
-      id: this.generateId(),
-      role: 'assistant',
-      content: '',
-      timestamp: new Date(),
-      isStreaming: true,
-      agent: this.selectedAgent
-    };
-    if (!reconnect) this.messages.push(assistantMessage);
+    if (isContinuationMerge) {
+      const target = this.messages[continueTargetIndex!];
+      if (target) {
+        target.isStreaming = true;
+        target.hasMoreOutput = false;
+      }
+    } else {
+      // Add placeholder assistant message
+      const assistantMessage: UnifiedMessage = {
+        id: this.generateId(),
+        role: 'assistant',
+        content: '',
+        timestamp: new Date(),
+        isStreaming: true,
+        agent: this.selectedAgent
+      };
+      if (!reconnect) this.messages.push(assistantMessage);
+    }
     this.updateCurrentSession();
 
     // Send the message using LocalAgentChatService
@@ -3777,7 +3964,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           && (lastMsg.isStreaming || lastMsg.error || !lastMsg.content?.trim())) {
         lastMsg.error = true;
         lastMsg.errorDiagnostics = diagnostics ?? lastMsg.errorDiagnostics;
-        lastMsg.content = (lastMsg.content ? lastMsg.content + '\n\n' : '') + displayError;
+        const existing = lastMsg.content ? this.closeUnclosedThinking(lastMsg.content) : '';
+        lastMsg.content = (existing ? existing + '\n\n' : '') + displayError;
         lastMsg.isStreaming = false;
       } else {
         this.messages.push({
@@ -3831,6 +4019,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
     // Force final update
     this.cdr.detectChanges();
+    this.stickyScroll?.scrollIfPinned();
 
     // Ensure workspace transcript polling resumes after a local web turn finishes.
     if (!this.managedEmbedding && !this.harnessViewDestroyed && this.sessionChat
@@ -4240,7 +4429,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         lastMsg.stopped = true;
         // Strip any trailing "[Stopped]" the service may have appended so the
         // content stays clean; the template renders the badge separately.
-        lastMsg.content = lastMsg.content.replace(/\s*\[Stopped\]\s*$/, '').trimEnd();
+        // Close any still-open <thinking> tag so streamed reasoning remains intact.
+        lastMsg.content = this.closeUnclosedThinking(
+          lastMsg.content.replace(/\s*\[Stopped\]\s*$/, '').trimEnd()
+        );
       }
     }
 
@@ -4617,7 +4809,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.contextBudget = null;
       return;
     }
-    this.agentChatService.getContextBudget(agent.name, this.agentWorkingDirectory()).subscribe({
+    const sessionId = this.sessionChat?.id || this.currentSession?.id || this.workspaceChat?.id || this.agentSession?.id || undefined;
+    this.agentChatService.getContextBudget(agent.name, this.agentWorkingDirectory(), sessionId).subscribe({
       next: budget => {
         this.contextBudget = budget;
         this.cdr.markForCheck();
@@ -4631,12 +4824,44 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   /** ~Tokens the next request's history will carry (chars/4 over the wire session). */
   get estimatedContextTokens(): number {
+    if (this.harnessCompactedTokens !== null) {
+      return this.harnessCompactedTokens;
+    }
     const msgs = this.agentSession?.messages ?? [];
     let chars = 0;
     for (const m of msgs) {
       if (!m.commandOnly) chars += (m.content || '').length;
     }
     return Math.round(chars / ESTIMATED_CHARS_PER_TOKEN);
+  }
+
+  /** ~Tokens in the current unsent draft message plus pending attachments. */
+  get draftEstimatedTokens(): number {
+    let tokens = Math.ceil((this.userInput || '').length / ESTIMATED_CHARS_PER_TOKEN);
+    for (const att of this.pendingAttachments || []) {
+      if (att?.isImage || att?.mimeType?.startsWith('image/')) {
+        tokens += 1000;
+      } else {
+        const text = att?.textContent || att?.content;
+        if (text) {
+          tokens += Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
+        }
+      }
+    }
+    return tokens;
+  }
+
+  /** ~Total projected input tokens for history + current draft. */
+  get projectedInputTokens(): number {
+    return this.estimatedContextTokens + this.draftEstimatedTokens;
+  }
+
+  /** True when the draft message alone exceeds the active model's input token budget. */
+  get inputExceedsContextWindow(): boolean {
+    const budget = this.contextBudget;
+    if (!budget || budget.inputBudgetTokens <= 0) return false;
+    if ((this.userInput || '').trimStart().startsWith('/')) return false;
+    return this.draftEstimatedTokens > budget.inputBudgetTokens;
   }
 
   /** Context usage as a percentage of the model's input budget, or null when unknown. */
@@ -4663,53 +4888,60 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   /**
    * Compact the conversation: the backend summarizes older messages through the same
-   * lane this chat talks to and returns the compacted history. The visible transcript
-   * stays intact — only what is SENT to the model shrinks.
+   * lane this chat talks to and returns the compacted history (or compacts the durable
+   * CLI harness ledger directly). The visible transcript stays intact — only what is
+   * SENT to the model shrinks.
    */
   async compactContext(manual: boolean = true): Promise<void> {
     if (this.transcriptReadOnly || (manual && this.lifecycleBusy)) return;
     const agent = this.selectedAgent;
     const session = this.agentSession;
     if (!agent || this.isCompacting) return;
-    if (this.contextBudget?.source === 'kompile-cli-main') {
+    const isHarnessLane = this.contextBudget?.source === 'kompile-cli-main';
+    if (isHarnessLane && !manual) {
+      return;
+    }
+    const history = (session?.messages ?? [])
+      .filter(m => !m.commandOnly && (m.role === 'USER' || m.role === 'ASSISTANT') && (m.content || '').trim().length > 0)
+      .map(m => ({ role: m.role, content: m.content }));
+    if (!isHarnessLane && (!session || history.length === 0)) {
       if (manual) {
-        this.addSystemNotice('Context compaction is managed automatically by the Kompile CLI harness.');
+        this.addSystemNotice('Nothing to compact yet — send a few messages first.');
       }
       return;
     }
-    if (!session || session.messages.length === 0) {
+    if (isHarnessLane && this.messages.filter(m => !m.commandOnly && (m.role === 'user' || m.role === 'assistant')).length === 0) {
       if (manual) {
         this.addSystemNotice('Nothing to compact yet — send a few messages first.');
       }
       return;
     }
 
-    const history = session.messages
-      .filter(m => !m.commandOnly && (m.role === 'USER' || m.role === 'ASSISTANT') && (m.content || '').trim().length > 0)
-      .map(m => ({ role: m.role, content: m.content }));
-    if (history.length === 0) {
-      if (manual) {
-        this.addSystemNotice('Nothing to compact yet — send a few messages first.');
-      }
-      return;
-    }
+    const sessionId = this.sessionChat?.id || this.currentSession?.id || this.workspaceChat?.id || session?.id || undefined;
+    const workingDirectory = this.agentWorkingDirectory();
 
     this.isCompacting = true;
     this.cdr.markForCheck();
     try {
-      const result = await firstValueFrom(this.agentChatService.compactChat(agent.name, history));
-      if (result?.compacted && result.compactedHistory && result.compactedHistory.length > 0) {
-        this.applyCompactedHistory(session, result);
+      const result = await firstValueFrom(
+        this.agentChatService.compactChat(agent.name, history, undefined, sessionId, workingDirectory));
+      if (result?.compacted) {
+        if (session && result.compactedHistory && result.compactedHistory.length > 0) {
+          this.applyCompactedHistory(session, result);
+          this.harnessCompactedTokens = null;
+        } else if (typeof result.tokensAfter === 'number' && result.tokensAfter > 0) {
+          this.harnessCompactedTokens = result.tokensAfter;
+        }
         this.addCompactionNotice({
           tokensBefore: result.tokensBefore || 0,
           tokensAfter: result.tokensAfter || 0,
-          contextWindow: result.contextWindow || 0,
-          model: result.model || agent.name,
+          contextWindow: result.contextWindow || this.contextBudget?.contextWindow || 0,
+          model: result.model || this.contextBudget?.model || agent.name,
           summary: result.summary,
           usedFallback: result.usedFallback
         });
       } else if (manual) {
-        this.addSystemNotice('Nothing to compact — the conversation already fits the context window.');
+        this.addSystemNotice(result?.reason || 'Nothing to compact — the conversation already fits the context window.');
       }
     } catch (error: unknown) {
       if (manual) {
@@ -4720,6 +4952,65 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.isCompacting = false;
       this.cdr.markForCheck();
     }
+  }
+
+  /**
+   * Continue generating from an assistant message that stopped with more output available,
+   * automatically merging the continuation seamlessly into that same assistant message.
+   */
+  continueAssistantMessage(messageIndex: number): void {
+    if (this.isStreaming || this.isLoading || this.isCompacting || this.transcriptReadOnly || !this.selectedAgent) return;
+    if (messageIndex < 0 || messageIndex >= this.messages.length) return;
+    const target = this.messages[messageIndex];
+    if (!target || target.role !== 'assistant') return;
+    this.inputValidationError = null;
+    const continuePrompt = 'Continue exactly where you stopped without repeating earlier text. If your response was already complete, reply DONE.';
+    void this.sendAgentMessage(continuePrompt, undefined, false, messageIndex);
+  }
+
+  /**
+   * Merge a continuation segment onto an existing assistant response without duplicating
+   * overlapping boundary text or leaking a bare DONE completion sentinel.
+   */
+  mergeContinuationText(existing: string, continuation: string): string {
+    if (!continuation) return existing || '';
+    const trimmed = continuation.trim();
+    if (!trimmed || trimmed.toUpperCase() === 'DONE' || trimmed.toUpperCase() === 'DONE.') {
+      return existing || '';
+    }
+    if (!existing) return continuation;
+
+    let delta = continuation;
+    const maxOverlap = Math.min(256, existing.length, continuation.length);
+    let matched = false;
+    for (let len = maxOverlap; len >= 8; len--) {
+      if (existing.endsWith(continuation.slice(0, len))) {
+        delta = continuation.slice(len);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      const shortMax = Math.min(7, maxOverlap);
+      for (let len = shortMax; len >= 3; len--) {
+        const start = existing.length - len;
+        const atBoundary = start === 0 || /\s/.test(existing[start - 1]);
+        if (atBoundary && existing.endsWith(continuation.slice(0, len))) {
+          delta = continuation.slice(len);
+          break;
+        }
+      }
+    }
+    if (!delta) return existing;
+    const last = existing[existing.length - 1];
+    const first = delta[0];
+    if (/\s/.test(last) || /\s/.test(first)) {
+      return existing + delta;
+    }
+    if ((last === '.' || last === '!' || last === '?') && (/[A-Z#\-*`]/.test(first))) {
+      return existing + '\n\n' + delta;
+    }
+    return existing + delta;
   }
 
   /** Adopt the compacted history as the wire session the next requests are built from. */
@@ -6095,9 +6386,15 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    * Window/token numbers stay as last fetched until the next budget refresh.
    */
   private applySessionModel(model: string): void {
-    if (!model || !this.contextBudget || this.contextBudget.model === model) return;
-    this.contextBudget = { ...this.contextBudget, model };
-    this.cdr.markForCheck();
+    if (!model) return;
+    const changed = !this.contextBudget || this.contextBudget.model !== model;
+    if (this.contextBudget && changed) {
+      this.contextBudget = { ...this.contextBudget, model };
+      this.cdr.markForCheck();
+    }
+    if (changed) {
+      this.refreshContextBudget();
+    }
   }
 
   /**
@@ -6419,6 +6716,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   onUserInputChange(value: string): void {
     this.userInput = value;
+    this.inputValidationError = null;
     this.slashMenuOpen = true;
     this.slashSelectedIndex = 0;
     if (this.oneOffMode && this.oneOffGraphItems.length > 0) {
@@ -6429,7 +6727,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private scrollToBottom(): void {
+    const forcePin = this.scrollForcePin;
+    this.scrollForcePin = false;
     try {
+      if (this.stickyScroll) {
+        if (forcePin) {
+          this.stickyScroll.pinToBottom();
+        } else {
+          this.stickyScroll.scrollIfPinned();
+        }
+        return;
+      }
       if (this.conversationArea?.nativeElement) {
         const element = this.conversationArea.nativeElement;
         element.scrollTop = element.scrollHeight;
