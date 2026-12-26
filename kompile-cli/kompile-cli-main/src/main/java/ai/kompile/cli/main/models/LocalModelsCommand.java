@@ -659,6 +659,35 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     if (secondTarget != null && !secondTarget.isBlank()) ids.add(secondTarget.trim());
                     yield ModelWorkflowService.compareJobs(home, ids);
                 }
+                case "environments", "list-environments" -> ModelWorkflowService.listEnvironments(home);
+                case "save-environment" -> {
+                    JsonNode spec = parseJsonOrFile(postTrainJson != null ? postTrainJson : target);
+                    if (spec == null) {
+                        throw new IllegalArgumentException("Usage: kompile local-models save-environment --post-train-json <json-or-@file>");
+                    }
+                    yield ModelWorkflowService.saveEnvironment(home, spec);
+                }
+                case "delete-environment" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models delete-environment <env-id>");
+                    }
+                    yield ModelWorkflowService.deleteEnvironment(home, target.trim());
+                }
+                case "test-environment" -> {
+                    JsonNode req = parseJsonOrFile(postTrainJson);
+                    if (req == null) {
+                        com.fasterxml.jackson.databind.node.ObjectNode obj = ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode();
+                        if (target != null && !target.isBlank()) obj.put("envId", target.trim());
+                        req = obj;
+                    }
+                    yield ModelWorkflowService.testEnvironment(home, req);
+                }
+                case "trajectories", "job-trajectories" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models trajectories <job-id>");
+                    }
+                    yield ModelWorkflowService.getJobTrajectories(home, target.trim());
+                }
                 case "finetune", "fine-tune", "sft",
                      "abliterate", "abliteration",
                      "align", "alignment",

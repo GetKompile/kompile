@@ -288,6 +288,29 @@ public final class PostTrainOptimizerLoop implements AutoCloseable {
     }
 
     /**
+     * Builds in-graph per-token log-probabilities {@code [batch, seq]} for each target token
+     * (memory-efficient {@code O(B * T)} via {@link SparseSoftmaxCrossEntropyLossWithLogits}).
+     * Masked positions are zeroed out by multiplying with {@code lossMask}.
+     */
+    public static SDVariable buildMaskedTokenLogProbs(SameDiff sd,
+                                                      String prefix,
+                                                      SDVariable logits,
+                                                      SDVariable targetIds,
+                                                      SDVariable lossMask,
+                                                      long vocabSize) {
+        SDVariable logitsFp32 = logits.dataType() == DataType.FLOAT
+                ? logits
+                : logits.castTo(prefix + "_logits_fp32", DataType.FLOAT);
+        SDVariable flatLogits = sd.reshape(prefix + "_flat_logits", logitsFp32, -1, vocabSize);
+        SDVariable flatTargets = sd.reshape(prefix + "_flat_targets", targetIds, -1);
+        SDVariable perTokenNllFlat = new SparseSoftmaxCrossEntropyLossWithLogits(sd, flatLogits, flatTargets)
+                .outputVariable()
+                .rename(prefix + "_tok_nll_flat");
+        SDVariable perTokenNll = sd.reshape(prefix + "_tok_nll", perTokenNllFlat, sd.shape(targetIds));
+        return perTokenNll.neg(prefix + "_tok_lp").mul(prefix + "_masked_tok_lp", lossMask);
+    }
+
+    /**
      * Builds in-graph masked causal-LM cross-entropy loss (scalar) normalized by the number of
      * active (unmasked assistant) tokens.
      */
@@ -360,6 +383,58 @@ public final class PostTrainOptimizerLoop implements AutoCloseable {
             }
         }
         return Nd4j.createFromArray(seqLp).castTo(DataType.FLOAT);
+    }
+
+    /**
+     * Computes external (no-grad) per-token masked log-probabilities {@code [batch, seq]}
+     * from a logits array {@code [batch, seq, vocab]}, target token IDs {@code [batch, seq]},
+     * and policy-token mask {@code [batch, seq]}.
+     */
+    public static INDArray computeExternalMaskedTokenLogProbs(INDArray logits,
+                                                              INDArray targetIds,
+                                                              INDArray lossMask) {
+        int batch = (int) logits.size(0);
+        int seq = (int) Math.min(logits.size(1), targetIds.size(1));
+        int vocab = (int) logits.size(2);
+        float[][] tokLp = new float[batch][seq];
+
+        INDArray logitsFp32 = (logits.dataType() == DataType.FLOAT && !logits.isView() && logits.ordering() == 'c')
+                ? logits
+                : logits.dup('c').castTo(DataType.FLOAT);
+        try {
+            float[] logitData = logitsFp32.data().asFloat();
+            for (int b = 0; b < batch; b++) {
+                for (int t = 0; t < seq; t++) {
+                    float m = lossMask.getFloat(b, t);
+                    if (m <= 0.0f) {
+                        tokLp[b][t] = 0.0f;
+                        continue;
+                    }
+                    int target = targetIds.getInt(b, t);
+                    if (target < 0 || target >= vocab) {
+                        tokLp[b][t] = 0.0f;
+                        continue;
+                    }
+                    int rowOffset = (int) (((long) b * logits.size(1) + t) * vocab);
+                    float maxVal = Float.NEGATIVE_INFINITY;
+                    for (int v = 0; v < vocab; v++) {
+                        float val = logitData[rowOffset + v];
+                        if (val > maxVal) maxVal = val;
+                    }
+                    double sumExp = 0.0;
+                    for (int v = 0; v < vocab; v++) {
+                        sumExp += Math.exp(logitData[rowOffset + v] - maxVal);
+                    }
+                    double logProb = (logitData[rowOffset + target] - maxVal) - Math.log(Math.max(1e-30, sumExp));
+                    tokLp[b][t] = (float) (m * logProb);
+                }
+            }
+        } finally {
+            if (logitsFp32 != logits) {
+                logitsFp32.close();
+            }
+        }
+        return Nd4j.createFromArray(tokLp).castTo(DataType.FLOAT);
     }
 
     private static List<String> resolveTrainableParams(SameDiff graph, Set<String> allowed) {

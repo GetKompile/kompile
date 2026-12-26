@@ -481,6 +481,205 @@ class ModelWorkflowSubprocessMainTest {
         assertTrue(PostTrainVerifiers.verifyRegex("Result: PASS-2026", "PASS-[0-9]{4}").passed());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void rlEnvironmentsSandboxHttpMcpCompositeRubricsAndMultiTurnDapoWork(@TempDir Path tempDir) throws Exception {
+        // 1. Isolated per-rollout sandbox: file I/O, shell execution, path-escape block, and cleanup
+        Path sandboxDir;
+        try (ai.kompile.app.subprocess.posttrain.RlSandbox sb = ai.kompile.app.subprocess.posttrain.RlSandbox.create(
+                null, Map.of("seed.txt", "hello-rle"), false, true, 10)) {
+            sandboxDir = sb.rootDir();
+            assertEquals("hello-rle", sb.readFile("seed.txt"));
+            sb.writeFile("sub/out.txt", "42");
+            assertEquals("42", sb.readFile("sub/out.txt"));
+            assertThrows(SecurityException.class, () -> sb.readFile("../escape.txt"));
+            var exec = sb.execShell("cat sub/out.txt", Map.of(), null);
+            assertEquals(0, exec.exitCode());
+            assertEquals("42", exec.stdout());
+        }
+        assertFalse(Files.exists(sandboxDir), "Sandbox temp directory must be removed on close()");
+
+        // 2. In-process HTTP server backing OpenEnv (/reset, /step, /close), MCP JSON-RPC (/mcp), and LLM Judge (/v1/chat/completions)
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+        java.util.concurrent.atomic.AtomicInteger httpSteps = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger httpCloses = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger mcpCalls = new java.util.concurrent.atomic.AtomicInteger();
+
+        server.createContext("/env/reset", ex -> {
+            byte[] body = "{\"episode_id\":\"ep-1\",\"observation\":\"env ready\"}".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.createContext("/env/step", ex -> {
+            int n = httpSteps.incrementAndGet();
+            String resp = (n % 2 == 1)
+                    ? "{\"observation\":\"step-1-obs\",\"reward\":0.25,\"done\":false,\"passed\":false}"
+                    : "{\"observation\":\"final-obs\",\"reward\":0.9,\"done\":true,\"passed\":true,\"criteria\":{\"env_score\":0.9}}";
+            byte[] body = resp.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.createContext("/env/close", ex -> {
+            httpCloses.incrementAndGet();
+            byte[] body = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.createContext("/mcp", ex -> {
+            String req = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String resp;
+            if (req.contains("\"initialize\"")) {
+                resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}";
+            } else if (req.contains("\"tools/list\"")) {
+                resp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calc\"}]}}";
+            } else {
+                mcpCalls.incrementAndGet();
+                resp = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"42\"}],\"isError\":false}}";
+            }
+            byte[] body = resp.getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.createContext("/v1/chat/completions", ex -> {
+            byte[] body = "{\"choices\":[{\"message\":{\"content\":\"{\\\"score\\\":0.85,\\\"passed\\\":true,\\\"reason\\\":\\\"solid\\\"}\"}}]}"
+                    .getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.start();
+        try {
+            PostTrainData.RlvrExample sampleTask = new PostTrainData.RlvrExample(
+                    "Solve 6 * 7", "Solve 6 * 7", new int[]{1, 2, 3}, "42", "MATH", null, null, List.of());
+
+            // 2a. Composite rubric + LLM-as-a-Judge + discounted returns
+            List<ai.kompile.app.subprocess.posttrain.RlRubrics.Criterion> criteria =
+                    ai.kompile.app.subprocess.posttrain.RlRubrics.parseCriteria(List.of(
+                            Map.of("name", "math", "type", "MATH", "weight", 0.5),
+                            Map.of("name", "judge", "type", "LLM_JUDGE", "weight", 0.5,
+                                    "judgeUrl", "http://127.0.0.1:" + port + "/v1/chat/completions",
+                                    "judgeModel", "test-judge")));
+            var rubricRes = ai.kompile.app.subprocess.posttrain.RlRubrics.evaluate(
+                    criteria, sampleTask, "<think>6*7=42</think>\\boxed{42}", "", null, 12, 0.5);
+            assertTrue(rubricRes.passed());
+            assertEquals(1.0, rubricRes.criterionScores().get("math"), 1e-6);
+            assertEquals(0.85, rubricRes.criterionScores().get("judge"), 1e-6);
+            assertEquals(0.925, rubricRes.totalScore(), 1e-6);
+
+            double[] returns = ai.kompile.app.subprocess.posttrain.RlRubrics.computeDiscountedReturns(new double[]{0.1, 1.0}, 0.9);
+            assertEquals(1.0, returns[1], 1e-6);
+            assertEquals(1.0, returns[0], 1e-6); // 0.1 + 0.9 * 1.0
+
+            // 2b. HTTP OpenEnv multi-turn adapter
+            try (var httpEnv = ai.kompile.app.subprocess.posttrain.RlEnvironment.create(
+                    Map.of("envType", "HTTP", "httpUrl", "http://127.0.0.1:" + port + "/env", "maxTurns", 3), List.of());
+                 var ep = httpEnv.reset(sampleTask, 0)) {
+                assertEquals("env ready", ep.initialObservation());
+                var s1 = ep.step("first action");
+                assertFalse(s1.done());
+                assertEquals("step-1-obs", s1.observation());
+                var s2 = ep.step("second action");
+                assertTrue(s2.done());
+                assertTrue(s2.passed());
+                assertEquals(0.9, s2.stepReward(), 1e-6);
+            }
+            assertEquals(1, httpCloses.get());
+
+            // 2c. MCP HTTP JSON-RPC adapter
+            try (var mcpEnv = ai.kompile.app.subprocess.posttrain.RlEnvironment.create(
+                    Map.of("envType", "MCP", "mcpUrl", "http://127.0.0.1:" + port + "/mcp", "maxTurns", 3), List.of());
+                 var ep = mcpEnv.reset(sampleTask, 0)) {
+                assertTrue(ep.initialObservation().contains("calc"));
+                var s1 = ep.step("<tool_call>{\"name\":\"calc\",\"arguments\":{\"expr\":\"6*7\"}}</tool_call>");
+                assertFalse(s1.done());
+                assertEquals("42", s1.observation());
+                assertEquals(1, mcpCalls.get());
+                var s2 = ep.step("The answer is 42.");
+                assertTrue(s2.done());
+            }
+
+            // 2d. Sandbox Shell multi-turn adapter
+            try (var sbEnv = ai.kompile.app.subprocess.posttrain.RlEnvironment.create(
+                    Map.of("envType", "SANDBOX_SHELL", "useBubblewrap", false, "verifyCommand", "grep -q 42 answer.txt", "maxTurns", 3), List.of());
+                 var ep = sbEnv.reset(sampleTask, 0)) {
+                var s1 = ep.step("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"answer.txt\",\"content\":\"42\"}}</tool_call>");
+                assertFalse(s1.done());
+                assertTrue(s1.observation().contains("Wrote answer.txt"));
+                var s2 = ep.step("Done!");
+                assertTrue(s2.done());
+                var finalScore = ep.scoreFinal("Done!", "Done!", 4);
+                assertTrue(finalScore.passed(), "Sandbox test command must pass against written file");
+            }
+
+            // 3. End-to-end Multi-Turn DAPO (token-level ratio, mu=2, dynamicSampling, parallelRollouts=2, trajectories.json)
+            //    and GSPO (sequence-level ratio) on mini LLM
+            Path baseDir = tempDir.resolve("base-rle");
+            Path baseModel = createMiniLlm(baseDir, "mini-rle", 256, 8);
+            Path rlvrDs = tempDir.resolve("rle-prompts.jsonl");
+            Files.writeString(rlvrDs, """
+                    {"prompt":"Compute 6 * 7","expected":"42","verifier":"MATH"}
+                    """, StandardCharsets.UTF_8);
+
+            Path dapoOut = tempDir.resolve("out-dapo-rle");
+            Map<String, Object> dapoRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                    "job-dapo-rle", "ALIGN", "mini-rle", baseModel.toString(), baseDir.toString(), null,
+                    null, null, null, null, rlvrDs.toString(), "jsonl",
+                    "mini-dapo-rle", dapoOut.toString(), "sdz", true, "FULL",
+                    null, null,
+                    Map.ofEntries(
+                            Map.entry("algorithm", "DAPO"),
+                            Map.entry("envType", "HTTP"),
+                            Map.entry("httpUrl", "http://127.0.0.1:" + port + "/env"),
+                            Map.entry("maxTurns", 2),
+                            Map.entry("groupSize", 2),
+                            Map.entry("maxNewTokens", 5),
+                            Map.entry("rlEpochs", 2),
+                            Map.entry("gamma", 0.95),
+                            Map.entry("dynamicSampling", true),
+                            Map.entry("parallelRollouts", 2),
+                            Map.entry("replayBufferSize", 4),
+                            Map.entry("curriculumEnabled", true),
+                            Map.entry("maskTruncatedCompletions", false),
+                            Map.entry("klPenalty", 0.04)),
+                    null, null, null,
+                    Map.of("epochs", 1, "learningRate", 0.001, "maxSeqLength", 64),
+                    null, null, null, null, null), null);
+            assertEquals(true, dapoRes.get("ok"));
+            Map<String, Object> dapoMetrics = (Map<String, Object>) dapoRes.get("metrics");
+            assertEquals("DAPO", dapoMetrics.get("algorithm"));
+            assertEquals("HTTP", dapoMetrics.get("envType"));
+            assertEquals(true, dapoMetrics.get("tokenLevelRatio"));
+            assertEquals(2, ((Number) dapoMetrics.get("rlEpochs")).intValue());
+            assertTrue(Files.isRegularFile(dapoOut.resolve("trajectories.json")), "trajectories.json must be persisted");
+            assertTrue(((List<?>) dapoMetrics.get("recentTrajectories")).size() >= 2);
+            try (SameDiff reloaded = SameDiff.load(dapoOut.resolve("mini-dapo-rle.sdz").toFile(), false)) {
+                assertFalse(reloaded.hasVariable("_rl_targets"));
+                assertFalse(reloaded.hasVariable("_rl_old_lp"));
+            }
+
+            // GSPO sequence-level ratio check
+            Path gspoOut = tempDir.resolve("out-gspo");
+            Map<String, Object> gspoRes = ModelWorkflowSubprocessMain.execute(new ModelWorkflowSubprocessArgs(
+                    "job-gspo", "ALIGN", "mini-rle", baseModel.toString(), baseDir.toString(), null,
+                    null, null, null, null, rlvrDs.toString(), "jsonl",
+                    "mini-gspo", gspoOut.toString(), "sdz", true, "FULL",
+                    null, null,
+                    Map.of("algorithm", "GSPO", "groupSize", 2, "maxNewTokens", 5, "rlEpochs", 2, "klPenalty", 0.04),
+                    null, null, null,
+                    Map.of("epochs", 1, "learningRate", 0.001, "maxSeqLength", 48),
+                    null, null, null, null, null), null);
+            assertEquals(true, gspoRes.get("ok"));
+            Map<String, Object> gspoMetrics = (Map<String, Object>) gspoRes.get("metrics");
+            assertEquals(false, gspoMetrics.get("tokenLevelRatio"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private Path createMiniLlm(Path dir, String name, int vocabSize, int hiddenSize) throws Exception {
         Files.createDirectories(dir);
         Path modelFile = dir.resolve(name + ".sdz");

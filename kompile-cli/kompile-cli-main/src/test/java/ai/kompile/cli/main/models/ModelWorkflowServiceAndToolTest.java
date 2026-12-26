@@ -225,5 +225,36 @@ class ModelWorkflowServiceAndToolTest {
 
         ObjectNode cmp = ModelWorkflowService.compareJobs(tempDir, List.of(pipe1.path("jobId").asText(), pipe2.path("jobId").asText()));
         assertEquals(2, cmp.path("count").asInt());
+
+        // 5. RL Environment Registry CRUD + preflight test + catalog exposure
+        JsonNode envSpec = MAPPER.readTree("""
+                {
+                  "id": "my-coding-rle",
+                  "name": "My Coding Sandbox",
+                  "envType": "SANDBOX_SHELL",
+                  "maxTurns": 5,
+                  "verifyCommand": "echo ok",
+                  "rubric": [
+                    {"name":"tests","type":"SANDBOX_COMMAND","weight":0.8},
+                    {"name":"no_loop","type":"NO_REPEAT","weight":0.2}
+                  ]
+                }
+                """);
+        ObjectNode savedEnv = ModelWorkflowService.saveEnvironment(tempDir, envSpec);
+        assertTrue(savedEnv.path("ok").asBoolean());
+        assertEquals("my-coding-rle", savedEnv.path("environment").path("id").asText());
+
+        ObjectNode envList = ModelWorkflowService.listEnvironments(tempDir);
+        assertEquals(1, envList.path("count").asInt());
+        assertTrue(envList.path("presets").size() >= 4);
+
+        ObjectNode envTest = ModelWorkflowService.testEnvironment(tempDir,
+                MAPPER.readTree("{\"envId\":\"my-coding-rle\",\"probeCommand\":\"echo 42\"}"));
+        assertTrue(envTest.path("ok").asBoolean(), "Sandbox probe test should pass");
+        assertEquals("42", envTest.path("observation").asText());
+
+        ObjectNode delEnv = ModelWorkflowService.deleteEnvironment(tempDir, "my-coding-rle");
+        assertTrue(delEnv.path("deleted").asBoolean());
+        assertEquals(0, ModelWorkflowService.listEnvironments(tempDir).path("count").asInt());
     }
 }

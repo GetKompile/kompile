@@ -30,6 +30,7 @@ import { MatTooltipModule } from '@angular/material/tooltip';
 import {
   DatasetInspectionResponse,
   HarnessModelWorkflowsService,
+  JobTrajectoriesResponse,
   ManagedDataset,
   MetricHistoryPoint,
   ModelWorkflowCatalogResponse,
@@ -37,6 +38,9 @@ import {
   ModelWorkflowSpec,
   RecipePreset,
   RecipeStageSpec,
+  RlEnvironmentSpec,
+  RlEnvironmentTestResult,
+  RolloutTrajectory,
   StartModelWorkflowRequest
 } from './model-workflows-page.service';
 import { HarnessSourcesService, LocalModelEntry } from '../sources-page/sources-page.service';
@@ -144,6 +148,50 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
   verifierType = 'AUTO';
   verifierPattern = '';
   verifierCommand = '';
+
+  // RL Environment (RLE) options for online RLVR
+  selectedEnvId = '';
+  rleEnvType = 'VERIFIER';
+  rleMaxTurns = 1;
+  rleEpochs = 2;
+  rleGamma = 0.99;
+  rleDynamicSampling = true;
+  rleMaskTruncated = true;
+  rleCurriculumEnabled = false;
+  rleParallelRollouts = 2;
+  rleReplayBufferSize = 8;
+  rleHttpUrl = '';
+  rleMcpUrl = '';
+  rleVerifyCommand = '';
+
+  // Managed RL Environments registry & tester
+  environments: RlEnvironmentSpec[] = [];
+  savingEnvironment = false;
+  testingEnvironment = false;
+  envTestResult: RlEnvironmentTestResult | null = null;
+  envDraft: RlEnvironmentSpec = {
+    id: '',
+    name: '',
+    envType: 'SANDBOX_SHELL',
+    maxTurns: 4,
+    useBubblewrap: true,
+    disableNetwork: true,
+    verifyCommand: 'sh test.sh',
+    gamma: 0.99,
+    rlEpochs: 2,
+    dynamicSampling: true,
+    maskTruncatedCompletions: true,
+    rubric: [
+      { name: 'primary_check', type: 'SANDBOX_COMMAND', weight: 0.8 },
+      { name: 'no_loop', type: 'NO_REPEAT', weight: 0.2 }
+    ]
+  };
+
+  // Rollout Trajectory Inspector
+  selectedTrajectories: RolloutTrajectory[] = [];
+  loadingTrajectories = false;
+  trajectoryCriterionAverages: Record<string, number> = {};
+  expandedTrajectoryIdx: number | null = 0;
 
   // Distillation options
   distillationTemperature = 2.0;
@@ -256,6 +304,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
         next: res => {
           this.catalog = res;
           this.datasets = res.datasets || [];
+          this.environments = res.environments || [];
           if (!this.baseModelId && res.models?.length) {
             const firstDeployable = res.models.find(m => m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER');
             this.baseModelId = (firstDeployable || res.models[0]).id;
@@ -452,6 +501,19 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
         postTrainOptions['verifierType'] = this.verifierType;
         if (this.verifierPattern.trim()) postTrainOptions['verifierPattern'] = this.verifierPattern.trim();
         if (this.verifierCommand.trim()) postTrainOptions['verifierCommand'] = this.verifierCommand.trim();
+        if (this.selectedEnvId.trim()) postTrainOptions['envId'] = this.selectedEnvId.trim();
+        postTrainOptions['envType'] = this.rleEnvType;
+        postTrainOptions['maxTurns'] = this.rleMaxTurns;
+        postTrainOptions['rlEpochs'] = this.rleEpochs;
+        postTrainOptions['gamma'] = this.rleGamma;
+        postTrainOptions['dynamicSampling'] = this.rleDynamicSampling;
+        postTrainOptions['maskTruncatedCompletions'] = this.rleMaskTruncated;
+        postTrainOptions['curriculumEnabled'] = this.rleCurriculumEnabled;
+        postTrainOptions['parallelRollouts'] = this.rleParallelRollouts;
+        postTrainOptions['replayBufferSize'] = this.rleReplayBufferSize;
+        if (this.rleHttpUrl.trim()) postTrainOptions['httpUrl'] = this.rleHttpUrl.trim();
+        if (this.rleMcpUrl.trim()) postTrainOptions['mcpUrl'] = this.rleMcpUrl.trim();
+        if (this.rleVerifyCommand.trim()) postTrainOptions['verifyCommand'] = this.rleVerifyCommand.trim();
       }
     }
 
@@ -696,6 +758,120 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
   get selectedEvalSamples(): Array<Record<string, any>> {
     const s = this.selectedJob?.metrics?.['samples'];
     return Array.isArray(s) ? s : [];
+  }
+
+  get availableEnvironmentChoices(): RlEnvironmentSpec[] {
+    const merged: RlEnvironmentSpec[] = [...this.environments];
+    const seen = new Set(merged.map(e => e.id));
+    for (const preset of this.catalog?.environmentPresets || []) {
+      if (!seen.has(preset.id)) merged.push(preset);
+    }
+    return merged;
+  }
+
+  onSelectRunEnvironment(envId: string): void {
+    this.selectedEnvId = envId;
+    const found = this.availableEnvironmentChoices.find(e => e.id === envId);
+    if (!found) return;
+    this.rleEnvType = found.envType || 'VERIFIER';
+    this.rleMaxTurns = found.maxTurns || (this.rleEnvType === 'VERIFIER' ? 1 : 4);
+    if (found.rlEpochs) this.rleEpochs = found.rlEpochs;
+    if (found.gamma != null) this.rleGamma = found.gamma;
+    if (found.dynamicSampling != null) this.rleDynamicSampling = found.dynamicSampling;
+    if (found.maskTruncatedCompletions != null) this.rleMaskTruncated = found.maskTruncatedCompletions;
+    if (found.httpUrl) this.rleHttpUrl = found.httpUrl;
+    if (found.mcpUrl) this.rleMcpUrl = found.mcpUrl;
+    if (found.verifyCommand) this.rleVerifyCommand = found.verifyCommand;
+  }
+
+  applyEnvironmentPreset(preset: RlEnvironmentSpec): void {
+    this.envDraft = {
+      ...preset,
+      rubric: (preset.rubric || []).map(r => ({ ...r }))
+    };
+    this.envTestResult = null;
+  }
+
+  addRubricCriterion(): void {
+    if (!this.envDraft.rubric) this.envDraft.rubric = [];
+    this.envDraft.rubric.push({ name: `criterion_${this.envDraft.rubric.length + 1}`, type: 'CONTAINS', weight: 0.25 });
+  }
+
+  removeRubricCriterion(idx: number): void {
+    if (!this.envDraft.rubric) return;
+    this.envDraft.rubric.splice(idx, 1);
+  }
+
+  saveEnvironmentDraft(): void {
+    if (!this.envDraft.name?.trim() && !this.envDraft.id?.trim()) {
+      this.notify('Enter an environment name or ID.');
+      return;
+    }
+    this.savingEnvironment = true;
+    this.workflowsApi.saveEnvironment(this.envDraft)
+      .pipe(finalize(() => { this.savingEnvironment = false; }))
+      .subscribe({
+        next: res => {
+          this.notify(`Saved RL environment '${res.environment.id}'.`);
+          this.loadCatalog();
+        },
+        error: err => this.notify(err?.error?.message || err?.message || 'Failed to save RL environment.')
+      });
+  }
+
+  deleteSavedEnvironment(envId: string): void {
+    this.workflowsApi.deleteEnvironment(envId).subscribe({
+      next: () => {
+        this.notify(`Deleted RL environment '${envId}'.`);
+        this.loadCatalog();
+      },
+      error: err => this.notify(err?.error?.message || err?.message || 'Failed to delete RL environment.')
+    });
+  }
+
+  testEnvironmentDraft(envId?: string): void {
+    this.testingEnvironment = true;
+    const payload = envId ? { envId } : { spec: this.envDraft };
+    this.workflowsApi.testEnvironment(payload)
+      .pipe(finalize(() => { this.testingEnvironment = false; }))
+      .subscribe({
+        next: res => {
+          this.envTestResult = res;
+          this.notify(res.ok ? `Environment probe OK (${res.latencyMs || 0}ms).` : `Environment probe failed: ${res.error}`);
+        },
+        error: err => this.notify(err?.error?.message || err?.message || 'Failed to test RL environment.')
+      });
+  }
+
+  loadJobTrajectories(jobId: string): void {
+    if (!jobId) return;
+    this.loadingTrajectories = true;
+    this.workflowsApi.getJobTrajectories(jobId)
+      .pipe(finalize(() => { this.loadingTrajectories = false; }))
+      .subscribe({
+        next: (res: JobTrajectoriesResponse) => {
+          this.selectedTrajectories = res.trajectories || [];
+          this.trajectoryCriterionAverages = res.criterionAverages || {};
+          this.expandedTrajectoryIdx = this.selectedTrajectories.length > 0 ? 0 : null;
+        },
+        error: () => {
+          const inline = this.selectedJob?.metrics?.['recentTrajectories'];
+          this.selectedTrajectories = Array.isArray(inline) ? inline : [];
+        }
+      });
+  }
+
+  get activeTrajectories(): RolloutTrajectory[] {
+    if (this.selectedTrajectories.length > 0) return this.selectedTrajectories;
+    const inline = this.selectedJob?.metrics?.['recentTrajectories'];
+    return Array.isArray(inline) ? inline : [];
+  }
+
+  criterionEntries(scores?: Record<string, number>): Array<{ key: string; value: number }> {
+    if (!scores) return [];
+    return Object.entries(scores)
+      .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+      .map(([key, value]) => ({ key, value }));
   }
 
   watchJobStream(jobId: string): void {

@@ -300,4 +300,105 @@ describe('ModelWorkflowsPageComponent', () => {
     );
     expect(pts.split(' ').length).toBe(3);
   });
+
+  it('saves/tests RL environments, launches multi-turn RLE alignment, and loads trajectories', () => {
+    const rleCatalog = {
+      ...sampleCatalog,
+      workflows: [
+        ...sampleCatalog.workflows,
+        {
+          id: 'align',
+          label: 'Alignment & RLVR',
+          description: 'DPO/GRPO/DAPO',
+          requiresDataset: true,
+          supportsPeft: true,
+          supportsTeacher: false,
+          supportsReward: true,
+          producesModel: true,
+          defaultOutputSuffix: '-aligned'
+        }
+      ],
+      environmentTypes: ['VERIFIER', 'SANDBOX_SHELL', 'HTTP', 'MCP'],
+      environmentPresets: [
+        { id: 'coding-sandbox', name: 'Coding Sandbox', envType: 'SANDBOX_SHELL', maxTurns: 6, rlEpochs: 2, gamma: 0.99 }
+      ],
+      environments: []
+    };
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush(rleCatalog);
+    http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
+
+    // 1. Save & test RL environment
+    component.envDraft.id = 'my-sandbox';
+    component.envDraft.name = 'My Sandbox';
+    component.saveEnvironmentDraft();
+    const saveReq = http.expectOne('/api/agents/chat/models/environments');
+    expect(saveReq.request.method).toBe('POST');
+    saveReq.flush({ ok: true, environment: { id: 'my-sandbox', name: 'My Sandbox', envType: 'SANDBOX_SHELL', maxTurns: 4 } });
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush(rleCatalog);
+
+    component.testEnvironmentDraft('my-sandbox');
+    const testReq = http.expectOne('/api/agents/chat/models/environments/test');
+    expect(testReq.request.method).toBe('POST');
+    expect(testReq.request.body.envId).toBe('my-sandbox');
+    testReq.flush({ ok: true, envId: 'my-sandbox', observation: '42', latencyMs: 14 });
+    expect(component.envTestResult?.ok).toBeTrue();
+
+    // 2. Launch multi-turn DAPO RLE with full postTrainOptions
+    component.selectWorkflow('align');
+    component.alignmentAlgorithm = 'DAPO';
+    component.datasetMode = 'file';
+    component.datasetPath = '/tmp/rlvr.jsonl';
+    component.onSelectRunEnvironment('coding-sandbox');
+    component.rleMaxTurns = 5;
+    component.rleEpochs = 3;
+    component.rleDynamicSampling = true;
+    component.rleCurriculumEnabled = true;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const rlReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(rlReq.request.body.alignmentAlgorithm).toBe('DAPO');
+    expect(rlReq.request.body.postTrainOptions.envType).toBe('SANDBOX_SHELL');
+    expect(rlReq.request.body.postTrainOptions.maxTurns).toBe(5);
+    expect(rlReq.request.body.postTrainOptions.rlEpochs).toBe(3);
+    expect(rlReq.request.body.postTrainOptions.dynamicSampling).toBeTrue();
+    expect(rlReq.request.body.postTrainOptions.curriculumEnabled).toBeTrue();
+    rlReq.flush({ ok: true, jobId: 'wf-dapo-1', workflowType: 'ALIGN', status: 'COMPLETED', dryRun: true });
+
+    // 3. Load rollout trajectories for inspector
+    component.loadJobTrajectories('wf-dapo-1');
+    const trajReq = http.expectOne('/api/agents/chat/models/workflows/jobs/wf-dapo-1/trajectories');
+    expect(trajReq.request.method).toBe('GET');
+    trajReq.flush({
+      ok: true,
+      jobId: 'wf-dapo-1',
+      envType: 'SANDBOX_SHELL',
+      count: 1,
+      criterionAverages: { tests_pass: 0.9 },
+      trajectories: [
+        {
+          taskId: 'task-0-e1-g0',
+          envType: 'SANDBOX_SHELL',
+          promptPreview: 'Fix bug',
+          totalReward: 0.9,
+          discountedReturn: 0.95,
+          advantage: 1.0,
+          passed: true,
+          truncated: false,
+          policyTokens: 20,
+          envTokens: 12,
+          turnCount: 2,
+          criterionScores: { tests_pass: 1.0 },
+          turns: [
+            { turnIndex: 1, role: 'assistant', content: 'run tests', policyGenerated: true, tokenCount: 20, stepReward: 0.05 },
+            { turnIndex: 1, role: 'tool', content: 'exit_code=0', policyGenerated: false, tokenCount: 12, stepReward: 0.0 }
+          ]
+        }
+      ]
+    });
+    expect(component.activeTrajectories.length).toBe(1);
+    expect(component.activeTrajectories[0].turns.length).toBe(2);
+  });
 });

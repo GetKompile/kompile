@@ -340,6 +340,10 @@ public final class ModelWorkflowService {
         out.set("chatTemplates", MAPPER.valueToTree(CHAT_TEMPLATES));
         out.set("lrSchedules", MAPPER.valueToTree(LR_SCHEDULES));
         out.set("verifierTypes", MAPPER.valueToTree(VERIFIER_TYPES));
+        out.set("environmentTypes", MAPPER.valueToTree(PostTrainEnvironmentService.environmentTypes()));
+        out.set("rubricCriterionTypes", MAPPER.valueToTree(PostTrainEnvironmentService.rubricCriterionTypes()));
+        out.set("environmentPresets", MAPPER.valueToTree(PostTrainEnvironmentService.environmentPresets()));
+        out.set("environments", MAPPER.valueToTree(new PostTrainEnvironmentService(normHome.resolve("local-models")).listEnvironments()));
         out.set("recipePresets", buildRecipePresets());
         out.set("datasets", PostTrainDatasetService.listDatasets(normHome).path("datasets"));
         out.set("models", list.path("models"));
@@ -1166,9 +1170,29 @@ public final class ModelWorkflowService {
         ObjectNode alignCfg = root.putObject("alignmentConfig");
         if (req.alignmentAlgorithm() != null) alignCfg.put("algorithm", req.alignmentAlgorithm());
         if (req.alignmentBeta() != null) alignCfg.put("beta", req.alignmentBeta());
+        // Resolve managed RL Environment spec first so inline postTrainOptions can override individual knobs
+        Object rawEnvId = pt.get("envId");
+        if (rawEnvId != null && !String.valueOf(rawEnvId).isBlank()) {
+            PostTrainEnvironmentService envSvc = new PostTrainEnvironmentService(normHome.resolve("local-models"));
+            Map<String, Object> envSpec = envSvc.getEnvironment(String.valueOf(rawEnvId).trim());
+            if (envSpec != null && !envSpec.isEmpty()) {
+                alignCfg.set("environment", MAPPER.valueToTree(envSpec));
+                copyOpt(envSpec, alignCfg, "envType", "maxTurns", "gamma", "rlEpochs",
+                        "dynamicSampling", "maskTruncatedCompletions", "overlongPenalty",
+                        "parallelRollouts", "replayBufferSize", "curriculumEnabled",
+                        "httpUrl", "mcpUrl", "mcpCommand", "workspacePath", "useBubblewrap",
+                        "disableNetwork", "commandTimeoutSeconds", "verifyCommand", "rubric");
+            }
+        }
         copyOpt(pt, alignCfg, "variant", "alignmentVariant", "labelSmoothing", "simpoGamma", "orpoLambda",
                 "lossAversion", "klPenalty", "clipEpsilon", "clipEpsilonHigh", "groupSize", "maxNewTokens",
-                "temperature", "verifierType", "verifierPattern", "verifierCommand");
+                "temperature", "verifierType", "verifierPattern", "verifierCommand",
+                "envId", "envType", "maxTurns", "gamma", "rlEpochs", "dynamicSampling",
+                "maxResampleAttempts", "maskTruncatedCompletions", "overlongPenalty",
+                "parallelRollouts", "replayBufferSize", "curriculumEnabled",
+                "httpUrl", "mcpUrl", "mcpCommand", "workspacePath", "useBubblewrap",
+                "disableNetwork", "commandTimeoutSeconds", "verifyCommand", "rubric", "environment",
+                "trajectoriesOutputPath");
         if (alignCfg.has("alignmentVariant") && !alignCfg.has("variant")) {
             alignCfg.set("variant", alignCfg.get("alignmentVariant"));
         }
@@ -1241,6 +1265,89 @@ public final class ModelWorkflowService {
             }
         }
         out.put("count", runs.size());
+        return out;
+    }
+
+    public static ObjectNode listEnvironments(Path kompileHome) {
+        PostTrainEnvironmentService svc = new PostTrainEnvironmentService(kompileHome.resolve("local-models"));
+        List<Map<String, Object>> envs = svc.listEnvironments();
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.set("environments", MAPPER.valueToTree(envs));
+        out.set("presets", MAPPER.valueToTree(PostTrainEnvironmentService.environmentPresets()));
+        out.set("environmentTypes", MAPPER.valueToTree(PostTrainEnvironmentService.environmentTypes()));
+        out.set("rubricCriterionTypes", MAPPER.valueToTree(PostTrainEnvironmentService.rubricCriterionTypes()));
+        out.put("count", envs.size());
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static ObjectNode saveEnvironment(Path kompileHome, JsonNode spec) throws IOException {
+        if (spec == null || !spec.isObject()) {
+            throw new IllegalArgumentException("Environment JSON spec is required");
+        }
+        PostTrainEnvironmentService svc = new PostTrainEnvironmentService(kompileHome.resolve("local-models"));
+        Map<String, Object> saved = svc.saveEnvironment(MAPPER.convertValue(spec, LinkedHashMap.class));
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.set("environment", MAPPER.valueToTree(saved));
+        return out;
+    }
+
+    public static ObjectNode deleteEnvironment(Path kompileHome, String envId) throws IOException {
+        PostTrainEnvironmentService svc = new PostTrainEnvironmentService(kompileHome.resolve("local-models"));
+        boolean deleted = svc.deleteEnvironment(envId);
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("envId", envId);
+        out.put("deleted", deleted);
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static ObjectNode testEnvironment(Path kompileHome, JsonNode request) {
+        PostTrainEnvironmentService svc = new PostTrainEnvironmentService(kompileHome.resolve("local-models"));
+        Map<String, Object> reqMap = request != null && request.isObject()
+                ? MAPPER.convertValue(request, LinkedHashMap.class)
+                : Map.of();
+        Map<String, Object> res = svc.testEnvironment(reqMap);
+        return (ObjectNode) MAPPER.valueToTree(res);
+    }
+
+    /**
+     * Returns captured multi-turn rollout trajectories for a completed or running RLVR/RLE job
+     * (from {@code trajectories.json} if persisted on disk, else from {@code metrics.recentTrajectories}).
+     */
+    public static ObjectNode getJobTrajectories(Path kompileHome, String jobId) throws IOException {
+        ObjectNode job = getJob(kompileHome, jobId, 0);
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("jobId", job.path("jobId").asText(jobId));
+        out.put("workflowType", job.path("workflowType").asText(""));
+        out.put("status", job.path("status").asText(""));
+
+        JsonNode metrics = job.path("metrics");
+        String trajPathStr = metrics.path("trajectoriesPath").asText("");
+        JsonNode trajectories = null;
+        if (!trajPathStr.isBlank()) {
+            Path p = Path.of(trajPathStr);
+            if (Files.isRegularFile(p)) {
+                trajectories = MAPPER.readTree(p.toFile());
+            }
+        }
+        if (trajectories == null && metrics.has("recentTrajectories")) {
+            trajectories = metrics.get("recentTrajectories");
+        }
+        if (trajectories == null) {
+            trajectories = MAPPER.createArrayNode();
+        }
+        out.set("trajectories", trajectories);
+        out.put("count", trajectories.isArray() ? trajectories.size() : 0);
+        if (metrics.has("criterionAverages")) out.set("criterionAverages", metrics.get("criterionAverages"));
+        if (metrics.has("envType")) out.put("envType", metrics.path("envType").asText(""));
+        if (metrics.has("meanTurns")) out.put("meanTurns", metrics.path("meanTurns").asDouble());
+        if (metrics.has("truncationRate")) out.put("truncationRate", metrics.path("truncationRate").asDouble());
+        if (metrics.has("skippedZeroVarGroups")) out.put("skippedZeroVarGroups", metrics.path("skippedZeroVarGroups").asLong());
         return out;
     }
 

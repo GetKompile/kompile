@@ -307,6 +307,36 @@ public class HarnessModelWorkflowsWebService {
         return runJson(List.of("local-models", "compare-jobs", String.join(",", safe), "--json"), DEFAULT_TIMEOUT_SECONDS);
     }
 
+    public ObjectNode listEnvironments() throws IOException {
+        return runJson(List.of("local-models", "environments", "--json"), DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode saveEnvironment(com.fasterxml.jackson.databind.JsonNode spec) throws IOException {
+        if (spec == null || !spec.isObject()) {
+            throw new IllegalArgumentException("Environment spec is required");
+        }
+        return runJson(List.of("local-models", "save-environment",
+                "--post-train-json", MAPPER.writeValueAsString(spec), "--json"), DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode deleteEnvironment(String envId) throws IOException {
+        String validId = validateSafeId(envId, "envId");
+        return runJson(List.of("local-models", "delete-environment", validId, "--json"), DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode testEnvironment(com.fasterxml.jackson.databind.JsonNode req) throws IOException {
+        if (req == null || !req.isObject()) {
+            throw new IllegalArgumentException("Test environment request is required");
+        }
+        return runJson(List.of("local-models", "test-environment",
+                "--post-train-json", MAPPER.writeValueAsString(req), "--json"), DEFAULT_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode getJobTrajectories(String jobId) throws IOException {
+        String validId = validateSafeId(jobId, "jobId");
+        return runJson(List.of("local-models", "trajectories", validId, "--json"), DEFAULT_TIMEOUT_SECONDS);
+    }
+
     public ObjectNode registerModel(RegisterModelRequest req) throws IOException {
         if (req == null) {
             throw new IllegalArgumentException("Request body is required");

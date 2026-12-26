@@ -381,7 +381,69 @@
                     <mat-label>Verifier Shell Command (exit 0 = reward 1.0)</mat-label>
                     <input matInput [(ngModel)]="verifierCommand" placeholder="e.g. python3 verify.py" />
                   </mat-form-field>
+
+                  <!-- Multi-turn RL Environment (RLE) & Policy Controls -->
+                  <mat-form-field appearance="outline">
+                    <mat-label>RL Environment (Preset / Saved)</mat-label>
+                    <mat-select [ngModel]="selectedEnvId" (ngModelChange)="onSelectRunEnvironment($event)" data-testid="rle-env-select">
+                      <mat-option value="">Inline / Single-Turn Verifier</mat-option>
+                      <mat-option *ngFor="let env of availableEnvironmentChoices" [value]="env.id">
+                        {{ env.name }} ({{ env.envType }})
+                      </mat-option>
+                    </mat-select>
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Environment Protocol</mat-label>
+                    <mat-select [(ngModel)]="rleEnvType" data-testid="rle-env-type-select">
+                      <mat-option *ngFor="let t of catalog?.environmentTypes || ['VERIFIER','SANDBOX_SHELL','HTTP','MCP']" [value]="t">
+                        {{ t }}
+                      </mat-option>
+                    </mat-select>
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Max Episode Turns</mat-label>
+                    <input matInput type="number" [(ngModel)]="rleMaxTurns" min="1" max="32" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Inner RL Epochs (&#956;)</mat-label>
+                    <input matInput type="number" [(ngModel)]="rleEpochs" min="1" max="8" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Discount Factor (&#947;)</mat-label>
+                    <input matInput type="number" step="0.01" [(ngModel)]="rleGamma" min="0" max="1" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Parallel Env Rollouts</mat-label>
+                    <input matInput type="number" [(ngModel)]="rleParallelRollouts" min="1" max="16" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline">
+                    <mat-label>Replay Buffer Groups</mat-label>
+                    <input matInput type="number" [(ngModel)]="rleReplayBufferSize" min="0" max="64" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="rleEnvType === 'HTTP'">
+                    <mat-label>HTTP / OpenEnv Base URL</mat-label>
+                    <input matInput [(ngModel)]="rleHttpUrl" placeholder="http://127.0.0.1:8765" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="rleEnvType === 'MCP'">
+                    <mat-label>MCP Server HTTP URL</mat-label>
+                    <input matInput [(ngModel)]="rleMcpUrl" placeholder="http://127.0.0.1:8085/mcp" />
+                  </mat-form-field>
+                  <mat-form-field appearance="outline" *ngIf="rleEnvType === 'SANDBOX_SHELL'">
+                    <mat-label>Sandbox Verify Command</mat-label>
+                    <input matInput [(ngModel)]="rleVerifyCommand" placeholder="sh test.sh" />
+                  </mat-form-field>
                 </ng-container>
+              </div>
+              <div class="toggle-row" *ngIf="isOnlineRlAlgorithm">
+                <mat-slide-toggle [(ngModel)]="rleDynamicSampling" color="primary">
+                  DAPO Dynamic Sampling (filter zero-variance groups)
+                </mat-slide-toggle>
+                <mat-slide-toggle [(ngModel)]="rleMaskTruncated" color="primary">
+                  Mask truncated completions
+                </mat-slide-toggle>
+                <mat-slide-toggle [(ngModel)]="rleCurriculumEnabled" color="primary">
+                  Pass-rate curriculum sampling
+                </mat-slide-toggle>
               </div>
               <p class="muted small" *ngIf="isReferenceFreeAlignment">
                 Reference-free objective — runs in single-model VRAM without loading a frozen reference copy.
@@ -702,6 +764,129 @@
             </div>
           </div>
         </mat-card>
+
+        <!-- RL Environments Registry & Preflight Tester -->
+        <mat-card class="section-card" data-testid="rle-registry-card">
+          <div class="card-head">
+            <div>
+              <h2>RL Environments (RLE Registry &amp; Rubrics)</h2>
+              <p class="muted small">Configure multi-turn isolated sandboxes, OpenEnv HTTP servers, MCP tool environments, and weighted multi-criterion rubrics.</p>
+            </div>
+            <div class="row-actions">
+              <button mat-stroked-button type="button" (click)="testEnvironmentDraft()" [disabled]="testingEnvironment" data-testid="rle-test-btn">
+                <mat-icon>science</mat-icon> Test Episode
+              </button>
+              <button mat-flat-button color="primary" type="button" (click)="saveEnvironmentDraft()" [disabled]="savingEnvironment" data-testid="rle-save-btn">
+                <mat-icon>save</mat-icon> Save Environment
+              </button>
+            </div>
+          </div>
+
+          <div class="preset-chips" *ngIf="catalog?.environmentPresets?.length">
+            <button mat-stroked-button type="button" *ngFor="let p of catalog?.environmentPresets" (click)="applyEnvironmentPreset(p)">
+              <mat-icon>auto_awesome</mat-icon> {{ p.name }}
+            </button>
+          </div>
+
+          <div class="form-grid" style="margin-top: 10px;">
+            <mat-form-field appearance="outline">
+              <mat-label>Environment ID</mat-label>
+              <input matInput [(ngModel)]="envDraft.id" placeholder="e.g. coding-sandbox-v1" />
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Display Name</mat-label>
+              <input matInput [(ngModel)]="envDraft.name" placeholder="My Coding Sandbox" />
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Protocol Type</mat-label>
+              <mat-select [(ngModel)]="envDraft.envType">
+                <mat-option *ngFor="let t of catalog?.environmentTypes || ['VERIFIER','SANDBOX_SHELL','HTTP','MCP']" [value]="t">{{ t }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Max Turns</mat-label>
+              <input matInput type="number" [(ngModel)]="envDraft.maxTurns" min="1" max="32" />
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="envDraft.envType === 'SANDBOX_SHELL'">
+              <mat-label>Sandbox Verify Command</mat-label>
+              <input matInput [(ngModel)]="envDraft.verifyCommand" placeholder="sh test.sh" />
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="envDraft.envType === 'SANDBOX_SHELL'">
+              <mat-label>Seed Workspace Path (optional)</mat-label>
+              <input matInput [(ngModel)]="envDraft.workspacePath" placeholder="/path/to/repo-template" />
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="envDraft.envType === 'HTTP'">
+              <mat-label>HTTP Base URL (/reset, /step, /close)</mat-label>
+              <input matInput [(ngModel)]="envDraft.httpUrl" placeholder="http://127.0.0.1:8765" />
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="envDraft.envType === 'MCP'">
+              <mat-label>MCP HTTP URL</mat-label>
+              <input matInput [(ngModel)]="envDraft.mcpUrl" placeholder="http://127.0.0.1:8085/mcp" />
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="envDraft.envType === 'MCP'">
+              <mat-label>MCP Stdio Command (optional)</mat-label>
+              <input matInput [(ngModel)]="envDraft.mcpCommand" placeholder="npx -y @modelcontextprotocol/server-filesystem /tmp" />
+            </mat-form-field>
+          </div>
+
+          <div class="subsection-head" style="margin-top: 8px;">
+            <span class="subsection-title">Composite Rubric Criteria</span>
+            <button mat-stroked-button type="button" (click)="addRubricCriterion()">
+              <mat-icon>add</mat-icon> Add Criterion
+            </button>
+          </div>
+          <div class="rubric-row" *ngFor="let c of envDraft.rubric || []; let i = index">
+            <mat-form-field appearance="outline">
+              <mat-label>Name</mat-label>
+              <input matInput [(ngModel)]="c.name" />
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Criterion Type</mat-label>
+              <mat-select [(ngModel)]="c.type">
+                <mat-option *ngFor="let ct of catalog?.rubricCriterionTypes || ['MATH','EXACT','CONTAINS','REGEX','JSON','TOOL_CALL','SANDBOX_COMMAND','FORMAT','NO_REPEAT','LENGTH_PENALTY','LLM_JUDGE']" [value]="ct">
+                  {{ ct }}
+                </mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline" style="max-width: 110px;">
+              <mat-label>Weight</mat-label>
+              <input matInput type="number" step="0.05" [(ngModel)]="c.weight" />
+            </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="c.type === 'LLM_JUDGE'">
+              <mat-label>Judge URL</mat-label>
+              <input matInput [(ngModel)]="c.judgeUrl" placeholder="http://127.0.0.1:11434/v1/chat/completions" />
+            </mat-form-field>
+            <button mat-icon-button type="button" color="warn" (click)="removeRubricCriterion(i)" aria-label="Remove criterion">
+              <mat-icon>delete</mat-icon>
+            </button>
+          </div>
+
+          <div class="inspection-stats" *ngIf="envTestResult" style="margin-top: 8px;" data-testid="rle-test-result">
+            <span class="stat-chip" [class.delta-pos]="envTestResult.ok" [class.delta-neg]="!envTestResult.ok">
+              <strong>Probe:</strong> {{ envTestResult.ok ? 'PASS' : 'FAIL' }}
+            </span>
+            <span class="stat-chip" *ngIf="envTestResult.latencyMs != null"><strong>Latency:</strong> {{ envTestResult.latencyMs }}ms</span>
+            <span class="stat-chip" *ngIf="envTestResult.observation"><strong>Observation:</strong> {{ envTestResult.observation }}</span>
+            <span class="stat-chip delta-neg" *ngIf="envTestResult.error"><strong>Error:</strong> {{ envTestResult.error }}</span>
+          </div>
+
+          <div *ngIf="environments.length > 0" style="margin-top: 12px;">
+            <div class="subsection-title">Saved Environments ({{ environments.length }})</div>
+            <div class="row-list">
+              <div class="row-item" *ngFor="let env of environments">
+                <div class="row-main">
+                  <strong>{{ env.name }}</strong> <span class="badge">{{ env.envType }}</span>
+                  <span class="muted small">id={{ env.id }} · maxTurns={{ env.maxTurns || 1 }}</span>
+                </div>
+                <div class="row-actions">
+                  <button mat-stroked-button type="button" (click)="applyEnvironmentPreset(env)">Edit</button>
+                  <button mat-stroked-button type="button" (click)="testEnvironmentDraft(env.id)">Test</button>
+                  <button mat-stroked-button type="button" color="warn" (click)="deleteSavedEnvironment(env.id)">Delete</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </mat-card>
       </div>
     </mat-tab>
 
@@ -901,6 +1086,59 @@
                 </tr>
               </tbody>
             </table>
+          </div>
+
+          <!-- Rollout Trajectory Inspector (Multi-turn RLEs & Rubric Breakdown) -->
+          <div *ngIf="activeTrajectories.length > 0 || selectedJob.metrics?.['envType']" style="margin-top: 14px;" data-testid="trajectory-inspector">
+            <div class="subsection-head">
+              <span class="subsection-title">
+                Rollout Trajectory Inspector ({{ activeTrajectories.length }})
+                <span class="badge" *ngIf="selectedJob.metrics?.['envType']">{{ selectedJob.metrics?.['envType'] }}</span>
+              </span>
+              <button mat-stroked-button type="button" (click)="loadJobTrajectories(selectedJob.jobId)" [disabled]="loadingTrajectories">
+                <mat-icon>refresh</mat-icon> Load Full Trajectories
+              </button>
+            </div>
+
+            <div class="inspection-stats" *ngIf="criterionEntries(trajectoryCriterionAverages).length || criterionEntries(selectedJob.metrics?.['criterionAverages']).length">
+              <span class="stat-chip" *ngFor="let ce of criterionEntries(trajectoryCriterionAverages).length ? criterionEntries(trajectoryCriterionAverages) : criterionEntries(selectedJob.metrics?.['criterionAverages'])">
+                <strong>Rubric · {{ ce.key }}:</strong> {{ ce.value | number:'1.2-2' }}
+              </span>
+            </div>
+
+            <div class="trajectory-card" *ngFor="let traj of activeTrajectories; let ti = index">
+              <div class="trajectory-head" (click)="expandedTrajectoryIdx = expandedTrajectoryIdx === ti ? null : ti">
+                <div class="row-main">
+                  <strong>{{ traj.taskId }}</strong>
+                  <span class="badge" [class.delta-pos]="traj.passed" [class.delta-neg]="!traj.passed">{{ traj.passed ? 'PASS' : 'FAIL' }}</span>
+                  <span class="badge" *ngIf="traj.truncated">TRUNCATED</span>
+                  <span class="muted small">
+                    R={{ traj.totalReward | number:'1.2-2' }} · G={{ traj.discountedReturn | number:'1.2-2' }} · adv={{ traj.advantage | number:'1.2-2' }}
+                    · turns={{ traj.turnCount }} · policyToks={{ traj.policyTokens }} · envToks={{ traj.envTokens }}
+                  </span>
+                </div>
+                <mat-icon>{{ expandedTrajectoryIdx === ti ? 'expand_less' : 'expand_more' }}</mat-icon>
+              </div>
+              <div class="trajectory-body" *ngIf="expandedTrajectoryIdx === ti">
+                <div class="muted small" style="margin-bottom: 6px;"><strong>Prompt:</strong> {{ traj.promptPreview }}</div>
+                <div class="inspection-stats" *ngIf="criterionEntries(traj.criterionScores).length">
+                  <span class="stat-chip" *ngFor="let c of criterionEntries(traj.criterionScores)">
+                    <strong>{{ c.key }}:</strong> {{ c.value | number:'1.2-2' }}
+                  </span>
+                </div>
+                <div class="mask-segments">
+                  <div class="mask-segment"
+                       *ngFor="let t of traj.turns"
+                       [class.trained]="t.policyGenerated"
+                       [class.masked]="!t.policyGenerated">
+                    <span class="seg-tag">
+                      {{ t.policyGenerated ? 'POLICY (loss_mask=1)' : 'ENV (loss_mask=0)' }} · {{ t.role }} · {{ t.tokenCount }} toks
+                      <ng-container *ngIf="t.stepReward !== 0"> · r={{ t.stepReward | number:'1.2-2' }}</ng-container>
+                    </span>{{ t.content }}
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <pre class="log-box" *ngIf="selectedJob.logs?.length">{{ selectedJob.logs!.join('\n') }}</pre>

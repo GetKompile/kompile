@@ -129,6 +129,100 @@ export interface RecipePreset {
   stages: RecipeStageSpec[];
 }
 
+export interface RubricCriterionSpec {
+  name: string;
+  type: string;
+  weight: number;
+  pattern?: string;
+  command?: string;
+  requiredKeys?: string[];
+  judgeUrl?: string;
+  judgeModel?: string;
+  judgePrompt?: string;
+  maxTokensSoftLimit?: number;
+}
+
+export interface RlEnvironmentSpec {
+  id: string;
+  name: string;
+  envType: string;
+  description?: string;
+  maxTurns?: number;
+  passThreshold?: number;
+  httpUrl?: string;
+  mcpUrl?: string;
+  mcpCommand?: string;
+  workspacePath?: string;
+  verifyCommand?: string;
+  useBubblewrap?: boolean;
+  disableNetwork?: boolean;
+  commandTimeoutSeconds?: number;
+  gamma?: number;
+  rlEpochs?: number;
+  dynamicSampling?: boolean;
+  maskTruncatedCompletions?: boolean;
+  curriculumEnabled?: boolean;
+  parallelRollouts?: number;
+  replayBufferSize?: number;
+  rubric?: RubricCriterionSpec[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface RlEnvironmentTestResult {
+  ok: boolean;
+  envType?: string;
+  envId?: string;
+  observation?: string;
+  reward?: number;
+  passed?: boolean;
+  exitCode?: number;
+  tools?: string[];
+  toolCount?: number;
+  error?: string;
+  latencyMs?: number;
+}
+
+export interface TrajectoryTurn {
+  turnIndex: number;
+  role: string;
+  content: string;
+  policyGenerated: boolean;
+  tokenCount: number;
+  stepReward: number;
+}
+
+export interface RolloutTrajectory {
+  taskId: string;
+  envType: string;
+  promptPreview: string;
+  totalReward: number;
+  discountedReturn: number;
+  advantage: number;
+  passed: boolean;
+  truncated: boolean;
+  policyTokens: number;
+  envTokens: number;
+  turnCount: number;
+  criterionScores?: Record<string, number>;
+  detail?: string;
+  turns: TrajectoryTurn[];
+}
+
+export interface JobTrajectoriesResponse {
+  ok: boolean;
+  jobId: string;
+  workflowType?: string;
+  status?: string;
+  envType?: string;
+  count: number;
+  meanTurns?: number;
+  truncationRate?: number;
+  skippedZeroVarGroups?: number;
+  criterionAverages?: Record<string, number>;
+  trajectories: RolloutTrajectory[];
+}
+
 export interface ModelWorkflowCatalogResponse {
   ok: boolean;
   localRuntimeInstalled: boolean;
@@ -148,6 +242,10 @@ export interface ModelWorkflowCatalogResponse {
   chatTemplates?: string[];
   lrSchedules?: string[];
   verifierTypes?: string[];
+  environmentTypes?: string[];
+  rubricCriterionTypes?: string[];
+  environmentPresets?: RlEnvironmentSpec[];
+  environments?: RlEnvironmentSpec[];
   recipePresets?: RecipePreset[];
   datasets?: ManagedDataset[];
   models: LocalModelEntry[];
@@ -355,5 +453,29 @@ export class HarnessModelWorkflowsService {
       `${this.base}/catalog/register`,
       req
     );
+  }
+
+  listEnvironments(): Observable<{ ok: boolean; count: number; environments: RlEnvironmentSpec[]; presets?: RlEnvironmentSpec[] }> {
+    return this.http.get<{ ok: boolean; count: number; environments: RlEnvironmentSpec[]; presets?: RlEnvironmentSpec[] }>(
+      `${this.base}/environments`
+    );
+  }
+
+  saveEnvironment(spec: Partial<RlEnvironmentSpec>): Observable<{ ok: boolean; environment: RlEnvironmentSpec }> {
+    return this.http.post<{ ok: boolean; environment: RlEnvironmentSpec }>(`${this.base}/environments`, spec);
+  }
+
+  deleteEnvironment(envId: string): Observable<{ ok: boolean; envId: string; deleted: boolean }> {
+    return this.http.delete<{ ok: boolean; envId: string; deleted: boolean }>(
+      `${this.base}/environments/${encodeURIComponent(envId)}`
+    );
+  }
+
+  testEnvironment(req: Record<string, any>): Observable<RlEnvironmentTestResult> {
+    return this.http.post<RlEnvironmentTestResult>(`${this.base}/environments/test`, req);
+  }
+
+  getJobTrajectories(jobId: string): Observable<JobTrajectoriesResponse> {
+    return this.http.get<JobTrajectoriesResponse>(`${this.base}/workflows/jobs/${encodeURIComponent(jobId)}/trajectories`);
   }
 }

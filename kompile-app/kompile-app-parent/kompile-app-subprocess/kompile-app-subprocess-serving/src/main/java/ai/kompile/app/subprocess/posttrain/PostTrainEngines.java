@@ -11,6 +11,8 @@ package ai.kompile.app.subprocess.posttrain;
 
 import ai.kompile.app.subprocess.ModelWorkflowProgressReporter;
 import ai.kompile.app.subprocess.ModelWorkflowSubprocessArgs;
+import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.deeplearning4j.llm.eval.EvalConfig;
 import org.eclipse.deeplearning4j.llm.eval.EvalResult;
 import org.eclipse.deeplearning4j.llm.eval.EvalRunner;
@@ -44,6 +46,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Production post-training engines wired into {@code ModelWorkflowSubprocessMain}:
@@ -708,12 +714,22 @@ public final class PostTrainEngines {
                 Map.of("algorithm", "KTO", "beta", beta, "lossAversion", lossAversion, "finalKl", lastKl, "trainSamples", split.train().size()));
     }
 
+    private static final ObjectMapper JSON_MAPPER = JsonUtils.standardMapper();
+
     /**
-     * Real Online RLVR (GRPO / DrGRPO / DAPO / GSPO / PPO):
-     * autoregressively samples {@code groupSize} completions per prompt from the live policy,
-     * scores them with pluggable verifiers ({@link PostTrainVerifiers}) or a SameDiff reward model,
-     * computes per-prompt group advantages, and updates the policy with clipped surrogate + Schulman k3 KL loss.
+     * Real Online RLVR & Multi-Turn RL Environment (RLE) trainer supporting
+     * GRPO / DrGRPO / DAPO / GSPO / PPO:
+     * <ul>
+     *   <li>Stateful multi-turn environment episodes ({@code VERIFIER}, {@code SANDBOX_SHELL}, {@code HTTP}, {@code MCP})
+     *       with exact token-ID retention and observation masking ({@code loss_mask=1} only on policy tokens)</li>
+     *   <li>Composite multi-criterion rubrics, step-level discounted returns ({@code gamma}), and LLM-as-a-Judge</li>
+     *   <li>Token-level clipped surrogate + Schulman k3 KL ({@code GRPO}/{@code DrGRPO}/{@code DAPO}/{@code PPO})
+     *       and sequence-level ratio ({@code GSPO}), with multi-epoch inner updates ({@code rlEpochs})</li>
+     *   <li>DAPO dynamic zero-variance group filtering, truncation masking, parallel env worker pool,
+     *       off-policy replay buffer, pass-rate curriculum sampling, and persisted trajectory logs</li>
+     * </ul>
      */
+    @SuppressWarnings("unchecked")
     private static EngineOutcome runOnlineRlvrAlignment(SameDiff policyGraph,
                                                         File baseModelFile,
                                                         String inputVar,
@@ -726,10 +742,14 @@ public final class PostTrainEngines {
                                                         ModelWorkflowProgressReporter reporter) throws Exception {
         Map<String, Object> alignCfg = safeMap(args.alignmentConfig());
         Map<String, Object> trainCfg = safeMap(args.trainingConfig());
+        Map<String, Object> envCfg = alignCfg.get("environment") instanceof Map<?, ?> m
+                ? (Map<String, Object>) m : Map.of();
+
         int epochs = posInt(trainCfg, "epochs", 1);
         int groupSize = Math.max(2, posInt(alignCfg, "groupSize", "PPO".equals(algorithm) ? 2 : 4));
         int maxNewTokens = Math.max(4, posInt(alignCfg, "maxNewTokens", 32));
-        int maxPromptLen = Math.max(8, posInt(trainCfg, "maxSeqLength", 256) - maxNewTokens);
+        int maxSeqLen = Math.max(32, posInt(trainCfg, "maxSeqLength", 256));
+        int maxPromptLen = Math.max(8, maxSeqLen - maxNewTokens);
         double temperature = posDouble(alignCfg, "temperature", 0.8);
         double klPenalty = nonNegDouble(alignCfg, "klPenalty", posDouble(alignCfg, "beta", 0.04));
         double clipEpsLow = posDouble(alignCfg, "clipEpsilon", 0.2);
@@ -740,14 +760,36 @@ public final class PostTrainEngines {
         String verifierType = strVal(alignCfg, "verifierType", "AUTO");
         String verifierPattern = strVal(alignCfg, "verifierPattern", null);
         String verifierCommand = strVal(alignCfg, "verifierCommand", null);
+
+        // RLE configuration knobs
+        Object rawRubric = envCfg.containsKey("rubric") ? envCfg.get("rubric") : alignCfg.get("rubric");
+        List<RlRubrics.Criterion> rubricCriteria = RlRubrics.parseCriteria(rawRubric);
+        RlEnvironment.EnvAdapter envAdapter = RlEnvironment.create(alignCfg, rubricCriteria);
+        int maxTurns = envAdapter.maxTurns();
+        double gamma = Math.max(0.0, Math.min(1.0,
+                nonNegDouble(alignCfg, "gamma", nonNegDouble(envCfg, "gamma", 0.99))));
+        int rlEpochs = Math.max(1, Math.min(8, posInt(alignCfg, "rlEpochs",
+                ("PPO".equals(algorithm) || maxTurns > 1) ? 2 : 1)));
+        boolean dynamicSampling = boolVal(alignCfg, "dynamicSampling", "DAPO".equals(algorithm));
+        int maxResampleAttempts = Math.max(1, Math.min(4, posInt(alignCfg, "maxResampleAttempts", 2)));
+        boolean maskTruncated = boolVal(alignCfg, "maskTruncatedCompletions", false);
+        double overlongPenalty = nonNegDouble(alignCfg, "overlongPenalty", 0.0);
+        int parallelRollouts = Math.max(1, Math.min(groupSize,
+                posInt(alignCfg, "parallelRollouts", "VERIFIER".equals(envAdapter.type()) ? 1 : Math.min(4, groupSize))));
+        int replayBufferCap = Math.max(0, Math.min(64, posInt(alignCfg, "replayBufferSize", 0)));
+        boolean curriculumEnabled = boolVal(alignCfg, "curriculumEnabled", false);
+        boolean tokenLevelRatio = !"GSPO".equals(algorithm);
+
         PostTrainData.TemplateStyle templateStyle = PostTrainData.resolveTemplateStyle(
                 strVal(trainCfg, "chatTemplate", "AUTO"), modelDir);
 
-        reporter.phase("DATASET", 20.0, "Loading verifiable prompts for online " + algorithm + " (G=" + groupSize + ")");
+        reporter.phase("DATASET", 20.0, "Loading verifiable prompts for online " + algorithm
+                + " [" + envAdapter.type() + ", turns<=" + maxTurns + ", G=" + groupSize + ", mu=" + rlEpochs + "]");
         List<PostTrainData.RlvrExample> prompts = PostTrainData.prepareRlvrDataset(
                 Path.of(args.datasetPath()), tokenizer, templateStyle, maxPromptLen,
                 verifierType, verifierPattern, verifierCommand, posInt(trainCfg, "maxSamples", 2048));
         if (prompts.isEmpty()) {
+            envAdapter.close();
             throw new IllegalArgumentException(algorithm + " dataset produced 0 prompts: " + args.datasetPath());
         }
 
@@ -762,35 +804,68 @@ public final class PostTrainEngines {
             }
         }
 
-        // Build in-graph GRPO/DAPO/PPO clipped surrogate + Schulman k3 KL loss on response tokens
+        // Build in-graph GRPO/DrGRPO/DAPO/GSPO/PPO clipped surrogate + Schulman k3 KL loss
         SDVariable logits = policyGraph.getVariable(logitsVar);
         SDVariable targetIds = policyGraph.placeHolder("_rl_targets", DataType.INT32, -1, -1);
         SDVariable lossMask = policyGraph.placeHolder("_rl_mask", DataType.FLOAT, -1, -1);
-        SDVariable oldLp = policyGraph.placeHolder("_rl_old_lp", DataType.FLOAT, -1);
-        SDVariable refLp = policyGraph.placeHolder("_rl_ref_lp", DataType.FLOAT, -1);
-        SDVariable advantages = policyGraph.placeHolder("_rl_advantages", DataType.FLOAT, -1);
+        SDVariable oldLp;
+        SDVariable refLp;
+        SDVariable advantages;
+        SDVariable totalLoss;
+        SDVariable klMean;
 
-        boolean seqNormalize = "GSPO".equals(algorithm) || "DRGRPO".equals(algorithm);
-        SDVariable curLp = PostTrainOptimizerLoop.buildMaskedSequenceLogProbs(
-                policyGraph, "_rl_pi", logits, targetIds, lossMask, vocabSize, seqNormalize);
-        SDVariable logRatio = curLp.sub("_rl_log_ratio", oldLp);
-        SDVariable clampedLogRatio = policyGraph.math().clipByValue("_rl_lr_clip", logRatio, -10.0, 10.0);
-        SDVariable ratio = policyGraph.math().exp("_rl_ratio", clampedLogRatio);
-        SDVariable clippedRatio = policyGraph.math().clipByValue("_rl_clipped_ratio", ratio, 1.0 - clipEpsLow, 1.0 + clipEpsHigh);
+        if (tokenLevelRatio) {
+            // Token-level clipped importance ratio & token-level Schulman k3 KL (masked to policy tokens)
+            oldLp = policyGraph.placeHolder("_rl_old_lp", DataType.FLOAT, -1, -1);
+            refLp = policyGraph.placeHolder("_rl_ref_lp", DataType.FLOAT, -1, -1);
+            advantages = policyGraph.placeHolder("_rl_advantages", DataType.FLOAT, -1, -1);
 
-        SDVariable surr1 = ratio.mul("_rl_surr1", advantages);
-        SDVariable surr2 = clippedRatio.mul("_rl_surr2", advantages);
-        SDVariable policyLoss = policyGraph.math().min("_rl_min_surr", surr1, surr2).neg("_rl_neg_surr").mean("_rl_policy_loss");
+            SDVariable curTokLp = PostTrainOptimizerLoop.buildMaskedTokenLogProbs(
+                    policyGraph, "_rl_pi", logits, targetIds, lossMask, vocabSize);
+            SDVariable logRatio = curTokLp.sub("_rl_log_ratio", oldLp);
+            SDVariable clampedLogRatio = policyGraph.math().clipByValue("_rl_lr_clip", logRatio, -10.0, 10.0);
+            SDVariable ratio = policyGraph.math().exp("_rl_ratio", clampedLogRatio);
+            SDVariable clippedRatio = policyGraph.math().clipByValue("_rl_clipped_ratio", ratio, 1.0 - clipEpsLow, 1.0 + clipEpsHigh);
 
-        // Schulman k3 non-negative KL estimator: exp(ref - pi) - (ref - pi) - 1
-        SDVariable refDiff = policyGraph.math().clipByValue("_rl_ref_diff", refLp.sub(curLp), -10.0, 10.0);
-        SDVariable klPerSeq = policyGraph.math().exp("_rl_kl_exp", refDiff)
-                .sub("_rl_kl_sub", refDiff)
-                .sub("_rl_kl_one", 1.0f);
-        SDVariable klMean = klPerSeq.mean("_rl_kl_mean");
-        SDVariable totalLoss = policyLoss.add("_rl_loss", klMean.mul("_rl_kl_weighted", klPenalty));
+            SDVariable surr1 = ratio.mul("_rl_surr1", advantages);
+            SDVariable surr2 = clippedRatio.mul("_rl_surr2", advantages);
+            SDVariable maskedSurr = policyGraph.math().min("_rl_min_surr", surr1, surr2).mul("_rl_masked_surr", lossMask);
+            SDVariable activeTokens = lossMask.sum("_rl_active_toks").add("_rl_tok_eps", 1e-8);
+            SDVariable policyLoss = maskedSurr.sum("_rl_surr_sum").neg("_rl_neg_surr").div("_rl_policy_loss", activeTokens);
 
-        long totalSteps = (long) epochs * prompts.size();
+            SDVariable refDiff = policyGraph.math().clipByValue("_rl_ref_diff", refLp.sub(curTokLp), -10.0, 10.0);
+            SDVariable klTok = policyGraph.math().exp("_rl_kl_exp", refDiff)
+                    .sub("_rl_kl_sub", refDiff)
+                    .sub("_rl_kl_one", 1.0f)
+                    .mul("_rl_kl_masked", lossMask);
+            klMean = klTok.sum("_rl_kl_sum").div("_rl_kl_mean", activeTokens);
+            totalLoss = policyLoss.add("_rl_loss", klMean.mul("_rl_kl_weighted", klPenalty));
+        } else {
+            // GSPO sequence-level length-normalized importance ratio
+            oldLp = policyGraph.placeHolder("_rl_old_lp", DataType.FLOAT, -1);
+            refLp = policyGraph.placeHolder("_rl_ref_lp", DataType.FLOAT, -1);
+            advantages = policyGraph.placeHolder("_rl_advantages", DataType.FLOAT, -1);
+
+            SDVariable curLp = PostTrainOptimizerLoop.buildMaskedSequenceLogProbs(
+                    policyGraph, "_rl_pi", logits, targetIds, lossMask, vocabSize, true);
+            SDVariable logRatio = curLp.sub("_rl_log_ratio", oldLp);
+            SDVariable clampedLogRatio = policyGraph.math().clipByValue("_rl_lr_clip", logRatio, -10.0, 10.0);
+            SDVariable ratio = policyGraph.math().exp("_rl_ratio", clampedLogRatio);
+            SDVariable clippedRatio = policyGraph.math().clipByValue("_rl_clipped_ratio", ratio, 1.0 - clipEpsLow, 1.0 + clipEpsHigh);
+
+            SDVariable surr1 = ratio.mul("_rl_surr1", advantages);
+            SDVariable surr2 = clippedRatio.mul("_rl_surr2", advantages);
+            SDVariable policyLoss = policyGraph.math().min("_rl_min_surr", surr1, surr2).neg("_rl_neg_surr").mean("_rl_policy_loss");
+
+            SDVariable refDiff = policyGraph.math().clipByValue("_rl_ref_diff", refLp.sub(curLp), -10.0, 10.0);
+            SDVariable klPerSeq = policyGraph.math().exp("_rl_kl_exp", refDiff)
+                    .sub("_rl_kl_sub", refDiff)
+                    .sub("_rl_kl_one", 1.0f);
+            klMean = klPerSeq.mean("_rl_kl_mean");
+            totalLoss = policyLoss.add("_rl_loss", klMean.mul("_rl_kl_weighted", klPenalty));
+        }
+
+        long totalSteps = (long) epochs * prompts.size() * rlEpochs;
         PostTrainOptimizerLoop.OptimizerOptions optOpts = new PostTrainOptimizerLoop.OptimizerOptions(
                 strVal(trainCfg, "optimizer", "adamw"), lr, strVal(trainCfg, "lrSchedule", "cosine"),
                 nonNegDouble(trainCfg, "warmupRatio", 0.05), 0.1,
@@ -801,11 +876,27 @@ public final class PostTrainEngines {
 
         DataType inDtype = resolveInputDtype(policyGraph, inputVar);
         Random rng = new Random(posInt(trainCfg, "seed", 42));
+        ExecutorService envPool = parallelRollouts > 1
+                ? Executors.newFixedThreadPool(parallelRollouts)
+                : null;
+        final Object policyLock = new Object();
+
+        // Curriculum per-prompt tracking + trajectory ring buffer + off-policy replay buffer
+        int[] promptAttempts = new int[prompts.size()];
+        int[] promptPasses = new int[prompts.size()];
+        List<RlEnvironment.TrajectoryRecord> recentTrajectories = new ArrayList<>();
+        List<ReplayGroupEntry> replayBuffer = new ArrayList<>();
+        Map<String, double[]> criterionAccum = new LinkedHashMap<>();
+
         double initialLoss = Double.NaN;
         double lastLoss = Double.NaN;
         double totalRewardSum = 0.0;
         long totalRollouts = 0;
         long totalPassed = 0;
+        long totalTruncated = 0;
+        long totalTurns = 0;
+        long skippedZeroVarGroups = 0;
+        long replayUpdates = 0;
         double totalRespLen = 0.0;
         double lastKl = 0.0;
         double lastMeanReward = 0.0;
@@ -814,109 +905,190 @@ public final class PostTrainEngines {
 
         try (PostTrainOptimizerLoop opt = new PostTrainOptimizerLoop(policyGraph, totalLoss.name(), optOpts, null)) {
             reporter.phase("TRAINING", 30.0,
-                    "Running online " + algorithm + " RLVR (" + prompts.size() + " prompts x G=" + groupSize
-                            + " rollouts, maxNewTokens=" + maxNewTokens + ", verifier=" + verifierType + ")");
+                    "Running online " + algorithm + " RLE (" + prompts.size() + " prompts x G=" + groupSize
+                            + ", env=" + envAdapter.type() + ", maxTurns=" + maxTurns
+                            + ", mu=" + rlEpochs + ", tokenLevel=" + tokenLevelRatio + ")");
 
             for (int epoch = 1; epoch <= epochs; epoch++) {
-                for (int pIdx = 0; pIdx < prompts.size(); pIdx++) {
+                for (int iter = 0; iter < prompts.size(); iter++) {
                     if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Workflow interrupted");
+                    int pIdx = curriculumEnabled
+                            ? selectCurriculumPrompt(promptAttempts, promptPasses, iter, rng)
+                            : iter;
                     PostTrainData.RlvrExample ex = prompts.get(pIdx);
 
-                    // 1. Sample G rollouts autoregressively from the current policy
-                    List<PostTrainData.TokenizedSample> rollouts = new ArrayList<>(groupSize);
-                    double[] rewards = new double[groupSize];
+                    // 1. Collect G multi-turn rollouts (with optional DAPO dynamic resampling on zero variance)
+                    List<EpisodeRollout> collected = null;
+                    double meanR = 0.0;
+                    double stdR = 0.0;
+                    int attempts = dynamicSampling ? maxResampleAttempts : 1;
+
+                    for (int attempt = 0; attempt < attempts; attempt++) {
+                        collected = collectRolloutGroup(
+                                envAdapter, ex, pIdx, groupSize, maxTurns, maxNewTokens, maxSeqLen,
+                                temperature, gamma, overlongPenalty, maskTruncated,
+                                policyGraph, rewardModel, inputVar, logitsVar, tokenizer, inDtype,
+                                rng, envPool, policyLock);
+                        double sumR = 0.0;
+                        for (EpisodeRollout er : collected) sumR += er.totalReward;
+                        meanR = sumR / groupSize;
+                        double varR = 0.0;
+                        for (EpisodeRollout er : collected) {
+                            double d = er.totalReward - meanR;
+                            varR += d * d;
+                        }
+                        stdR = Math.sqrt(varR / groupSize);
+                        if (!dynamicSampling || stdR >= 1e-6) {
+                            break;
+                        }
+                    }
+
+                    // 2. Update curriculum, trajectory logs, and group stats
                     int groupPassed = 0;
                     double groupLenSum = 0.0;
-
-                    for (int g = 0; g < groupSize; g++) {
-                        int[] genTokens = sampleAutoregressive(
-                                policyGraph, inputVar, logitsVar, ex.promptTokenIds(),
-                                maxNewTokens, temperature, 40, rng, inDtype);
-                        String completionText = PostTrainData.decode(genTokens, tokenizer);
-                        double rewardScore;
-                        boolean passed;
-                        if (rewardModel != null) {
-                            rewardScore = scoreWithRewardModel(rewardModel, ex.promptTokenIds(), genTokens);
-                            passed = rewardScore >= 0.5;
-                        } else {
-                            PostTrainVerifiers.VerificationResult vr = PostTrainVerifiers.verify(ex, completionText);
-                            rewardScore = vr.score();
-                            passed = vr.passed();
+                    for (EpisodeRollout er : collected) {
+                        promptAttempts[pIdx]++;
+                        if (er.passed) {
+                            groupPassed++;
+                            promptPasses[pIdx]++;
                         }
-                        rewards[g] = rewardScore;
-                        if (passed) groupPassed++;
-                        groupLenSum += genTokens.length;
-                        rollouts.add(buildRolloutSample(ex.promptTokenIds(), genTokens));
+                        if (er.truncated) totalTruncated++;
+                        totalTurns += er.turns.size();
+                        groupLenSum += er.policyTokens;
+                        for (Map.Entry<String, Double> ce : er.criterionScores.entrySet()) {
+                            double[] acc = criterionAccum.computeIfAbsent(ce.getKey(), k -> new double[2]);
+                            acc[0] += ce.getValue();
+                            acc[1] += 1.0;
+                        }
                     }
+                    totalRewardSum += meanR * groupSize;
+                    totalRollouts += groupSize;
+                    totalPassed += groupPassed;
+                    totalRespLen += groupLenSum;
+                    lastMeanReward = meanR;
+                    lastPassRate = (double) groupPassed / groupSize;
 
-                    // 2. Compute group-relative advantages
-                    double meanR = 0.0;
-                    for (double r : rewards) meanR += r;
-                    meanR /= groupSize;
-                    double varR = 0.0;
-                    for (double r : rewards) varR += (r - meanR) * (r - meanR);
-                    double stdR = Math.sqrt(varR / groupSize);
-
-                    float[] advArr = new float[groupSize];
+                    // Compute advantages (sequence + per-token turn-attributed)
+                    float[] seqAdv = new float[groupSize];
                     for (int g = 0; g < groupSize; g++) {
+                        EpisodeRollout er = collected.get(g);
                         if ("DRGRPO".equals(algorithm) || "PPO".equals(algorithm)) {
-                            advArr[g] = (float) (rewards[g] - meanR);
+                            seqAdv[g] = (float) (er.discountedReturn - meanR);
                         } else {
-                            advArr[g] = stdR < 1e-6 ? 0.0f : (float) ((rewards[g] - meanR) / (stdR + 1e-6));
+                            seqAdv[g] = stdR < 1e-6 ? 0.0f : (float) ((er.discountedReturn - meanR) / (stdR + 1e-6));
+                        }
+                        if (recentTrajectories.size() >= 32) {
+                            recentTrajectories.remove(0);
+                        }
+                        recentTrajectories.add(new RlEnvironment.TrajectoryRecord(
+                                "task-" + pIdx + "-e" + epoch + "-g" + g,
+                                envAdapter.type(),
+                                truncatePreview(ex.promptText(), 180),
+                                er.turns,
+                                er.totalReward,
+                                er.discountedReturn,
+                                seqAdv[g],
+                                er.passed,
+                                er.truncated,
+                                er.policyTokens,
+                                er.envTokens,
+                                er.criterionScores,
+                                er.detail));
+                    }
+
+                    // DAPO dynamic zero-variance skip (optionally fall back to replay buffer)
+                    boolean zeroVar = stdR < 1e-6;
+                    List<PostTrainData.TokenizedSample> samplesForUpdate = null;
+                    float[][] tokenAdvMatrix = null;
+                    float[] seqAdvForUpdate = seqAdv;
+
+                    if (zeroVar && dynamicSampling) {
+                        skippedZeroVarGroups++;
+                        if (!replayBuffer.isEmpty()) {
+                            ReplayGroupEntry rep = replayBuffer.get(rng.nextInt(replayBuffer.size()));
+                            samplesForUpdate = rep.samples;
+                            tokenAdvMatrix = rep.tokenAdvMatrix;
+                            seqAdvForUpdate = rep.seqAdv;
+                            replayUpdates++;
+                        } else {
+                            step += rlEpochs;
+                            continue;
+                        }
+                    } else {
+                        samplesForUpdate = new ArrayList<>(groupSize);
+                        int maxLen = 0;
+                        for (EpisodeRollout er : collected) {
+                            samplesForUpdate.add(er.sample);
+                            if (er.sample.inputIds().length > maxLen) maxLen = er.sample.inputIds().length;
+                        }
+                        tokenAdvMatrix = buildTokenAdvantageMatrix(collected, seqAdv, meanR, stdR, algorithm, maxLen);
+                        if (replayBufferCap > 0 && !zeroVar) {
+                            if (replayBuffer.size() >= replayBufferCap) {
+                                replayBuffer.remove(0);
+                            }
+                            replayBuffer.add(new ReplayGroupEntry(samplesForUpdate, tokenAdvMatrix, seqAdv));
                         }
                     }
 
-                    // 3. Collate group rollouts & precompute old_log_probs + ref_log_probs
-                    PostTrainData.SftBatch groupBatch = PostTrainData.collateSftBatches(rollouts, groupSize, inDtype, 0).get(0);
+                    // 3. Collate group rollouts & precompute frozen old_log_probs + ref_log_probs
+                    PostTrainData.SftBatch groupBatch = PostTrainData.collateSftBatches(
+                            samplesForUpdate, samplesForUpdate.size(), inDtype, 0).get(0);
                     INDArray oldLpArr = null;
                     INDArray refLpArr = null;
-                    INDArray advInd = Nd4j.createFromArray(advArr).castTo(DataType.FLOAT);
+                    INDArray advInd = tokenLevelRatio
+                            ? Nd4j.createFromArray(padAdvantageMatrix(tokenAdvMatrix, (int) groupBatch.targetIds().size(1))).castTo(DataType.FLOAT)
+                            : Nd4j.createFromArray(seqAdvForUpdate).castTo(DataType.FLOAT);
                     try {
                         Map<String, INDArray> polFeed = buildLlmFeedMap(policyGraph, inputVar, groupBatch.inputIds(), groupBatch.attentionMask());
                         INDArray oldLogits = policyGraph.outputSingle(polFeed, logitsVar);
-                        oldLpArr = PostTrainOptimizerLoop.computeExternalMaskedLogProbs(
-                                oldLogits, groupBatch.targetIds(), groupBatch.lossMask(), seqNormalize);
+                        oldLpArr = tokenLevelRatio
+                                ? PostTrainOptimizerLoop.computeExternalMaskedTokenLogProbs(oldLogits, groupBatch.targetIds(), groupBatch.lossMask())
+                                : PostTrainOptimizerLoop.computeExternalMaskedLogProbs(oldLogits, groupBatch.targetIds(), groupBatch.lossMask(), true);
 
                         Map<String, INDArray> refFeed = buildLlmFeedMap(refModel, inputVar, groupBatch.inputIds(), groupBatch.attentionMask());
                         INDArray refLogits = refModel.outputSingle(refFeed, logitsVar);
-                        refLpArr = PostTrainOptimizerLoop.computeExternalMaskedLogProbs(
-                                refLogits, groupBatch.targetIds(), groupBatch.lossMask(), seqNormalize);
+                        refLpArr = tokenLevelRatio
+                                ? PostTrainOptimizerLoop.computeExternalMaskedTokenLogProbs(refLogits, groupBatch.targetIds(), groupBatch.lossMask())
+                                : PostTrainOptimizerLoop.computeExternalMaskedLogProbs(refLogits, groupBatch.targetIds(), groupBatch.lossMask(), true);
 
-                        // 4. Policy gradient step
-                        Map<String, INDArray> stepFeed = buildLlmFeedMap(policyGraph, inputVar, groupBatch.inputIds(), groupBatch.attentionMask());
-                        stepFeed.put("_rl_targets", groupBatch.targetIds());
-                        stepFeed.put("_rl_mask", groupBatch.lossMask());
-                        stepFeed.put("_rl_old_lp", oldLpArr);
-                        stepFeed.put("_rl_ref_lp", refLpArr);
-                        stepFeed.put("_rl_advantages", advInd);
+                        // 4. Multi-epoch inner PPO/GRPO/DAPO policy gradient updates (mu >= 1)
+                        for (int inner = 0; inner < rlEpochs; inner++) {
+                            Map<String, INDArray> stepFeed = buildLlmFeedMap(policyGraph, inputVar, groupBatch.inputIds(), groupBatch.attentionMask());
+                            stepFeed.put("_rl_targets", groupBatch.targetIds());
+                            stepFeed.put("_rl_mask", groupBatch.lossMask());
+                            stepFeed.put("_rl_old_lp", oldLpArr);
+                            stepFeed.put("_rl_ref_lp", refLpArr);
+                            stepFeed.put("_rl_advantages", advInd);
 
-                        PostTrainOptimizerLoop.StepStats st = opt.microStep(
-                                stepFeed, List.of("_rl_kl_mean"), epoch, pIdx == prompts.size() - 1);
-                        step++;
-                        totalRewardSum += meanR * groupSize;
-                        totalRollouts += groupSize;
-                        totalPassed += groupPassed;
-                        totalRespLen += groupLenSum;
-                        lastMeanReward = meanR;
-                        lastPassRate = (double) groupPassed / groupSize;
-                        lastKl = st.extraOutputs().getOrDefault("_rl_kl_mean", 0.0);
-                        if (Double.isFinite(st.loss())) {
-                            if (!Double.isFinite(initialLoss)) initialLoss = st.loss();
-                            lastLoss = st.loss();
+                            boolean isLastStep = (iter == prompts.size() - 1) && (inner == rlEpochs - 1);
+                            PostTrainOptimizerLoop.StepStats st = opt.microStep(
+                                    stepFeed, List.of("_rl_kl_mean"), epoch, isLastStep);
+                            step++;
+                            lastKl = st.extraOutputs().getOrDefault("_rl_kl_mean", 0.0);
+                            if (Double.isFinite(st.loss())) {
+                                if (!Double.isFinite(initialLoss)) initialLoss = st.loss();
+                                lastLoss = st.loss();
+                            }
+
+                            if (inner == rlEpochs - 1) {
+                                Map<String, Object> extra = new LinkedHashMap<>();
+                                extra.put("algorithm", algorithm);
+                                extra.put("envType", envAdapter.type());
+                                extra.put("meanReward", meanR);
+                                extra.put("passRate", lastPassRate);
+                                extra.put("cumulativePassRate", (double) totalPassed / Math.max(1L, totalRollouts));
+                                extra.put("meanResponseLen", groupLenSum / groupSize);
+                                extra.put("meanTurns", (double) totalTurns / Math.max(1L, totalRollouts));
+                                extra.put("truncationRate", (double) totalTruncated / Math.max(1L, totalRollouts));
+                                extra.put("skippedZeroVarGroups", skippedZeroVarGroups);
+                                extra.put("kl", lastKl);
+                                extra.put("gradNorm", st.gradNorm());
+
+                                double pct = 30.0 + (52.0 * step / Math.max(1L, totalSteps));
+                                reporter.metrics(epoch, epochs, step, totalSteps,
+                                        Double.isFinite(st.loss()) ? st.loss() : null, st.learningRate(), pct, extra);
+                            }
                         }
-
-                        Map<String, Object> extra = new LinkedHashMap<>();
-                        extra.put("algorithm", algorithm);
-                        extra.put("meanReward", meanR);
-                        extra.put("passRate", lastPassRate);
-                        extra.put("cumulativePassRate", (double) totalPassed / Math.max(1L, totalRollouts));
-                        extra.put("meanResponseLen", groupLenSum / groupSize);
-                        extra.put("kl", lastKl);
-                        extra.put("gradNorm", st.gradNorm());
-
-                        double pct = 30.0 + (52.0 * step / Math.max(1L, totalSteps));
-                        reporter.metrics(epoch, epochs, step, totalSteps,
-                                Double.isFinite(st.loss()) ? st.loss() : null, st.learningRate(), pct, extra);
                     } finally {
                         groupBatch.close();
                         closeQuietly(oldLpArr);
@@ -926,12 +1098,36 @@ public final class PostTrainEngines {
                 }
             }
         } finally {
+            if (envPool != null) envPool.shutdownNow();
+            envAdapter.close();
             closeQuietly(refModel);
             closeQuietly(rewardModel);
         }
 
+        // Persist captured trajectories for the Model Studio Trajectory Inspector
+        List<Map<String, Object>> trajMaps = new ArrayList<>(recentTrajectories.size());
+        for (RlEnvironment.TrajectoryRecord tr : recentTrajectories) {
+            trajMaps.add(tr.toMap());
+        }
+        String trajPath = persistTrajectories(args, alignCfg, trajMaps, reporter);
+
+        Map<String, Double> criterionAverages = new LinkedHashMap<>();
+        for (Map.Entry<String, double[]> ce : criterionAccum.entrySet()) {
+            if (ce.getValue()[1] > 0) {
+                criterionAverages.put(ce.getKey(), ce.getValue()[0] / ce.getValue()[1]);
+            }
+        }
+
         Map<String, Object> extraMetrics = new LinkedHashMap<>();
         extraMetrics.put("algorithm", algorithm);
+        extraMetrics.put("envType", envAdapter.type());
+        extraMetrics.put("maxTurns", maxTurns);
+        extraMetrics.put("rlEpochs", rlEpochs);
+        extraMetrics.put("tokenLevelRatio", tokenLevelRatio);
+        extraMetrics.put("dynamicSampling", dynamicSampling);
+        extraMetrics.put("maskTruncatedCompletions", maskTruncated);
+        extraMetrics.put("curriculumEnabled", curriculumEnabled);
+        extraMetrics.put("gamma", gamma);
         extraMetrics.put("groupSize", groupSize);
         extraMetrics.put("maxNewTokens", maxNewTokens);
         extraMetrics.put("verifierType", verifierType);
@@ -939,15 +1135,421 @@ public final class PostTrainEngines {
         extraMetrics.put("clipEpsilonLow", clipEpsLow);
         extraMetrics.put("clipEpsilonHigh", clipEpsHigh);
         extraMetrics.put("totalRollouts", totalRollouts);
+        extraMetrics.put("skippedZeroVarGroups", skippedZeroVarGroups);
+        extraMetrics.put("replayUpdates", replayUpdates);
         extraMetrics.put("meanReward", totalRollouts > 0 ? totalRewardSum / totalRollouts : lastMeanReward);
         extraMetrics.put("passRate", totalRollouts > 0 ? (double) totalPassed / totalRollouts : lastPassRate);
         extraMetrics.put("meanResponseLen", totalRollouts > 0 ? totalRespLen / totalRollouts : 0.0);
+        extraMetrics.put("meanTurns", totalRollouts > 0 ? (double) totalTurns / totalRollouts : 1.0);
+        extraMetrics.put("truncationRate", totalRollouts > 0 ? (double) totalTruncated / totalRollouts : 0.0);
         extraMetrics.put("finalKl", lastKl);
+        extraMetrics.put("criterionAverages", criterionAverages);
+        if (trajPath != null) extraMetrics.put("trajectoriesPath", trajPath);
+        int inlineLimit = Math.min(12, trajMaps.size());
+        extraMetrics.put("recentTrajectories", trajMaps.subList(Math.max(0, trajMaps.size() - inlineLimit), trajMaps.size()));
+
         return new EngineOutcome(
                 Double.isFinite(initialLoss) ? initialLoss : 0.0,
                 Double.isFinite(lastLoss) ? lastLoss : 0.0,
                 step,
                 extraMetrics);
+    }
+
+    private record EpisodeRollout(
+            PostTrainData.TokenizedSample sample,
+            List<RlEnvironment.TurnRecord> turns,
+            int[] policyTurnEndOffsets,
+            double[] turnDiscountedReturns,
+            double totalReward,
+            double discountedReturn,
+            boolean passed,
+            boolean truncated,
+            int policyTokens,
+            int envTokens,
+            Map<String, Double> criterionScores,
+            String detail) {
+    }
+
+    private record ReplayGroupEntry(
+            List<PostTrainData.TokenizedSample> samples,
+            float[][] tokenAdvMatrix,
+            float[] seqAdv) {
+    }
+
+    private static List<EpisodeRollout> collectRolloutGroup(RlEnvironment.EnvAdapter envAdapter,
+                                                            PostTrainData.RlvrExample ex,
+                                                            int promptIdx,
+                                                            int groupSize,
+                                                            int maxTurns,
+                                                            int maxNewTokens,
+                                                            int maxSeqLen,
+                                                            double temperature,
+                                                            double gamma,
+                                                            double overlongPenalty,
+                                                            boolean maskTruncated,
+                                                            SameDiff policyGraph,
+                                                            SameDiff rewardModel,
+                                                            String inputVar,
+                                                            String logitsVar,
+                                                            Tokenizer tokenizer,
+                                                            DataType inDtype,
+                                                            Random rng,
+                                                            ExecutorService envPool,
+                                                            Object policyLock) throws Exception {
+        if (envPool != null && groupSize > 1) {
+            List<Callable<EpisodeRollout>> tasks = new ArrayList<>(groupSize);
+            for (int g = 0; g < groupSize; g++) {
+                final int rolloutIdx = g;
+                final long seed = rng.nextLong();
+                tasks.add(() -> executeMultiTurnEpisode(
+                        envAdapter, ex, rolloutIdx, maxTurns, maxNewTokens, maxSeqLen,
+                        temperature, gamma, overlongPenalty, maskTruncated,
+                        policyGraph, rewardModel, inputVar, logitsVar, tokenizer, inDtype,
+                        new Random(seed), policyLock));
+            }
+            List<Future<EpisodeRollout>> futures = envPool.invokeAll(tasks);
+            List<EpisodeRollout> results = new ArrayList<>(groupSize);
+            for (Future<EpisodeRollout> f : futures) {
+                results.add(f.get());
+            }
+            return results;
+        }
+        List<EpisodeRollout> results = new ArrayList<>(groupSize);
+        for (int g = 0; g < groupSize; g++) {
+            results.add(executeMultiTurnEpisode(
+                    envAdapter, ex, g, maxTurns, maxNewTokens, maxSeqLen,
+                    temperature, gamma, overlongPenalty, maskTruncated,
+                    policyGraph, rewardModel, inputVar, logitsVar, tokenizer, inDtype,
+                    rng, policyLock));
+        }
+        return results;
+    }
+
+    /**
+     * Executes one stateful multi-turn RL episode with exact token-ID retention and
+     * observation masking ({@code loss_mask=1} ONLY on policy-generated tokens,
+     * {@code loss_mask=0} on prompt and environment observation tokens).
+     */
+    private static EpisodeRollout executeMultiTurnEpisode(RlEnvironment.EnvAdapter envAdapter,
+                                                          PostTrainData.RlvrExample ex,
+                                                          int rolloutIdx,
+                                                          int maxTurns,
+                                                          int maxNewTokens,
+                                                          int maxSeqLen,
+                                                          double temperature,
+                                                          double gamma,
+                                                          double overlongPenalty,
+                                                          boolean maskTruncated,
+                                                          SameDiff policyGraph,
+                                                          SameDiff rewardModel,
+                                                          String inputVar,
+                                                          String logitsVar,
+                                                          Tokenizer tokenizer,
+                                                          DataType inDtype,
+                                                          Random rng,
+                                                          Object policyLock) throws Exception {
+        List<Integer> fullIds = new ArrayList<>();
+        List<Float> fullMask = new ArrayList<>();
+        List<RlEnvironment.TurnRecord> turns = new ArrayList<>();
+        List<Double> policyTurnRewards = new ArrayList<>();
+        List<Integer> policyTurnEndOffsets = new ArrayList<>();
+        StringBuilder transcript = new StringBuilder();
+        int policyTokens = 0;
+        int envTokens = 0;
+
+        for (int id : ex.promptTokenIds()) {
+            fullIds.add(id);
+            fullMask.add(0.0f);
+        }
+        envTokens += ex.promptTokenIds().length;
+
+        String finalCompletion = "";
+        boolean doneNaturally = false;
+        boolean hitTokenCap = false;
+        double lastEnvReward = 0.0;
+        boolean lastEnvPassed = false;
+        Map<String, Double> criterionScores = new LinkedHashMap<>();
+        String detail = "";
+
+        try (RlEnvironment.Episode ep = envAdapter.reset(ex, rolloutIdx)) {
+            String initObs = ep.initialObservation();
+            if (initObs != null && !initObs.isBlank()) {
+                int[] obsIds = PostTrainData.encode(initObs + "\n", tokenizer, Math.max(8, maxSeqLen - maxNewTokens));
+                for (int id : obsIds) {
+                    if (fullIds.size() >= Math.max(8, maxSeqLen - maxNewTokens)) break;
+                    fullIds.add(id);
+                    fullMask.add(0.0f);
+                    envTokens++;
+                }
+                turns.add(new RlEnvironment.TurnRecord(0, "environment", truncatePreview(initObs, 400), false, obsIds.length, 0.0));
+            }
+
+            for (int turn = 1; turn <= maxTurns; turn++) {
+                int remainingBudget = Math.max(4, maxSeqLen - fullIds.size());
+                int genBudget = Math.min(maxNewTokens, remainingBudget);
+                if (genBudget < 2) {
+                    hitTokenCap = true;
+                    break;
+                }
+                int[] contextIds = toIntArray(fullIds);
+                int[] genTokens;
+                synchronized (policyLock) {
+                    genTokens = sampleAutoregressive(
+                            policyGraph, inputVar, logitsVar, contextIds,
+                            genBudget, temperature, 40, rng, inDtype);
+                }
+                if (genTokens.length >= genBudget && genTokens[genTokens.length - 1] != 0) {
+                    hitTokenCap = true;
+                }
+                for (int tok : genTokens) {
+                    fullIds.add(tok);
+                    fullMask.add(1.0f);
+                }
+                policyTokens += genTokens.length;
+                String actionText = PostTrainData.decode(genTokens, tokenizer);
+                finalCompletion = actionText;
+                if (transcript.length() > 0) transcript.append('\n');
+                transcript.append("ASSISTANT: ").append(actionText);
+
+                RlEnvironment.StepResult stepRes = ep.step(actionText);
+                double stepR = stepRes.stepReward();
+                policyTurnRewards.add(stepR);
+                policyTurnEndOffsets.add(fullIds.size());
+                turns.add(new RlEnvironment.TurnRecord(turn, "assistant", truncatePreview(actionText, 600), true, genTokens.length, stepR));
+
+                if (stepRes.criterionScores() != null && !stepRes.criterionScores().isEmpty()) {
+                    criterionScores.putAll(stepRes.criterionScores());
+                }
+                lastEnvReward = stepR;
+                lastEnvPassed = stepRes.passed();
+
+                if (stepRes.done()) {
+                    doneNaturally = true;
+                    if (stepRes.observation() != null && !stepRes.observation().isBlank()) {
+                        turns.add(new RlEnvironment.TurnRecord(turn, "tool", truncatePreview(stepRes.observation(), 600), false, 0, 0.0));
+                    }
+                    break;
+                }
+
+                // Append environment observation tokens with loss_mask = 0.0f
+                if (stepRes.observation() != null && !stepRes.observation().isBlank()) {
+                    String formattedObs = "\n<tool_response>\n" + stepRes.observation() + "\n</tool_response>\n";
+                    int[] obsIds = PostTrainData.encode(formattedObs, tokenizer, Math.max(8, maxSeqLen));
+                    int obsLimit = Math.max(0, maxSeqLen - fullIds.size() - 4);
+                    int addedObs = Math.min(obsIds.length, obsLimit);
+                    for (int i = 0; i < addedObs; i++) {
+                        fullIds.add(obsIds[i]);
+                        fullMask.add(0.0f);
+                    }
+                    envTokens += addedObs;
+                    transcript.append("\nTOOL: ").append(stepRes.observation());
+                    turns.add(new RlEnvironment.TurnRecord(turn, "tool", truncatePreview(stepRes.observation(), 600), false, addedObs, 0.0));
+                    if (addedObs < obsIds.length) {
+                        hitTokenCap = true;
+                        break;
+                    }
+                }
+            }
+
+            // Terminal scoring via SameDiff reward model or episode rubric
+            double terminalReward;
+            boolean passed;
+            if (rewardModel != null) {
+                int[] genOnly = extractPolicyTokens(fullIds, fullMask);
+                terminalReward = scoreWithRewardModel(rewardModel, ex.promptTokenIds(), genOnly);
+                passed = terminalReward >= 0.5;
+                criterionScores.put("reward_model", terminalReward);
+                detail = "reward_model";
+            } else {
+                RlRubrics.RubricResult finalRubric = ep.scoreFinal(finalCompletion, transcript.toString(), policyTokens);
+                if (finalRubric != null) {
+                    terminalReward = finalRubric.totalScore();
+                    passed = finalRubric.passed();
+                    criterionScores.putAll(finalRubric.criterionScores());
+                    detail = finalRubric.detail();
+                } else {
+                    terminalReward = lastEnvReward;
+                    passed = lastEnvPassed;
+                    detail = envAdapter.type();
+                }
+            }
+
+            boolean truncated = (hitTokenCap || (!doneNaturally && maxTurns > 1));
+            if (truncated && overlongPenalty > 0.0) {
+                terminalReward = Math.max(0.0, terminalReward - overlongPenalty);
+                criterionScores.put("overlong_penalty", -overlongPenalty);
+            }
+
+            // Fold terminal reward into the final policy turn and compute discounted returns
+            double[] turnRewardsArr = new double[Math.max(1, policyTurnRewards.size())];
+            for (int i = 0; i < policyTurnRewards.size(); i++) {
+                turnRewardsArr[i] = policyTurnRewards.get(i);
+            }
+            if (policyTurnRewards.size() > 1) {
+                turnRewardsArr[turnRewardsArr.length - 1] += terminalReward;
+            } else {
+                turnRewardsArr[0] = terminalReward;
+            }
+            double[] discounted = RlRubrics.computeDiscountedReturns(turnRewardsArr, gamma);
+            double epReturn = discounted[0];
+
+            // Build causal-shifted TokenizedSample (exact token-ID fidelity, observation tokens masked = 0)
+            PostTrainData.TokenizedSample sample = buildMultiTurnRolloutSample(
+                    fullIds, fullMask, maskTruncated && truncated);
+
+            int[] endOffsets = new int[policyTurnEndOffsets.size()];
+            for (int i = 0; i < policyTurnEndOffsets.size(); i++) endOffsets[i] = policyTurnEndOffsets.get(i);
+
+            return new EpisodeRollout(
+                    sample,
+                    turns,
+                    endOffsets,
+                    discounted,
+                    terminalReward,
+                    epReturn,
+                    passed,
+                    truncated,
+                    policyTokens,
+                    envTokens,
+                    criterionScores,
+                    detail);
+        }
+    }
+
+    private static PostTrainData.TokenizedSample buildMultiTurnRolloutSample(List<Integer> fullIds,
+                                                                             List<Float> fullMask,
+                                                                             boolean zeroAllLossMask) {
+        int n = fullIds.size();
+        if (n < 2) {
+            return new PostTrainData.TokenizedSample(new int[]{1}, new int[]{1}, new float[]{0.0f}, 1, 0, "");
+        }
+        int len = n - 1;
+        int[] inIds = new int[len];
+        int[] tgtIds = new int[len];
+        float[] mask = new float[len];
+        int active = 0;
+        for (int i = 0; i < len; i++) {
+            inIds[i] = fullIds.get(i);
+            tgtIds[i] = fullIds.get(i + 1);
+            float m = zeroAllLossMask ? 0.0f : fullMask.get(i + 1);
+            mask[i] = m;
+            if (m > 0.0f) active++;
+        }
+        return new PostTrainData.TokenizedSample(inIds, tgtIds, mask, len - active, active, "");
+    }
+
+    private static float[][] buildTokenAdvantageMatrix(List<EpisodeRollout> rollouts,
+                                                       float[] seqAdv,
+                                                       double meanR,
+                                                       double stdR,
+                                                       String algorithm,
+                                                       int maxSeqLen) {
+        int b = rollouts.size();
+        float[][] mat = new float[b][maxSeqLen];
+        for (int g = 0; g < b; g++) {
+            EpisodeRollout er = rollouts.get(g);
+            float[] m = er.sample.lossMask();
+            int len = Math.min(maxSeqLen, m.length);
+            boolean hasMultiTurnReturns = er.turnDiscountedReturns != null && er.turnDiscountedReturns.length > 1
+                    && er.policyTurnEndOffsets != null && er.policyTurnEndOffsets.length == er.turnDiscountedReturns.length;
+            int turnCursor = 0;
+            for (int t = 0; t < len; t++) {
+                if (m[t] <= 0.0f) {
+                    mat[g][t] = 0.0f;
+                    continue;
+                }
+                if (hasMultiTurnReturns) {
+                    while (turnCursor < er.policyTurnEndOffsets.length - 1 && (t + 1) >= er.policyTurnEndOffsets[turnCursor]) {
+                        turnCursor++;
+                    }
+                    double ret = er.turnDiscountedReturns[turnCursor];
+                    mat[g][t] = ("DRGRPO".equals(algorithm) || "PPO".equals(algorithm))
+                            ? (float) (ret - meanR)
+                            : (stdR < 1e-6 ? 0.0f : (float) ((ret - meanR) / (stdR + 1e-6)));
+                } else {
+                    mat[g][t] = seqAdv[g];
+                }
+            }
+        }
+        return mat;
+    }
+
+    private static float[][] padAdvantageMatrix(float[][] src, int targetSeqLen) {
+        int b = src.length;
+        float[][] out = new float[b][targetSeqLen];
+        for (int i = 0; i < b; i++) {
+            int copy = Math.min(src[i].length, targetSeqLen);
+            System.arraycopy(src[i], 0, out[i], 0, copy);
+        }
+        return out;
+    }
+
+    private static int selectCurriculumPrompt(int[] attempts, int[] passes, int fallbackIdx, Random rng) {
+        int n = attempts.length;
+        double[] weights = new double[n];
+        double total = 0.0;
+        for (int i = 0; i < n; i++) {
+            if (attempts[i] == 0) {
+                weights[i] = 1.0; // Unseen tasks get high exploration priority
+            } else {
+                double p = (double) passes[i] / attempts[i];
+                // Peak weight at p=0.5 (highest learning signal), floor at 0.10
+                weights[i] = 0.10 + 4.0 * p * (1.0 - p);
+            }
+            total += weights[i];
+        }
+        if (total <= 1e-9) return fallbackIdx;
+        double r = rng.nextDouble() * total;
+        double acc = 0.0;
+        for (int i = 0; i < n; i++) {
+            acc += weights[i];
+            if (r <= acc) return i;
+        }
+        return fallbackIdx;
+    }
+
+    private static String persistTrajectories(ModelWorkflowSubprocessArgs args,
+                                              Map<String, Object> alignCfg,
+                                              List<Map<String, Object>> trajMaps,
+                                              ModelWorkflowProgressReporter reporter) {
+        if (trajMaps.isEmpty()) return null;
+        try {
+            String customPath = strVal(alignCfg, "trajectoriesOutputPath", null);
+            Path outPath;
+            if (customPath != null && !customPath.isBlank()) {
+                outPath = Path.of(customPath);
+            } else if (args.outputDir() != null && !args.outputDir().isBlank()) {
+                outPath = Path.of(args.outputDir()).resolve("trajectories.json");
+            } else {
+                return null;
+            }
+            if (outPath.getParent() != null) Files.createDirectories(outPath.getParent());
+            JSON_MAPPER.writerWithDefaultPrettyPrinter().writeValue(outPath.toFile(), trajMaps);
+            return outPath.toAbsolutePath().toString();
+        } catch (Exception e) {
+            reporter.log("WARN", "Could not persist trajectories.json: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static int[] toIntArray(List<Integer> list) {
+        int[] arr = new int[list.size()];
+        for (int i = 0; i < list.size(); i++) arr[i] = list.get(i);
+        return arr;
+    }
+
+    private static int[] extractPolicyTokens(List<Integer> ids, List<Float> mask) {
+        List<Integer> out = new ArrayList<>();
+        for (int i = 0; i < ids.size() && i < mask.size(); i++) {
+            if (mask.get(i) > 0.0f) out.add(ids.get(i));
+        }
+        return toIntArray(out);
+    }
+
+    private static String truncatePreview(String s, int maxChars) {
+        if (s == null) return "";
+        String trimmed = s.trim();
+        return trimmed.length() <= maxChars ? trimmed : trimmed.substring(0, maxChars) + "...";
     }
 
     // ==================== 3. Masked Token-Level KL + CE Distillation ====================

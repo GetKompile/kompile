@@ -228,3 +228,41 @@
 
 .delta-pos { color: #10b981; font-weight: 600; }
 .delta-neg { color: #ef4444; font-weight: 600; }
+
+/* RL Environments & Trajectory Inspector */
+.rubric-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.subsection-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.trajectory-card {
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 8px;
+  margin-bottom: 8px;
+  overflow: hidden;
+}
+
+.trajectory-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  cursor: pointer;
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.trajectory-body {
+  padding: 10px 12px;
+  border-top: 1px solid rgba(128, 128, 128, 0.18);
+}

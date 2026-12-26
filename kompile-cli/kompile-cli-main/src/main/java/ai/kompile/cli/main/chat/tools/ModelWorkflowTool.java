@@ -34,9 +34,11 @@ public final class ModelWorkflowTool implements CliTool {
 
     private static final Set<String> ACTIONS = Set.of(
             "catalog", "run", "run_pipeline", "list_jobs", "status", "logs", "cancel",
-            "register_model", "list_datasets", "inspect_dataset", "curate_dataset", "compare_jobs");
+            "register_model", "list_datasets", "inspect_dataset", "curate_dataset", "compare_jobs",
+            "list_environments", "save_environment", "delete_environment", "test_environment", "get_trajectories");
     private static final Set<String> MUTATING_ACTIONS = Set.of(
-            "run", "run_pipeline", "cancel", "register_model", "curate_dataset");
+            "run", "run_pipeline", "cancel", "register_model", "curate_dataset",
+            "save_environment", "delete_environment");
 
     private final ObjectMapper mapper;
 
@@ -162,6 +164,10 @@ public final class ModelWorkflowTool implements CliTool {
         ObjectNode cmpIds = props.putObject("jobIds").put("type", "array")
                 .put("description", "compare_jobs: list of job IDs to compare side-by-side.");
         cmpIds.putObject("items").put("type", "string");
+        props.putObject("envId").put("type", "string")
+                .put("description", "delete_environment/test_environment/run: managed RL environment id or preset id.");
+        props.putObject("envSpec").put("type", "object")
+                .put("description", "save_environment/test_environment: RL environment JSON spec ({id, name, envType, maxTurns, httpUrl, mcpUrl, mcpCommand, verifyCommand, rubric:[...]}).");
         props.putObject("tail").put("type", "integer").put("default", 100);
         schema.putArray("required").add("action");
         return schema;
@@ -223,6 +229,13 @@ public final class ModelWorkflowTool implements CliTool {
                         Boolean.TRUE, Boolean.TRUE, Boolean.TRUE, null, null,
                         optionalDouble(params, "valSplitRatio"), 42L, readStringList(params.path("tags"))));
                 case "compare_jobs" -> ModelWorkflowService.compareJobs(home, readStringList(params.path("jobIds")));
+                case "list_environments" -> ModelWorkflowService.listEnvironments(home);
+                case "save_environment" -> ModelWorkflowService.saveEnvironment(home,
+                        params.has("envSpec") ? params.get("envSpec") : params);
+                case "delete_environment" -> ModelWorkflowService.deleteEnvironment(home, requiredText(params, "envId"));
+                case "test_environment" -> ModelWorkflowService.testEnvironment(home,
+                        params.has("envSpec") ? params.get("envSpec") : params);
+                case "get_trajectories" -> ModelWorkflowService.getJobTrajectories(home, requiredText(params, "jobId"));
                 default -> throw new IllegalStateException("Unhandled action: " + action);
             };
             return ToolResult.success("model_workflow " + action,

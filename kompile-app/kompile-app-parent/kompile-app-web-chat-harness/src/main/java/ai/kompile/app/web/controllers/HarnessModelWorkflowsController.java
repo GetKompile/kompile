@@ -13,6 +13,7 @@ import ai.kompile.app.services.agent.HarnessModelWorkflowsWebService;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -118,6 +119,37 @@ public class HarnessModelWorkflowsController {
             }
         }
         return invoke(() -> service.compareJobs(ids));
+    }
+
+    @GetMapping("/environments")
+    public ObjectNode listEnvironments() {
+        return invoke(service::listEnvironments);
+    }
+
+    @PostMapping("/environments")
+    public ObjectNode saveEnvironment(@RequestBody com.fasterxml.jackson.databind.JsonNode spec) {
+        if (spec == null || !spec.isObject()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Environment spec is required");
+        }
+        return invoke(() -> service.saveEnvironment(spec));
+    }
+
+    @DeleteMapping("/environments/{envId}")
+    public ObjectNode deleteEnvironment(@PathVariable("envId") String envId) {
+        return invoke(() -> service.deleteEnvironment(envId));
+    }
+
+    @PostMapping("/environments/test")
+    public ObjectNode testEnvironment(@RequestBody com.fasterxml.jackson.databind.JsonNode req) {
+        if (req == null || !req.isObject()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Test request is required");
+        }
+        return invoke(() -> service.testEnvironment(req));
+    }
+
+    @GetMapping("/workflows/jobs/{jobId}/trajectories")
+    public ObjectNode getJobTrajectories(@PathVariable("jobId") String jobId) {
+        return invoke(() -> service.getJobTrajectories(jobId));
     }
 
     @PostMapping("/catalog/register")

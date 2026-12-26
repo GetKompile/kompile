@@ -136,4 +136,28 @@ class HarnessModelWorkflowsControllerTest {
         assertEquals(2, controller.compareJobs("wf-a,wf-b").path("count").asInt());
         assertTrue(recorded.get(4).containsAll(List.of("local-models", "compare-jobs", "wf-a,wf-b", "--json")));
     }
+
+    @Test
+    void delegatesRlEnvironmentsAndTrajectoriesToCliBridge() throws Exception {
+        List<List<String>> recorded = new ArrayList<>();
+        HarnessModelWorkflowsWebService service = new HarnessModelWorkflowsWebService((args, timeout) -> {
+            recorded.add(List.copyOf(args));
+            if (args.contains("environments")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"count\":1,\"environments\":[{\"id\":\"coding-sandbox\"}]}", "");
+            if (args.contains("save-environment")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"environment\":{\"id\":\"rle-1\",\"envType\":\"SANDBOX_SHELL\"}}", "");
+            if (args.contains("test-environment")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"observation\":\"42\",\"latencyMs\":12}", "");
+            if (args.contains("delete-environment")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"envId\":\"rle-1\",\"deleted\":true}", "");
+            if (args.contains("trajectories")) return new HarnessModelWorkflowsWebService.CommandOutcome(0, "{\"ok\":true,\"jobId\":\"wf-rl-1\",\"count\":2,\"trajectories\":[]}", "");
+            return new HarnessModelWorkflowsWebService.CommandOutcome(1, "", "unexpected args: " + args);
+        });
+        HarnessModelWorkflowsController controller = new HarnessModelWorkflowsController(service);
+
+        assertEquals(1, controller.listEnvironments().path("count").asInt());
+        var envSpec = ai.kompile.cli.common.util.JsonUtils.standardMapper().readTree(
+                "{\"id\":\"rle-1\",\"name\":\"RLE 1\",\"envType\":\"SANDBOX_SHELL\",\"maxTurns\":4}");
+        assertEquals("rle-1", controller.saveEnvironment(envSpec).path("environment").path("id").asText());
+        assertTrue(controller.testEnvironment(envSpec).path("ok").asBoolean());
+        assertTrue(controller.deleteEnvironment("rle-1").path("deleted").asBoolean());
+        assertEquals(2, controller.getJobTrajectories("wf-rl-1").path("count").asInt());
+        assertTrue(recorded.get(4).containsAll(List.of("local-models", "trajectories", "wf-rl-1", "--json")));
+    }
 }
