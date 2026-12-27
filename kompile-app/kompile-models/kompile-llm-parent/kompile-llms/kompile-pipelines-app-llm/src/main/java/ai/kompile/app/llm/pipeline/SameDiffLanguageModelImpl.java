@@ -2786,25 +2786,35 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         if (Files.isRegularFile(direct)) {
             return direct.toAbsolutePath().normalize();
         }
-        Path candidateDir = Files.isDirectory(direct)
-                ? direct
-                : ai.kompile.cli.common.KompileHome.modelsDirectory().toPath()
-                        .resolve("pipelines").resolve(trimmed);
+        Path pipelinesRoot = ai.kompile.cli.common.KompileHome.modelsDirectory().toPath().resolve("pipelines");
+        Path candidateDir;
+        if (Files.isDirectory(direct)) {
+            candidateDir = direct;
+        } else {
+            Path exact = pipelinesRoot.resolve(trimmed);
+            if (Files.isDirectory(exact)) {
+                candidateDir = exact;
+            } else {
+                String sanitized = trimmed.replace('/', '_');
+                candidateDir = pipelinesRoot.resolve(sanitized);
+            }
+        }
         if (!Files.isDirectory(candidateDir)) {
-            logger.warn("Draft model '{}' does not exist as a file or local pipeline model directory", trimmed);
+            logger.warn("Draft model '{}' does not exist as a file or local pipeline model directory (checked {})",
+                    trimmed, candidateDir);
             return null;
         }
         try (java.util.stream.Stream<Path> entries = Files.list(candidateDir)) {
             List<Path> files = entries.filter(Files::isRegularFile).sorted().toList();
             for (Path f : files) {
                 String lower = f.getFileName().toString().toLowerCase(Locale.ROOT);
-                if (lower.endsWith(".gguf") && !lower.contains("mmproj") && !lower.startsWith("mtp")) {
+                if (lower.endsWith(".sdz") || lower.endsWith(".sdnb")) {
                     return f.toAbsolutePath().normalize();
                 }
             }
             for (Path f : files) {
                 String lower = f.getFileName().toString().toLowerCase(Locale.ROOT);
-                if (lower.endsWith(".sdz") || lower.endsWith(".sdnb")) {
+                if (lower.endsWith(".gguf") && !lower.contains("mmproj") && !lower.startsWith("mtp")) {
                     return f.toAbsolutePath().normalize();
                 }
             }
