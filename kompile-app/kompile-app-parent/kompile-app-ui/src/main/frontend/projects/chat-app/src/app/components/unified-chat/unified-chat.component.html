@@ -1461,11 +1461,13 @@
                 <div *ngIf="segment.type === 'text'" class="md-rendered"
                   [innerHTML]="segment.renderedContent"></div>
 
-                <!-- Thinking blocks -->
+                <!-- Thinking blocks (stay open when streaming OR when thinking is the message's only output) -->
                 <details *ngIf="segment.type === 'thinking'" class="thinking-block"
-                  [attr.open]="(segment.isStreaming || message.isStreaming) ? '' : null">
+                  [attr.open]="shouldKeepThinkingOpen(message, segment) ? '' : null">
                   <summary>
                     <span class="thinking-summary-label">Thinking{{ (segment.isStreaming || message.isStreaming) ? '...' : '' }}</span>
+                    <span *ngIf="!segment.isStreaming && !message.isStreaming && isThinkingOnlyMessage(message)"
+                      class="thinking-only-badge" data-testid="thinking-only-badge"> · expanded (only output)</span>
                     <span *ngIf="!segment.isStreaming && !message.isStreaming && thinkingSummaryPreview(segment.content) as preview"
                       class="thinking-summary-preview"> · {{ preview }}</span>
                   </summary>
@@ -2164,6 +2166,127 @@
         </div>
       </div>
 
+      <!-- Front-and-center Context Window & Compaction Control Bar -->
+      <div class="chat-context-bar" *ngIf="!managedEmbedding && contextBudget as cb"
+        [class.context-bar-warn]="(contextUsagePercent || 0) >= 75 && (contextUsagePercent || 0) < 90 && !inputExceedsContextWindow"
+        [class.context-bar-danger]="(contextUsagePercent || 0) >= 90 || inputExceedsContextWindow"
+        data-testid="chat-context-bar">
+        <div class="context-bar-main">
+          <div class="context-bar-status">
+            <div class="context-meter" [title]="'Context usage: ' + (contextUsagePercent || 0) + '% of input budget'">
+              <div class="context-meter-fill"
+                [style.width.%]="contextUsagePercent || 0"
+                [class.meter-warn]="(contextUsagePercent || 0) >= 75 && (contextUsagePercent || 0) < 90"
+                [class.meter-danger]="(contextUsagePercent || 0) >= 90 || inputExceedsContextWindow"></div>
+            </div>
+            <span class="context-bar-numbers" data-testid="context-bar-usage">
+              Context: {{ formatTokenCount(estimatedContextTokens) }} / {{ formatTokenCount(cb.inputBudgetTokens || cb.contextWindow) }}
+              <ng-container *ngIf="contextUsagePercent !== null">({{ contextUsagePercent }}%)</ng-container>
+            </span>
+            <span class="context-bar-window" *ngIf="cb.contextWindow" data-testid="context-bar-window">
+              · {{ formatTokenCount(cb.contextWindow) }} window
+              <ng-container *ngIf="cb.maxOutputTokens"> · {{ formatTokenCount(cb.maxOutputTokens) }} max out</ng-container>
+            </span>
+            <span class="context-bar-badge badge-custom" *ngIf="(cb.contextWindowOverride || 0) > 0"
+              title="Custom session context window override is active">Custom</span>
+            <span class="context-bar-model" *ngIf="cb.model" [title]="cb.model">· {{ cb.model }}</span>
+            <span class="context-bar-badge badge-compacting" *ngIf="isCompactingLive" data-testid="context-bar-compacting">
+              🗜️ Compacting…
+            </span>
+            <span class="context-bar-badge badge-compacted" *ngIf="!isCompactingLive && compactionCount > 0"
+              data-testid="context-bar-compacted-count"
+              title="This conversation has been compacted {{ compactionCount }} time(s); see compaction dividers in the transcript above">
+              🗜️ Compacted {{ compactionCount }}×
+            </span>
+            <span class="context-bar-badge badge-limit"
+              *ngIf="!isCompactingLive && ((contextUsagePercent || 0) >= compactTriggerPercent || inputExceedsContextWindow)"
+              data-testid="context-bar-limit-warning">
+              {{ inputExceedsContextWindow ? 'Exceeds context limit' : (cb.autoCompactEnabled === false ? 'Near context limit (auto-compact OFF)' : 'Near limit — auto-compacts at ' + compactTriggerPercent + '%') }}
+            </span>
+          </div>
+          <div class="context-bar-actions">
+            <button type="button" class="context-bar-btn"
+              (click)="compactContext()"
+              [disabled]="isCompacting || isStreaming || transcriptReadOnly || messages.length === 0"
+              data-testid="context-bar-compact-btn"
+              title="Summarize older turns now to free context window headroom">
+              🗜️ {{ isCompacting ? 'Compacting…' : 'Compact' }}
+            </button>
+            <button type="button" class="context-bar-btn"
+              [class.active]="showContextSettings"
+              (click)="toggleContextSettings()"
+              [disabled]="transcriptReadOnly"
+              data-testid="context-settings-toggle-btn"
+              title="Configure context window size, max output, and auto-compaction directly from this chat">
+              ⚙ Context{{ showContextSettings ? ' ▴' : ' ▾' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Inline Context Window & Compaction Settings (right on the chat page) -->
+        <div class="context-settings-panel" *ngIf="showContextSettings" data-testid="context-settings-panel">
+          <div class="context-settings-row">
+            <label class="context-setting-field">
+              <span>Context window:</span>
+              <input type="text" [(ngModel)]="contextWindowDraft" [ngModelOptions]="{standalone: true}"
+                placeholder="Auto" data-testid="context-window-input"
+                title="Token count (e.g. 32768) or leave blank for model Auto">
+            </label>
+            <div class="context-presets" role="group" aria-label="Context window presets">
+              <button type="button" class="context-preset-chip"
+                *ngFor="let preset of contextWindowPresets"
+                [class.selected]="(preset.tokens === 0 && !contextWindowDraft.trim()) || contextWindowDraft.trim() === ('' + preset.tokens)"
+                (click)="applyContextWindowPreset(preset.tokens)"
+                [attr.data-testid]="'context-preset-' + preset.label.toLowerCase()">
+                {{ preset.label }}
+              </button>
+            </div>
+          </div>
+          <div class="context-settings-row">
+            <label class="context-setting-field">
+              <span>Max output:</span>
+              <input type="text" [(ngModel)]="maxOutputDraft" [ngModelOptions]="{standalone: true}"
+                placeholder="Auto" data-testid="max-output-input"
+                title="Max output tokens per turn or blank for Auto">
+            </label>
+            <label class="context-setting-field">
+              <input type="checkbox" [(ngModel)]="autoCompactEnabledDraft" [ngModelOptions]="{standalone: true}"
+                data-testid="auto-compact-checkbox">
+              <span>Auto-compact</span>
+            </label>
+            <label class="context-setting-field" *ngIf="autoCompactEnabledDraft">
+              <span>at</span>
+              <input type="number" min="50" max="95" step="5"
+                [(ngModel)]="autoCompactThresholdDraft" [ngModelOptions]="{standalone: true}"
+                data-testid="auto-compact-threshold-input">
+              <span>%</span>
+            </label>
+            <label class="context-setting-field">
+              <span>Local mode:</span>
+              <select [(ngModel)]="localCompactionModeDraft" [ngModelOptions]="{standalone: true}"
+                data-testid="local-compaction-mode-select">
+                <option value="tiered">Tiered</option>
+                <option value="fast">Fast</option>
+              </select>
+            </label>
+            <button type="button" class="context-bar-btn active"
+              (click)="saveContextSettings(false)"
+              [disabled]="contextSettingsSaving"
+              data-testid="context-settings-save-btn">
+              {{ contextSettingsSaving ? 'Saving…' : 'Apply' }}
+            </button>
+            <button type="button" class="context-bar-btn"
+              (click)="saveContextSettings(true)"
+              [disabled]="contextSettingsSaving"
+              data-testid="context-settings-reset-btn">
+              Reset Auto
+            </button>
+          </div>
+          <div class="context-settings-error" *ngIf="contextSettingsError" role="alert"
+            data-testid="context-settings-error">{{ contextSettingsError }}</div>
+        </div>
+      </div>
+
       <div class="input-container">
         <!-- Queued message strip: the MOST RECENT queued entry only (harness-queue
              via live controls, or locally parked when controls are unavailable).
@@ -2408,10 +2531,12 @@
           </span>
 
           <!-- Context window usage for the selected agent's model -->
-          <span class="context-usage" *ngIf="contextBudget && estimatedContextTokens > 0"
+          <span class="context-usage" *ngIf="contextBudget && (estimatedContextTokens > 0 || contextBudget.contextWindow > 0)"
             [class.context-usage-warn]="(contextUsagePercent || 0) >= 75"
-            title="Context usage: ~{{ formatTokenCount(estimatedContextTokens) }} of {{ formatTokenCount(contextBudget.inputBudgetTokens) }} input-budget tokens ({{ contextBudget.model }} — {{ formatTokenCount(contextBudget.contextWindow) }} window, source: {{ contextBudget.source }})">
-            Context: {{ formatTokenCount(estimatedContextTokens) }}/{{ formatTokenCount(contextBudget.inputBudgetTokens) }}
+            (click)="toggleContextSettings()"
+            style="cursor: pointer;"
+            title="Click to configure context window & auto-compaction · ~{{ formatTokenCount(estimatedContextTokens) }} of {{ formatTokenCount(contextBudget.inputBudgetTokens) }} input-budget tokens ({{ contextBudget.model }} — {{ formatTokenCount(contextBudget.contextWindow) }} window, source: {{ contextBudget.source }})">
+            Context: {{ formatTokenCount(estimatedContextTokens) }}/{{ formatTokenCount(contextBudget.inputBudgetTokens || contextBudget.contextWindow) }}
             <ng-container *ngIf="contextUsagePercent !== null">({{ contextUsagePercent }}%)</ng-container>
           </span>
 

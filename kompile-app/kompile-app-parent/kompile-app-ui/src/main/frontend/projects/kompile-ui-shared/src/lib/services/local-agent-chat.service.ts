@@ -471,12 +471,35 @@ export interface ChatStats {
  */
 export interface ContextBudget {
   agentName: string;
+  provider?: string;
   model: string;
   contextWindow: number;
   maxOutputTokens: number;
   inputBudgetTokens: number;
   source: string;
   compactTriggerRatio: number;
+  autoCompactEnabled?: boolean;
+  contextWindowOverride?: number;
+  maxOutputTokensOverride?: number;
+  localCompactionMode?: string;
+}
+
+export interface ContextSettingsRequest {
+  sessionId?: string;
+  workingDirectory?: string;
+  agentName?: string;
+  contextWindowTokens?: number;
+  maxOutputTokens?: number;
+  autoCompactEnabled?: boolean;
+  autoCompactThreshold?: number;
+  localCompactionMode?: string;
+  applyToLocalRuntime?: boolean;
+}
+
+export interface ContextSettingsResponse {
+  ok: boolean;
+  budget?: ContextBudget;
+  error?: string;
 }
 
 /**
@@ -1871,6 +1894,19 @@ export class LocalAgentChatService extends BaseService {
       this.streamingComplete$.next(completed);
     } else {
       const completed = this.lastLiveMessage;
+      if (completed) {
+        completed.hasMoreOutput = data?.hasMoreOutput === true;
+        if (typeof data?.content === 'string' && data.content.length > 0) {
+          const existing = completed.content || '';
+          const thinkMatch = existing.match(/^<thinking>[\s\S]*?<\/thinking>\s*/);
+          const thinkingPrefix = thinkMatch ? thinkMatch[0] : '';
+          const existingBody = thinkingPrefix ? existing.slice(thinkingPrefix.length) : existing;
+          if (!existingBody.trim() || data.content.length > existingBody.length) {
+            completed.content = thinkingPrefix + data.content;
+          }
+        }
+        this.storageService.updateSession(session);
+      }
       this.finalizeStreaming();
       if (completed) this.streamingComplete$.next(completed);
     }
@@ -2478,13 +2514,22 @@ export class LocalAgentChatService extends BaseService {
   // ═══════════════════════════════════════════════════════════════════════════════
 
   /** The context budget of the model behind an agent (window, output cap, input budget). */
-  getContextBudget(agentName: string, workingDirectory?: string, sessionId?: string): Observable<ContextBudget> {
+  getContextBudget(agentName: string, workingDirectory?: string, sessionId?: string,
+                   refresh: boolean = false): Observable<ContextBudget> {
     const params: { [key: string]: string } = { agentName };
     if (workingDirectory) params['workingDirectory'] = workingDirectory;
     if (sessionId) params['sessionId'] = sessionId;
+    if (refresh) params['refresh'] = 'true';
     return this.http.get<ContextBudget>(
       `${this.backendUrl}/agents/chat/context-budget`,
       { params });
+  }
+
+  /** Persist session-scoped context window / auto-compaction settings and return the refreshed budget. */
+  updateContextSettings(payload: ContextSettingsRequest): Observable<ContextSettingsResponse> {
+    return this.http.post<ContextSettingsResponse>(
+      `${this.backendUrl}/agents/chat/context-settings`,
+      payload);
   }
 
   /**

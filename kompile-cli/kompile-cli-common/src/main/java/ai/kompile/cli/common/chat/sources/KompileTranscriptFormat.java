@@ -47,8 +47,27 @@ public final class KompileTranscriptFormat {
     public static final String TIME_PREFIX = "[time:";
     /** Per-turn assistant reasoning/thinking lines written immediately before answer lines. */
     public static final String THINKING_PREFIX = "[thinking] ";
+    /** Structured compaction divider metadata line written for rich UI display; excluded from model history. */
+    public static final String COMPACTION_PREFIX = "[compaction] ";
 
     private KompileTranscriptFormat() {
+    }
+
+    /**
+     * Write a single-line structured compaction divider entry into the transcript so rich UI views
+     * render persistent compaction boundaries across transcript polls and page reloads while
+     * model-facing {@link #readTurns(Path)} ignores it.
+     */
+    public static void writeCompaction(PrintWriter writer, String jsonPayload, Instant timestamp) {
+        if (writer == null || jsonPayload == null || jsonPayload.isBlank()) {
+            return;
+        }
+        String singleLine = jsonPayload.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ').trim();
+        if (timestamp != null) {
+            writer.println(TIME_PREFIX + timestamp.truncatedTo(ChronoUnit.SECONDS) + "]");
+        }
+        writer.println(COMPACTION_PREFIX + singleLine);
+        writer.println();
     }
 
     public static void writeTurn(PrintWriter writer, String role, String content) {
@@ -90,14 +109,15 @@ public final class KompileTranscriptFormat {
     }
 
     public static List<ChatTurn> readTurns(Path file) throws IOException {
-        // Display metadata and thinking blocks are never restored into model-facing ChatTurn content.
+        // Display metadata, compaction dividers, and thinking blocks are never restored into model-facing ChatTurn content.
         return parseTurns(file, null).stream()
+                .filter(turn -> !"compaction".equalsIgnoreCase(turn.display().role()))
                 .filter(turn -> turn.display().content() != null && !turn.display().content().isBlank())
                 .map(turn -> new ChatTurn(turn.display().role(), turn.display().content(), turn.timestamp()))
                 .toList();
     }
 
-    /** Read turns with persisted per-turn thinking blocks for rich UI display. */
+    /** Read turns with persisted per-turn thinking blocks and compaction dividers for rich UI display. */
     public static List<ChatSourceAdapter.RichTurn> readRichTurns(Path file) throws IOException {
         return parseTurns(file, null).stream()
                 .filter(turn -> (turn.display().content() != null && !turn.display().content().isBlank())
@@ -115,6 +135,7 @@ public final class KompileTranscriptFormat {
     /** Uses the canonical parser; metadata is scoped to the very same assistant record. */
     public static List<ProductDisplayTurn> readProductDisplayTurns(Path file, String sessionId) throws IOException {
         return parseTurns(file, sessionId).stream()
+                .filter(turn -> !"compaction".equalsIgnoreCase(turn.display().role()))
                 .map(ParsedTurn::display)
                 .toList();
     }
@@ -135,6 +156,15 @@ public final class KompileTranscriptFormat {
                 }
                 if (line.startsWith(TIME_PREFIX) && line.endsWith("]")) {
                     state.recordTimestamp(parseTimestamp(line), turns);
+                    continue;
+                }
+                if (line.startsWith(COMPACTION_PREFIX)) {
+                    String payload = line.substring(COMPACTION_PREFIX.length()).trim();
+                    if (!payload.isEmpty()) {
+                        state.startRole("compaction", turns);
+                        state.appendLine(payload);
+                        state.flush(turns);
+                    }
                     continue;
                 }
                 if (isPrefixed(line, THINKING_PREFIX)) {
@@ -617,7 +647,8 @@ public final class KompileTranscriptFormat {
                     if (!explicit.isEmpty()) title = explicit;
                     continue;
                 }
-                if (line.startsWith(TIME_PREFIX) || isPrefixed(line, THINKING_PREFIX)) {
+                if (line.startsWith(TIME_PREFIX) || isPrefixed(line, THINKING_PREFIX)
+                        || line.startsWith(COMPACTION_PREFIX)) {
                     continue;
                 }
                 if (line.startsWith("> ")) {
@@ -712,6 +743,7 @@ public final class KompileTranscriptFormat {
                 || line.startsWith("[title] ")
                 || line.startsWith(TIME_PREFIX)
                 || isPrefixed(line, THINKING_PREFIX)
+                || line.startsWith(COMPACTION_PREFIX)
                 || line.startsWith("  [") && (line.contains("docs retrieved")
                 || line.contains("completed in"));
     }

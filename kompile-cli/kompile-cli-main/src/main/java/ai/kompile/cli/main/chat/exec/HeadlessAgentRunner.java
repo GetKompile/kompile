@@ -856,8 +856,25 @@ public final class HeadlessAgentRunner {
                 events.publish(HeadlessRunEvent.promptContext(opts.sessionId(), report.toJson(mapper)));
             }
         });
+        java.util.concurrent.atomic.AtomicReference<ChatHistory> compactionHistoryRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final String compactionStatusModel = config.getModel();
+        loop.setCompactionStartListener(statusMessage -> {
+            if (!events.isClosed() && statusMessage != null && !statusMessage.isBlank()) {
+                events.publish(HeadlessRunEvent.status(
+                        opts.sessionId(), "compacting", statusMessage,
+                        compactionStatusModel, null, 0L));
+            }
+        });
         loop.setCompactionEventListener(event -> {
-            if (!events.isClosed() && event != null) {
+            if (event == null) return;
+            ChatHistory hist = compactionHistoryRef.get();
+            if (hist != null) {
+                hist.logCompaction(
+                        event.tokensBefore(), event.tokensAfter(), event.contextWindow(),
+                        event.model(), event.usedFallback(), event.strategy(), event.summary());
+            }
+            if (!events.isClosed()) {
                 ObjectNode payload = mapper.createObjectNode();
                 payload.put("tokensBefore", event.tokensBefore());
                 payload.put("tokensAfter", event.tokensAfter());
@@ -908,7 +925,8 @@ public final class HeadlessAgentRunner {
         }
         if (compactCommand) {
             return runWebCompactCommand(opts, webResolution, loop, directClient,
-                    processManager, coordinationManager, events, realOut);
+                    processManager, coordinationManager, events, realOut,
+                    serverMode ? opts.serverBaseUrl() : "(local)", effectiveAgent, effectiveRag);
         }
 
         // ── Persist this run's turns so future --resume picks them up ───────
@@ -917,6 +935,7 @@ public final class HeadlessAgentRunner {
         try {
             history.open(serverMode ? opts.serverBaseUrl() : "(local)", effectiveAgent,
                     effectiveRag, opts.workingDirectory());
+            compactionHistoryRef.set(history);
         } catch (Exception ignored) {
             // Transcript persistence is best-effort; never block the run on it.
         }
@@ -1224,7 +1243,10 @@ public final class HeadlessAgentRunner {
             BackgroundProcessManager processManager,
             CoordinationStateManager coordinationManager,
             EventPublisher events,
-            PrintStream realOut) {
+            PrintStream realOut,
+            String serverLabel,
+            String effectiveAgent,
+            boolean effectiveRag) {
         String focus = intent.data() == null ? null : intent.data().path("focus").asText(null);
         if (focus != null && focus.isBlank()) focus = null;
         try {
@@ -1247,6 +1269,18 @@ public final class HeadlessAgentRunner {
             String text;
             WebCommandResolver.Status status;
             if (compactResult.isSuccess()) {
+                try {
+                    ChatHistory compactHistory = new ChatHistory(opts.sessionId());
+                    compactHistory.open(serverLabel, effectiveAgent, effectiveRag, opts.workingDirectory());
+                    compactHistory.logCompaction(
+                            compactResult.getTokensBefore(), compactResult.getTokensAfter(),
+                            contextWindow, model, compactResult.isUsedFallback(),
+                            compactResult.isUsedFallback() ? "deterministic-digest" : "llm-summary",
+                            compactResult.getSummary());
+                    compactHistory.close();
+                } catch (Exception ignored) {
+                    // Best-effort transcript marker persistence.
+                }
                 text = "Context compacted: ~" + compactResult.getTokensBefore()
                         + " -> ~" + compactResult.getTokensAfter() + " tokens"
                         + (model != null && !model.isBlank() ? " (" + model + ")" : "")

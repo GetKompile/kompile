@@ -485,6 +485,67 @@ class ProductChatHttpFilterTest {
         }
     }
 
+    @Test void localModelRuntimeRoutesPassWithBoundedQueriesAndJsonWhileUnrelatedSourcesStayClosed() throws Exception {
+        ProductChatHttpFilter filter = enabled();
+
+        for (String getPath : List.of(
+                "/api/agents/chat/sources/local-models/status",
+                "/api/agents/chat/sources/local-models/list",
+                "/api/agents/chat/sources/local-models/search",
+                "/api/agents/chat/sources/local-models/inspect",
+                "/api/agents/chat/sources/local-models/downloads",
+                "/api/agents/chat/sources/local-models/downloads/dl-1/stream",
+                "/api/agents/chat/sources/local-models/starts",
+                "/api/agents/chat/sources/local-models/starts/st-1/stream",
+                "/api/agents/chat/sources/local-models/config",
+                "/api/agents/chat/sources/local-models/adapters",
+                "/api/agents/chat/sources/local-models/diagnostics",
+                "/api/agents/chat/sources/peers/models")) {
+            MockHttpServletRequest req = local("GET", getPath);
+            if (getPath.endsWith("/search")) {
+                req.setQueryString("q=qwen&ggufOnly=true&limit=10");
+                req.addParameter("q", "qwen");
+                req.addParameter("ggufOnly", "true");
+                req.addParameter("limit", "10");
+            }
+            AtomicBoolean reached = new AtomicBoolean();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter.doFilter(req, resp, (r, s) -> reached.set(true));
+            assertEquals(200, resp.getStatus(), getPath);
+            assertTrue(reached.get(), getPath);
+        }
+
+        for (String postPath : List.of(
+                "/api/agents/chat/product/local-model",
+                "/api/agents/chat/sources/local-models/downloads",
+                "/api/agents/chat/sources/local-models/starts",
+                "/api/agents/chat/sources/local-models/stop",
+                "/api/agents/chat/sources/local-models/stop-all",
+                "/api/agents/chat/sources/local-models/config",
+                "/api/agents/chat/sources/local-models/diagnostics")) {
+            MockHttpServletRequest req = local("POST", postPath);
+            req.setContentType("application/json");
+            req.setContent("{\"modelId\":\"Qwen/Qwen2.5-7B-Instruct-GGUF\"}".getBytes(StandardCharsets.UTF_8));
+            AtomicBoolean reached = new AtomicBoolean();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter.doFilter(req, resp, (r, s) -> reached.set(true));
+            assertEquals(200, resp.getStatus(), postPath);
+            assertTrue(reached.get(), postPath);
+        }
+
+        MockHttpServletRequest badSource = local("GET", "/api/agents/chat/sources/peers");
+        MockHttpServletResponse badSourceResp = new MockHttpServletResponse();
+        filter.doFilter(badSource, badSourceResp, (r, s) -> fail("Unrelated sources endpoints must stay closed"));
+        assertEquals(404, badSourceResp.getStatus());
+
+        MockHttpServletRequest badQuery = local("GET", "/api/agents/chat/sources/local-models/search");
+        badQuery.setQueryString("evil=1");
+        badQuery.addParameter("evil", "1");
+        MockHttpServletResponse badQueryResp = new MockHttpServletResponse();
+        filter.doFilter(badQuery, badQueryResp, (r, s) -> fail("Unexpected local-model query params must be rejected"));
+        assertEquals(400, badQueryResp.getStatus());
+    }
+
     @Test void ordinaryProcessRemainsUnchangedWithoutProductProfile() throws Exception {
         ProductChatSessionService products = mock(ProductChatSessionService.class); when(products.enabled()).thenReturn(false);
         ProductChatHttpFilter filter = new ProductChatHttpFilter(products, new MockEnvironment(), new ObjectMapper());

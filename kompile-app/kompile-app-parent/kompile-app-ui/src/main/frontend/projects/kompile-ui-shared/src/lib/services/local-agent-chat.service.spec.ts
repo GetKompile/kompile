@@ -1223,6 +1223,28 @@ describe('LocalAgentChatService harness transport', () => {
       sub.unsubscribe();
     });
 
+    it('propagates hasMoreOutput and merged content when turn_complete precedes complete', async () => {
+      const session = service.createSession('continue-harness');
+      const completions: any[] = [];
+      const sub = service.getStreamingComplete().subscribe(msg => completions.push(msg));
+      spyOn(window, 'fetch').and.resolveTo(new Response(new TextEncoder().encode(
+        sse('start', { processId: 'harness-cont-1' })
+        + sse('turn_started', { turnId: 1, source: 'initial', text: 'translate 60 paragraphs' })
+        + sse('thinking', 'Planning translation...')
+        + sse('chunk', 'Part 1')
+        + sse('turn_complete', { turnId: 1, text: 'Part 1' })
+        + sse('complete', { content: 'Part 1 and Part 2 merged', hasMoreOutput: true })
+      ), { status: 200 }));
+      await service.sendMessage(session, 'translate 60 paragraphs', { name: 'coder', displayName: 'Coder' } as AgentProvider);
+      sub.unsubscribe();
+
+      expect(completions.length).toBe(1);
+      const last = completions[0];
+      expect(last.hasMoreOutput).toBeTrue();
+      expect(last.content).toContain('<thinking>Planning translation...</thinking>');
+      expect(last.content).toContain('Part 1 and Part 2 merged');
+    });
+
     it('restores only a well-formed team from the tab storage', () => {
       const store = (sessionId: string, value: string) => sessionStorage.setItem('kompile-workflow-team:' + sessionId, value);
       store('kept', JSON.stringify(team));

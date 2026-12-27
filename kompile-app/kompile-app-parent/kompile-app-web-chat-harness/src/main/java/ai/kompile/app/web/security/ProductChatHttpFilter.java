@@ -42,6 +42,12 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
     private static final String CHANNEL_CONNECTION = CHANNELS + "/connections/[a-z0-9][a-z0-9._-]{0,62}";
     private static final String CHANNEL_PAIRING = CHANNEL_CONNECTION + "/telegram/pairings/[A-Za-z0-9_-]{1,128}";
     private static final int CHANNEL_BODY_LIMIT = 65_536;
+    private static final String LOCAL_MODELS = BASE + "/sources/local-models";
+    private static final String PEERS_MODELS = BASE + "/sources/peers/models";
+    private static final String JOB_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
+    private static final String ADAPTER_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
+    private static final Set<String> LOCAL_MODEL_QUERY_KEYS = Set.of("q", "ggufOnly", "limit", "repository", "revision", "modelId", "peer");
+    private static final int LOCAL_MODELS_BODY_LIMIT = 65_536;
     private final ProductChatSessionService products;
     private final Environment environment;
     private final ObjectMapper mapper;
@@ -99,6 +105,9 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         if (policy != null && policy.channels() != null && approvedChannelRoute(request.getMethod(), path)) {
             filterChannelRequest(request, response, chain, path); return;
         }
+        if (approvedLocalModelsRoute(request.getMethod(), path)) {
+            filterLocalModelsRequest(request, response, chain); return;
+        }
         if (!approvedRoute(request.getMethod(), path, domainProxy)) { reject(response, 404, "Not available in product chat"); return; }
         if (request.getQueryString() != null && request.getQueryString().length() > 2048) { reject(response, 413, "Query too large"); return; }
         boolean domainRead = approvedDomainRoute("GET", path, domainProxy);
@@ -128,19 +137,20 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         if (request.getDispatcherType() == DispatcherType.ASYNC) { chain.doFilter(request, response); return; }
         if (Set.of("POST", "DELETE").contains(request.getMethod())) {
             boolean authPost = request.getMethod().equals("POST") && approvedAuthRoute("POST", path);
-            int limit = path.matches(APPROVAL) ? 512 : authPost ? AUTH_BODY_LIMIT : domainCommand ? DOMAIN_BODY_LIMIT : BODY_LIMIT;
+            boolean localModelSelectPost = request.getMethod().equals("POST") && path.equals(BASE + "/product/local-model");
+            int limit = path.matches(APPROVAL) ? 512 : (authPost || localModelSelectPost) ? AUTH_BODY_LIMIT : domainCommand ? DOMAIN_BODY_LIMIT : BODY_LIMIT;
             if (request.getContentLengthLong() > limit) { reject(response, 413, "Product request too large"); return; }
             byte[] body = request.getInputStream().readNBytes(limit + 1);
             if (body.length > limit) { reject(response, 413, "Product request too large"); return; }
-            if (domainCommand || authPost || path.matches(APPROVAL) || path.equals(BASE + "/stream") || path.matches(BASE + "/control/" + RUN)) {
+            if (domainCommand || authPost || localModelSelectPost || path.matches(APPROVAL) || path.equals(BASE + "/stream") || path.matches(BASE + "/control/" + RUN)) {
                 if (!jsonRequest(request)) { reject(response, 415, "UTF-8 JSON required"); return; }
                 // Forward domain bytes unchanged: only its destination owns command decoding.
                 if (domainCommand) { chain.doFilter(new BodyRequest(request, body), response); return; }
                 try {
                     JsonNode frame = mapper.readTree(body);
-                    if (authPost) {
+                    if (authPost || localModelSelectPost) {
                         if (frame == null || !frame.isObject()) {
-                            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Auth request must be a JSON object");
+                            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request must be a JSON object");
                         }
                     } else if (path.endsWith("/stream")) {
                         products.validateBody(frame);
@@ -178,9 +188,81 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                 || path.matches(BASE + "/product/assets/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,7}")
                 || path.equals(BASE + "/active-run") || path.matches(BASE + "/events/" + RUN)
                 || path.equals(BASE + "/health");
-        if (method.equals("POST")) return path.equals(BASE + "/product/session") || path.equals(BASE + "/stream")
+        if (method.equals("POST")) return path.equals(BASE + "/product/session") || path.equals(BASE + "/product/local-model")
+                || path.equals(BASE + "/stream")
                 || path.matches(BASE + "/(?:cancel|control)/" + RUN) || path.matches(APPROVAL);
         return method.equals("DELETE") && path.equals(BASE + "/product/session");
+    }
+
+    /**
+     * Local model runtime management (HuggingFace GGUF search/download, cached inventory,
+     * local serving start/stop, KV/context config, adapters, diagnostics, and peer models).
+     */
+    static boolean approvedLocalModelsRoute(String method, String path) {
+        return switch (method) {
+            case "GET" -> path.equals(LOCAL_MODELS + "/status")
+                    || path.equals(LOCAL_MODELS + "/list")
+                    || path.equals(LOCAL_MODELS + "/search")
+                    || path.equals(LOCAL_MODELS + "/inspect")
+                    || path.equals(LOCAL_MODELS + "/downloads")
+                    || path.matches(LOCAL_MODELS + "/downloads/" + JOB_ID + "/stream")
+                    || path.equals(LOCAL_MODELS + "/starts")
+                    || path.matches(LOCAL_MODELS + "/starts/" + JOB_ID + "/stream")
+                    || path.equals(LOCAL_MODELS + "/config")
+                    || path.equals(LOCAL_MODELS + "/adapters")
+                    || path.equals(LOCAL_MODELS + "/diagnostics")
+                    || path.equals(PEERS_MODELS);
+            case "POST" -> path.equals(LOCAL_MODELS + "/download")
+                    || path.equals(LOCAL_MODELS + "/downloads")
+                    || path.matches(LOCAL_MODELS + "/downloads/" + JOB_ID + "/cancel")
+                    || path.equals(LOCAL_MODELS + "/start")
+                    || path.equals(LOCAL_MODELS + "/starts")
+                    || path.matches(LOCAL_MODELS + "/starts/" + JOB_ID + "/cancel")
+                    || path.equals(LOCAL_MODELS + "/stop")
+                    || path.equals(LOCAL_MODELS + "/stop-all")
+                    || path.equals(LOCAL_MODELS + "/restart")
+                    || path.equals(LOCAL_MODELS + "/remove")
+                    || path.equals(LOCAL_MODELS + "/config")
+                    || path.equals(LOCAL_MODELS + "/adapters")
+                    || path.equals(LOCAL_MODELS + "/diagnostics");
+            case "DELETE" -> path.matches(LOCAL_MODELS + "/adapters/" + ADAPTER_ID);
+            default -> false;
+        };
+    }
+
+    private static void filterLocalModelsRequest(HttpServletRequest request, HttpServletResponse response,
+                                                 FilterChain chain) throws ServletException, IOException {
+        if (request.getDispatcherType() == DispatcherType.ASYNC) {
+            chain.doFilter(request, response); return;
+        }
+        String query = request.getQueryString();
+        if (query != null && query.length() > 2048) { reject(response, 413, "Query too large"); return; }
+        if (query != null && !query.isEmpty()) {
+            for (var parameter : request.getParameterMap().entrySet()) {
+                if (!LOCAL_MODEL_QUERY_KEYS.contains(parameter.getKey()) || parameter.getValue().length != 1
+                        || parameter.getValue()[0].length() > 512) {
+                    reject(response, 400, "Unexpected local model query parameter"); return;
+                }
+            }
+        }
+        String method = request.getMethod();
+        if (method.equals("GET")) {
+            chain.doFilter(request, response); return;
+        }
+        if (request.getContentLengthLong() > LOCAL_MODELS_BODY_LIMIT) {
+            reject(response, 413, "Local model request too large"); return;
+        }
+        byte[] body = request.getInputStream().readNBytes(LOCAL_MODELS_BODY_LIMIT + 1);
+        if (body.length > LOCAL_MODELS_BODY_LIMIT) {
+            reject(response, 413, "Local model request too large"); return;
+        }
+        if (method.equals("DELETE") && body.length != 0) {
+            reject(response, 400, "Adapter removal does not accept a body"); return;
+        }
+        if (body.length != 0 && !jsonRequest(request)) {
+            reject(response, 415, "UTF-8 JSON required"); return;
+        }
+        chain.doFilter(new BodyRequest(request, body), response);
     }
 
     /**

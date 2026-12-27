@@ -324,4 +324,40 @@ class KompileTranscriptFormatTest {
         assertEquals("", rich.get(1).content());
         assertEquals("Only thought before stop", rich.get(1).thinking());
     }
+
+    @Test
+    void roundTripsCompactionDividersInRichTurnsWithoutEnteringModelHistory() throws Exception {
+        Path transcript = tempDir.resolve("compaction.txt");
+        java.time.Instant t1 = java.time.Instant.parse("2026-12-27T09:00:00Z");
+        java.time.Instant t2 = java.time.Instant.parse("2026-12-27T09:01:00Z");
+        java.time.Instant t3 = java.time.Instant.parse("2026-12-27T09:02:00Z");
+        String compactionJson = "{\"tokensBefore\":24000,\"tokensAfter\":5200,\"contextWindow\":32768,\"model\":\"EXAONE-3.5-32B\",\"usedFallback\":false,\"summary\":\"Summary\"}";
+        try (PrintWriter writer = new PrintWriter(Files.newBufferedWriter(
+                transcript, StandardCharsets.UTF_8))) {
+            writer.println("──── Conversation: compaction ────");
+            writer.println("Started: 2026-12-27 09:00:00");
+            writer.println("Agent:   coder");
+            writer.println("CWD:     /tmp/repo");
+            writer.println();
+            writer.println("──────────────────────────────────");
+            writer.println();
+            KompileTranscriptFormat.writeTurn(writer, "user", "Translate chapter 6", t1);
+            KompileTranscriptFormat.writeCompaction(writer, compactionJson, t2);
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "Chapter 6 translation", t3);
+        }
+
+        // Model-facing readTurns must exclude compaction dividers.
+        List<ChatTurn> plain = KompileTranscriptFormat.readTurns(transcript);
+        assertEquals(2, plain.size());
+        assertEquals("user", plain.get(0).role());
+        assertEquals("assistant", plain.get(1).role());
+        assertEquals("Translate chapter 6", KompileTranscriptFormat.readHeader(transcript).title());
+
+        // Rich UI turns preserve the compaction divider in order.
+        List<ChatSourceAdapter.RichTurn> rich = KompileTranscriptFormat.readRichTurns(transcript);
+        assertEquals(3, rich.size());
+        assertEquals("compaction", rich.get(1).role());
+        assertEquals(compactionJson, rich.get(1).content());
+        assertEquals(t2, rich.get(1).timestamp());
+    }
 }

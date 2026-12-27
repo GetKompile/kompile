@@ -94,8 +94,84 @@ public class ProductChatSessionService implements AutoCloseable {
             if (policy.channels().defaultAgent() != null) channelsMap.put("defaultAgent", policy.channels().defaultAgent());
             result.put("channels", channelsMap);
         }
+        Map<String, Object> activeRoute = readWorkspaceActiveRoute();
+        if (activeRoute != null) result.put("activeRoute", activeRoute);
         if (worker != null) result.put("generation", worker.generation());
         return result;
+    }
+
+    /**
+     * Switches the product workspace to a local Kompile model ({@code provider="kompile-local"}),
+     * or clears the workspace local-model pin when {@code modelId} is blank / {@code "active-provider"}.
+     */
+    public synchronized Map<String, Object> selectLocalModel(JsonNode body) {
+        requireEnabled();
+        if (body == null || !body.isObject()) throw badRequest("JSON object body is required");
+        JsonNode rawNode = body.get("modelId");
+        String modelId = rawNode != null && rawNode.isTextual() ? rawNode.asText().trim() : "";
+        if (modelId.length() > 256 || modelId.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7f)) {
+            throw badRequest("Invalid local model identifier");
+        }
+        Path configDir = policy.workspace().resolve(".kompile");
+        Path configPath = configDir.resolve("chat-config.json");
+        try {
+            Files.createDirectories(configDir);
+            com.fasterxml.jackson.databind.node.ObjectNode root;
+            if (Files.isRegularFile(configPath, LinkOption.NOFOLLOW_LINKS)) {
+                JsonNode existing = mapper.readTree(Files.readString(configPath, StandardCharsets.UTF_8));
+                root = existing instanceof com.fasterxml.jackson.databind.node.ObjectNode obj ? obj : mapper.createObjectNode();
+            } else {
+                root = mapper.createObjectNode();
+            }
+            if (modelId.isEmpty() || "active-provider".equalsIgnoreCase(modelId) || "default".equalsIgnoreCase(modelId)) {
+                root.remove("managedBySpin");
+                if ("kompile-local".equalsIgnoreCase(root.path("provider").asText(""))) {
+                    root.remove("provider");
+                    root.remove("model");
+                }
+            } else {
+                root.put("provider", "kompile-local");
+                root.put("model", modelId);
+                root.putNull("baseUrl");
+                root.put("authenticationMethod", "native");
+                root.put("chatMode", "standard");
+                root.put("managedBySpin", true);
+                if (!root.has("autoCompactEnabled")) root.put("autoCompactEnabled", true);
+                if (!root.has("autoCompactThreshold")) root.put("autoCompactThreshold", 0.85);
+                if (!root.has("defaultMemory")) root.put("defaultMemory", true);
+            }
+            Path tmp = Files.createTempFile(configDir, ".chat-config.", ".tmp");
+            try {
+                Files.writeString(tmp, mapper.writerWithDefaultPrettyPrinter().writeValueAsString(root) + "\n", StandardCharsets.UTF_8);
+                Files.move(tmp, configPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                Files.move(tmp, configPath, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        } catch (IOException io) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to update workspace local model config");
+        }
+        return metadata();
+    }
+
+    private Map<String, Object> readWorkspaceActiveRoute() {
+        try {
+            Path configPath = policy.workspace().resolve(".kompile").resolve("chat-config.json");
+            if (!Files.isRegularFile(configPath, LinkOption.NOFOLLOW_LINKS)) return null;
+            JsonNode root = mapper.readTree(Files.readString(configPath, StandardCharsets.UTF_8));
+            if (root == null || !root.isObject() || !root.path("managedBySpin").asBoolean(false)) return null;
+            String provider = root.path("provider").asText("").trim();
+            String model = root.path("model").asText("").trim();
+            if (provider.isEmpty() && model.isEmpty()) return null;
+            Map<String, Object> route = new LinkedHashMap<>();
+            if (!provider.isEmpty()) route.put("provider", provider);
+            if (!model.isEmpty()) route.put("model", model);
+            route.put("local", "kompile-local".equalsIgnoreCase(provider));
+            return route;
+        } catch (IOException | RuntimeException ignored) {
+            return null;
+        }
     }
 
     public synchronized Map<String, Object> openSession() {

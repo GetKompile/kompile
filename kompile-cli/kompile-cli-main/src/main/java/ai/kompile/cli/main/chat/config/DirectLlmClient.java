@@ -6425,7 +6425,7 @@ public class DirectLlmClient implements AutoCloseable {
                 result.toolCalls.addAll(passToolCalls);
 
                 String passText = payloadContent;
-                if (passText.isBlank() && passToolCalls.isEmpty() && !rawText.isBlank()) {
+                if (passText.isBlank() && passToolCalls.isEmpty() && !rawText.isBlank() && reasoning.isEmpty()) {
                     passText = rawText;
                 }
 

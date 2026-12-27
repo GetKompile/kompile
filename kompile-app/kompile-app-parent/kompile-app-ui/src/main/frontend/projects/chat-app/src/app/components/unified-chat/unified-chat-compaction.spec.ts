@@ -47,7 +47,7 @@ function createTestBed(compactionSubject: Subject<CompactionEvent>) {
     'getStreamingContent', 'getStreamingComplete', 'getStreamingError',
     'getChatStats', 'getSources', 'getFilesModified', 'sendMessage',
     'cancelStreaming', 'createSession', 'getToolUse', 'getCompaction',
-    'getContextBudget', 'compactChat'
+    'getContextBudget', 'compactChat', 'updateContextSettings'
   ]);
   const agentServiceSpy = jasmine.createSpyObj('AgentService', [
     'getAllAgents', 'getAvailableAgents', 'getChatHarnessAgents',
@@ -139,12 +139,14 @@ describe('UnifiedChatComponent - Compaction indicator', () => {
   let component: UnifiedChatComponent;
   let fixture: ComponentFixture<UnifiedChatComponent>;
   let compactionSubject: Subject<CompactionEvent>;
+  let agentChatServiceSpy: jasmine.SpyObj<LocalAgentChatService>;
 
   beforeEach(async () => {
     localStorage.removeItem('unified_chat_sessions');
     localStorage.removeItem('unified_chat_sessions:active');
     compactionSubject = new Subject<CompactionEvent>();
     const spies = createTestBed(compactionSubject);
+    agentChatServiceSpy = spies.agentChatServiceSpy;
 
     await TestBed.configureTestingModule({
       imports: [FormsModule, NoopAnimationsModule, HttpClientTestingModule, MatMenuModule],
@@ -318,6 +320,92 @@ describe('UnifiedChatComponent - Compaction indicator', () => {
       const btn = fixture.nativeElement.querySelector('[data-testid="continue-output-btn"]');
       expect(btn).toBeTruthy();
       expect(btn.textContent).toContain('Continue');
+    });
+
+    it('keeps thinking-only assistant output expanded instead of collapsing it away', () => {
+      component.messages = [
+        { id: 'a-think-only', role: 'assistant', content: '<thinking>Detailed reasoning that hit output limit</thinking>', isStreaming: false, timestamp: new Date() },
+        { id: 'a-with-text', role: 'assistant', content: '<thinking>Hidden reasoning</thinking>\n\nVisible final answer.', isStreaming: false, timestamp: new Date() }
+      ] as any[];
+      fixture.detectChanges();
+
+      const blocks = fixture.nativeElement.querySelectorAll('details.thinking-block') as NodeListOf<HTMLDetailsElement>;
+      expect(blocks.length).toBe(2);
+      expect(blocks[0].hasAttribute('open')).toBeTrue();
+      expect(blocks[0].querySelector('[data-testid="thinking-only-badge"]')).toBeTruthy();
+      expect(blocks[1].hasAttribute('open')).toBeFalse();
+    });
+
+    it('hoists continuation thinking blocks and preserves open markdown code fences when merging', () => {
+      const existing = '<thinking>Pass 1 plan</thinking>\n\n```json\n[{"id":"p1"}';
+      const continuation = '<thinking>Pass 2 plan</thinking>\n\n```json\n,{"id":"p2"}]\n```';
+      const merged = component.mergeContinuationText(existing, continuation);
+      expect(merged).toContain('<thinking>Pass 1 plan\n\nPass 2 plan</thinking>');
+      expect(merged).toContain('```json\n[{"id":"p1"},{"id":"p2"}]\n```');
+      expect((merged.match(/```json/g) || []).length).toBe(1);
+    });
+
+    it('restores persisted compaction dividers and folds synthetic continuation pairs in mapTranscriptTurns', () => {
+      const turns = [
+        { role: 'user', content: 'Translate chapter 6' },
+        { role: 'assistant', content: 'Paragraph 1.' },
+        { role: 'user', content: 'Continue exactly where you stopped without repeating earlier text. If your response was already complete, reply DONE.' },
+        { role: 'assistant', content: 'Paragraph 2.' },
+        { role: 'compaction', content: JSON.stringify({ tokensBefore: 24000, tokensAfter: 5000, contextWindow: 32768, model: 'EXAONE-3.5-32B' }) }
+      ];
+      const mapped = (component as any).mapTranscriptTurns(turns);
+      expect(mapped.length).toBe(3);
+      expect(mapped[1].role).toBe('assistant');
+      expect(mapped[1].content).toBe('Paragraph 1.\n\nParagraph 2.');
+      expect(mapped[2].kind).toBe('compaction');
+      expect(mapped[2].compaction.tokensBefore).toBe(24000);
+      expect(mapped[2].compaction.tokensAfter).toBe(5000);
+    });
+
+    it('shows the front-and-center context bar and saves inline context window settings', async () => {
+      component.selectedAgent = { name: 'coder', agentType: 'HARNESS' } as any;
+      component.contextBudget = {
+        agentName: 'coder',
+        provider: 'kompile-local',
+        model: 'EXAONE-3.5-32B',
+        contextWindow: 32768,
+        maxOutputTokens: 8192,
+        inputBudgetTokens: 23552,
+        source: 'kompile-cli-main',
+        compactTriggerRatio: 0.85,
+        autoCompactEnabled: true,
+        contextWindowOverride: 0,
+        localCompactionMode: 'tiered'
+      };
+      component.messages = [
+        { id: 'u1', role: 'user', content: 'hello', timestamp: new Date() },
+        { id: 'a1', role: 'assistant', content: 'world', tokenMetrics: { inputTokens: 10000, outputTokens: 1000 }, timestamp: new Date() }
+      ] as any[];
+      fixture.detectChanges();
+
+      const bar = fixture.nativeElement.querySelector('[data-testid="chat-context-bar"]');
+      expect(bar).toBeTruthy();
+      expect(bar.textContent).toContain('32.8k window');
+      expect(component.estimatedContextTokens).toBe(11000);
+
+      // Open inline settings panel and save 64K preset
+      component.toggleContextSettings();
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-settings-panel"]')).toBeTruthy();
+
+      const updatedBudget = { ...component.contextBudget, contextWindow: 65536, inputBudgetTokens: 56320, contextWindowOverride: 65536 };
+      agentChatServiceSpy.updateContextSettings.and.returnValue(of({ ok: true, budget: updatedBudget }));
+      component.applyContextWindowPreset(65536);
+      await component.saveContextSettings(false);
+      fixture.detectChanges();
+
+      expect(agentChatServiceSpy.updateContextSettings).toHaveBeenCalledWith(jasmine.objectContaining({
+        contextWindowTokens: 65536,
+        autoCompactEnabled: true,
+        autoCompactThreshold: 0.85
+      }));
+      expect(component.contextBudget?.contextWindow).toBe(65536);
+      expect(component.showContextSettings).toBeFalse();
     });
   });
 });

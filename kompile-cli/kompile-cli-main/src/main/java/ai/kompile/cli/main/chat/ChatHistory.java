@@ -276,6 +276,42 @@ public class ChatHistory {
     }
 
     /**
+     * Logs a structured compaction event marker to the transcript so the web harness and transcript
+     * viewers retain explicit compaction dividers across polls and reloads without injecting them
+     * back into model-facing chat history.
+     */
+    public void logCompaction(int tokensBefore, int tokensAfter, int contextWindow,
+                              String model, boolean usedFallback, String strategy, String summary) {
+        boolean written;
+        synchronized (this) {
+            ensureWriter();
+            written = writer != null;
+            if (written) {
+                com.fasterxml.jackson.databind.node.ObjectNode payload =
+                        ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode();
+                payload.put("tokensBefore", Math.max(0, tokensBefore));
+                payload.put("tokensAfter", Math.max(0, tokensAfter));
+                payload.put("contextWindow", Math.max(0, contextWindow));
+                if (model != null && !model.isBlank()) {
+                    payload.put("model", model);
+                }
+                payload.put("usedFallback", usedFallback);
+                if (strategy != null && !strategy.isBlank()) {
+                    payload.put("strategy", strategy);
+                }
+                if (summary != null && !summary.isBlank()) {
+                    String bounded = summary.length() > 4000 ? summary.substring(0, 4000) + "…" : summary;
+                    payload.put("summary", bounded);
+                }
+                KompileTranscriptFormat.writeCompaction(writer, payload.toString(), Instant.now());
+            }
+        }
+        if (written) {
+            notifyChatMessageAdded();
+        }
+    }
+
+    /**
      * Logs an agent streaming response (from /ask).
      */
     public void logAgentResponse(String agentName, String fullResponse, long durationMs) {

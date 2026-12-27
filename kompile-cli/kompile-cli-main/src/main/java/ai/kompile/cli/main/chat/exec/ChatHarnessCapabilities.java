@@ -90,10 +90,27 @@ public final class ChatHarnessCapabilities {
             boolean workflowEnabled,
             boolean attachmentsSupported,
             List<Persona> personas,
-            List<Alarm> usageAlarms) {
+            List<Alarm> usageAlarms,
+            boolean autoCompactEnabled,
+            int contextWindowOverride,
+            int maxOutputTokensOverride,
+            String localCompactionMode) {
         public Report {
             personas = personas == null ? List.of() : List.copyOf(personas);
             usageAlarms = usageAlarms == null ? List.of() : List.copyOf(usageAlarms);
+            localCompactionMode = (localCompactionMode == null || localCompactionMode.isBlank())
+                    ? ChatConfig.LOCAL_COMPACTION_MODE_TIERED : localCompactionMode;
+        }
+
+        public Report(
+                String engine, boolean available, String status, String provider, String model,
+                String chatMode, int contextWindow, int maxOutputTokens, int inputBudgetTokens,
+                double compactTriggerRatio, boolean memoryEnabled, boolean ragEnabled,
+                boolean workflowEnabled, boolean attachmentsSupported, List<Persona> personas,
+                List<Alarm> usageAlarms) {
+            this(engine, available, status, provider, model, chatMode, contextWindow, maxOutputTokens,
+                    inputBudgetTokens, compactTriggerRatio, memoryEnabled, ragEnabled, workflowEnabled,
+                    attachmentsSupported, personas, usageAlarms, true, 0, 0, ChatConfig.LOCAL_COMPACTION_MODE_TIERED);
         }
 
         public Report(
@@ -103,7 +120,7 @@ public final class ChatHarnessCapabilities {
                 boolean workflowEnabled, boolean attachmentsSupported, List<Persona> personas) {
             this(engine, available, status, provider, model, chatMode, contextWindow, maxOutputTokens,
                     inputBudgetTokens, compactTriggerRatio, memoryEnabled, ragEnabled, workflowEnabled,
-                    attachmentsSupported, personas, List.of());
+                    attachmentsSupported, personas, List.of(), true, 0, 0, ChatConfig.LOCAL_COMPACTION_MODE_TIERED);
         }
     }
 
@@ -195,7 +212,11 @@ public final class ChatHarnessCapabilities {
                 !passthrough && workflowEnabled,
                 attachmentsSupported,
                 List.copyOf(personas),
-                usageAlarms);
+                usageAlarms,
+                config == null || config.isAutoCompactEnabled(),
+                config == null ? 0 : config.getContextWindowTokens(),
+                config == null ? 0 : config.getMaxOutputTokens(),
+                config == null ? ChatConfig.LOCAL_COMPACTION_MODE_TIERED : config.getLocalCompactionMode());
     }
 
     public static String toJson(Report report) {
@@ -214,6 +235,10 @@ public final class ChatHarnessCapabilities {
         root.put("maxOutputTokens", report.maxOutputTokens());
         root.put("inputBudgetTokens", report.inputBudgetTokens());
         root.put("compactTriggerRatio", report.compactTriggerRatio());
+        root.put("autoCompactEnabled", report.autoCompactEnabled());
+        root.put("contextWindowOverride", report.contextWindowOverride());
+        root.put("maxOutputTokensOverride", report.maxOutputTokensOverride());
+        root.put("localCompactionMode", report.localCompactionMode());
         root.put("memoryEnabled", report.memoryEnabled());
         root.put("ragEnabled", report.ragEnabled());
         root.put("workflowEnabled", report.workflowEnabled());

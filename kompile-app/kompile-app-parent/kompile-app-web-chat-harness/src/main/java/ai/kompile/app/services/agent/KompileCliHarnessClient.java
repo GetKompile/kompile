@@ -616,26 +616,78 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
 
     @Override
     public Map<String, Object> contextBudget(String agentName, String workingDirectory) {
-        return contextBudget(agentName, workingDirectory, null);
+        return contextBudget(agentName, workingDirectory, null, false);
     }
 
     @Override
     public Map<String, Object> contextBudget(String agentName, String workingDirectory, String sessionId) {
+        return contextBudget(agentName, workingDirectory, sessionId, false);
+    }
+
+    @Override
+    public Map<String, Object> contextBudget(String agentName, String workingDirectory,
+                                             String sessionId, boolean refresh) {
         JsonNode capability = (sessionId == null || sessionId.isBlank())
-                ? capabilities(workingDirectory, false)
-                : capabilities(workingDirectory, false, sessionId);
+                ? capabilities(workingDirectory, refresh)
+                : capabilities(workingDirectory, refresh, sessionId);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("agentName", agentName == null ? "coder" : agentName);
+        result.put("provider", capability.path("provider").asText(""));
         result.put("model", capability.path("model").asText(""));
         result.put("contextWindow", capability.path("contextWindow").asInt(0));
         result.put("maxOutputTokens", capability.path("maxOutputTokens").asInt(0));
         result.put("inputBudgetTokens", capability.path("inputBudgetTokens").asInt(0));
         result.put("source", "kompile-cli-main");
         result.put("compactTriggerRatio", capability.path("compactTriggerRatio").asDouble(0.85d));
+        result.put("autoCompactEnabled", capability.path("autoCompactEnabled").asBoolean(true));
+        result.put("contextWindowOverride", capability.path("contextWindowOverride").asInt(0));
+        result.put("maxOutputTokensOverride", capability.path("maxOutputTokensOverride").asInt(0));
+        result.put("localCompactionMode", capability.path("localCompactionMode").asText("tiered"));
         if (!capability.path("available").asBoolean(false)) {
             result.put("error", capability.path("status").asText("Harness unavailable"));
         }
         return result;
+    }
+
+    @Override
+    public Map<String, Object> updateContextSettings(String browserSessionId, String workingDirectory,
+                                                     JsonNode settings) {
+        Path workDir;
+        String harnessId = null;
+        try {
+            workDir = resolveWorkingDirectory(workingDirectory);
+            if (browserSessionId != null && !browserSessionId.isBlank()) {
+                harnessId = harnessSessionId(workDir, browserSessionId);
+            }
+        } catch (IOException invalid) {
+            throw new IllegalArgumentException(invalid.getMessage(), invalid);
+        }
+        ObjectNode selection = mapper.createObjectNode();
+        for (String field : List.of("contextWindowTokens", "maxOutputTokens",
+                "autoCompactEnabled", "autoCompactThreshold", "localCompactionMode", "applyToLocalRuntime")) {
+            if (settings != null && settings.has(field) && !settings.get(field).isNull()) {
+                selection.set(field, settings.get(field));
+            }
+        }
+        ObjectNode payload = mapper.createObjectNode().put("action", "context-settings");
+        if (harnessId != null) {
+            payload.put("sessionId", harnessId);
+        }
+        payload.set("selection", selection);
+        JsonNode response = setupChat(workingDirectory, payload);
+        if (!response.path("ok").asBoolean(false)) {
+            String err = response.path("status").asText("Could not update context settings");
+            return Map.of("ok", false, "error", err);
+        }
+        invalidateSessionCaches(workDir, browserSessionId);
+        Map<String, Object> refreshed = contextBudget(
+                settings != null && settings.path("agentName").isTextual()
+                        ? settings.path("agentName").asText("coder") : "coder",
+                workingDirectory, browserSessionId, true);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("budget", refreshed);
+        return out;
     }
 
     @Override

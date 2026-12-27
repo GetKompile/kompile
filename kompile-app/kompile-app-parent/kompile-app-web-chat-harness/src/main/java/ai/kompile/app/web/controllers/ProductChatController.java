@@ -24,6 +24,7 @@ public class ProductChatController {
     @GetMapping public Map<String, Object> product() { return products.metadata(); }
     @PostMapping("/session") public Map<String, Object> open() { return products.openSession(); }
     @DeleteMapping("/session") public Map<String, Object> close() { return products.closeSession(); }
+    @PostMapping("/local-model") public Map<String, Object> selectLocalModel(@RequestBody JsonNode body) { return products.selectLocalModel(body); }
     @GetMapping("/connection") public JsonNode connection() { return products.readCapability("connection"); }
     @GetMapping("/dashboard") public JsonNode dashboard() { return products.readCapability("dashboard"); }
     @GetMapping("/content-approvals") public JsonNode contentApprovals() { return products.pendingApprovals(); }

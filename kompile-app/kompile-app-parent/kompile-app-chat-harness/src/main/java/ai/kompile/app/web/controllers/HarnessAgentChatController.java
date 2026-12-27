@@ -242,10 +242,28 @@ public class HarnessAgentChatController {
     public ResponseEntity<Map<String, Object>> contextBudget(
             @RequestParam(required = false, defaultValue = "coder") String agentName,
             @RequestParam(required = false) String workingDirectory,
-            @RequestParam(required = false) String sessionId) {
+            @RequestParam(required = false) String sessionId,
+            @RequestParam(required = false, defaultValue = "false") boolean refresh) {
         return ResponseEntity.ok(sessionId == null || sessionId.isBlank()
-                ? harnessClient.contextBudget(agentName, workingDirectory)
-                : harnessClient.contextBudget(agentName, workingDirectory, sessionId));
+                ? harnessClient.contextBudget(agentName, workingDirectory, null, refresh)
+                : harnessClient.contextBudget(agentName, workingDirectory, sessionId, refresh));
+    }
+
+    @PostMapping("/context-settings")
+    public ResponseEntity<Map<String, Object>> updateContextSettings(
+            @RequestBody(required = false) com.fasterxml.jackson.databind.JsonNode body) {
+        if (body == null || !body.isObject()) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "Settings payload is required"));
+        }
+        String sessionId = body.path("sessionId").isTextual() ? body.path("sessionId").asText(null) : null;
+        String workingDirectory = body.path("workingDirectory").isTextual() ? body.path("workingDirectory").asText(null) : null;
+        try {
+            return ResponseEntity.ok(harnessClient.updateContextSettings(sessionId, workingDirectory, body));
+        } catch (IllegalArgumentException invalid) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "ok", false,
+                    "error", invalid.getMessage() == null ? "Invalid context settings" : invalid.getMessage()));
+        }
     }
 
     @PostMapping("/compact")

@@ -356,6 +356,7 @@ public class AgenticChatLoop {
     private volatile LocalContextInventory.SchemaSize diagnosticToolSchemas;
     private volatile java.util.function.Consumer<PromptInjectionBudget.Report> promptContextListener;
     private volatile java.util.function.Consumer<CompactionEvent> compactionEventListener;
+    private volatile java.util.function.Consumer<String> compactionStartListener;
     private volatile boolean lastTurnHasMoreOutput;
 
     /** Structured compaction event emitted whenever auto, overflow, or manual compaction commits. */
@@ -1592,6 +1593,20 @@ public class AgenticChatLoop {
 
     public void setCompactionEventListener(java.util.function.Consumer<CompactionEvent> listener) {
         this.compactionEventListener = listener;
+    }
+
+    public void setCompactionStartListener(java.util.function.Consumer<String> listener) {
+        this.compactionStartListener = listener;
+    }
+
+    private void notifyCompactionStart(String message) {
+        java.util.function.Consumer<String> listener = compactionStartListener;
+        if (listener == null || message == null || message.isBlank()) return;
+        try {
+            listener.accept(message);
+        } catch (RuntimeException ignored) {
+            // Best-effort status callback.
+        }
     }
 
     /** True when the most recent turn still had more output after auto-continuations ran out. */
@@ -3026,6 +3041,7 @@ public class AgenticChatLoop {
         }
         // Auto-compaction runs silently otherwise (activity is not yet "Thinking"
         // at this point); show the same live "Compacting" surface as /compact.
+        notifyCompactionStart("Compacting context (~" + tokensBefore + " tokens)...");
         CompactionProgressIndicator autoProgress = CompactionProgressIndicator.start(
                 "compact:auto:" + System.nanoTime(), renderer,
                 conversationHistory.size(), tokensBefore,
