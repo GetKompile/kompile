@@ -118,7 +118,10 @@ public class LlmGenerateController {
         Integer maxTokens;
         SameDiffLanguageModelImpl.SamplingOverrides overrides;
         try {
-            maxTokens = requestedMaxTokens(request.get("maxTokens"), effectiveMaxTokensCeiling());
+            Object rawMax = request.get("maxTokens");
+            if (rawMax == null) rawMax = request.get("maxOutputTokens");
+            if (rawMax == null) rawMax = request.get("max_tokens");
+            maxTokens = requestedMaxTokens(rawMax, effectiveMaxTokensCeiling());
             overrides = parseSamplingOverrides(request);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.ok(errorResponse(e.getMessage()));
@@ -278,7 +281,10 @@ public class LlmGenerateController {
         Integer maxTokens;
         SameDiffLanguageModelImpl.SamplingOverrides overrides;
         try {
-            maxTokens = requestedMaxTokens(request.get("maxTokens"), effectiveMaxTokensCeiling());
+            Object rawMax = request.get("maxTokens");
+            if (rawMax == null) rawMax = request.get("maxOutputTokens");
+            if (rawMax == null) rawMax = request.get("max_tokens");
+            maxTokens = requestedMaxTokens(rawMax, effectiveMaxTokensCeiling());
             overrides = parseSamplingOverrides(request);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.ok(structuredErrorResponse(e.getMessage()));
@@ -459,8 +465,15 @@ public class LlmGenerateController {
         if (rawRespFmt instanceof Map<?, ?> fmtMap) {
             Object nestedSchema = fmtMap.get("json_schema") != null ? fmtMap.get("json_schema") : fmtMap.get("jsonSchema");
             if (nestedSchema instanceof Map<?, ?> schemaMap && !schemaMap.isEmpty()) {
+                // Unwrap OpenAI-style envelope: {"type":"json_schema","json_schema":{"name":"...","strict":true,"schema":{...}}}
+                Map<?, ?> effectiveSchema = schemaMap;
+                Object wrappedSchema = schemaMap.get("schema");
+                if (wrappedSchema instanceof Map<?, ?> innerSchema && !innerSchema.isEmpty()
+                        && !schemaMap.containsKey("properties") && !schemaMap.containsKey("type")) {
+                    effectiveSchema = innerSchema;
+                }
                 @SuppressWarnings("unchecked")
-                Map<String, Object> typed = (Map<String, Object>) schemaMap;
+                Map<String, Object> typed = (Map<String, Object>) effectiveSchema;
                 constraint = new JsonSchemaConstraint(typed);
             } else {
                 Object fmtType = fmtMap.get("type");

@@ -17,10 +17,15 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
   private pinned = true;
   private wasHidden = false;
   private lastScrollTop = 0;
+  private lastMaxScrollTop = 0;
   private rafId: number | null = null;
   private mutationObserver: MutationObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private readonly observedChildren = new Set<Element>();
+
+  private maxScrollTop(el: HTMLElement): number {
+    return Math.max(0, el.scrollHeight - el.clientHeight);
+  }
 
   private readonly onScroll = (): void => {
     const el = this.elRef.nativeElement;
@@ -39,19 +44,21 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
     }
 
     const scrollTop = el.scrollTop;
-    const distanceFromBottom = el.scrollHeight - scrollTop - el.clientHeight;
+    const maxScroll = this.maxScrollTop(el);
+    const distanceFromBottom = maxScroll - scrollTop;
 
     if (distanceFromBottom <= StickyBottomScrollDirective.BOTTOM_THRESHOLD_PX) {
       this.pinned = true;
-    } else if (this.pinned && scrollTop >= this.lastScrollTop - 1) {
-      // Content grew, container shrank (e.g. active local-model bar appeared), or a programmatic
-      // scroll landed while more content was appended; the user did not scroll upward, so stay
-      // pinned and catch up to the bottom.
+    } else if (this.pinned && (scrollTop >= this.lastScrollTop - 1 || maxScroll < this.lastMaxScrollTop - 1)) {
+      // Content grew, container shrank (e.g. active local-model bar appeared), content briefly
+      // shrank (browser clamped scrollTop downward), or a programmatic scroll landed while more
+      // content was appended; the user did not scroll upward, so stay pinned and catch up.
       this.scheduleScrollToBottom();
     } else {
       this.pinned = false;
     }
     this.lastScrollTop = scrollTop;
+    this.lastMaxScrollTop = maxScroll;
   };
 
   constructor(
@@ -62,9 +69,10 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
   ngOnInit(): void {
     const el = this.elRef.nativeElement;
     this.lastScrollTop = el.scrollTop;
+    this.lastMaxScrollTop = this.maxScrollTop(el);
     this.wasHidden = el.clientHeight === 0;
     this.pinned = this.wasHidden
-      || (el.scrollHeight - el.scrollTop - el.clientHeight) <= StickyBottomScrollDirective.BOTTOM_THRESHOLD_PX;
+      || (this.lastMaxScrollTop - el.scrollTop) <= StickyBottomScrollDirective.BOTTOM_THRESHOLD_PX;
 
     this.ngZone.runOutsideAngular(() => {
       el.addEventListener('scroll', this.onScroll, { passive: true });
@@ -157,11 +165,13 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
     }
     if (el.scrollHeight <= el.clientHeight) {
       this.lastScrollTop = el.scrollTop;
+      this.lastMaxScrollTop = 0;
       this.scheduleScrollToBottom();
       return;
     }
     el.scrollTop = el.scrollHeight;
     this.lastScrollTop = el.scrollTop;
+    this.lastMaxScrollTop = this.maxScrollTop(el);
     this.scheduleScrollToBottom();
   }
 
@@ -175,10 +185,12 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
         this.wasHidden = true;
         return;
       }
-      if (el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
+      const maxScroll = this.maxScrollTop(el);
+      if (maxScroll - el.scrollTop > 1) {
         el.scrollTop = el.scrollHeight;
         this.lastScrollTop = el.scrollTop;
       }
+      this.lastMaxScrollTop = this.maxScrollTop(el);
     });
   }
 }

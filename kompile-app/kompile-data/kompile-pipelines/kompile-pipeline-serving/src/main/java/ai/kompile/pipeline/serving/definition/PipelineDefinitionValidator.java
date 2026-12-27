@@ -22,7 +22,9 @@ public final class PipelineDefinitionValidator {
     private static final ObjectMapper MAPPER = ObjectMappers.getJsonMapper();
     private static final Set<String> CHAT_FIELDS = Set.of(
             "type", "provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt", "outputFormat",
-            "operation", "jsonSchema", "maxInputChars", "maxResponseChars", "maxImageBytes", "maxImageDimension",
+            "operation", "jsonSchema", "responseFormat", "response_format",
+            "maxOutputTokens", "max_tokens", "temperature", "topP", "top_p",
+            "maxInputChars", "maxResponseChars", "maxImageBytes", "maxImageDimension",
             "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes",
             "promptCacheKey", "promptCacheRetention", "credentialName");
     public static final Set<String> PROMPT_CACHE_RETENTIONS = Set.of("none", "short", "long");
@@ -156,9 +158,23 @@ public final class PipelineDefinitionValidator {
         if (processor.containsKey("jsonSchema") && !(processor.get("jsonSchema") instanceof Map<?, ?>)) {
             errors.add("CHAT_MODEL jsonSchema must be an object");
         }
+        for (String fmtField : List.of("responseFormat", "response_format")) {
+            if (processor.containsKey(fmtField)) {
+                Object value = processor.get(fmtField);
+                if (value == null || (!(value instanceof Map<?, ?>)
+                        && (!(value instanceof String text) || text.isBlank()))) {
+                    errors.add("CHAT_MODEL " + fmtField + " must be a non-empty string or object");
+                }
+            }
+        }
         if ("json_schema".equals(processor.get("operation")) && !processor.containsKey("jsonSchema")) {
             errors.add("CHAT_MODEL operation=json_schema requires jsonSchema");
         }
+        boundedInteger(processor, "maxOutputTokens", 1, 1_000_000, errors);
+        boundedInteger(processor, "max_tokens", 1, 1_000_000, errors);
+        boundedDouble(processor, "temperature", 0.0, 2.0, errors);
+        boundedDouble(processor, "topP", 0.0, 1.0, errors);
+        boundedDouble(processor, "top_p", 0.0, 1.0, errors);
         boundedInteger(processor, "maxInputChars", 1_000, 10_000_000, errors);
         boundedInteger(processor, "maxResponseChars", 1_000, 20_000_000, errors);
         boundedInteger(processor, "maxImageBytes", 65_536, 33_554_432, errors);
@@ -238,6 +254,17 @@ public final class PipelineDefinitionValidator {
             if (value < min || value > max) throw new NumberFormatException();
         } catch (NumberFormatException invalid) {
             errors.add("CHAT_MODEL " + key + " must be an integer between " + min + " and " + max);
+        }
+    }
+
+    private static void boundedDouble(Map<String, Object> options, String key, double min, double max,
+                                      List<String> errors) {
+        if (!options.containsKey(key)) return;
+        try {
+            double value = Double.parseDouble(String.valueOf(options.get(key)));
+            if (!Double.isFinite(value) || value < min || value > max) throw new NumberFormatException();
+        } catch (NumberFormatException invalid) {
+            errors.add("CHAT_MODEL " + key + " must be a number between " + min + " and " + max);
         }
     }
 

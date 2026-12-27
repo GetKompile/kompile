@@ -31,6 +31,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
     private static final String BASE = "/api/agents/chat";
     private static final int BODY_LIMIT = 131_072;
     private static final int DOMAIN_BODY_LIMIT = 150_000;
+    private static final int DECLARATIVE_DOMAIN_BODY_LIMIT = 4 * 1024 * 1024;
     private static final int AUTH_BODY_LIMIT = 16_384;
     private static final String UUID_SEGMENT = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
     private static final String DOMAIN = BASE + "/product/domain/" + UUID_SEGMENT;
@@ -78,7 +79,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         response.setHeader("X-Content-Type-Options", "nosniff");
         response.setHeader("Referrer-Policy", "no-referrer");
         response.setHeader("Cache-Control", "no-store");
-        response.setHeader("Content-Security-Policy", "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'");
+        response.setHeader("Content-Security-Policy", "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'");
         if (request.getDispatcherType() == DispatcherType.ERROR) {
             // Container error dispatch uses /error (and retains the original
             // method). Do not turn a real 409/410/503 into the closed-route 404,
@@ -110,8 +111,12 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         }
         if (!approvedRoute(request.getMethod(), path, domainProxy)) { reject(response, 404, "Not available in product chat"); return; }
         if (request.getQueryString() != null && request.getQueryString().length() > 2048) { reject(response, 413, "Query too large"); return; }
-        boolean domainRead = approvedDomainRoute("GET", path, domainProxy);
-        boolean domainCommand = approvedDomainRoute("POST", path, domainProxy);
+        String method = request.getMethod();
+        boolean domainRead = "GET".equals(method) && approvedDomainRoute("GET", path, domainProxy);
+        boolean domainStaticCommand = "POST".equals(method) && path.matches(DOMAIN + "/api/tactical-boards/" + POSITIVE_ID + "/commands");
+        boolean domainMutation = Set.of("POST", "PUT", "PATCH").contains(method) && approvedDomainRoute(method, path, domainProxy);
+        boolean domainDelete = "DELETE".equals(method) && approvedDomainRoute("DELETE", path, domainProxy);
+        boolean domainDeclarativeMutation = domainMutation && !domainStaticCommand;
         Set<String> queryFields = path.equals(BASE + "/active-run") || path.equals(BASE + "/product/transcript")
                 ? Set.of("sessionId", "workingDirectory")
                 : path.startsWith(BASE + "/events/")
@@ -120,7 +125,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                 ? Set.of("refresh")
                 : Set.of();
         // Domain GET queries are parsed from the raw query by the closed proxy controller.
-        int maxDomainQuery = domainProxy != null ? 256 : 128;
+        int maxDomainQuery = domainProxy != null ? 512 : 128;
         if (domainRead && request.getQueryString() != null && request.getQueryString().length() > maxDomainQuery) {
             reject(response, 400, "Invalid domain query"); return;
         }
@@ -135,17 +140,24 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
             }
         }
         if (request.getDispatcherType() == DispatcherType.ASYNC) { chain.doFilter(request, response); return; }
-        if (Set.of("POST", "DELETE").contains(request.getMethod())) {
-            boolean authPost = request.getMethod().equals("POST") && approvedAuthRoute("POST", path);
-            boolean localModelSelectPost = request.getMethod().equals("POST") && path.equals(BASE + "/product/local-model");
-            int limit = path.matches(APPROVAL) ? 512 : (authPost || localModelSelectPost) ? AUTH_BODY_LIMIT : domainCommand ? DOMAIN_BODY_LIMIT : BODY_LIMIT;
+        if (Set.of("POST", "PUT", "PATCH", "DELETE").contains(method)) {
+            boolean authPost = method.equals("POST") && approvedAuthRoute("POST", path);
+            boolean localModelSelectPost = method.equals("POST") && path.equals(BASE + "/product/local-model");
+            int limit = path.matches(APPROVAL) ? 512
+                    : (authPost || localModelSelectPost) ? AUTH_BODY_LIMIT
+                    : domainDeclarativeMutation ? DECLARATIVE_DOMAIN_BODY_LIMIT
+                    : domainMutation ? DOMAIN_BODY_LIMIT : BODY_LIMIT;
             if (request.getContentLengthLong() > limit) { reject(response, 413, "Product request too large"); return; }
             byte[] body = request.getInputStream().readNBytes(limit + 1);
             if (body.length > limit) { reject(response, 413, "Product request too large"); return; }
-            if (domainCommand || authPost || localModelSelectPost || path.matches(APPROVAL) || path.equals(BASE + "/stream") || path.matches(BASE + "/control/" + RUN)) {
+            if (domainDelete) {
+                if (body.length != 0) { reject(response, 400, "Domain delete does not accept a body"); return; }
+                chain.doFilter(new BodyRequest(request, body), response); return;
+            }
+            if (domainMutation || authPost || localModelSelectPost || path.matches(APPROVAL) || path.equals(BASE + "/stream") || path.matches(BASE + "/control/" + RUN)) {
                 if (!jsonRequest(request)) { reject(response, 415, "UTF-8 JSON required"); return; }
                 // Forward domain bytes unchanged: only its destination owns command decoding.
-                if (domainCommand) { chain.doFilter(new BodyRequest(request, body), response); return; }
+                if (domainMutation) { chain.doFilter(new BodyRequest(request, body), response); return; }
                 try {
                     JsonNode frame = mapper.readTree(body);
                     if (authPost || localModelSelectPost) {

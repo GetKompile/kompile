@@ -362,13 +362,14 @@ describe('UnifiedChatComponent - Compaction indicator', () => {
       expect(mapped[2].compaction.tokensAfter).toBe(5000);
     });
 
-    it('shows the front-and-center context bar and saves inline context window settings', async () => {
+    it('shows only model-supported presets, blocks invalid context overrides, and saves valid settings', async () => {
       component.selectedAgent = { name: 'coder', agentType: 'HARNESS' } as any;
       component.contextBudget = {
         agentName: 'coder',
         provider: 'kompile-local',
         model: 'EXAONE-3.5-32B',
         contextWindow: 32768,
+        modelMaxContextWindow: 32768,
         maxOutputTokens: 8192,
         inputBudgetTokens: 23552,
         source: 'kompile-cli-main',
@@ -388,24 +389,67 @@ describe('UnifiedChatComponent - Compaction indicator', () => {
       expect(bar.textContent).toContain('32.8k window');
       expect(component.estimatedContextTokens).toBe(11000);
 
-      // Open inline settings panel and save 64K preset
+      // Open inline settings panel: 32K model must NOT show 64K / 128K / 256K presets at all
       component.toggleContextSettings();
       fixture.detectChanges();
       expect(fixture.nativeElement.querySelector('[data-testid="context-settings-panel"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-preset-auto"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-preset-8k"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-preset-16k"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-preset-32k"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-preset-64k"]')).toBeNull();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-preset-128k"]')).toBeNull();
+      expect(fixture.nativeElement.querySelector('[data-testid="context-preset-256k"]')).toBeNull();
 
-      const updatedBudget = { ...component.contextBudget, contextWindow: 65536, inputBudgetTokens: 56320, contextWindowOverride: 65536 };
+      // Custom value exceeding the 32K model ceiling is rejected client-side without calling backend
+      agentChatServiceSpy.updateContextSettings.calls.reset();
+      component.contextWindowDraft = '65536';
+      await component.saveContextSettings(false);
+      fixture.detectChanges();
+      expect(agentChatServiceSpy.updateContextSettings).not.toHaveBeenCalled();
+      expect(component.contextSettingsError).toContain('exceeds this model');
+
+      // Valid preset within the 32K model ceiling saves cleanly
+      const updatedBudget = { ...component.contextBudget, contextWindow: 16384, inputBudgetTokens: 11264, contextWindowOverride: 16384 };
       agentChatServiceSpy.updateContextSettings.and.returnValue(of({ ok: true, budget: updatedBudget }));
-      component.applyContextWindowPreset(65536);
+      component.applyContextWindowPreset(16384);
       await component.saveContextSettings(false);
       fixture.detectChanges();
 
       expect(agentChatServiceSpy.updateContextSettings).toHaveBeenCalledWith(jasmine.objectContaining({
-        contextWindowTokens: 65536,
+        contextWindowTokens: 16384,
         autoCompactEnabled: true,
         autoCompactThreshold: 0.85
       }));
-      expect(component.contextBudget?.contextWindow).toBe(65536);
+      expect(component.contextBudget?.contextWindow).toBe(16384);
       expect(component.showContextSettings).toBeFalse();
+    });
+
+    it('does not clamp a streaming long thinking message with .large-message so outer auto-scroll keeps following', () => {
+      const longThinking = '<thinking>' + 'Reasoning step line.\n'.repeat(250) + '</thinking>';
+      expect(longThinking.length).toBeGreaterThan(component.LARGE_MESSAGE_THRESHOLD);
+      const streamingMsg: any = {
+        id: 'a-stream-think',
+        role: 'assistant',
+        content: longThinking,
+        isStreaming: true,
+        timestamp: new Date()
+      };
+      component.messages = [streamingMsg];
+      fixture.detectChanges();
+
+      expect(component.isLargeMessage(streamingMsg)).toBeFalse();
+      const contentEl = fixture.nativeElement.querySelector('[data-testid="message-content"]') as HTMLElement;
+      expect(contentEl.classList.contains('large-message')).toBeFalse();
+
+      // Once streaming completes, large-message optimization applies normally
+      const completedMsg = { ...streamingMsg, isStreaming: false };
+      component.messages = [completedMsg];
+      (component as any).cdr.markForCheck();
+      fixture.detectChanges();
+      expect(component.isLargeMessage(completedMsg)).toBeTrue();
+      const updatedEl = fixture.nativeElement.querySelector('[data-testid="message-content"]') as HTMLElement;
+      expect(updatedEl.classList.contains('large-message')).toBeTrue();
     });
   });
 });

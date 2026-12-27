@@ -175,6 +175,9 @@ public class DirectLlmClient implements AutoCloseable {
     private volatile boolean claudeCompactionFailed;
     private volatile int nativeCompactionTriggerTokens;
     private volatile int wireMaxOutputTokens;
+    private volatile Double wireTemperature;
+    private volatile Double wireTopP;
+    private volatile JsonNode wireResponseFormat;
     // Set only on isolated utility clients; ordinary provider request policy is unchanged.
     private int utilityMaxOutputTokens;
     private volatile int contextWindowTokens;
@@ -1073,6 +1076,22 @@ public class DirectLlmClient implements AutoCloseable {
      */
     public void setWireMaxOutputTokens(int tokens) {
         wireMaxOutputTokens = Math.max(0, tokens);
+    }
+
+    /** Optional per-request sampling temperature override (null leaves model/provider default). */
+    public void setWireTemperature(Double temperature) {
+        wireTemperature = (temperature != null && Double.isFinite(temperature)) ? temperature : null;
+    }
+
+    /** Optional per-request nucleus sampling {@code top_p} override (null leaves model/provider default). */
+    public void setWireTopP(Double topP) {
+        wireTopP = (topP != null && Double.isFinite(topP)) ? topP : null;
+    }
+
+    /** Optional per-request {@code response_format} payload (string or JSON object). */
+    public void setWireResponseFormat(JsonNode responseFormat) {
+        wireResponseFormat = (responseFormat != null && !responseFormat.isNull())
+                ? responseFormat.deepCopy() : null;
     }
 
     /**
@@ -3420,7 +3439,13 @@ public class DirectLlmClient implements AutoCloseable {
                     isolated.utilityMaxOutputTokens = ceiling;
                     isolated.setWireMaxOutputTokens(ceiling);
                     isolated.setContextWindowTokens(contextWindowTokens);
+                } else if (wireMaxOutputTokens > 0) {
+                    isolated.setWireMaxOutputTokens(wireMaxOutputTokens);
+                    isolated.setContextWindowTokens(contextWindowTokens);
                 }
+                isolated.setWireTemperature(wireTemperature);
+                isolated.setWireTopP(wireTopP);
+                isolated.setWireResponseFormat(wireResponseFormat);
                 isolated.setOutputConsumer(outputConsumer);
                 isolated.setProviderActivityListener(providerActivityListener);
                 isolated.setConnectivityEventConsumer(connectivityEventConsumer);
@@ -3484,6 +3509,11 @@ public class DirectLlmClient implements AutoCloseable {
             if (cancellationCheck != null) {
                 isolated.setCancellationCheck(cancellationCheck);
             }
+            isolated.setWireMaxOutputTokens(wireMaxOutputTokens);
+            isolated.setContextWindowTokens(contextWindowTokens);
+            isolated.setWireTemperature(wireTemperature);
+            isolated.setWireTopP(wireTopP);
+            isolated.setWireResponseFormat(wireResponseFormat);
             isolated.setOutputConsumer(outputConsumer);
             isolated.setProviderActivityListener(providerActivityListener);
             isolated.setConnectivityEventConsumer(connectivityEventConsumer);
@@ -6260,26 +6290,53 @@ public class DirectLlmClient implements AutoCloseable {
             structured.put("toolChoice", tools.isEmpty() ? "NONE" : "AUTO");
             // The thinking level rides as chat-template arguments the model's own template
             // declares (enable_thinking / reasoning_effort); the engine renders them as given.
-            Map<String, Object> templateArguments = KompileLocalModels.templateArguments(
-                    config.getModel(), config.getThinking(), config.getBaseUrl());
-            if (!templateArguments.isEmpty()) {
-                structured.set("templateArguments", objectMapper.valueToTree(templateArguments));
-            } else if (config.isKompilePeerServing()
-                    && config.getThinking() != null && !config.getThinking().isBlank()) {
-                // Peer models live on the peer host; forward the choice so PeerModelHandler
-                // resolves templateArguments against the peer's own template.
-                request.put("thinking", config.getThinking().trim());
+            if (config.isKompilePeerServing()) {
+                if (config.getThinking() != null && !config.getThinking().isBlank()) {
+                    // Peer models live on the peer host; always forward the choice so
+                    // PeerModelHandler resolves templateArguments against the peer's own template.
+                    request.put("thinking", config.getThinking().trim());
+                }
+            } else {
+                Map<String, Object> templateArguments = KompileLocalModels.templateArguments(
+                        config.getModel(), config.getThinking(), config.getBaseUrl());
+                if (!templateArguments.isEmpty()) {
+                    structured.set("templateArguments", objectMapper.valueToTree(templateArguments));
+                }
             }
+
+            if (wireTemperature != null) {
+                request.put("temperature", wireTemperature);
+            }
+            if (wireTopP != null) {
+                request.put("top_p", wireTopP);
+            }
+            JsonOutputSpec jsonOutput = requestedJsonOutput;
+            if (jsonOutput != null) {
+                ObjectNode responseFormat = objectMapper.createObjectNode();
+                responseFormat.put("type", "json_schema");
+                ObjectNode jsonSchemaEnvelope = responseFormat.putObject("json_schema");
+                jsonSchemaEnvelope.put("name", jsonOutput.name());
+                jsonSchemaEnvelope.put("strict", jsonOutput.strict());
+                jsonSchemaEnvelope.set("schema", jsonOutput.schema().deepCopy());
+                request.set("response_format", responseFormat);
+                request.set("jsonSchema", jsonOutput.schema().deepCopy());
+            } else if (wireResponseFormat != null && !wireResponseFormat.isNull()) {
+                request.set("response_format", wireResponseFormat.deepCopy());
+            }
+            recordWirePerformance(request);
 
             StringBuilder accumulatedReasoning = new StringBuilder();
             String lastRawText = "";
             String lastPayloadContent = "";
 
+            int effectiveMaxOutput = wireMaxOutputTokens > 0
+                    ? wireMaxOutputTokens
+                    : (config.getMaxOutputTokens() > 0 ? config.getMaxOutputTokens() : KOMPILE_SERVING_MAX_TOKENS);
             for (int continuePass = 0; ; continuePass++) {
                 ArrayNode currentMessages = structured.get("messages") instanceof ArrayNode arr
                         ? arr : baseMessages;
                 request.put("maxTokens", wireMaxTokens(
-                        wireMaxOutputTokens > 0 ? wireMaxOutputTokens : KOMPILE_SERVING_MAX_TOKENS,
+                        effectiveMaxOutput,
                         contextWindowTokens, estimateRequestInputTokens(currentMessages, tools)));
 
                 int statusCode;
@@ -6477,9 +6534,18 @@ public class DirectLlmClient implements AutoCloseable {
                 }
 
                 result.responseStarted |= !result.text.isEmpty() || !result.toolCalls.isEmpty();
+                if (!result.cancelled && !result.failed) {
+                    result.terminalEventSeen = true;
+                }
 
                 if (hitLength && !result.cancelled && !result.failed
                         && result.toolCalls.isEmpty() && !result.text.isBlank()) {
+                    if (requestedJsonOutput != null) {
+                        // Never append prose continuation prompts onto strict JSON schema output.
+                        result.truncatedDetected = true;
+                        result.hasMoreOutput = true;
+                        break;
+                    }
                     if (continuePass < LOCAL_LENGTH_CUTOFF_RESUME_ATTEMPTS) {
                         ArrayNode resumeMessages = baseMessages.deepCopy();
                         ObjectNode partialAssistant = resumeMessages.addObject();

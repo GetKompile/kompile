@@ -891,12 +891,34 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   localCompactionModeDraft: 'tiered' | 'fast' = 'tiered';
   readonly contextWindowPresets: ReadonlyArray<{ label: string; tokens: number }> = [
     { label: 'Auto', tokens: 0 },
+    { label: '4K', tokens: 4096 },
     { label: '8K', tokens: 8192 },
     { label: '16K', tokens: 16384 },
     { label: '32K', tokens: 32768 },
     { label: '64K', tokens: 65536 },
-    { label: '128K', tokens: 131072 }
+    { label: '128K', tokens: 131072 },
+    { label: '256K', tokens: 262144 }
   ];
+
+  /** True native max context window supported by the active model (0 when unknown). */
+  get modelMaxContextWindow(): number {
+    const budget = this.contextBudget;
+    if (!budget) return 0;
+    if (typeof budget.modelMaxContextWindow === 'number' && budget.modelMaxContextWindow > 0) {
+      return budget.modelMaxContextWindow;
+    }
+    if (!budget.contextWindowOverride && budget.contextWindow > 0) {
+      return budget.contextWindow;
+    }
+    return 0;
+  }
+
+  /** Only show context window presets that the active model actually supports. */
+  get availableContextWindowPresets(): ReadonlyArray<{ label: string; tokens: number }> {
+    const max = this.modelMaxContextWindow;
+    if (max <= 0) return this.contextWindowPresets;
+    return this.contextWindowPresets.filter(p => p.tokens === 0 || p.tokens <= max);
+  }
 
   // API Agent configuration UI state
   showApiAgentConfig: boolean = false;
@@ -2279,8 +2301,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   /**
    * Check if a message is considered "large" based on content length.
+   * Never clamp actively streaming messages into an inner 400px scroll box —
+   * doing so traps long thinking/text streams at scrollTop=0 while the outer
+   * conversation scrollbar stays pinned at the bottom.
    */
   isLargeMessage(message: UnifiedMessage): boolean {
+    if (message.isStreaming) return false;
     return message.content.length > this.LARGE_MESSAGE_THRESHOLD;
   }
 
@@ -4973,6 +4999,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           this.cdr.markForCheck();
           return;
         }
+        if (parsed > 0 && parsed < 512) {
+          this.contextSettingsError = 'Context window must be at least 512 tokens (or empty for Auto).';
+          this.cdr.markForCheck();
+          return;
+        }
+        const maxSupported = this.modelMaxContextWindow;
+        if (parsed > 0 && maxSupported > 0 && parsed > maxSupported) {
+          this.contextSettingsError = `Context window (${this.formatTokenCount(parsed)}) exceeds this model's maximum (${this.formatTokenCount(maxSupported)}).`;
+          this.cdr.markForCheck();
+          return;
+        }
         contextWindowTokens = parsed;
       }
       const rawOut = String(this.maxOutputDraft ?? '').trim();
@@ -4980,6 +5017,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         const parsed = Number(rawOut.replace(/[_,]/g, ''));
         if (!Number.isFinite(parsed) || parsed < 0 || !Number.isInteger(parsed)) {
           this.contextSettingsError = 'Max output tokens must be a positive integer or empty for Auto.';
+          this.cdr.markForCheck();
+          return;
+        }
+        const effectiveWindow = contextWindowTokens > 0
+          ? contextWindowTokens
+          : (this.modelMaxContextWindow || this.contextBudget?.contextWindow || 0);
+        if (parsed > 0 && effectiveWindow > 0 && parsed >= effectiveWindow) {
+          this.contextSettingsError = `Max output (${this.formatTokenCount(parsed)}) must be smaller than the context window (${this.formatTokenCount(effectiveWindow)}).`;
           this.cdr.markForCheck();
           return;
         }

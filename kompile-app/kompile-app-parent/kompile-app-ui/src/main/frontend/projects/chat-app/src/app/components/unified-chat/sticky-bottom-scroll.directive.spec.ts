@@ -147,4 +147,48 @@ describe('StickyBottomScrollDirective', () => {
     expect(distance).toBeLessThanOrEqual(2);
     expect(host.directive.isPinned).toBeTrue();
   });
+
+  it('auto-scrolls smoothly as an open thinking details block replaces innerHTML repeatedly', async () => {
+    const details = document.createElement('details');
+    details.setAttribute('open', '');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Thinking...';
+    const content = document.createElement('div');
+    content.className = 'thinking-content';
+    details.appendChild(summary);
+    details.appendChild(content);
+    scroller.appendChild(details);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    let html = '';
+    for (let i = 0; i < 6; i++) {
+      html += `<p style="height: 45px; margin: 0;">Thinking line ${i}</p>`;
+      content.innerHTML = html;
+      await new Promise(resolve => setTimeout(resolve, 25));
+      const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      expect(distance).toBeLessThanOrEqual(2);
+      expect(host.directive.isPinned).toBeTrue();
+    }
+  });
+
+  it('stays pinned when content temporarily shrinks and then regrows during streaming', async () => {
+    const block = document.createElement('div');
+    block.style.height = '300px';
+    scroller.appendChild(block);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(host.directive.isPinned).toBeTrue();
+
+    // Simulate status banner disappearing or markdown reflow shrinking height briefly
+    block.style.height = '120px';
+    scroller.dispatchEvent(new Event('scroll'));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(host.directive.isPinned).toBeTrue();
+
+    // Streaming thinking resumes and grows past the old height
+    block.style.height = '420px';
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    expect(distance).toBeLessThanOrEqual(2);
+    expect(host.directive.isPinned).toBeTrue();
+  });
 });

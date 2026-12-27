@@ -474,6 +474,7 @@ export interface ContextBudget {
   provider?: string;
   model: string;
   contextWindow: number;
+  modelMaxContextWindow?: number;
   maxOutputTokens: number;
   inputBudgetTokens: number;
   source: string;

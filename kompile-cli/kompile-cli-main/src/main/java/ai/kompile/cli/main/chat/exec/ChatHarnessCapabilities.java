@@ -94,7 +94,8 @@ public final class ChatHarnessCapabilities {
             boolean autoCompactEnabled,
             int contextWindowOverride,
             int maxOutputTokensOverride,
-            String localCompactionMode) {
+            String localCompactionMode,
+            int modelMaxContextWindow) {
         public Report {
             personas = personas == null ? List.of() : List.copyOf(personas);
             usageAlarms = usageAlarms == null ? List.of() : List.copyOf(usageAlarms);
@@ -107,10 +108,24 @@ public final class ChatHarnessCapabilities {
                 String chatMode, int contextWindow, int maxOutputTokens, int inputBudgetTokens,
                 double compactTriggerRatio, boolean memoryEnabled, boolean ragEnabled,
                 boolean workflowEnabled, boolean attachmentsSupported, List<Persona> personas,
+                List<Alarm> usageAlarms, boolean autoCompactEnabled, int contextWindowOverride,
+                int maxOutputTokensOverride, String localCompactionMode) {
+            this(engine, available, status, provider, model, chatMode, contextWindow, maxOutputTokens,
+                    inputBudgetTokens, compactTriggerRatio, memoryEnabled, ragEnabled, workflowEnabled,
+                    attachmentsSupported, personas, usageAlarms, autoCompactEnabled, contextWindowOverride,
+                    maxOutputTokensOverride, localCompactionMode, contextWindow);
+        }
+
+        public Report(
+                String engine, boolean available, String status, String provider, String model,
+                String chatMode, int contextWindow, int maxOutputTokens, int inputBudgetTokens,
+                double compactTriggerRatio, boolean memoryEnabled, boolean ragEnabled,
+                boolean workflowEnabled, boolean attachmentsSupported, List<Persona> personas,
                 List<Alarm> usageAlarms) {
             this(engine, available, status, provider, model, chatMode, contextWindow, maxOutputTokens,
                     inputBudgetTokens, compactTriggerRatio, memoryEnabled, ragEnabled, workflowEnabled,
-                    attachmentsSupported, personas, usageAlarms, true, 0, 0, ChatConfig.LOCAL_COMPACTION_MODE_TIERED);
+                    attachmentsSupported, personas, usageAlarms, true, 0, 0, ChatConfig.LOCAL_COMPACTION_MODE_TIERED,
+                    contextWindow);
         }
 
         public Report(
@@ -120,7 +135,8 @@ public final class ChatHarnessCapabilities {
                 boolean workflowEnabled, boolean attachmentsSupported, List<Persona> personas) {
             this(engine, available, status, provider, model, chatMode, contextWindow, maxOutputTokens,
                     inputBudgetTokens, compactTriggerRatio, memoryEnabled, ragEnabled, workflowEnabled,
-                    attachmentsSupported, personas, List.of(), true, 0, 0, ChatConfig.LOCAL_COMPACTION_MODE_TIERED);
+                    attachmentsSupported, personas, List.of(), true, 0, 0, ChatConfig.LOCAL_COMPACTION_MODE_TIERED,
+                    contextWindow);
         }
     }
 
@@ -167,13 +183,21 @@ public final class ChatHarnessCapabilities {
                     config.getPassthroughAgent(), true, false, ready));
         }
         int contextWindow = 0;
+        int modelMaxContextWindow = 0;
         int maxOutputTokens = 0;
         int inputBudgetTokens = 0;
         boolean passthrough = config != null && "passthrough".equalsIgnoreCase(config.getChatMode());
         if (!passthrough && config != null && config.getModel() != null && !config.getModel().isBlank()) {
-            ModelContextResolver.ModelLimits limits =
-                    new ModelContextResolver().resolveLimits(config, null);
+            ModelContextResolver resolver = new ModelContextResolver();
+            ModelContextResolver.ModelLimits limits = resolver.resolveLimits(config, null);
+            modelMaxContextWindow = resolver.resolveNativeMaxContextWindow(config, null);
             contextWindow = limits.contextWindow();
+            if (modelMaxContextWindow > 0 && contextWindow > modelMaxContextWindow) {
+                contextWindow = modelMaxContextWindow;
+            }
+            if (modelMaxContextWindow <= 0) {
+                modelMaxContextWindow = contextWindow;
+            }
             maxOutputTokens = Math.max(0, Math.min(
                     limits.maxOutputTokens(), Math.max(0, contextWindow / 2)));
             int systemOverhead = Math.min(
@@ -216,7 +240,8 @@ public final class ChatHarnessCapabilities {
                 config == null || config.isAutoCompactEnabled(),
                 config == null ? 0 : config.getContextWindowTokens(),
                 config == null ? 0 : config.getMaxOutputTokens(),
-                config == null ? ChatConfig.LOCAL_COMPACTION_MODE_TIERED : config.getLocalCompactionMode());
+                config == null ? ChatConfig.LOCAL_COMPACTION_MODE_TIERED : config.getLocalCompactionMode(),
+                modelMaxContextWindow);
     }
 
     public static String toJson(Report report) {
@@ -232,6 +257,7 @@ public final class ChatHarnessCapabilities {
         root.put("model", report.model());
         root.put("chatMode", report.chatMode());
         root.put("contextWindow", report.contextWindow());
+        root.put("modelMaxContextWindow", report.modelMaxContextWindow());
         root.put("maxOutputTokens", report.maxOutputTokens());
         root.put("inputBudgetTokens", report.inputBudgetTokens());
         root.put("compactTriggerRatio", report.compactTriggerRatio());

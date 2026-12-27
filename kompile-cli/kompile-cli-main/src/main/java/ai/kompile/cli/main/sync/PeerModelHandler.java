@@ -183,20 +183,8 @@ public final class PeerModelHandler {
             throw new IllegalArgumentException("request JSON object is required for model_chat.");
         }
         ObjectNode payload = (ObjectNode) payloadNode.deepCopy();
-        // Resolve client thinking choice against the peer's own model files/template when the
-        // client didn't have the model locally to compute templateArguments.
-        String thinking = payload.path("thinking").asText("").trim();
-        payload.remove("thinking");
-        if (!thinking.isEmpty() && payload.path("request").isObject()) {
-            ObjectNode structured = (ObjectNode) payload.path("request");
-            if (!structured.has("templateArguments") || structured.path("templateArguments").isEmpty()) {
-                java.util.Map<String, Object> args =
-                        ai.kompile.cli.main.chat.config.KompileLocalModels.templateArguments(modelId, thinking);
-                if (!args.isEmpty()) {
-                    structured.set("templateArguments", MAPPER.valueToTree(args));
-                }
-            }
-        }
+        URI running = LocalModelManagerService.resolveRunningEndpoint(kompileHome, modelId);
+        normalizeGenerationControls(modelId, payload, running != null ? running.toString() : null);
         ChatResult result;
         if (streaming) {
             Consumer<String> deltaEmitter = delta -> {
@@ -248,6 +236,84 @@ public final class PeerModelHandler {
                 return postLlmChat(lease.baseUrl().toString(), requestPayload, "local-serving-pool");
             }
         }
+    }
+
+    /**
+     * Normalizes generation controls ({@code maxOutputTokens}/{@code max_tokens} → {@code maxTokens},
+     * {@code temperature}, {@code top_p}/{@code topP}, {@code response_format}/{@code responseFormat},
+     * and non-thinking toggles) on the peer serving payload before forwarding to
+     * {@code /api/llm/chat/stream} or {@code /api/llm/chat}.
+     */
+    static void normalizeGenerationControls(String modelId, ObjectNode payload, String activeBaseUrl) {
+        if (payload == null) {
+            return;
+        }
+        // Normalize maxOutputTokens / max_tokens aliases onto canonical maxTokens.
+        if (!payload.hasNonNull("maxTokens")) {
+            JsonNode maxOut = payload.hasNonNull("maxOutputTokens")
+                    ? payload.get("maxOutputTokens")
+                    : payload.get("max_tokens");
+            if (maxOut != null && maxOut.isNumber() && maxOut.asInt() > 0) {
+                payload.put("maxTokens", maxOut.asInt());
+            }
+        }
+        payload.remove("maxOutputTokens");
+        payload.remove("max_tokens");
+
+        // Resolve client thinking choice / non-thinking toggle against the peer's own model
+        // template when the client didn't have the model locally to compute templateArguments.
+        String thinking = "";
+        JsonNode thinkingNode = payload.get("thinking");
+        if (thinkingNode != null && !thinkingNode.isNull()) {
+            if (thinkingNode.isBoolean()) {
+                thinking = thinkingNode.asBoolean() ? "enabled" : "disabled";
+            } else {
+                thinking = thinkingNode.asText("").trim();
+            }
+        }
+        Boolean explicitEnableThinking = null;
+        JsonNode enableThinkingNode = payload.has("enable_thinking")
+                ? payload.get("enable_thinking") : payload.get("enableThinking");
+        if (enableThinkingNode != null && enableThinkingNode.isBoolean()) {
+            explicitEnableThinking = enableThinkingNode.asBoolean();
+            if (thinking.isEmpty()) {
+                thinking = explicitEnableThinking ? "enabled" : "disabled";
+            }
+        }
+        payload.remove("thinking");
+        payload.remove("enable_thinking");
+        payload.remove("enableThinking");
+
+        if (!thinking.isEmpty() && payload.path("request").isObject()) {
+            ObjectNode structured = (ObjectNode) payload.path("request");
+            if (!structured.has("templateArguments") || structured.path("templateArguments").isEmpty()) {
+                java.util.Map<String, Object> args =
+                        ai.kompile.cli.main.chat.config.KompileLocalModels.templateArguments(
+                                modelId, thinking, activeBaseUrl);
+                if (!args.isEmpty()) {
+                    structured.set("templateArguments", MAPPER.valueToTree(args));
+                } else if (isOffThinking(thinking) || Boolean.FALSE.equals(explicitEnableThinking)) {
+                    // Explicit non-thinking toggle requested, but model template was unavailable
+                    // locally; forward standard enable_thinking=false so thinking models stay fast.
+                    ObjectNode fallbackArgs = MAPPER.createObjectNode();
+                    fallbackArgs.put("enable_thinking", false);
+                    structured.set("templateArguments", fallbackArgs);
+                } else if (Boolean.TRUE.equals(explicitEnableThinking)) {
+                    ObjectNode fallbackArgs = MAPPER.createObjectNode();
+                    fallbackArgs.put("enable_thinking", true);
+                    structured.set("templateArguments", fallbackArgs);
+                }
+            }
+        }
+    }
+
+    private static boolean isOffThinking(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        String lower = value.trim().toLowerCase(Locale.ROOT);
+        return "off".equals(lower) || "none".equals(lower)
+                || "disabled".equals(lower) || "false".equals(lower);
     }
 
     private ChatResult defaultExecuteChatStreaming(

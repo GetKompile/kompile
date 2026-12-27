@@ -2229,12 +2229,13 @@
             <label class="context-setting-field">
               <span>Context window:</span>
               <input type="text" [(ngModel)]="contextWindowDraft" [ngModelOptions]="{standalone: true}"
-                placeholder="Auto" data-testid="context-window-input"
-                title="Token count (e.g. 32768) or leave blank for model Auto">
+                [placeholder]="modelMaxContextWindow > 0 ? 'Auto (' + formatTokenCount(modelMaxContextWindow) + ' max)' : 'Auto'"
+                data-testid="context-window-input"
+                [title]="modelMaxContextWindow > 0 ? 'Token count up to ' + modelMaxContextWindow + ' or leave blank for Auto' : 'Token count (e.g. 32768) or leave blank for model Auto'">
             </label>
             <div class="context-presets" role="group" aria-label="Context window presets">
               <button type="button" class="context-preset-chip"
-                *ngFor="let preset of contextWindowPresets"
+                *ngFor="let preset of availableContextWindowPresets"
                 [class.selected]="(preset.tokens === 0 && !contextWindowDraft.trim()) || contextWindowDraft.trim() === ('' + preset.tokens)"
                 (click)="applyContextWindowPreset(preset.tokens)"
                 [attr.data-testid]="'context-preset-' + preset.label.toLowerCase()">

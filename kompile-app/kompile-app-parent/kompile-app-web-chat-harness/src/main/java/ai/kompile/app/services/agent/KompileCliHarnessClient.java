@@ -635,6 +635,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         result.put("provider", capability.path("provider").asText(""));
         result.put("model", capability.path("model").asText(""));
         result.put("contextWindow", capability.path("contextWindow").asInt(0));
+        result.put("modelMaxContextWindow", capability.path("modelMaxContextWindow").asInt(0));
         result.put("maxOutputTokens", capability.path("maxOutputTokens").asInt(0));
         result.put("inputBudgetTokens", capability.path("inputBudgetTokens").asInt(0));
         result.put("source", "kompile-cli-main");

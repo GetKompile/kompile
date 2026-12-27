@@ -71,8 +71,11 @@ import { ProjectManagerComponent } from './components/project-manager/project-ma
 import { ProjectPageComponent } from './components/project-page/project-page.component';
 import { UnifiedChatComponent } from './components/unified-chat/unified-chat.component';
 import { ProductChatPageComponent } from './components/product-chat/product-chat-page.component';
+import { ElthoriaPlaySurfaceComponent } from './components/product-chat/elthoria-play-surface.component';
+import { ElthoriaRuntimeApiService } from './components/product-chat/elthoria-runtime-api.service';
 import { ProductInlineBoardCardComponent } from './components/product-chat/product-inline-board-card.component';
 import { ProductInlineInitiativeCardComponent } from './components/product-chat/product-inline-initiative-card.component';
+import { HexGridModule, GridDisplayModule, ELTHORIA_MAP_API_BASE_URL } from '@elthoria/map-ui';
 import { ChatActivityIndicatorComponent } from './components/chat-activity-indicator/chat-activity-indicator.component';
 import { CliTerminalConsoleComponent } from './components/cli-terminal-console/cli-terminal-console.component';
 import { ChatWorkspaceComponent, WorkspaceChatPaneComponent } from './components/chat-workspace/chat-workspace.component';
@@ -110,6 +113,7 @@ import { StickyBottomScrollDirective } from './components/unified-chat/sticky-bo
     ProjectPageComponent,
     UnifiedChatComponent,
     ProductChatPageComponent,
+    ElthoriaPlaySurfaceComponent,
     ProductInlineBoardCardComponent,
     ProductInlineInitiativeCardComponent,
     ChatWorkspaceComponent,
@@ -160,6 +164,8 @@ import { StickyBottomScrollDirective } from './components/unified-chat/sticky-bo
     MatBadgeModule,
     MatDatepickerModule,
     MatNativeDateModule,
+    HexGridModule,
+    GridDisplayModule,
 
     // Standalone components
     AppShellComponent,
@@ -177,6 +183,11 @@ import { StickyBottomScrollDirective } from './components/unified-chat/sticky-bo
   ],
   providers: [
     { provide: CURRENT_SERVICE_PERSONA, useValue: 'chat' },
+    {
+      provide: ELTHORIA_MAP_API_BASE_URL,
+      useFactory: (runtimeApi: ElthoriaRuntimeApiService) => () => runtimeApi.resolveApiBaseUrl(),
+      deps: [ElthoriaRuntimeApiService]
+    },
     {
       provide: APP_INITIALIZER,
       useFactory: (config: ConfigService) => () => firstValueFrom(config.configLoaded$),

@@ -110,16 +110,34 @@ public final class WebChatSetup {
             throw new IllegalArgumentException("This chat has no configuration; run kompile chat --setup");
         }
         ChatConfig config = current.copy();
+        ModelContextResolver resolver = new ModelContextResolver();
+        int nativeMaxContext = resolver.resolveNativeMaxContextWindow(current, null);
         boolean contextWindowProvided = false;
         int requestedContextWindow = config.getContextWindowTokens();
         if (input.has("contextWindowTokens") && !input.get("contextWindowTokens").isNull()) {
             int val = parseNonNegativeTokens(input.get("contextWindowTokens"), "contextWindowTokens");
+            if (val > 0 && val < 512) {
+                throw new IllegalArgumentException("contextWindowTokens must be at least 512 tokens (or 0 for Auto)");
+            }
+            if (val > 0 && nativeMaxContext > 0 && val > nativeMaxContext) {
+                throw new IllegalArgumentException("contextWindowTokens (" + val
+                        + ") exceeds model maximum context window (" + nativeMaxContext
+                        + " tokens" + (current.getModel() != null && !current.getModel().isBlank()
+                        ? " for " + current.getModel() : "") + ")");
+            }
             config.setContextWindowTokens(val);
             contextWindowProvided = true;
             requestedContextWindow = val;
         }
         if (input.has("maxOutputTokens") && !input.get("maxOutputTokens").isNull()) {
             int val = parseNonNegativeTokens(input.get("maxOutputTokens"), "maxOutputTokens");
+            int effectiveWindow = requestedContextWindow > 0
+                    ? requestedContextWindow
+                    : (nativeMaxContext > 0 ? nativeMaxContext : resolver.resolveContextWindow(current, null));
+            if (val > 0 && effectiveWindow > 0 && val >= effectiveWindow) {
+                throw new IllegalArgumentException("maxOutputTokens (" + val
+                        + ") must be smaller than the effective context window (" + effectiveWindow + " tokens)");
+            }
             config.setMaxOutputTokens(val);
         }
         if (input.has("autoCompactEnabled") && !input.get("autoCompactEnabled").isNull()) {

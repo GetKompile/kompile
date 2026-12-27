@@ -264,6 +264,9 @@ public final class LocalServingRuntimePool {
         Map<String, Object> cacheOptions = new LinkedHashMap<>();
         cacheOptions.put("prefixCacheEnabled", prefixCacheEnabled);
         applyStandardFixedBufferOptions(cacheOptions, requestedModel, KompileHome.homeDirectory().toPath());
+        if (prefixCacheEnabled) {
+            cacheOptions.putIfAbsent("enablePersistentPrefixCache", Boolean.TRUE);
+        }
         // When autoSizeRuntimeEnvelope is active, leave prefixCacheMaxBytes unset so
         // GenerationPipeline scales the prefix block pool from real device headroom and model KV
         // geometry (up to 4 GiB) instead of starving full-attention models at a flat 128 MiB cap.

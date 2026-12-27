@@ -1510,6 +1510,9 @@ public final class LocalModelManagerService {
             opts.put("prefillChunkSize", prefillChunkSize);
         }
         LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, requestedModel, normHome);
+        if (prefixCacheEnabled) {
+            opts.putIfAbsent("enablePersistentPrefixCache", Boolean.TRUE);
+        }
         if (prefixCacheEnabled
                 && !Boolean.TRUE.equals(opts.get("autoSizeRuntimeEnvelope"))
                 && !opts.containsKey("prefixCacheMaxBytes")) {

@@ -107,15 +107,53 @@ final class LocalModelThinking {
          */
         Map<String, Object> templateArguments(String choice) {
             String value = choice == null ? "" : choice.trim();
-            if (value.isEmpty() || !values().contains(value)) return Map.of();
+            if (value.isEmpty()) return Map.of();
+            String matched = resolveAllowedChoice(values(), value);
+            if (matched == null) return Map.of();
             Map<String, Object> arguments = new LinkedHashMap<>();
-            if (ENABLED.equals(value) || DISABLED.equals(value)) {
-                arguments.put(toggleArgument, ENABLED.equals(value));
+            if (ENABLED.equals(matched) || DISABLED.equals(matched)) {
+                arguments.put(toggleArgument, ENABLED.equals(matched));
+            } else if (isOffAlias(matched)) {
+                if (toggleArgument != null) arguments.put(toggleArgument, false);
+                arguments.put(effortArgument, matched);
             } else {
                 if (toggleArgument != null) arguments.put(toggleArgument, true);
-                arguments.put(effortArgument, value);
+                arguments.put(effortArgument, matched);
             }
             return Map.copyOf(arguments);
+        }
+
+        private static String resolveAllowedChoice(List<String> allowedValues, String value) {
+            for (String allowed : allowedValues) {
+                if (allowed.equalsIgnoreCase(value)) {
+                    return allowed;
+                }
+            }
+            if (isOffAlias(value)) {
+                for (String allowed : allowedValues) {
+                    if (DISABLED.equalsIgnoreCase(allowed) || isOffAlias(allowed)) {
+                        return allowed;
+                    }
+                }
+            } else if (isOnAlias(value)) {
+                for (String allowed : allowedValues) {
+                    if (ENABLED.equalsIgnoreCase(allowed)) {
+                        return allowed;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static boolean isOffAlias(String value) {
+            String lower = value.trim().toLowerCase(Locale.ROOT);
+            return "off".equals(lower) || "none".equals(lower)
+                    || "disabled".equals(lower) || "false".equals(lower);
+        }
+
+        private static boolean isOnAlias(String value) {
+            String lower = value.trim().toLowerCase(Locale.ROOT);
+            return "on".equals(lower) || "enabled".equals(lower) || "true".equals(lower);
         }
     }
 

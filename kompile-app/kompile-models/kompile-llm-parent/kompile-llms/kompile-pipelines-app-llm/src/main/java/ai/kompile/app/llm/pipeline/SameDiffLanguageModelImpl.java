@@ -2179,6 +2179,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     QuantizedPagedKVCache.QuantFormat activeKvQuantFormat = parseKvCacheQuantFormat(
                             stringOpt(opts, "activeKvQuantFormat",
                                     System.getProperty("kompile.local.serving.activeKvQuantFormat", "")));
+                    boolean prefixSharingRequested = booleanOpt(opts, "prefixCacheEnabled", false);
                     ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
                             .maxStreams(maxStreams)
                             .maxContextLength(batchContextLen)
@@ -2186,7 +2187,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .prefillChunkSize(batchPrefillChunk)
                             .maxQueueDepth(maxQueueDepth)
                             .decodePipelineDepth(decodePipelineDepth)
-                            .enablePrefixSharing(prefixCache.enabled() || kvCacheStrategy == KvCacheStrategy.PAGED)
+                            .enablePrefixSharing(prefixCache.enabled() || prefixSharingRequested
+                                    || enablePersistentPrefixCache || kvCacheStrategy == KvCacheStrategy.PAGED)
                             .enablePersistentPrefixCache(enablePersistentPrefixCache)
                             .kvCacheQuantFormat(kvCacheQuantFormat)
                             .activeKvQuantFormat(activeKvQuantFormat)

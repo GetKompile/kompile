@@ -640,6 +640,10 @@ public class ChatConfig {
         if (!openCodeApiKeyRoute
                 && ("none".equalsIgnoreCase(authenticationMethod)
                 || "native".equalsIgnoreCase(authenticationMethod)
+                // First-party Kompile serving (local or mTLS peer) uses local/mTLS transport,
+                // never an API key or OAuth credential store entry.
+                || isKompileLocalServing()
+                || isKompilePeerServing()
                 // The claude CLI route sends no HTTP request: its selected setup
                 // token is resolved by resolveClaudeCodeToken() for the claude process.
                 || isClaudeCliNative()

@@ -47,11 +47,13 @@ public final class ProductDomainProxyController {
     static final String BASE = "/api/agents/chat/product/domain";
     static final String RUNTIME_HEADER = "X-Elthoria-Runtime-Id";
     static final int BODY_LIMIT = 150_000;
+    static final int DECLARATIVE_BODY_LIMIT = 4 * 1024 * 1024;
     // Raw transport headroom for both SDKs' 2 Mi normalized JSON-character budget,
     // including UTF-8 and legal Unicode-escape expansion. Not an authorization boundary.
     static final int RESPONSE_LIMIT = 16 * 1024 * 1024;
     private static final int HEADER_LIMIT = 16_384;
     private static final Duration TIMEOUT = Duration.ofSeconds(8);
+    private static final Duration DECLARATIVE_TIMEOUT = Duration.ofSeconds(30);
     private static final long MAX_SAFE_ID = 9_007_199_254_740_991L;
     private static final Pattern RUNTIME = Pattern.compile(
             "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
@@ -118,7 +120,9 @@ public final class ProductDomainProxyController {
             }
             Target route = declarativeTarget(runtimeId, request, declarative);
             boundedRequestHeaders(request);
-            byte[] body = requestBody(request, route.command());
+            String httpMethod = request.getMethod();
+            boolean expectsBody = "POST".equals(httpMethod) || "PUT".equals(httpMethod) || "PATCH".equals(httpMethod);
+            byte[] body = requestBody(request, expectsBody, DECLARATIVE_BODY_LIMIT);
             if (policy.readCapabilities().get("connection") == null) {
                 throw failure(404, "domain_unavailable");
             }
@@ -128,7 +132,7 @@ public final class ProductDomainProxyController {
                 String capturedRuntime = connection.path("runtimeId").textValue();
                 return relay(URI.create(origin.toASCIIString() + route.pathAndQuery()),
                         capturedRuntime, body, route.command(), operation,
-                        declarative.runtimeHeader(), request.getMethod());
+                        declarative.runtimeHeader(), httpMethod, DECLARATIVE_TIMEOUT);
             });
         } catch (ProxyFailure refused) {
             return error(refused.status, refused.code);
@@ -163,7 +167,7 @@ public final class ProductDomainProxyController {
         String query = request.getQueryString();
         String suffix = "";
         if (query != null && !query.isEmpty()) {
-            if (query.length() > 256 || matched.queryParams().isEmpty()) throw failure(400, "invalid_query");
+            if (query.length() > 512 || matched.queryParams().isEmpty()) throw failure(400, "invalid_query");
             StringBuilder cleanQuery = new StringBuilder();
             Map<String, String> seen = new HashMap<>();
             for (String part : query.split("&", -1)) {
@@ -172,7 +176,7 @@ public final class ProductDomainProxyController {
                 String name = part.substring(0, equal);
                 String val = part.substring(equal + 1);
                 if (!matched.queryParams().contains(name) || seen.putIfAbsent(name, val) != null
-                        || !val.matches("[A-Za-z0-9._-]{1,128}")) {
+                        || !val.matches("[A-Za-z0-9._,%+-]{1,128}")) {
                     throw failure(400, "invalid_query");
                 }
                 cleanQuery.append(cleanQuery.length() == 0 ? '?' : '&').append(name).append('=').append(val);
@@ -312,8 +316,12 @@ public final class ProductDomainProxyController {
     }
 
     private static byte[] requestBody(HttpServletRequest request, boolean command) throws IOException {
+        return requestBody(request, command, BODY_LIMIT);
+    }
+
+    private static byte[] requestBody(HttpServletRequest request, boolean expectsBody, int limit) throws IOException {
         if (request.getHeader("Content-Encoding") != null) throw failure(415, "unsupported_content_type");
-        if (!command) {
+        if (!expectsBody) {
             if (request.getContentLengthLong() > 0 || request.getInputStream().read() != -1)
                 throw failure(400, "unexpected_body");
             return new byte[0];
@@ -322,9 +330,9 @@ public final class ProductDomainProxyController {
         if (types == null || !types.hasMoreElements()) throw failure(415, "unsupported_content_type");
         String type = types.nextElement();
         if (types.hasMoreElements() || !jsonType(type)) throw failure(415, "unsupported_content_type");
-        if (request.getContentLengthLong() > BODY_LIMIT) throw failure(413, "body_too_large");
-        byte[] body = request.getInputStream().readNBytes(BODY_LIMIT + 1);
-        if (body.length > BODY_LIMIT) throw failure(413, "body_too_large");
+        if (request.getContentLengthLong() > limit) throw failure(413, "body_too_large");
+        byte[] body = request.getInputStream().readNBytes(limit + 1);
+        if (body.length > limit) throw failure(413, "body_too_large");
         // Domain decoder retains sole ownership of JSON fields, GM ownership and revision checks.
         return body;
     }
@@ -341,9 +349,17 @@ public final class ProductDomainProxyController {
     private ResponseEntity<byte[]> relay(URI target, String runtime, byte[] body, boolean command,
                                          KompileCliSessionWorker.ExternalOperation operation,
                                          String runtimeHeader, String httpMethod) {
-        HttpRequest.Builder outgoing = HttpRequest.newBuilder(target).timeout(TIMEOUT)
+        return relay(target, runtime, body, command, operation, runtimeHeader, httpMethod, TIMEOUT);
+    }
+
+    private ResponseEntity<byte[]> relay(URI target, String runtime, byte[] body, boolean command,
+                                         KompileCliSessionWorker.ExternalOperation operation,
+                                         String runtimeHeader, String httpMethod, Duration requestTimeout) {
+        HttpRequest.Builder outgoing = HttpRequest.newBuilder(target).timeout(requestTimeout)
                 .header("Accept", "application/json").header(runtimeHeader, runtime);
-        if (command) {
+        if ("DELETE".equals(httpMethod)) {
+            outgoing.DELETE();
+        } else if (command) {
             outgoing.header("Content-Type", "application/json")
                     .method(httpMethod, HttpRequest.BodyPublishers.ofByteArray(body));
         } else {
@@ -359,12 +375,20 @@ public final class ProductDomainProxyController {
                 boundedResponseHeaders(info.headers());
                 // Never follow/forward Location, cookies, auth challenges or any other origin headers.
                 if (info.statusCode() >= 300 && info.statusCode() < 400) throw failure(502, "upstream_redirect");
+                if (info.statusCode() == 204) return subscriber;
                 List<String> types = info.headers().allValues("Content-Type");
                 if (types.size() != 1 || !jsonType(types.get(0)) || !info.headers().allValues("Content-Encoding").isEmpty())
                     throw failure(502, "invalid_upstream_response");
                 return subscriber;
             });
-            HttpResponse<byte[]> reply = exchange.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            HttpResponse<byte[]> reply = exchange.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            if (reply.statusCode() == 204) {
+                completed = true;
+                return ResponseEntity.noContent()
+                        .header("Cache-Control", "no-store")
+                        .header("X-Content-Type-Options", "nosniff")
+                        .build();
+            }
             byte[] bytes = reply.body();
             if (bytes.length == 0 || json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(bytes) == null)
                 throw failure(502, "invalid_upstream_response");

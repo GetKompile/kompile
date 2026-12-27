@@ -266,7 +266,7 @@ public final class KompileLocalModels {
         if (thinking == null || thinking.isBlank()) return Map.of();
         LocalModelMetadata.ThinkingControls controls = inspectModel(modelId, null).thinking();
         if (controls.supported()) {
-            return controls.templateArguments(thinking);
+            return resolveTemplateArguments(controls, thinking);
         }
         // Fallback when the model is served on an active local serving child or staging server:
         List<String> probeUrls = new ArrayList<>(2);
@@ -288,11 +288,39 @@ public final class KompileLocalModels {
                         .filter(v -> !LocalModelMetadata.ENABLED.equalsIgnoreCase(v)
                                 && !LocalModelMetadata.DISABLED.equalsIgnoreCase(v))
                         .toList();
-                return new LocalModelMetadata.ThinkingControls(toggle, effort, efforts, status.defaultThinking())
-                        .templateArguments(thinking);
+                return resolveTemplateArguments(
+                        new LocalModelMetadata.ThinkingControls(toggle, effort, efforts, status.defaultThinking()),
+                        thinking);
             }
         }
         return LocalModelThinking.templateArguments(modelId, thinking);
+    }
+
+    private static Map<String, Object> resolveTemplateArguments(
+            LocalModelMetadata.ThinkingControls controls, String thinking) {
+        Map<String, Object> direct = controls.templateArguments(thinking);
+        if (!direct.isEmpty()) {
+            return direct;
+        }
+        String lower = thinking.trim().toLowerCase(Locale.ROOT);
+        if ("off".equals(lower) || "none".equals(lower)
+                || "disabled".equals(lower) || "false".equals(lower)) {
+            for (String allowed : controls.values()) {
+                String a = allowed.trim().toLowerCase(Locale.ROOT);
+                if ("disabled".equals(a) || "off".equals(a) || "none".equals(a) || "false".equals(a)) {
+                    Map<String, Object> mapped = controls.templateArguments(allowed);
+                    if (!mapped.isEmpty()) {
+                        return mapped;
+                    }
+                }
+            }
+        } else if ("on".equals(lower) || "enabled".equals(lower) || "true".equals(lower)) {
+            Map<String, Object> mapped = controls.templateArguments(LocalModelMetadata.ENABLED);
+            if (!mapped.isEmpty()) {
+                return mapped;
+            }
+        }
+        return Map.of();
     }
 
     /**
