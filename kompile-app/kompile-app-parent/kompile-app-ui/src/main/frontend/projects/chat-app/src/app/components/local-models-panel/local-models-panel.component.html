@@ -816,6 +816,10 @@
               <mat-option *ngFor="let lm of localModels" [value]="lm.id">{{ lm.id }}</mat-option>
             </mat-select>
           </mat-form-field>
+          <mat-form-field appearance="outline" style="width: 220px;">
+            <mat-label>External MTP / EAGLE Head</mat-label>
+            <input matInput [(ngModel)]="localRuntimeMtpHeadInput" placeholder="none (or path / model ID)" data-testid="runtime-mtp-head-input">
+          </mat-form-field>
           <mat-form-field appearance="outline" style="width: 155px;">
             <mat-label>Decode Strategy</mat-label>
             <mat-select [(ngModel)]="localRuntimeDecodeStrategyInput" data-testid="runtime-decode-strategy-select">

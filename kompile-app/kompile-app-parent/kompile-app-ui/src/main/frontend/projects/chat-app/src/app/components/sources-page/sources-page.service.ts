@@ -395,6 +395,7 @@ export interface LocalModelRuntimeOverrides {
   speculativeDrafter?: string | null;
   maxSpeculativeTokens?: number | null;
   draftModelPath?: string | null;
+  mtpHeadPath?: string | null;
   decodeStrategy?: string | null;
 }
 
@@ -445,6 +446,9 @@ export interface LocalModelServerInfo {
   speculativeDisabledReason?: string;
   draftModelLoaded?: boolean;
   draftModelPath?: string;
+  mtpHeadSource?: string;
+  mtpHeadFormat?: string;
+  mtpHeadPath?: string;
   speculativeProposedTokens?: number;
   speculativeAcceptedTokens?: number;
   speculativeSteps?: number;
@@ -1093,6 +1097,7 @@ export class HarnessSourcesService {
     speculativeDrafter?: string;
     maxSpeculativeTokens?: string;
     draftModelPath?: string;
+    mtpHeadPath?: string;
     decodeStrategy?: string;
     reset?: boolean;
   }): Observable<any> {

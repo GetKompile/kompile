@@ -148,6 +148,8 @@ public final class ModelRuntimeTool implements CliTool {
                 .put("description", "For action=configure: speculative draft window width K (0..16; 0 disables speculation).");
         properties.putObject("draftModelPath").put("type", "string")
                 .put("description", "For action=configure: local model ID or path to a draft decoder for DRAFT/AUTO speculation (or 'none').");
+        properties.putObject("mtpHeadPath").put("type", "string")
+                .put("description", "For action=configure: local model ID or path to an external sidecar MTP / EAGLE-1/2 / EAGLE-3 predictor head (SafeTensors dir/file or .gguf, or 'none').");
         properties.putObject("decodeStrategy").put("type", "string")
                 .put("description", "For action=configure: decode strategy override (AUTO, GREEDY, SAMPLE, SPECULATIVE, or default).");
         properties.putObject("enableNgramSpeculation").put("type", "boolean")
@@ -238,6 +240,11 @@ public final class ModelRuntimeTool implements CliTool {
                         ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseDraftModelPathSetting(
                                 params.path("draftModelPath").asText(""))
                         : null;
+                boolean setMtpHead = params.has("mtpHeadPath");
+                String reqMtpHead = setMtpHead
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseDraftModelPathSetting(
+                                params.path("mtpHeadPath").asText(""))
+                        : null;
                 boolean setDecodeStrategy = params.has("decodeStrategy");
                 String reqDecodeStrategy = setDecodeStrategy
                         ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseDecodeStrategySetting(
@@ -261,7 +268,8 @@ public final class ModelRuntimeTool implements CliTool {
                                         reqSpecDrafter, setSpecDrafter,
                                         reqSpecTokens, setSpecTokens,
                                         reqDraftModel, setDraftModel,
-                                        reqDecodeStrategy, setDecodeStrategy));
+                                        reqDecodeStrategy, setDecodeStrategy,
+                                        reqMtpHead, setMtpHead));
                 int recycled = ai.kompile.cli.main.models.LocalModelManagerService.recycleServersForConfigChange(
                         kompileHome, targetModel);
                 response.put("scope", targetModel == null ? "global" : targetModel);

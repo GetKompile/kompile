@@ -2073,6 +2073,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                         Boolean.getBoolean("kompile.local.serving.speculativeNgram"));
                 String rawDraftModelPath = stringOpt(opts, "draftModelPath",
                         System.getProperty("kompile.local.serving.draftModelPath", ""));
+                String rawMtpHeadPath = stringOpt(opts, "mtpHeadPath",
+                        System.getProperty("kompile.local.serving.mtpHeadPath", ""));
                 String rawDecodeStrategy = stringOpt(opts, "decodeStrategy",
                         System.getProperty("kompile.local.serving.decodeStrategy", ""));
                 SamplingConfig.DecodeStrategy explicitDecodeStrategy = parseDecodeStrategy(rawDecodeStrategy);
@@ -2085,6 +2087,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                         || "OFF".equalsIgnoreCase(rawSpeculativeDrafter.trim());
                 Path resolvedDraftFile = (!speculationExplicitlyDisabled && !rawDraftModelPath.isBlank())
                         ? resolveDraftModelFile(rawDraftModelPath) : null;
+                Path resolvedMtpHeadPath = (!speculationExplicitlyDisabled && !rawMtpHeadPath.isBlank())
+                        ? resolveMtpHeadPath(rawMtpHeadPath) : null;
                 SpeculativeDrafter speculativeDrafter;
                 if (speculationExplicitlyDisabled) {
                     maxSpeculativeTokens = 0;
@@ -2095,6 +2099,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     } else {
                         speculativeDrafter = parseSpeculativeDrafter(rawSpeculativeDrafter);
                     }
+                    if (maxSpeculativeTokens <= 0) {
+                        maxSpeculativeTokens = 4;
+                    }
+                } else if (resolvedMtpHeadPath != null) {
+                    speculativeDrafter = rawSpeculativeDrafter.isBlank()
+                            ? SpeculativeDrafter.MTP_AUTO
+                            : parseSpeculativeDrafter(rawSpeculativeDrafter);
                     if (maxSpeculativeTokens <= 0) {
                         maxSpeculativeTokens = 4;
                     }
@@ -2110,7 +2121,12 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                         && maxSpeculativeTokens > 0
                         && (speculativeDrafter == SpeculativeDrafter.DRAFT
                         || speculativeDrafter == SpeculativeDrafter.AUTO);
-                boolean targetPagedKvAttention = pagedKvAttention && !(draftSpeculationRequested && !explicitMaxStreams);
+                boolean mtpHeadSpeculationRequested = resolvedMtpHeadPath != null
+                        && maxSpeculativeTokens > 0
+                        && speculativeDrafter != SpeculativeDrafter.DRAFT
+                        && speculativeDrafter != SpeculativeDrafter.NGRAM;
+                boolean targetPagedKvAttention = pagedKvAttention
+                        && !((draftSpeculationRequested || mtpHeadSpeculationRequested) && !explicitMaxStreams);
                 GenerationPipelineConfig.GenerationPipelineConfigBuilder pipelineConfigBuilder =
                         GenerationPipelineConfig.builder()
                                 .decoderPath(modelFile.toString())
@@ -2149,6 +2165,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     pipelineConfigBuilder.draftModelPath(resolvedDraftFile.toString());
                     logger.info("Configured draft speculative decoder for '{}': draftPath={}, drafter={}, K={}",
                             modelId, resolvedDraftFile, speculativeDrafter, maxSpeculativeTokens);
+                }
+                if (mtpHeadSpeculationRequested) {
+                    pipelineConfigBuilder.mtpHeadPath(resolvedMtpHeadPath.toString());
+                    logger.info("Configured external MTP/EAGLE predictor head for '{}': mtpHeadPath={}, drafter={}, K={}",
+                            modelId, resolvedMtpHeadPath, speculativeDrafter, maxSpeculativeTokens);
                 }
                 if (declaredContextHint > 0 || fileBytesHint > 0) {
                     pipelineConfigBuilder.modelMetadata(
@@ -2821,6 +2842,55 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         } catch (IOException e) {
             logger.warn("Failed to inspect draft model directory '{}': {}", candidateDir, e.getMessage());
         }
+        return null;
+    }
+
+    /**
+     * Resolves {@code mtpHeadPath} from an explicit SafeTensors directory, single
+     * {@code .safetensors}/{@code .gguf} head file, or a local staged model ID under
+     * {@code ~/.kompile/models/pipelines/<id>} or {@code ~/.kompile/models/huggingface/<id>}.
+     */
+    static Path resolveMtpHeadPath(String rawMtpHeadPath) {
+        if (rawMtpHeadPath == null || rawMtpHeadPath.isBlank()) {
+            return null;
+        }
+        String trimmed = rawMtpHeadPath.trim();
+        Path direct = Path.of(trimmed);
+        if (Files.exists(direct)) {
+            return direct.toAbsolutePath().normalize();
+        }
+        Path modelsRoot = ai.kompile.cli.common.KompileHome.modelsDirectory().toPath();
+        String sanitized = trimmed.replace('/', '_');
+        List<Path> candidates = List.of(
+                modelsRoot.resolve("pipelines").resolve(trimmed),
+                modelsRoot.resolve("pipelines").resolve(sanitized),
+                modelsRoot.resolve("huggingface").resolve(trimmed),
+                modelsRoot.resolve("huggingface").resolve(sanitized),
+                modelsRoot.resolve("mtp-heads").resolve(trimmed),
+                modelsRoot.resolve("mtp-heads").resolve(sanitized)
+        );
+        for (Path cand : candidates) {
+            if (Files.isDirectory(cand)) {
+                try (java.util.stream.Stream<Path> entries = Files.list(cand)) {
+                    List<Path> files = entries.filter(Files::isRegularFile).sorted().toList();
+                    boolean hasSafeTensors = files.stream().anyMatch(
+                            f -> f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".safetensors"));
+                    if (hasSafeTensors) {
+                        return cand.toAbsolutePath().normalize();
+                    }
+                    for (Path f : files) {
+                        if (f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf")) {
+                            return f.toAbsolutePath().normalize();
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+                return cand.toAbsolutePath().normalize();
+            } else if (Files.isRegularFile(cand)) {
+                return cand.toAbsolutePath().normalize();
+            }
+        }
+        logger.warn("External MTP head '{}' does not exist as a file/directory or local model ID", trimmed);
         return null;
     }
 

@@ -2128,7 +2128,7 @@ public class HarnessSourcesWebService {
                 enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
                 activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
                 idleUnloadMinutes, maxResidentServers, maxNewTokens,
-                null, null, null, null);
+                null, null, null, null, null);
     }
 
     public ObjectNode updateLocalModelRuntimeConfig(
@@ -2157,7 +2157,8 @@ public class HarnessSourcesWebService {
             String speculativeDrafter,
             String maxSpeculativeTokens,
             String draftModelPath,
-            String decodeStrategy) throws IOException {
+            String decodeStrategy,
+            String mtpHeadPath) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -2256,6 +2257,10 @@ public class HarnessSourcesWebService {
             if (draftModelPath != null && !draftModelPath.isBlank()) {
                 args.add("--draft-model");
                 args.add(cleanValue(draftModelPath, "draftModelPath"));
+            }
+            if (mtpHeadPath != null && !mtpHeadPath.isBlank()) {
+                args.add("--mtp-head");
+                args.add(cleanValue(mtpHeadPath, "mtpHeadPath"));
             }
             if (decodeStrategy != null && !decodeStrategy.isBlank()) {
                 args.add("--decode-strategy");

@@ -945,6 +945,9 @@ public class ServingSubprocessMain {
         if (args.draftModelPath() != null && !args.draftModelPath().isBlank()) {
             opts.put("draftModelPath", args.draftModelPath());
         }
+        if (args.mtpHeadPath() != null && !args.mtpHeadPath().isBlank()) {
+            opts.put("mtpHeadPath", args.mtpHeadPath());
+        }
         if (args.decodeStrategy() != null && !args.decodeStrategy().isBlank()) {
             opts.put("decodeStrategy", args.decodeStrategy());
         }

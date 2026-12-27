@@ -195,7 +195,43 @@ public class HarnessSourcesController {
             String speculativeDrafter,
             String maxSpeculativeTokens,
             String draftModelPath,
-            String decodeStrategy) {
+            String decodeStrategy,
+            String mtpHeadPath) {
+        public LocalModelRuntimeConfigRequest(
+                String modelId,
+                String maxPrefillLength,
+                String maxKvCacheLength,
+                String prefillChunkSize,
+                boolean reset,
+                String maxStreams,
+                String pagedKvBlockSize,
+                String failClosedMemoryAdmission,
+                String decodePipelineDepth,
+                String pagedKvAttention,
+                String maxQueueDepth,
+                String enableNgramSpeculation,
+                String enableKvPreemption,
+                String enableKvHostSwap,
+                String enablePersistentPrefixCache,
+                String kvCacheQuantFormat,
+                String activeKvQuantFormat,
+                String enableAsyncDetokenization,
+                String enableRuntimeLoraHooks,
+                String idleUnloadMinutes,
+                String maxResidentServers,
+                String maxNewTokens,
+                String speculativeDrafter,
+                String maxSpeculativeTokens,
+                String draftModelPath,
+                String decodeStrategy) {
+            this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                    maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth,
+                    pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
+                    enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
+                    activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                    idleUnloadMinutes, maxResidentServers, maxNewTokens,
+                    speculativeDrafter, maxSpeculativeTokens, draftModelPath, decodeStrategy, null);
+        }
         public LocalModelRuntimeConfigRequest(
                 String modelId,
                 String maxPrefillLength,
@@ -652,7 +688,7 @@ public class HarnessSourcesController {
                 req.enableAsyncDetokenization(), req.enableRuntimeLoraHooks(),
                 req.idleUnloadMinutes(), req.maxResidentServers(), req.maxNewTokens(),
                 req.speculativeDrafter(), req.maxSpeculativeTokens(),
-                req.draftModelPath(), req.decodeStrategy()));
+                req.draftModelPath(), req.decodeStrategy(), req.mtpHeadPath()));
     }
 
     public record LocalModelAdapterLoadRequest(String modelId, String adapterId, String path) {}

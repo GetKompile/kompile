@@ -67,13 +67,49 @@ public final class LocalModelRuntimeConfig {
             String speculativeDrafter,
             Integer maxSpeculativeTokens,
             String draftModelPath,
-            String decodeStrategy) {
+            String decodeStrategy,
+            String mtpHeadPath) {
 
         public static final RuntimeOverrides AUTO = new RuntimeOverrides(
                 null, null, null, null, null, null, null, null,
                 null, null, null, null, null,
                 null, null, null, null, null, null, null,
-                null, null, null, null);
+                null, null, null, null, null);
+
+        public RuntimeOverrides(
+                Integer maxPrefillLength,
+                Integer maxKvCacheLength,
+                Integer prefillChunkSize,
+                Integer maxStreams,
+                Integer pagedKvBlockSize,
+                Boolean failClosedMemoryAdmission,
+                Integer decodePipelineDepth,
+                Boolean pagedKvAttention,
+                Integer maxQueueDepth,
+                Boolean enableNgramSpeculation,
+                Boolean enableKvPreemption,
+                Boolean enableKvHostSwap,
+                Boolean enablePersistentPrefixCache,
+                String kvCacheQuantFormat,
+                String activeKvQuantFormat,
+                Boolean enableAsyncDetokenization,
+                Boolean enableRuntimeLoraHooks,
+                Integer idleUnloadMinutes,
+                Integer maxResidentServers,
+                Integer maxNewTokens,
+                String speculativeDrafter,
+                Integer maxSpeculativeTokens,
+                String draftModelPath,
+                String decodeStrategy) {
+            this(maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    maxStreams, pagedKvBlockSize, failClosedMemoryAdmission,
+                    decodePipelineDepth, pagedKvAttention,
+                    maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                    enablePersistentPrefixCache,
+                    kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                    idleUnloadMinutes, maxResidentServers, maxNewTokens,
+                    speculativeDrafter, maxSpeculativeTokens, draftModelPath, decodeStrategy, null);
+        }
 
         public RuntimeOverrides(
                 Integer maxPrefillLength,
@@ -232,6 +268,7 @@ public final class LocalModelRuntimeConfig {
             maxSpeculativeTokens = sanitize(maxSpeculativeTokens);
             draftModelPath = parseDraftModelPathSetting(draftModelPath);
             decodeStrategy = parseDecodeStrategySetting(decodeStrategy);
+            mtpHeadPath = parseDraftModelPathSetting(mtpHeadPath);
         }
 
         private static Integer sanitize(Integer value) {
@@ -282,7 +319,8 @@ public final class LocalModelRuntimeConfig {
                     && speculativeDrafter == null
                     && maxSpeculativeTokens == null
                     && draftModelPath == null
-                    && decodeStrategy == null;
+                    && decodeStrategy == null
+                    && mtpHeadPath == null;
         }
 
         /** Merge non-null fields from {@code this} over {@code fallback}. */
@@ -314,7 +352,8 @@ public final class LocalModelRuntimeConfig {
                     speculativeDrafter != null ? speculativeDrafter : fallback.speculativeDrafter,
                     maxSpeculativeTokens != null ? maxSpeculativeTokens : fallback.maxSpeculativeTokens,
                     draftModelPath != null ? draftModelPath : fallback.draftModelPath,
-                    decodeStrategy != null ? decodeStrategy : fallback.decodeStrategy);
+                    decodeStrategy != null ? decodeStrategy : fallback.decodeStrategy,
+                    mtpHeadPath != null ? mtpHeadPath : fallback.mtpHeadPath);
         }
 
         public ObjectNode toJson() {
@@ -343,6 +382,7 @@ public final class LocalModelRuntimeConfig {
             putNullableInt(node, "maxSpeculativeTokens", maxSpeculativeTokens);
             putNullableString(node, "draftModelPath", draftModelPath);
             putNullableString(node, "decodeStrategy", decodeStrategy);
+            putNullableString(node, "mtpHeadPath", mtpHeadPath);
             return node;
         }
 
@@ -374,7 +414,8 @@ public final class LocalModelRuntimeConfig {
                     readNullableSpeculativeDrafter(node, "speculativeDrafter"),
                     readNullableNonNegativeInt(node, "maxSpeculativeTokens"),
                     readNullableDraftModelPath(node, "draftModelPath"),
-                    readNullableDecodeStrategy(node, "decodeStrategy"));
+                    readNullableDecodeStrategy(node, "decodeStrategy"),
+                    readNullableDraftModelPath(node, "mtpHeadPath"));
         }
 
         public String signature() {
@@ -401,6 +442,7 @@ public final class LocalModelRuntimeConfig {
             if (maxSpeculativeTokens != null) sb.append(",specK=").append(maxSpeculativeTokens);
             if (draftModelPath != null) sb.append(",draft=").append(draftModelPath);
             if (decodeStrategy != null) sb.append(",decode=").append(decodeStrategy);
+            if (mtpHeadPath != null) sb.append(",mtpHead=").append(mtpHeadPath);
             return sb.toString();
         }
     }
@@ -430,7 +472,49 @@ public final class LocalModelRuntimeConfig {
             String speculativeDrafter, boolean setSpeculativeDrafter,
             Integer maxSpeculativeTokens, boolean setMaxSpeculativeTokens,
             String draftModelPath, boolean setDraftModelPath,
-            String decodeStrategy, boolean setDecodeStrategy) {
+            String decodeStrategy, boolean setDecodeStrategy,
+            String mtpHeadPath, boolean setMtpHeadPath) {
+
+        public RuntimePatch(
+                Integer maxPrefillLength, boolean setMaxPrefillLength,
+                Integer maxKvCacheLength, boolean setMaxKvCacheLength,
+                Integer prefillChunkSize, boolean setPrefillChunkSize,
+                Integer maxStreams, boolean setMaxStreams,
+                Integer pagedKvBlockSize, boolean setPagedKvBlockSize,
+                Boolean failClosedMemoryAdmission, boolean setFailClosedMemoryAdmission,
+                Integer decodePipelineDepth, boolean setDecodePipelineDepth,
+                Boolean pagedKvAttention, boolean setPagedKvAttention,
+                Integer maxQueueDepth, boolean setMaxQueueDepth,
+                Boolean enableNgramSpeculation, boolean setEnableNgramSpeculation,
+                Boolean enableKvPreemption, boolean setEnableKvPreemption,
+                Boolean enableKvHostSwap, boolean setEnableKvHostSwap,
+                Boolean enablePersistentPrefixCache, boolean setEnablePersistentPrefixCache,
+                String kvCacheQuantFormat, boolean setKvCacheQuantFormat,
+                String activeKvQuantFormat, boolean setActiveKvQuantFormat,
+                Boolean enableAsyncDetokenization, boolean setEnableAsyncDetokenization,
+                Boolean enableRuntimeLoraHooks, boolean setEnableRuntimeLoraHooks,
+                Integer idleUnloadMinutes, boolean setIdleUnloadMinutes,
+                Integer maxResidentServers, boolean setMaxResidentServers,
+                Integer maxNewTokens, boolean setMaxNewTokens,
+                String speculativeDrafter, boolean setSpeculativeDrafter,
+                Integer maxSpeculativeTokens, boolean setMaxSpeculativeTokens,
+                String draftModelPath, boolean setDraftModelPath,
+                String decodeStrategy, boolean setDecodeStrategy) {
+            this(maxPrefillLength, setMaxPrefillLength, maxKvCacheLength, setMaxKvCacheLength,
+                    prefillChunkSize, setPrefillChunkSize, maxStreams, setMaxStreams,
+                    pagedKvBlockSize, setPagedKvBlockSize, failClosedMemoryAdmission, setFailClosedMemoryAdmission,
+                    decodePipelineDepth, setDecodePipelineDepth, pagedKvAttention, setPagedKvAttention,
+                    maxQueueDepth, setMaxQueueDepth, enableNgramSpeculation, setEnableNgramSpeculation,
+                    enableKvPreemption, setEnableKvPreemption, enableKvHostSwap, setEnableKvHostSwap,
+                    enablePersistentPrefixCache, setEnablePersistentPrefixCache,
+                    kvCacheQuantFormat, setKvCacheQuantFormat, activeKvQuantFormat, setActiveKvQuantFormat,
+                    enableAsyncDetokenization, setEnableAsyncDetokenization, enableRuntimeLoraHooks, setEnableRuntimeLoraHooks,
+                    idleUnloadMinutes, setIdleUnloadMinutes, maxResidentServers, setMaxResidentServers,
+                    maxNewTokens, setMaxNewTokens,
+                    speculativeDrafter, setSpeculativeDrafter, maxSpeculativeTokens, setMaxSpeculativeTokens,
+                    draftModelPath, setDraftModelPath, decodeStrategy, setDecodeStrategy,
+                    null, false);
+        }
 
         public RuntimePatch(
                 Integer maxPrefillLength, boolean setMaxPrefillLength,
@@ -603,7 +687,8 @@ public final class LocalModelRuntimeConfig {
                     setSpeculativeDrafter ? speculativeDrafter : base.speculativeDrafter(),
                     setMaxSpeculativeTokens ? maxSpeculativeTokens : base.maxSpeculativeTokens(),
                     setDraftModelPath ? draftModelPath : base.draftModelPath(),
-                    setDecodeStrategy ? decodeStrategy : base.decodeStrategy());
+                    setDecodeStrategy ? decodeStrategy : base.decodeStrategy(),
+                    setMtpHeadPath ? mtpHeadPath : base.mtpHeadPath());
         }
     }
 
