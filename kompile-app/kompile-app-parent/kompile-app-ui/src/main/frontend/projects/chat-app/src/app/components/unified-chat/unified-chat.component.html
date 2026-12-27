@@ -1696,12 +1696,28 @@
             <span class="streaming-cursor" *ngIf="message.isStreaming && !showInlineRunStatus(message)" data-testid="streaming-cursor">▌</span>
           </div>
 
-          <!-- Performance Metrics -->
+          <!-- Performance Metrics & Latency Breakdown -->
           <div *ngIf="message.role === 'assistant' && showMetrics && (isMeasuredMetric(message.latencyMs) || message.tokenMetrics || message.ragMetrics) && !message.isStreaming"
             class="metrics-bar" data-testid="metrics-bar">
             <span class="metric" *ngIf="isMeasuredMetric(message.latencyMs)">
               <span class="metric-label">Latency:</span>
               <span class="metric-value">{{ formatDuration(message.latencyMs) }}</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.prefillMs)" data-testid="metric-prefill">
+              <span class="metric-label">Prefill:</span>
+              <span class="metric-value metric-phase">{{ formatDuration(message.tokenMetrics!.prefillMs) }}<ng-container *ngIf="isMeasuredMetric(message.tokenMetrics?.prefillTokensPerSecond) && message.tokenMetrics!.prefillTokensPerSecond! > 0"> ({{ formatThroughput(message.tokenMetrics!.prefillTokensPerSecond!) }})</ng-container></span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.thinkingMs) && message.tokenMetrics!.thinkingMs! > 0" data-testid="metric-thinking">
+              <span class="metric-label">Thinking:</span>
+              <span class="metric-value metric-phase">{{ formatDuration(message.tokenMetrics!.thinkingMs) }}</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.decodeMs)" data-testid="metric-decode">
+              <span class="metric-label">Decode:</span>
+              <span class="metric-value metric-phase">{{ formatDuration(message.tokenMetrics!.decodeMs) }}</span>
+            </span>
+            <span class="metric" *ngIf="getToolsDurationMs(message) as toolsMs" data-testid="metric-tools">
+              <span class="metric-label">Tools:</span>
+              <span class="metric-value metric-phase">{{ formatDuration(toolsMs) }}</span>
             </span>
             <span class="metric" *ngIf="isMeasuredMetric(message.ragMetrics?.retrievalMs)">
               <span class="metric-label">Retrieval:</span>
@@ -1718,6 +1734,10 @@
             <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.inputTokens)">
               <span class="metric-label">In:</span>
               <span class="metric-value">{{ formatTokenCount(message.tokenMetrics!.inputTokens) }}</span>
+            </span>
+            <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.cacheReadTokens) && message.tokenMetrics!.cacheReadTokens! > 0" data-testid="metric-cached">
+              <span class="metric-label">Cached:</span>
+              <span class="metric-value">{{ formatTokenCount(message.tokenMetrics!.cacheReadTokens!) }}</span>
             </span>
             <span class="metric" *ngIf="isMeasuredMetric(message.tokenMetrics?.outputTokens)">
               <span class="metric-label">Out:</span>

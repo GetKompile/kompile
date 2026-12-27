@@ -6704,7 +6704,16 @@ public class AgenticChatLoop {
         AtomicLong liveOutput = new AtomicLong();
         ForegroundRequestProgress requestProgress = foregroundProgress;
         long progressSequence = requestProgress == null ? -1 : requestProgress.sequence();
+        final AtomicLong firstTokenNs = new AtomicLong(-1L);
+        final AtomicLong firstThinkingNs = new AtomicLong(-1L);
+        final AtomicLong lastThinkingNs = new AtomicLong(-1L);
+        final AtomicLong firstAnswerNs = new AtomicLong(-1L);
         directLlmClient.setOutputConsumer(sessionContext.wrapConsumer(chunk -> {
+            if (chunk != null && !chunk.isEmpty()) {
+                long nowNs = System.nanoTime();
+                firstTokenNs.compareAndSet(-1L, nowNs);
+                firstAnswerNs.compareAndSet(-1L, nowNs);
+            }
             fireFirstOutput();
             reconnecting.set(false);
             setForegroundActivity("Responding");
@@ -6721,6 +6730,10 @@ public class AgenticChatLoop {
         }));
         directLlmClient.setThinkingConsumer(sessionContext.wrapConsumer(chunk -> {
             if (chunk == null || chunk.isEmpty()) return;
+            long nowNs = System.nanoTime();
+            firstTokenNs.compareAndSet(-1L, nowNs);
+            firstThinkingNs.compareAndSet(-1L, nowNs);
+            lastThinkingNs.set(nowNs);
             setForegroundActivity("Thinking");
             appendTurnThinking(chunk);
             if (requestProgress != null) requestProgress.recordTextDelta(progressSequence, chunk);
@@ -7137,8 +7150,11 @@ public class AgenticChatLoop {
                         }).run();
                     }
                 });
+        final long llmCallStartNs = System.nanoTime();
+        long llmCallEndNs = llmCallStartNs;
         try {
             directResult = directLlmClient.streamChat(message, systemPrompt, toolDefs, directToolResults, modelOverride, attachments);
+            llmCallEndNs = System.nanoTime();
         } finally {
             try {
             CompactionProgressIndicator progress = providerCompaction.getAndSet(null);
@@ -7223,6 +7239,61 @@ public class AgenticChatLoop {
             // separately. Capture the matching tracked-history size so later growth
             // can be projected before the next request.
             recordReportedContextUsage(contextInputTokens, 0L);
+        }
+
+        // Emit measured per-turn latency breakdown (prefill/TTFT, thinking, decode, throughput)
+        // for web harness / headless consumers. Never fabricate unmeasured values.
+        ServerEventListener statsListener = serverEventListener;
+        if (statsListener != null && !directResult.failed && !directResult.cancelled) {
+            long totalGenMs = Math.max(0L, (llmCallEndNs - llmCallStartNs) / 1_000_000L);
+            long ftNs = firstTokenNs.get();
+            long prefillMs = ftNs > 0L ? Math.max(0L, (ftNs - llmCallStartNs) / 1_000_000L) : -1L;
+            long decodeMs = ftNs > 0L ? Math.max(0L, (llmCallEndNs - ftNs) / 1_000_000L) : -1L;
+            long firstThink = firstThinkingNs.get();
+            long thinkingMs = -1L;
+            if (firstThink > 0L) {
+                long thinkEnd = firstAnswerNs.get() > firstThink
+                        ? firstAnswerNs.get()
+                        : Math.max(lastThinkingNs.get(), firstThink);
+                thinkingMs = Math.max(0L, (thinkEnd - firstThink) / 1_000_000L);
+            }
+            long inTok = Math.max(0L, directResult.inputTokens + directResult.compactionInputTokens);
+            long outTok = Math.max(0L, directResult.outputTokens + directResult.compactionOutputTokens);
+            long cacheReadTok = Math.max(0L, directResult.cacheReadTokens + directResult.compactionCacheReadTokens);
+            long cacheCreateTok = Math.max(0L, directResult.cacheCreationTokens + directResult.compactionCacheCreationTokens);
+
+            ObjectNode statsNode = objectMapper.createObjectNode();
+            statsNode.put("isError", false);
+            statsNode.put("durationMs", totalGenMs);
+            ObjectNode tm = statsNode.putObject("tokenMetrics");
+            tm.put("inputTokens", inTok);
+            tm.put("outputTokens", outTok);
+            if (cacheReadTok > 0L) tm.put("cacheReadTokens", cacheReadTok);
+            if (cacheCreateTok > 0L) tm.put("cacheCreationTokens", cacheCreateTok);
+            tm.put("totalGenerationMs", totalGenMs);
+            if (prefillMs >= 0L) {
+                tm.put("prefillMs", prefillMs);
+                if (inTok > 0L && prefillMs > 0L) {
+                    tm.put("prefillTokensPerSecond", inTok * 1000.0 / prefillMs);
+                }
+            }
+            if (thinkingMs > 0L) {
+                tm.put("thinkingMs", thinkingMs);
+            }
+            if (decodeMs >= 0L) {
+                tm.put("decodeMs", decodeMs);
+            }
+            if (outTok > 0L && decodeMs > 0L) {
+                tm.put("tokensPerSecond", outTok * 1000.0 / decodeMs);
+            } else if (outTok > 0L && totalGenMs > 0L) {
+                tm.put("tokensPerSecond", outTok * 1000.0 / totalGenMs);
+            }
+            String effectiveModelName = modelOverride != null && !modelOverride.isBlank()
+                    ? modelOverride : directLlmClient.getConfiguredModel();
+            if (effectiveModelName != null && !effectiveModelName.isBlank()) {
+                tm.put("model", effectiveModelName);
+            }
+            statsListener.onStats(statsNode);
         }
 
         result.text = directResult.text;

@@ -289,3 +289,8 @@
   color: #dc2626;
   font-size: 0.78rem;
 }
+
+.metric-value.metric-phase {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}

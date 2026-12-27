@@ -3863,12 +3863,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
     });
 
-    // Subscribe to chat stats (token metrics)
+    // Subscribe to chat stats (token metrics & latency breakdown)
     const statsSub = this.agentChatService.getChatStats().subscribe((stats) => {
       if (!this.streamIsCurrent(revision)) return;
-      const lastMsg = this.messages[this.messages.length - 1];
+      const lastMsg = isContinuationMerge
+        ? this.messages[continueTargetIndex!]
+        : this.messages[this.messages.length - 1];
       if (lastMsg && lastMsg.role === 'assistant' && stats.tokenMetrics) {
-        lastMsg.tokenMetrics = stats.tokenMetrics;
+        lastMsg.tokenMetrics = {
+          ...(lastMsg.tokenMetrics || {}),
+          ...stats.tokenMetrics
+        };
       }
     });
 
@@ -3933,14 +3938,30 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           lastMsg.toolUses = msg.toolUses;
         }
         if (msg.role !== 'SYSTEM' && msg.tokenMetrics) {
-          lastMsg.tokenMetrics = isContinuationMerge && continueBaseMetrics
-            ? {
+          if (isContinuationMerge && continueBaseMetrics) {
+            const combinedOut = (continueBaseMetrics.outputTokens || 0) + (msg.tokenMetrics.outputTokens || 0);
+            const combinedGen = (continueBaseMetrics.totalGenerationMs || 0) + (msg.tokenMetrics.totalGenerationMs || 0);
+            const combinedPrefill = this.sumOptionalMetrics(continueBaseMetrics.prefillMs, msg.tokenMetrics.prefillMs);
+            const combinedDecode = this.sumOptionalMetrics(continueBaseMetrics.decodeMs, msg.tokenMetrics.decodeMs);
+            const combinedThinking = this.sumOptionalMetrics(continueBaseMetrics.thinkingMs, msg.tokenMetrics.thinkingMs);
+            lastMsg.tokenMetrics = {
+              ...continueBaseMetrics,
               ...msg.tokenMetrics,
               inputTokens: msg.tokenMetrics.inputTokens || continueBaseMetrics.inputTokens,
-              outputTokens: (continueBaseMetrics.outputTokens || 0) + (msg.tokenMetrics.outputTokens || 0),
-              totalGenerationMs: (continueBaseMetrics.totalGenerationMs || 0) + (msg.tokenMetrics.totalGenerationMs || 0)
-            }
-            : msg.tokenMetrics;
+              outputTokens: combinedOut,
+              totalGenerationMs: combinedGen,
+              ...(combinedPrefill !== undefined ? { prefillMs: combinedPrefill } : {}),
+              ...(combinedDecode !== undefined ? { decodeMs: combinedDecode } : {}),
+              ...(combinedThinking !== undefined ? { thinkingMs: combinedThinking } : {}),
+              ...(combinedOut > 0 && combinedDecode && combinedDecode > 0
+                ? { tokensPerSecond: combinedOut * 1000 / combinedDecode } : {})
+            };
+          } else {
+            lastMsg.tokenMetrics = {
+              ...(lastMsg.tokenMetrics || {}),
+              ...msg.tokenMetrics
+            };
+          }
         }
         if (msg.ragMetrics) {
           lastMsg.ragMetrics = msg.ragMetrics;
@@ -7145,6 +7166,32 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (!this.isMeasuredMetric(ms)) return 'Unknown';
     if (ms < MILLISECONDS_PER_SECOND) return `${ms}ms`;
     return `${(ms / MILLISECONDS_PER_SECOND).toFixed(1)}s`;
+  }
+
+  formatThroughput(tps: number): string {
+    if (!this.isMeasuredMetric(tps)) return '';
+    if (tps >= THOUSAND) return `${(tps / THOUSAND).toFixed(1)}k tok/s`;
+    return `${tps.toFixed(1)} tok/s`;
+  }
+
+  getToolsDurationMs(message: UnifiedMessage): number | null {
+    const explicit = message?.tokenMetrics?.toolsDurationMs;
+    if (this.isMeasuredMetric(explicit) && explicit > 0) return explicit;
+    if (!message?.toolUses?.length) return null;
+    let total = 0;
+    for (const call of message.toolUses) {
+      if (this.isMeasuredMetric(call?.durationMs) && call.durationMs > 0) {
+        total += call.durationMs;
+      }
+    }
+    return total > 0 ? total : null;
+  }
+
+  private sumOptionalMetrics(a?: number, b?: number): number | undefined {
+    const hasA = this.isMeasuredMetric(a);
+    const hasB = this.isMeasuredMetric(b);
+    if (!hasA && !hasB) return undefined;
+    return (hasA ? a! : 0) + (hasB ? b! : 0);
   }
 
   getSessionTokenUsage(): { totalInput: number; totalOutput: number; totalTokens: number } {

@@ -3136,13 +3136,18 @@ export interface CommandMessageMetadata {
   commandOutcome?: CommandOutcome;
 }
 
-/** Measured token usage. Omitted performance fields are unknown, not zero. */
+/** Measured token usage and latency breakdown. Omitted performance fields are unknown, not zero. */
 export interface TokenMetrics {
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
   totalGenerationMs?: number;
+  prefillMs?: number;
+  decodeMs?: number;
+  thinkingMs?: number;
+  toolsDurationMs?: number;
+  prefillTokensPerSecond?: number;
   tokensPerSecond?: number;
   model?: string;
 }

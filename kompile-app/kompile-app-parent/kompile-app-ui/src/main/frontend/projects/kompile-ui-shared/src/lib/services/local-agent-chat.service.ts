@@ -1757,8 +1757,12 @@ export class LocalAgentChatService extends BaseService {
                 console.debug('[LocalAgentChat] Stats received:', parsed);
                 const stats = parsed as ChatStats;
                 this.chatStats$.next(stats);
-                if (this.currentStreamingMessage && stats.tokenMetrics) {
-                  this.currentStreamingMessage.tokenMetrics = stats.tokenMetrics;
+                const statsTarget = this.currentStreamingMessage || this.lastLiveMessage;
+                if (statsTarget && stats.tokenMetrics) {
+                  statsTarget.tokenMetrics = {
+                    ...(statsTarget.tokenMetrics || {}),
+                    ...stats.tokenMetrics
+                  };
                 }
                 break;
 

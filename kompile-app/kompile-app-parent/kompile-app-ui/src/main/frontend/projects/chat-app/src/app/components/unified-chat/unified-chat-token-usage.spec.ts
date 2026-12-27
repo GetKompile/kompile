@@ -364,6 +364,45 @@ describe('UnifiedChatComponent - Token Usage', () => {
         .toEqual(['0ms', '0.0 tok/s', '0', '0', '0ms']);
     });
 
+    it('renders prefill, thinking, decode, tools, and cached latency breakdowns when measured', () => {
+      component.showMetrics = true;
+      component.messages = [{
+        id: 'breakdown',
+        role: 'assistant',
+        content: 'Answer',
+        timestamp: new Date(),
+        latencyMs: 14200,
+        toolUses: [
+          { tool: 'read', durationMs: 120, status: 'completed' },
+          { tool: 'grep', durationMs: 300, status: 'completed' }
+        ],
+        tokenMetrics: {
+          inputTokens: 2048,
+          cacheReadTokens: 1500,
+          outputTokens: 300,
+          prefillMs: 1800,
+          prefillTokensPerSecond: 1137.8,
+          thinkingMs: 4100,
+          decodeMs: 12000,
+          tokensPerSecond: 25.0,
+          totalGenerationMs: 13800,
+          model: 'EXAONE-3.5-32B'
+        }
+      }] as any[];
+
+      fixture.detectChanges();
+
+      const bar: HTMLElement = fixture.nativeElement.querySelector('[data-testid="metrics-bar"]');
+      expect(bar).not.toBeNull();
+      expect(bar.querySelector('[data-testid="metric-prefill"]')?.textContent).toContain('1.8s');
+      expect(bar.querySelector('[data-testid="metric-prefill"]')?.textContent).toContain('1.1k tok/s');
+      expect(bar.querySelector('[data-testid="metric-thinking"]')?.textContent).toContain('4.1s');
+      expect(bar.querySelector('[data-testid="metric-decode"]')?.textContent).toContain('12.0s');
+      expect(bar.querySelector('[data-testid="metric-tools"]')?.textContent).toContain('420ms');
+      expect(bar.querySelector('[data-testid="metric-cached"]')?.textContent).toContain('1.5k');
+      expect(bar.textContent).toContain('25.0 tok/s');
+    });
+
     for (const value of [NaN, Infinity, -1, '10', 'bad', null]) {
       it(`hides invalid performance metrics (${String(value)}) without formatting crashes`, () => {
         component.showMetrics = true;
