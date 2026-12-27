@@ -11,6 +11,8 @@ package ai.kompile.cli.mobile;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.blob.BlobStoreConfig;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
+import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.WebAuthBridge;
@@ -29,12 +31,15 @@ import ai.kompile.cli.main.chat.config.ChatProvider;
 import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
+import ai.kompile.cli.main.chat.config.ModelContextResolver;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
+import ai.kompile.cli.main.chat.format.ConversationCompactor;
 import ai.kompile.cli.main.chat.harness.LoopDetector;
 import ai.kompile.cli.main.chat.mcp.McpConfigStore;
 import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.render.CompactionService;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
 import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
@@ -131,6 +136,8 @@ public final class MobileHarnessEngine implements AutoCloseable {
     private final Map<String, ChatTurnSession> activeTurns = new ConcurrentHashMap<>();
     private final Map<String, DirectLlmClient> sessionClients = new ConcurrentHashMap<>();
     private final Map<String, ChatHistory> sessionHistories = new ConcurrentHashMap<>();
+    private final Map<String, Long> sessionLastUsedTokens = new ConcurrentHashMap<>();
+    private final ModelContextResolver modelContextResolver = new ModelContextResolver();
 
     public MobileHarnessEngine(Path userHome, Path workDir, String caCertsPem) throws Exception {
         this.userHome = userHome.toAbsolutePath().normalize();
@@ -768,15 +775,26 @@ public final class MobileHarnessEngine implements AutoCloseable {
             return errorNode("sessionId is required.");
         }
         ChatHistory history = new ChatHistory(sessionId);
-        List<ChatHistory.Turn> turns = history.readTurns();
         ObjectNode out = ok();
         out.put("sessionId", sessionId);
         out.put("title", nullToEmpty(history.readSessionTitle()));
         ArrayNode arr = out.putArray("turns");
-        for (ChatHistory.Turn t : turns) {
-            ObjectNode item = arr.addObject();
-            item.put("role", nullToEmpty(t.role()));
-            item.put("content", nullToEmpty(t.content()));
+        Path transcriptFile = kompileHome.resolve("conversations").resolve(sessionId + ".txt");
+        if (Files.isRegularFile(transcriptFile)) {
+            for (ChatSourceAdapter.RichTurn rt : KompileTranscriptFormat.readRichTurns(transcriptFile)) {
+                ObjectNode item = arr.addObject();
+                item.put("role", nullToEmpty(rt.role()));
+                item.put("content", nullToEmpty(rt.content()));
+                if (rt.thinking() != null && !rt.thinking().isBlank()) {
+                    item.put("thinking", rt.thinking());
+                }
+            }
+        } else {
+            for (ChatHistory.Turn t : history.readTurns()) {
+                ObjectNode item = arr.addObject();
+                item.put("role", nullToEmpty(t.role()));
+                item.put("content", nullToEmpty(t.content()));
+            }
         }
         return out;
     }
@@ -808,6 +826,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
         String sessionId = params.path("sessionId").asText("").trim();
         if (sessionId.isEmpty()) {
             closeSessionClients();
+            sessionLastUsedTokens.clear();
         } else {
             sessionClients.entrySet().removeIf(entry -> {
                 if (entry.getKey().startsWith(sessionId + "::") || entry.getKey().equals(sessionId)) {
@@ -816,6 +835,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 }
                 return false;
             });
+            sessionLastUsedTokens.put(sessionId, 0L);
         }
         return ok().put("sessionId", sessionId);
     }
@@ -1012,60 +1032,253 @@ public final class MobileHarnessEngine implements AutoCloseable {
         return out;
     }
 
-    private ObjectNode handleContextBudget(JsonNode params) {
-        String sessionId = params.path("sessionId").asText("default").trim();
-        ChatConfig cfg = loadConfig();
-        int contextWindow = cfg.getContextWindowTokens() > 0 ? cfg.getContextWindowTokens() : 128_000;
-        int maxOutput = cfg.getMaxOutputTokens() > 0 ? cfg.getMaxOutputTokens() : 8_192;
-        long estimatedTokens = 0L;
-        try {
-            ChatHistory history = new ChatHistory(sessionId);
-            long totalChars = 0L;
-            for (ChatHistory.Turn t : history.readTurns()) {
-                totalChars += nullToEmpty(t.content()).length();
+    private record ResolvedContextBudget(
+            int contextWindow,
+            int maxOutputTokens,
+            int modelMaxContextWindow,
+            int inputBudgetTokens) {}
+
+    private DirectLlmClient findActiveClient(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return null;
+        for (Map.Entry<String, DirectLlmClient> e : sessionClients.entrySet()) {
+            if (e.getKey().startsWith(sessionId + "::") || e.getKey().equals(sessionId)) {
+                return e.getValue();
             }
-            estimatedTokens = totalChars / 4L;
+        }
+        return null;
+    }
+
+    private ResolvedContextBudget resolveContextBudget(ChatConfig cfg, DirectLlmClient activeClient) {
+        ModelContextResolver.ModelLimits limits = activeClient != null
+                ? activeClient.contextBudgetLimits(modelContextResolver, null)
+                : modelContextResolver.resolveLimits(cfg, null);
+        int contextWindow = limits.contextWindow() > 0 ? limits.contextWindow() : 128_000;
+        int maxOutput = limits.maxOutputTokens() > 0 ? limits.maxOutputTokens() : 8_192;
+        int modelMax = modelContextResolver.resolveNativeMaxContextWindow(cfg, null);
+        if (activeClient != null) {
+            long learned = activeClient.learnedContextWindowTokens();
+            if (learned > 0 && learned < Integer.MAX_VALUE) {
+                int learnedInt = (int) learned;
+                contextWindow = Math.min(contextWindow, learnedInt);
+                modelMax = modelMax > 0 ? Math.min(modelMax, learnedInt) : learnedInt;
+            }
+        }
+        if (modelMax <= 0) {
+            modelMax = contextWindow;
+        }
+        if (cfg.getContextWindowTokens() > 0) {
+            int capped = modelMax > 0 ? Math.min(cfg.getContextWindowTokens(), modelMax) : cfg.getContextWindowTokens();
+            if (capped >= 512) {
+                contextWindow = capped;
+            }
+        }
+        if (cfg.getMaxOutputTokens() > 0 && cfg.getMaxOutputTokens() < contextWindow) {
+            maxOutput = cfg.getMaxOutputTokens();
+        }
+        CompactionService comp = new CompactionService(MAPPER, contextWindow);
+        comp.configure(cfg.isAutoCompactEnabled(), cfg.getAutoCompactThreshold(), maxOutput, cfg.getCompactionReserveTokens());
+        return new ResolvedContextBudget(contextWindow, maxOutput, modelMax, comp.triggerTokens());
+    }
+
+    private List<ChatHistory.Turn> readActiveWindowTurns(String sessionId) {
+        Path transcriptFile = kompileHome.resolve("conversations").resolve(sessionId + ".txt");
+        if (Files.isRegularFile(transcriptFile)) {
+            try {
+                List<ChatSourceAdapter.RichTurn> rich = KompileTranscriptFormat.readRichTurns(transcriptFile);
+                int lastCompactionIdx = -1;
+                for (int i = rich.size() - 1; i >= 0; i--) {
+                    if ("compaction".equalsIgnoreCase(rich.get(i).role())) {
+                        lastCompactionIdx = i;
+                        break;
+                    }
+                }
+                List<ChatHistory.Turn> active = new ArrayList<>();
+                if (lastCompactionIdx >= 0) {
+                    String payload = nullToEmpty(rich.get(lastCompactionIdx).content());
+                    String summaryText = extractCompactionSummaryText(payload);
+                    if (!summaryText.isBlank()) {
+                        active.add(new ChatHistory.Turn("user", summaryText));
+                    }
+                    for (int i = lastCompactionIdx + 1; i < rich.size(); i++) {
+                        ChatSourceAdapter.RichTurn rt = rich.get(i);
+                        if (!"compaction".equalsIgnoreCase(rt.role())) {
+                            active.add(new ChatHistory.Turn(rt.role(), nullToEmpty(rt.content())));
+                        }
+                    }
+                    return active;
+                }
+                for (ChatSourceAdapter.RichTurn rt : rich) {
+                    active.add(new ChatHistory.Turn(rt.role(), nullToEmpty(rt.content())));
+                }
+                return active;
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            return new ChatHistory(sessionId).readTurns();
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    private String extractCompactionSummaryText(String rawPayload) {
+        if (rawPayload == null || rawPayload.isBlank()) return "";
+        try {
+            JsonNode node = MAPPER.readTree(rawPayload);
+            if (node != null && node.isObject()) {
+                return node.path("summary").asText("");
+            }
         } catch (Exception ignored) {
         }
-        double pct = contextWindow > 0 ? Math.min(100.0, (estimatedTokens * 100.0) / contextWindow) : 0.0;
+        return rawPayload;
+    }
+
+    private long estimateWindowTokens(String sessionId, DirectLlmClient activeClient, List<ChatHistory.Turn> activeTurns) {
+        if (activeClient != null) {
+            long clientEst = activeClient.lastRequestEstimateTokens();
+            if (clientEst > 0L) {
+                return clientEst;
+            }
+        }
+        Long recorded = sessionLastUsedTokens.get(sessionId);
+        if (recorded != null) {
+            return Math.max(0L, recorded);
+        }
+        long totalChars = 0L;
+        for (ChatHistory.Turn t : activeTurns) {
+            totalChars += nullToEmpty(t.content()).length();
+        }
+        return totalChars / 4L;
+    }
+
+    private ObjectNode handleContextBudget(JsonNode params) {
+        String sessionId = params.path("sessionId").asText("default").trim();
+        if (sessionId.isEmpty()) sessionId = "default";
+        ChatConfig cfg = loadConfig();
+        DirectLlmClient activeClient = findActiveClient(sessionId);
+        ResolvedContextBudget resolved = resolveContextBudget(cfg, activeClient);
+        List<ChatHistory.Turn> activeTurns = readActiveWindowTurns(sessionId);
+        long estimatedTokens = estimateWindowTokens(sessionId, activeClient, activeTurns);
+        double pct = resolved.contextWindow() > 0
+                ? Math.min(100.0, (estimatedTokens * 100.0) / resolved.contextWindow())
+                : 0.0;
         ObjectNode out = ok();
         out.put("sessionId", sessionId);
         out.put("estimatedTokens", estimatedTokens);
-        out.put("contextWindowTokens", contextWindow);
-        out.put("maxOutputTokens", maxOutput);
+        out.put("usedTokens", estimatedTokens);
+        out.put("contextWindowTokens", resolved.contextWindow());
+        out.put("maxTokens", resolved.contextWindow());
+        out.put("modelMaxContextWindow", resolved.modelMaxContextWindow());
+        out.put("maxOutputTokens", resolved.maxOutputTokens());
+        out.put("inputBudgetTokens", resolved.inputBudgetTokens());
         out.put("percentUsed", Math.round(pct * 10.0) / 10.0);
         out.put("autoCompactEnabled", cfg.isAutoCompactEnabled());
         out.put("autoCompactThreshold", cfg.getAutoCompactThreshold());
+        out.put("messageCount", activeTurns.size());
         return out;
     }
 
     private ObjectNode handleCompact(JsonNode params) {
         String sessionId = params.path("sessionId").asText("default").trim();
-        DirectLlmClient activeClient = null;
-        for (Map.Entry<String, DirectLlmClient> e : sessionClients.entrySet()) {
-            if (e.getKey().startsWith(sessionId + "::")) {
-                activeClient = e.getValue();
-                break;
+        if (sessionId.isEmpty()) sessionId = "default";
+        return compactSessionInternal(sessionId, loadConfig(), findActiveClient(sessionId), false);
+    }
+
+    private ObjectNode compactSessionInternal(
+            String sessionId, ChatConfig cfg, DirectLlmClient activeClient, boolean isAuto) {
+        ResolvedContextBudget resolved = resolveContextBudget(cfg, activeClient);
+        List<ChatHistory.Turn> activeTurns = readActiveWindowTurns(sessionId);
+        int tokensBefore = (int) Math.min(Integer.MAX_VALUE, estimateWindowTokens(sessionId, activeClient, activeTurns));
+        ChatHistory history = sessionHistories.computeIfAbsent(sessionId, id -> {
+            ChatHistory h = new ChatHistory(id);
+            try {
+                h.open(nullToEmpty(cfg.getBaseUrl()), nullToEmpty(cfg.getProvider()), false, workDir);
+            } catch (IOException ignored) {
             }
-        }
+            return h;
+        });
+
         if (activeClient != null) {
             try {
                 DirectLlmClient.NativeCompactionResult res = activeClient.tryNativeCompact(null);
                 if (res != null && res.applied()) {
+                    String summaryText = nullToEmpty(res.portableSummary());
+                    int tokensAfter = !summaryText.isBlank()
+                            ? Math.max(1, summaryText.length() / 4)
+                            : Math.max(0, (int) Math.min(Integer.MAX_VALUE, activeClient.lastRequestEstimateTokens()));
+                    sessionLastUsedTokens.put(sessionId, (long) tokensAfter);
+                    history.logCompaction(
+                            tokensBefore, tokensAfter, resolved.contextWindow(),
+                            nullToEmpty(cfg.getModel()), false, "native", summaryText);
+                    String msg = (isAuto ? "Auto-compacted" : "Compacted")
+                            + " session natively (~" + tokensBefore + " -> ~" + tokensAfter + " tokens).";
                     return ok()
                             .put("sessionId", sessionId)
                             .put("compacted", true)
+                            .put("auto", isAuto)
                             .put("strategy", "native")
-                            .put("message", "Compacted session context natively.");
+                            .put("tokensBefore", tokensBefore)
+                            .put("tokensAfter", tokensAfter)
+                            .put("contextWindow", resolved.contextWindow())
+                            .put("summary", summaryText)
+                            .put("message", msg);
                 }
             } catch (Exception ignored) {
             }
         }
+
+        if (!activeTurns.isEmpty()) {
+            int maxChars = Math.max(4_000, Math.min(24_000, resolved.contextWindow()));
+            ConversationCompactor.CompactResult compacted = ConversationCompactor.compact(activeTurns, maxChars, 4);
+            StringBuilder summaryBuilder = new StringBuilder();
+            for (ChatHistory.Turn t : compacted.turns()) {
+                if (t == null || t.content() == null || t.content().isBlank()) continue;
+                if (summaryBuilder.length() > 0) summaryBuilder.append("\n\n");
+                if (summaryBuilder.length() == 0 && t.content().startsWith("[")) {
+                    summaryBuilder.append(t.content().trim());
+                } else {
+                    summaryBuilder.append(t.role()).append(": ").append(t.content().trim());
+                }
+            }
+            String summaryText = summaryBuilder.toString().trim();
+            if (summaryText.isBlank()) {
+                summaryText = "Compacted " + activeTurns.size() + " prior messages into rolling context checkpoint.";
+            }
+            if (summaryText.length() > maxChars) {
+                summaryText = summaryText.substring(0, maxChars) + "\n…[truncated]";
+            }
+            if (activeClient != null) {
+                activeClient.replaceHistoryWithSummary(summaryText);
+            }
+            int tokensAfter = Math.max(1, summaryText.length() / 4);
+            sessionLastUsedTokens.put(sessionId, (long) tokensAfter);
+            history.logCompaction(
+                    tokensBefore, tokensAfter, resolved.contextWindow(),
+                    nullToEmpty(cfg.getModel()), false, "summary", summaryText);
+            String msg = (isAuto ? "Auto-compacted" : "Compacted")
+                    + " session context (~" + tokensBefore + " -> ~" + tokensAfter + " tokens).";
+            return ok()
+                    .put("sessionId", sessionId)
+                    .put("compacted", true)
+                    .put("auto", isAuto)
+                    .put("strategy", "summary")
+                    .put("tokensBefore", tokensBefore)
+                    .put("tokensAfter", tokensAfter)
+                    .put("contextWindow", resolved.contextWindow())
+                    .put("summary", summaryText)
+                    .put("message", msg);
+        }
+
         handleSessionsClearContext(MAPPER.createObjectNode().put("sessionId", sessionId));
         return ok()
                 .put("sessionId", sessionId)
                 .put("compacted", true)
+                .put("auto", isAuto)
                 .put("strategy", "reset")
+                .put("tokensBefore", 0)
+                .put("tokensAfter", 0)
+                .put("contextWindow", resolved.contextWindow())
+                .put("summary", "")
                 .put("message", "Reset in-memory session context window; transcript history preserved on disk.");
     }
 
@@ -1368,15 +1581,26 @@ public final class MobileHarnessEngine implements AutoCloseable {
                         + "::" + nullToEmpty(config.getCredentialName());
                 DirectLlmClient client = sessionClients.computeIfAbsent(clientKey,
                         ignored -> new DirectLlmClient(config, MAPPER, workDir));
+                ResolvedContextBudget resolvedBudget = resolveContextBudget(config, client);
+                client.setContextWindowTokens(resolvedBudget.contextWindow());
                 client.setTranscriptSessionId(sessionId);
                 client.setCancelSignal(cancelled);
+                final long[] firstTokenAtMs = {0L};
+                final long[] thinkingStartMs = {0L};
+                final long[] thinkingEndMs = {0L};
                 client.setOutputConsumer(chunk -> {
                     if (chunk != null && !chunk.isEmpty()) {
+                        long now = System.currentTimeMillis();
+                        if (firstTokenAtMs[0] == 0L) firstTokenAtMs[0] = now;
                         emit("text", n -> n.put("delta", chunk));
                     }
                 });
                 client.setThinkingConsumer(chunk -> {
                     if (chunk != null && !chunk.isEmpty()) {
+                        long now = System.currentTimeMillis();
+                        if (firstTokenAtMs[0] == 0L) firstTokenAtMs[0] = now;
+                        if (thinkingStartMs[0] == 0L) thinkingStartMs[0] = now;
+                        thinkingEndMs[0] = now;
                         emit("thinking", n -> n.put("delta", chunk));
                     }
                 });
@@ -1386,6 +1610,8 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 String currentUserInput = effectiveMessage;
                 DirectLlmClient.StreamResult lastResult = null;
                 MobileVisualStallTracker visualStall = new MobileVisualStallTracker();
+                boolean overflowRetried = false;
+                long totalToolMs = 0L;
 
                 for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
                     if (cancelled.get()) {
@@ -1393,6 +1619,29 @@ public final class MobileHarnessEngine implements AutoCloseable {
                         return;
                     }
                     final int roundIdx = round;
+                    ResolvedContextBudget roundBudget = resolveContextBudget(config, client);
+                    client.setContextWindowTokens(roundBudget.contextWindow());
+                    if (config.isAutoCompactEnabled() && client.getHistorySize() > 2) {
+                        long estInput = Math.max(
+                                client.lastRequestEstimateTokens(),
+                                sessionLastUsedTokens.getOrDefault(sessionId, 0L))
+                                + (currentUserInput == null ? 0L : currentUserInput.length() / 4L);
+                        if (estInput >= roundBudget.inputBudgetTokens()) {
+                            emit("phase", n -> n.put("phase", "compacting"));
+                            ObjectNode compRes = compactSessionInternal(sessionId, config, client, true);
+                            if (compRes.path("compacted").asBoolean(false)) {
+                                emit("compaction", n -> {
+                                    n.put("auto", true);
+                                    n.put("strategy", compRes.path("strategy").asText("summary"));
+                                    n.put("tokensBefore", compRes.path("tokensBefore").asInt(0));
+                                    n.put("tokensAfter", compRes.path("tokensAfter").asInt(0));
+                                    n.put("contextWindow", compRes.path("contextWindow").asInt(roundBudget.contextWindow()));
+                                    n.put("message", compRes.path("message").asText("Compacted session context."));
+                                    n.put("summary", compRes.path("summary").asText(""));
+                                });
+                            }
+                        }
+                    }
                     emit("phase", n -> n.put("phase", roundIdx == 0 ? "generating" : "continuing"));
 
                     DirectLlmClient.StreamResult result = client.streamChat(
@@ -1402,6 +1651,29 @@ public final class MobileHarnessEngine implements AutoCloseable {
                             pendingResults,
                             null,
                             round == 0 ? attachments : List.of());
+                    if (result.failed && result.isContextOverflow() && !overflowRetried && !cancelled.get()) {
+                        overflowRetried = true;
+                        emit("phase", n -> n.put("phase", "compacting"));
+                        ObjectNode compRes = compactSessionInternal(sessionId, config, client, true);
+                        if (compRes.path("compacted").asBoolean(false)) {
+                            emit("compaction", n -> {
+                                n.put("auto", true);
+                                n.put("strategy", compRes.path("strategy").asText("summary"));
+                                n.put("tokensBefore", compRes.path("tokensBefore").asInt(0));
+                                n.put("tokensAfter", compRes.path("tokensAfter").asInt(0));
+                                n.put("contextWindow", compRes.path("contextWindow").asInt(roundBudget.contextWindow()));
+                                n.put("message", compRes.path("message").asText("Recovered from context overflow by compacting."));
+                                n.put("summary", compRes.path("summary").asText(""));
+                            });
+                            result = client.streamChat(
+                                    currentUserInput,
+                                    systemPrompt,
+                                    toolDefs.isEmpty() ? null : toolDefs,
+                                    pendingResults,
+                                    null,
+                                    round == 0 ? attachments : List.of());
+                        }
+                    }
                     if (result.failed && !result.cancelled && !cancelled.get()) {
                         SessionModelLadder ladder = SessionModelLadder.load(sessionId, workDir);
                         if (ladder.enabled() && !ladder.rungs().isEmpty()) {
@@ -1443,9 +1715,14 @@ public final class MobileHarnessEngine implements AutoCloseable {
                     if (result.inputTokens > 0 || result.outputTokens > 0) {
                         final long pTok = result.inputTokens;
                         final long cTok = result.outputTokens;
+                        if (pTok > 0) {
+                            sessionLastUsedTokens.put(sessionId, pTok + Math.max(0L, cTok));
+                        }
                         emit("usage", n -> n
                                 .put("promptTokens", pTok)
                                 .put("completionTokens", cTok)
+                                .put("inputTokens", pTok)
+                                .put("outputTokens", cTok)
                                 .put("totalTokens", pTok + cTok));
                     }
 
@@ -1496,6 +1773,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
                             toolOut = new ToolCallResultInput(callId, toolName,
                                     "Unknown tool: " + toolName, true);
                         }
+                        totalToolMs += Math.max(0L, System.currentTimeMillis() - toolStartMs);
 
                         // Device-Peer Hybrid Escalation: track visual stalls across tool screenshots.
                         if (toolOut.hasImageAttachments()) {
@@ -1566,10 +1844,19 @@ public final class MobileHarnessEngine implements AutoCloseable {
                     history.logAssistantMessage(finalText, 0, elapsed);
                 }
                 final DirectLlmClient.StreamResult summary = lastResult;
+                final long prefillMs = firstTokenAtMs[0] > startMs ? (firstTokenAtMs[0] - startMs) : 0L;
+                final long thinkingMs = (thinkingStartMs[0] > 0L && thinkingEndMs[0] >= thinkingStartMs[0])
+                        ? (thinkingEndMs[0] - thinkingStartMs[0]) : 0L;
+                final long toolMsFinal = totalToolMs;
+                final long decodeMs = Math.max(0L, elapsed - prefillMs - thinkingMs - toolMsFinal);
                 emit("done", n -> {
                     n.put("cancelled", false);
                     n.put("text", finalText);
                     n.put("elapsedMs", elapsed);
+                    if (prefillMs > 0L) n.put("prefillMs", prefillMs);
+                    if (thinkingMs > 0L) n.put("thinkingMs", thinkingMs);
+                    if (decodeMs > 0L) n.put("decodeMs", decodeMs);
+                    if (toolMsFinal > 0L) n.put("toolMs", toolMsFinal);
                     if (summary != null) {
                         n.put("inputTokens", summary.inputTokens);
                         n.put("outputTokens", summary.outputTokens);

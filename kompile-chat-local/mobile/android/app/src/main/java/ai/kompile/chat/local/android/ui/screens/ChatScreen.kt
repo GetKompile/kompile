@@ -711,7 +711,14 @@ fun ChatScreen(
                                 onClick = { harnessVm.compactSession() },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             ) {
-                                Text("Ctx ${harnessContextBudget.percentUsed.toInt()}% · Compact", style = MaterialTheme.typography.labelMedium)
+                                val usedTok = harnessContextBudget.estimatedTokens
+                                val maxTok = harnessContextBudget.contextWindowTokens
+                                val usedStr = if (usedTok >= 1_000L) String.format(java.util.Locale.US, "%.1fk", usedTok / 1000.0) else "$usedTok"
+                                val maxStr = if (maxTok >= 1_000) "${maxTok / 1_000}k" else "$maxTok"
+                                Text(
+                                    "Ctx ${harnessContextBudget.percentUsed.toInt()}% ($usedStr/$maxStr) · Compact",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
                             }
                         }
                         item {
@@ -1906,6 +1913,34 @@ private fun MessageRow(
     isSpeaking: Boolean = false,
     onToggleSpeak: (() -> Unit)? = null,
 ) {
+    if (msg.role == "compaction") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(1.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant)
+            )
+            Text(
+                text = msg.content.ifBlank { "Context compacted" },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(1.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant)
+            )
+        }
+        return
+    }
     val isUser = msg.role == "user"
 
     Column(modifier = Modifier.fillMaxWidth()) {

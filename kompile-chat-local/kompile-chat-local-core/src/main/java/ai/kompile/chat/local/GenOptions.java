@@ -21,6 +21,7 @@ public final class GenOptions {
     private final double topP;
     private final int topK;
     private final long seed;
+    private final int maxContextTokens;
 
     private GenOptions(Builder b) {
         this.temperature = b.temperature;
@@ -28,6 +29,7 @@ public final class GenOptions {
         this.topP = b.topP;
         this.topK = b.topK;
         this.seed = b.seed;
+        this.maxContextTokens = b.maxContextTokens;
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────────
@@ -49,6 +51,12 @@ public final class GenOptions {
      * When {@code -1} the seed field is omitted from {@link #toOptionsJson()}.
      */
     public long seed() { return seed; }
+
+    /**
+     * Optional context-window ceiling (tokens) used by {@link ChatEngine} to trim oldest turns
+     * before overflowing the local KV cache, or {@code 0} to use the engine default.
+     */
+    public int maxContextTokens() { return maxContextTokens; }
 
     // ── JSON serialisation ────────────────────────────────────────────────────
 
@@ -110,6 +118,7 @@ public final class GenOptions {
         private double topP = 0.9;
         private int topK = 40;
         private long seed = -1L;
+        private int maxContextTokens = 0;
 
         public Builder temperature(double temperature) {
             this.temperature = temperature;
@@ -133,6 +142,11 @@ public final class GenOptions {
 
         public Builder seed(long seed) {
             this.seed = seed;
+            return this;
+        }
+
+        public Builder maxContextTokens(int maxContextTokens) {
+            this.maxContextTokens = Math.max(0, maxContextTokens);
             return this;
         }
 

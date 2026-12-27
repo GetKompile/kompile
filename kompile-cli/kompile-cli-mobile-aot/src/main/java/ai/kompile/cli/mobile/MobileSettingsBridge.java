@@ -16,6 +16,7 @@ import ai.kompile.cli.main.chat.ScheduledLoopManager;
 import ai.kompile.cli.main.chat.SessionModelLadder;
 import ai.kompile.cli.main.chat.config.AutoCompactSettings;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.ModelContextResolver;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.exec.ChatSessionStateStore;
 import ai.kompile.cli.main.chat.exec.WebCommandResolver;
@@ -53,6 +54,7 @@ final class MobileSettingsBridge {
     private final Path kompileHome;
     private final Path workDir;
     private final ChatSessionStateStore sessionStateStore = new ChatSessionStateStore();
+    private final ModelContextResolver modelContextResolver = new ModelContextResolver();
     private final Map<String, MessageQueue> sessionQueues = new ConcurrentHashMap<>();
     private final Map<String, ScheduledLoopManager> sessionLoops = new ConcurrentHashMap<>();
 
@@ -230,6 +232,8 @@ final class MobileSettingsBridge {
     // ── Auto-Compact & Session State (Plan Mode / Thinking) ───────────────────
 
     ObjectNode getAutoCompact(ChatConfig cfg) {
+        ModelContextResolver.ModelLimits limits = modelContextResolver.resolveLimits(cfg, null);
+        int modelMaxContextWindow = modelContextResolver.resolveNativeMaxContextWindow(cfg, null);
         ObjectNode out = ok();
         ObjectNode ac = out.putObject("autoCompact");
         ac.put("enabled", cfg.isAutoCompactEnabled());
@@ -237,32 +241,79 @@ final class MobileSettingsBridge {
         ac.put("reserveTokens", cfg.getCompactionReserveTokens());
         ac.put("contextWindowTokens", cfg.getContextWindowTokens());
         ac.put("maxOutputTokens", cfg.getMaxOutputTokens());
+        ac.put("effectiveContextWindow", limits.contextWindow());
+        ac.put("effectiveMaxOutputTokens", limits.maxOutputTokens());
+        ac.put("modelMaxContextWindow", modelMaxContextWindow);
         ac.put("localMode", cfg.getLocalCompactionMode());
         return out;
     }
 
     ObjectNode setAutoCompact(ChatConfig cfg, JsonNode params) throws IOException {
-        if (params.has("enabled") && params.get("enabled").isBoolean()) {
-            cfg.setAutoCompactEnabled(params.get("enabled").asBoolean());
+        boolean nextEnabled = cfg.isAutoCompactEnabled();
+        double nextThreshold = cfg.getAutoCompactThreshold();
+        int nextReserve = cfg.getCompactionReserveTokens();
+        int nextContextWindow = cfg.getContextWindowTokens();
+        int nextMaxOutput = cfg.getMaxOutputTokens();
+        String nextLocalMode = cfg.getLocalCompactionMode();
+
+        try {
+            if (params.has("enabled") && params.get("enabled").isBoolean()) {
+                nextEnabled = params.get("enabled").asBoolean();
+            }
+            if (params.has("threshold") && !params.get("threshold").isNull()) {
+                String raw = params.get("threshold").asText("");
+                if (!raw.isBlank()) {
+                    nextThreshold = AutoCompactSettings.parseThreshold(raw);
+                }
+            }
+            if (params.has("reserveTokens") && !params.get("reserveTokens").isNull()) {
+                nextReserve = AutoCompactSettings.parseTokens(params.get("reserveTokens").asText("auto"));
+            }
+            if (params.has("contextWindowTokens") && !params.get("contextWindowTokens").isNull()) {
+                nextContextWindow = AutoCompactSettings.parseTokens(params.get("contextWindowTokens").asText("auto"));
+            }
+            if (params.has("maxOutputTokens") && !params.get("maxOutputTokens").isNull()) {
+                nextMaxOutput = AutoCompactSettings.parseTokens(params.get("maxOutputTokens").asText("auto"));
+            }
+            if (params.has("localMode") && params.get("localMode").isTextual()) {
+                nextLocalMode = AutoCompactSettings.parseLocalMode(params.get("localMode").asText());
+            }
+        } catch (IllegalArgumentException e) {
+            return errorNode(e.getMessage() != null ? e.getMessage() : "Invalid auto-compact parameter.");
         }
-        if (params.has("threshold") && !params.get("threshold").isNull()) {
-            String raw = params.get("threshold").asText("");
-            if (!raw.isBlank()) {
-                cfg.setAutoCompactThreshold(AutoCompactSettings.parseThreshold(raw));
+
+        int modelMaxContextWindow = modelContextResolver.resolveNativeMaxContextWindow(cfg, null);
+        if (nextContextWindow > 0) {
+            if (nextContextWindow < 512) {
+                return errorNode("Context window must be at least 512 tokens (got " + nextContextWindow + ").");
+            }
+            if (modelMaxContextWindow > 0 && nextContextWindow > modelMaxContextWindow) {
+                return errorNode("Context window " + nextContextWindow
+                        + " exceeds the active model's maximum of " + modelMaxContextWindow + " tokens.");
             }
         }
-        if (params.has("reserveTokens") && !params.get("reserveTokens").isNull()) {
-            cfg.setCompactionReserveTokens(AutoCompactSettings.parseTokens(params.get("reserveTokens").asText("auto")));
+
+        int effectiveContextWindow = nextContextWindow > 0
+                ? nextContextWindow
+                : (modelMaxContextWindow > 0
+                        ? modelMaxContextWindow
+                        : modelContextResolver.resolveLimits(cfg, null).contextWindow());
+        if (nextMaxOutput > 0) {
+            if (nextMaxOutput < 64) {
+                return errorNode("Max output tokens must be at least 64 (got " + nextMaxOutput + ").");
+            }
+            if (effectiveContextWindow > 0 && nextMaxOutput >= effectiveContextWindow) {
+                return errorNode("Max output tokens (" + nextMaxOutput
+                        + ") must be less than the effective context window (" + effectiveContextWindow + ").");
+            }
         }
-        if (params.has("contextWindowTokens") && !params.get("contextWindowTokens").isNull()) {
-            cfg.setContextWindowTokens(AutoCompactSettings.parseTokens(params.get("contextWindowTokens").asText("auto")));
-        }
-        if (params.has("maxOutputTokens") && !params.get("maxOutputTokens").isNull()) {
-            cfg.setMaxOutputTokens(AutoCompactSettings.parseTokens(params.get("maxOutputTokens").asText("auto")));
-        }
-        if (params.has("localMode") && params.get("localMode").isTextual()) {
-            cfg.setLocalCompactionMode(AutoCompactSettings.parseLocalMode(params.get("localMode").asText()));
-        }
+
+        cfg.setAutoCompactEnabled(nextEnabled);
+        cfg.setAutoCompactThreshold(nextThreshold);
+        cfg.setCompactionReserveTokens(nextReserve);
+        cfg.setContextWindowTokens(nextContextWindow);
+        cfg.setMaxOutputTokens(nextMaxOutput);
+        cfg.setLocalCompactionMode(nextLocalMode);
         cfg.saveGlobal();
         return getAutoCompact(cfg);
     }

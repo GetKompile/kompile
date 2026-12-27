@@ -141,9 +141,14 @@ struct ChatView: View {
                 Button {
                     Task { await harnessVm.compactActiveSession() }
                 } label: {
-                    Label(String(format: "Ctx %.0f%%", harnessVm.contextBudget.percentUsed), systemImage: "arrow.down.right.and.arrow.up.left")
+                    let b = harnessVm.contextBudget
+                    let usedK = b.usedTokens >= 1000 ? String(format: "%.1fk", Double(b.usedTokens) / 1000.0) : "\(b.usedTokens)"
+                    let maxK = b.maxTokens >= 1000 ? "\(b.maxTokens / 1000)k" : "\(b.maxTokens)"
+                    Label(String(format: "Ctx %.0f%% (%@/%@)", b.percentUsed, usedK, maxK),
+                          systemImage: "arrow.down.right.and.arrow.up.left")
                 }
                 .buttonStyle(.bordered)
+                .tint(harnessVm.contextBudget.percentUsed >= 80 ? .orange : .secondary)
 
                 Button {
                     showSessionInsights = true
@@ -290,6 +295,19 @@ struct ChatView: View {
 
     @ViewBuilder
     private func harnessMessageBubble(_ msg: HarnessChatTurnMessage) -> some View {
+        if msg.role == "compaction" {
+            HStack(spacing: 8) {
+                Rectangle().fill(Color.secondary.opacity(0.3)).frame(height: 1)
+                Label(msg.content.isEmpty ? "Context compacted" : msg.content, systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                Rectangle().fill(Color.secondary.opacity(0.3)).frame(height: 1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+        } else {
         let isUser = msg.role == "user"
         let speakId = "harness-\(msg.id.uuidString)"
         let isSpeaking = harnessVm.speakingMessageId == speakId
@@ -335,6 +353,7 @@ struct ChatView: View {
             if !isUser { Spacer(minLength: 36) }
         }
         .padding(.horizontal, 16)
+        }
     }
 
     private var attachmentsBar: some View {

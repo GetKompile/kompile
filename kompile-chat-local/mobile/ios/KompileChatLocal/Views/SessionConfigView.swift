@@ -96,9 +96,46 @@ struct SessionConfigView: View {
             }
             Toggle("Auto-Compact", isOn: $harnessVm.sessionSettings.autoCompactEnabled)
             Stepper("Compact Threshold: \(harnessVm.sessionSettings.autoCompactThresholdPct)%",
-                    value: $harnessVm.sessionSettings.autoCompactThresholdPct, in: 40...95, step: 5)
-            Button("Save Session Settings") {
-                Task { await harnessVm.saveSessionSettings(harnessVm.sessionSettings) }
+                    value: $harnessVm.sessionSettings.autoCompactThresholdPct, in: 50...95, step: 5)
+            Picker("Local Compaction", selection: $harnessVm.sessionSettings.localMode) {
+                Text("Tiered").tag("tiered")
+                Text("Fast").tag("fast")
+            }
+            HStack {
+                Text("Context Window")
+                Spacer()
+                TextField("auto (0)", value: $harnessVm.sessionSettings.contextWindowTokens, format: .number)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 110)
+            }
+            HStack {
+                Text("Max Output")
+                Spacer()
+                TextField("auto (0)", value: $harnessVm.sessionSettings.maxOutputTokens, format: .number)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 110)
+            }
+            if harnessVm.sessionSettings.modelMaxContextWindow > 0 {
+                Text("Active: \(harnessVm.sessionSettings.effectiveContextWindow) · Model max: \(harnessVm.sessionSettings.modelMaxContextWindow) tokens (0 = auto)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if let err = harnessVm.errorBanner, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Button("Save Session Settings") {
+                    Task { await harnessVm.saveSessionSettings(harnessVm.sessionSettings) }
+                }
+                Spacer()
+                Button("Compact Now") {
+                    Task { await harnessVm.compactActiveSession() }
+                }
+                .buttonStyle(.bordered)
             }
         }
     }

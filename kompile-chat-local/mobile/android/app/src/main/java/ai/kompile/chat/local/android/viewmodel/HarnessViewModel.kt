@@ -1099,14 +1099,17 @@ class HarnessViewModel @JvmOverloads constructor(
                 if (!HarnessJsonParser.bool(obj, "ok")) throw IllegalStateException(HarnessJsonParser.str(obj, "error"))
                 val loaded = HarnessJsonParser.list(obj, "turns").mapNotNull { entry ->
                     val t = entry as? Map<*, *> ?: return@mapNotNull null
+                    val role = HarnessJsonParser.str(t, "role", "assistant")
+                    val rawContent = HarnessJsonParser.str(t, "content")
                     UiMessage(
-                        role = HarnessJsonParser.str(t, "role", "assistant"),
-                        content = HarnessJsonParser.str(t, "content"),
+                        role = role,
+                        content = if (role == "compaction") formatCompactionDivider(rawContent) else rawContent,
                     )
                 }
                 _activeSessionId.value = sessionId
                 _messages.value = loaded
                 _streamingState.value = null
+                refreshSessionStateAndBudget()
             }.onFailure { _errorBanner.value = it.message }
         }
     }
@@ -1301,6 +1304,12 @@ class HarnessViewModel @JvmOverloads constructor(
                                     totalTokens = HarnessJsonParser.longVal(ev, "totalTokens"),
                                 )
                             }
+                            "compaction" -> {
+                                val msg = HarnessJsonParser.str(ev, "message", "Context compacted")
+                                _messages.value = _messages.value + UiMessage(role = "compaction", content = msg)
+                                _statusBanner.value = msg
+                                refreshSessionStateAndBudget()
+                            }
                             "error" -> {
                                 _errorBanner.value = HarnessJsonParser.str(ev, "error", "Provider error")
                                 done = true
@@ -1415,9 +1424,27 @@ class HarnessViewModel @JvmOverloads constructor(
             runCatching {
                 val raw = gateway.callJson("chat.compact", json("sessionId" to _activeSessionId.value))
                 val obj = HarnessJsonParser.parseObject(raw)
-                _statusBanner.value = HarnessJsonParser.str(obj, "message", "Compacted context")
+                val msg = HarnessJsonParser.str(obj, "message", "Compacted context")
+                _statusBanner.value = msg
+                if (HarnessJsonParser.bool(obj, "compacted")) {
+                    _messages.value = _messages.value + UiMessage(role = "compaction", content = msg)
+                }
                 refreshSessionStateAndBudget()
             }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    private fun formatCompactionDivider(raw: String): String {
+        if (raw.isBlank()) return "Context compacted"
+        val obj = runCatching { HarnessJsonParser.parseObject(raw) }.getOrNull() ?: return raw
+        val before = HarnessJsonParser.longVal(obj, "tokensBefore")
+        val after = HarnessJsonParser.longVal(obj, "tokensAfter")
+        val strategy = HarnessJsonParser.str(obj, "strategy")
+        return if (before > 0L || after > 0L) {
+            val tag = if (strategy.isNotBlank()) " ($strategy)" else ""
+            "Context compacted$tag: ~$before -> ~$after tokens"
+        } else {
+            "Context compacted"
         }
     }
 
@@ -1554,15 +1581,36 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
-    fun saveAutoCompact(enabled: Boolean, thresholdPercent: Int, localMode: String) {
+    fun saveAutoCompact(
+        enabled: Boolean,
+        thresholdPercent: Int,
+        localMode: String,
+        contextWindowTokens: Int? = null,
+        maxOutputTokens: Int? = null,
+    ) {
         viewModelScope.launch {
             runCatching {
-                val raw = gateway.callJson(
-                    "settings.autocompact_set",
-                    json("enabled" to enabled, "threshold" to "$thresholdPercent%", "localMode" to localMode),
+                val params = mutableMapOf<String, Any?>(
+                    "enabled" to enabled,
+                    "threshold" to "${thresholdPercent.coerceIn(50, 95)}%",
+                    "localMode" to localMode,
                 )
-                _autoCompact.value = HarnessParityJsonParser.parseAutoCompact(raw)
-                _statusBanner.value = "Saved auto-compact settings"
+                if (contextWindowTokens != null) {
+                    params["contextWindowTokens"] = if (contextWindowTokens > 0) contextWindowTokens.toString() else "auto"
+                }
+                if (maxOutputTokens != null) {
+                    params["maxOutputTokens"] = if (maxOutputTokens > 0) maxOutputTokens.toString() else "auto"
+                }
+                val raw = gateway.callJson("settings.autocompact_set", json(*params.entries.map { it.key to it.value }.toTypedArray()))
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (!HarnessJsonParser.bool(obj, "ok")) {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Invalid auto-compact settings")
+                } else {
+                    _errorBanner.value = null
+                    _autoCompact.value = HarnessParityJsonParser.parseAutoCompact(raw)
+                    _statusBanner.value = "Saved auto-compact settings"
+                    refreshSessionStateAndBudget()
+                }
             }.onFailure { _errorBanner.value = it.message }
         }
     }

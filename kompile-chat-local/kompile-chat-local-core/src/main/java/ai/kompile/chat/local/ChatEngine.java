@@ -41,6 +41,7 @@ public final class ChatEngine {
 
     private static final String THINK_OPEN = "<think>";
     private static final String THINK_CLOSE = "</think>";
+    private static final int DEFAULT_LOCAL_CONTEXT_TOKENS = 8_192;
 
     private final InferenceRouter router;
     private final GraphToolBackend bridge;
@@ -144,6 +145,7 @@ public final class ChatEngine {
             working.add(0, Message.system(systemPrompt));
         }
         working.add(Message.user(userInput));
+        working = trimWorkingHistory(working, opts);
 
         List<ToolRound> rounds = new ArrayList<>();
         List<ProtocolExchange> exchanges = new ArrayList<>();
@@ -164,6 +166,7 @@ public final class ChatEngine {
         events.onStatus("tools_available");
         String toolsJson = bridge.catalogJson();
         for (int round = 0; round < maxToolRounds; round++) {
+            working = trimWorkingHistory(working, opts);
             events.onStatus("planning_tool_use");
             ChatResponse response = generateWithProtocolRetry(
                     working, toolsJson, ChatRequest.ToolChoice.AUTO, opts, exchanges, events);
@@ -357,6 +360,57 @@ public final class ChatEngine {
             inThinking = false;
             done = true;
         }
+    }
+
+    /**
+     * Bound working history to the model's context budget, preserving the system prompt and the
+     * most recent turns while dropping oldest complete exchanges (and any orphaned tool results).
+     */
+    static List<Message> trimWorkingHistory(List<Message> messages, GenOptions opts) {
+        if (messages == null || messages.size() <= 2) {
+            return messages == null ? new ArrayList<>() : new ArrayList<>(messages);
+        }
+        int contextWindow = (opts != null && opts.maxContextTokens() > 0)
+                ? opts.maxContextTokens()
+                : DEFAULT_LOCAL_CONTEXT_TOKENS;
+        int requestedMaxOut = opts != null ? Math.max(256, opts.maxTokens()) : 1024;
+        int reserve = Math.min(requestedMaxOut, Math.max(256, contextWindow / 2));
+        int inputBudget = Math.max(512, contextWindow - reserve - 128);
+
+        int total = 0;
+        for (Message m : messages) {
+            total += estimateMessageTokens(m);
+        }
+        if (total <= inputBudget) {
+            return new ArrayList<>(messages);
+        }
+
+        List<Message> trimmed = new ArrayList<>(messages);
+        int startIdx = "system".equals(trimmed.get(0).role()) ? 1 : 0;
+        while (total > inputBudget && trimmed.size() - startIdx > 2) {
+            Message removed = trimmed.remove(startIdx);
+            total -= estimateMessageTokens(removed);
+            while (trimmed.size() - startIdx > 2 && "tool".equals(trimmed.get(startIdx).role())) {
+                Message orphan = trimmed.remove(startIdx);
+                total -= estimateMessageTokens(orphan);
+            }
+        }
+        return trimmed;
+    }
+
+    private static int estimateMessageTokens(Message msg) {
+        if (msg == null) return 8;
+        int chars = msg.content() == null ? 0 : msg.content().length();
+        if (msg.toolCalls() != null && !msg.toolCalls().isEmpty()) {
+            for (ChatToolCall call : msg.toolCalls()) {
+                if (call == null) continue;
+                chars += (call.name() == null ? 0 : call.name().length()) + 24;
+                if (call.arguments() != null && !call.arguments().isEmpty()) {
+                    chars += MiniJson.write(call.arguments()).length();
+                }
+            }
+        }
+        return Math.max(8, chars / 4 + 12);
     }
 
     private static boolean hasGraphToolIntent(List<Message> history, String userInput) {

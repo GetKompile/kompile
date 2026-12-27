@@ -204,4 +204,81 @@ class MobileHarnessParityTest {
             assertTrue(roleDel.path("deleted").asBoolean());
         }
     }
+
+    @Test
+    void contextBudgetValidatesModelCeilingAndCompactionSummarizesWithDivider() throws Exception {
+        Path home = Files.createDirectories(temp.resolve("home-compact"));
+        Path work = Files.createDirectories(temp.resolve("work-compact"));
+        try (MobileHarnessEngine engine = new MobileHarnessEngine(home, work, "")) {
+            // Configure a known model so ModelContextResolver resolves its real ceiling (gpt-4o-mini = 128k).
+            JsonNode cfgSet = call(engine, "config.set",
+                    "{\"provider\":\"openai\",\"model\":\"gpt-4o-mini\"}");
+            assertTrue(cfgSet.path("ok").asBoolean(), cfgSet.toString());
+
+            JsonNode acGet = call(engine, "settings.autocompact_get", "{}");
+            assertTrue(acGet.path("ok").asBoolean(), acGet.toString());
+            int modelMax = acGet.path("autoCompact").path("modelMaxContextWindow").asInt();
+            assertEquals(128_000, modelMax);
+
+            // Reject below minimum, above model maximum, and maxOutput >= contextWindow
+            JsonNode tooSmall = call(engine, "settings.autocompact_set", "{\"contextWindowTokens\":\"256\"}");
+            assertFalse(tooSmall.path("ok").asBoolean());
+            JsonNode tooLarge = call(engine, "settings.autocompact_set", "{\"contextWindowTokens\":\"500000\"}");
+            assertFalse(tooLarge.path("ok").asBoolean());
+            JsonNode outputTooBig = call(engine, "settings.autocompact_set",
+                    "{\"contextWindowTokens\":\"32768\",\"maxOutputTokens\":\"32768\"}");
+            assertFalse(outputTooBig.path("ok").asBoolean());
+
+            // Accept valid custom context window & max output
+            JsonNode valid = call(engine, "settings.autocompact_set",
+                    "{\"contextWindowTokens\":\"32768\",\"maxOutputTokens\":\"4096\",\"threshold\":\"75%\"}");
+            assertTrue(valid.path("ok").asBoolean(), valid.toString());
+            assertEquals(32_768, valid.path("autoCompact").path("effectiveContextWindow").asInt());
+            assertEquals(4_096, valid.path("autoCompact").path("effectiveMaxOutputTokens").asInt());
+
+            // Seed a multi-turn transcript and verify budget + summarization compaction + persistent divider
+            ai.kompile.cli.main.chat.ChatHistory hist = new ai.kompile.cli.main.chat.ChatHistory("sess-compact");
+            hist.open("", "openai", false, work);
+            String bigBlock = "Detailed architectural discussion about distributed consensus and storage. ".repeat(180);
+            for (int i = 0; i < 6; i++) {
+                hist.logUserMessage("Question #" + i + ": " + bigBlock);
+                hist.logAssistantMessage("Answer #" + i + ": " + bigBlock, 0, 120L);
+            }
+            hist.close();
+
+            JsonNode budgetBefore = call(engine, "chat.context_budget", "{\"sessionId\":\"sess-compact\"}");
+            assertTrue(budgetBefore.path("ok").asBoolean());
+            assertEquals(32_768, budgetBefore.path("contextWindowTokens").asInt());
+            assertEquals(32_768, budgetBefore.path("maxTokens").asInt());
+            assertEquals(128_000, budgetBefore.path("modelMaxContextWindow").asInt());
+            assertTrue(budgetBefore.path("inputBudgetTokens").asInt() > 0);
+            long usedBefore = budgetBefore.path("estimatedTokens").asLong();
+            assertEquals(usedBefore, budgetBefore.path("usedTokens").asLong());
+            assertTrue(usedBefore > 10_000L, "Expected sizable pre-compaction window, got " + usedBefore);
+
+            JsonNode compacted = call(engine, "chat.compact", "{\"sessionId\":\"sess-compact\"}");
+            assertTrue(compacted.path("ok").asBoolean(), compacted.toString());
+            assertEquals("summary", compacted.path("strategy").asText());
+            assertTrue(compacted.path("tokensAfter").asInt() < compacted.path("tokensBefore").asInt(),
+                    "Expected compaction to shrink token count: " + compacted);
+            assertFalse(compacted.path("summary").asText("").isBlank());
+
+            // Budget after compaction reflects the smaller post-compaction window, not full pre-compaction file
+            JsonNode budgetAfter = call(engine, "chat.context_budget", "{\"sessionId\":\"sess-compact\"}");
+            assertTrue(budgetAfter.path("estimatedTokens").asLong() < usedBefore,
+                    "Expected post-compaction budget to drop: before=" + usedBefore + " after=" + budgetAfter);
+
+            // sessions.read preserves the persisted [compaction] divider
+            JsonNode sessionRead = call(engine, "sessions.read", "{\"sessionId\":\"sess-compact\"}");
+            assertTrue(sessionRead.path("ok").asBoolean());
+            boolean foundDivider = false;
+            for (JsonNode turn : sessionRead.path("turns")) {
+                if ("compaction".equals(turn.path("role").asText())) {
+                    foundDivider = true;
+                    break;
+                }
+            }
+            assertTrue(foundDivider, "Expected persisted compaction divider in sessions.read");
+        }
+    }
 }

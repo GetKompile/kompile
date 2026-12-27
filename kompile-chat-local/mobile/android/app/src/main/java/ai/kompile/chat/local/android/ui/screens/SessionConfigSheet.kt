@@ -251,19 +251,48 @@ fun SessionConfigDialog(
                     5 -> {
                         var acEnabled by remember(autoCompact) { mutableStateOf(autoCompact.enabled) }
                         var threshold by remember(autoCompact) { mutableStateOf((autoCompact.threshold * 100).toInt().toString()) }
+                        var ctxWindowText by remember(autoCompact) { mutableStateOf(if (autoCompact.contextWindowTokens > 0) autoCompact.contextWindowTokens.toString() else "") }
+                        var maxOutText by remember(autoCompact) { mutableStateOf(if (autoCompact.maxOutputTokens > 0) autoCompact.maxOutputTokens.toString() else "") }
                         var localMode by remember(autoCompact) { mutableStateOf(autoCompact.localMode) }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("Auto-Compact Enabled")
                             Switch(checked = acEnabled, onCheckedChange = { acEnabled = it })
                         }
                         OutlinedTextField(value = threshold, onValueChange = { threshold = it }, label = { Text("Threshold % (50-95)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                        OutlinedTextField(
+                            value = ctxWindowText,
+                            onValueChange = { ctxWindowText = it },
+                            label = { Text("Context Window (blank/0 = auto)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                        )
+                        OutlinedTextField(
+                            value = maxOutText,
+                            onValueChange = { maxOutText = it },
+                            label = { Text("Max Output Tokens (blank/0 = auto)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                        )
+                        if (autoCompact.modelMaxContextWindow > 0) {
+                            Text(
+                                "Active: ${autoCompact.effectiveContextWindow} · Model max: ${autoCompact.modelMaxContextWindow} tokens",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(selected = localMode == "tiered", onClick = { localMode = "tiered" }, label = { Text("tiered") })
                             FilterChip(selected = localMode == "fast", onClick = { localMode = "fast" }, label = { Text("fast") })
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = {
-                                harnessVm.saveAutoCompact(acEnabled, threshold.toIntOrNull()?.coerceIn(50, 95) ?: 80, localMode)
+                                harnessVm.saveAutoCompact(
+                                    enabled = acEnabled,
+                                    thresholdPercent = threshold.toIntOrNull()?.coerceIn(50, 95) ?: 80,
+                                    localMode = localMode,
+                                    contextWindowTokens = ctxWindowText.trim().toIntOrNull() ?: 0,
+                                    maxOutputTokens = maxOutText.trim().toIntOrNull() ?: 0,
+                                )
                             }) { Text("Save Auto-Compact") }
                             OutlinedButton(onClick = { harnessVm.compactSession() }) { Text("Compact Now") }
                         }

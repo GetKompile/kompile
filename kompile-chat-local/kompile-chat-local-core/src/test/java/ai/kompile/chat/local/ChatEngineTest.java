@@ -465,6 +465,31 @@ class ChatEngineTest {
         }
     }
 
+    @Test
+    void testHistoryTrimmedToContextBudgetPreservingSystemAndLatestTurn() {
+        List<Message> history = new ArrayList<>();
+        history.add(Message.system("System prompt."));
+        String filler = "Long prior conversation turn with lots of detail. ".repeat(40);
+        for (int i = 0; i < 8; i++) {
+            history.add(Message.user("Old user #" + i + ": " + filler));
+            history.add(Message.assistant("Old assistant #" + i + ": " + filler));
+        }
+        history.add(Message.user("Latest user question"));
+
+        GenOptions tight = GenOptions.builder()
+                .maxTokens(512)
+                .maxContextTokens(1_536)
+                .build();
+        List<Message> trimmed = ChatEngine.trimWorkingHistory(history, tight);
+
+        assertTrue(trimmed.size() < history.size(), "Expected oldest turns to be trimmed");
+        assertEquals("system", trimmed.get(0).role(), "System prompt must be preserved");
+        assertEquals("Latest user question", trimmed.get(trimmed.size() - 1).content(),
+                "Latest user turn must be preserved");
+        assertFalse(trimmed.stream().anyMatch(m -> m.content().startsWith("Old user #0")),
+                "Oldest turn should have been dropped first");
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private Path buildAndSaveTinyGraph() throws Exception {
