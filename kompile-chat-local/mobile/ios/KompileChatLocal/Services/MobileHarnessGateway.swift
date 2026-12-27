@@ -558,6 +558,7 @@ protocol MobileHarnessGateway {
     func renameSession(sessionId: String, title: String) async -> Result<Void, Error>
     func clearSessionContext(sessionId: String) async -> Result<Void, Error>
     func deleteSession(sessionId: String) async -> Result<Void, Error>
+    func readSessionMessages(sessionId: String) async -> [HarnessChatTurnMessage]
     func fetchContextBudget(sessionId: String) async -> HarnessContextBudget
     func compactSession(sessionId: String) async -> Result<String, Error>
     func startChatTurn(

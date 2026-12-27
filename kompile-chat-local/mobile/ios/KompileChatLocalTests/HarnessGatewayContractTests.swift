@@ -73,6 +73,8 @@ final class HarnessGatewayContractTests: XCTestCase {
 
         await vm.compactActiveSession()
         XCTAssertEqual(vm.statusBanner, "Compacted 12 messages.")
+        XCTAssertEqual(vm.harnessMessages.last?.role, "compaction")
+        XCTAssertEqual(vm.harnessMessages.last?.content, "Compacted 12 messages.")
     }
 
     @MainActor
@@ -216,6 +218,7 @@ private final class StubHarnessGateway: MobileHarnessGateway {
     func renameSession(sessionId: String, title: String) async -> Result<Void, Error> { .success(()) }
     func clearSessionContext(sessionId: String) async -> Result<Void, Error> { .success(()) }
     func deleteSession(sessionId: String) async -> Result<Void, Error> { .success(()) }
+    func readSessionMessages(sessionId: String) async -> [HarnessChatTurnMessage] { [] }
     func fetchContextBudget(sessionId: String) async -> HarnessContextBudget {
         HarnessContextBudget(sessionId: sessionId, usedTokens: 100, maxTokens: 1000, percentUsed: 10, autoCompactEnabled: true, messageCount: 2)
     }
