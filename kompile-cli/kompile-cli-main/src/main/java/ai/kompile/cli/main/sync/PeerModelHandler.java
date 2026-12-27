@@ -229,8 +229,17 @@ public final class PeerModelHandler {
             return postLlmChat(running.toString(), requestPayload, "persistent-local-serving");
         }
 
-        // 2. Otherwise acquire an on-demand lease from the shared LocalServingRuntimePool.
+        // 2. Keep a warm persistent server alive across consecutive peer requests when enabled
+        //    so the persistent KV prefix cache stays hot across turns.
         ChatConfig cfg = new ChatConfig("kompile-local", null, modelId, null);
+        if (LocalModelManagerService.isPersistentServingEnabled()) {
+            URI warm = LocalModelManagerService.ensureWarmServer(kompileHome, cfg, 180);
+            if (warm != null) {
+                return postLlmChat(warm.toString(), requestPayload, "persistent-local-serving");
+            }
+        }
+
+        // 3. Otherwise acquire an on-demand lease from the shared LocalServingRuntimePool.
         try (LocalServingRuntimePool.Lease lease = LocalServingRuntimePool.acquire(cfg, 180)) {
             synchronized (lease.coordinationLock()) {
                 return postLlmChat(lease.baseUrl().toString(), requestPayload, "local-serving-pool");
@@ -324,8 +333,17 @@ public final class PeerModelHandler {
             return postLlmChatStream(running.toString(), requestPayload, "persistent-local-serving", deltaConsumer);
         }
 
-        // 2. Otherwise acquire an on-demand lease from the shared LocalServingRuntimePool.
+        // 2. Keep a warm persistent server alive across consecutive model_chat_stream requests
+        //    when enabled so the persistent KV prefix cache stays hot across turns.
         ChatConfig cfg = new ChatConfig("kompile-local", null, modelId, null);
+        if (LocalModelManagerService.isPersistentServingEnabled()) {
+            URI warm = LocalModelManagerService.ensureWarmServer(kompileHome, cfg, 180);
+            if (warm != null) {
+                return postLlmChatStream(warm.toString(), requestPayload, "persistent-local-serving", deltaConsumer);
+            }
+        }
+
+        // 3. Otherwise acquire an on-demand lease from the shared LocalServingRuntimePool.
         try (LocalServingRuntimePool.Lease lease = LocalServingRuntimePool.acquire(cfg, 180)) {
             synchronized (lease.coordinationLock()) {
                 return postLlmChatStream(lease.baseUrl().toString(), requestPayload, "local-serving-pool", deltaConsumer);

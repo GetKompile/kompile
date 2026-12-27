@@ -388,7 +388,7 @@ public final class PipelineTool implements CliTool {
         budgetProps.putObject("outputTokens").put("type", "integer").put("minimum", 1);
         properties.putObject("actor").put("type", "string");
         properties.putObject("provider").put("type", "string")
-                .put("description", "list_models/capabilities: native provider selector (codex, claude, gemini, custom or registered id); omitted uses configured native chat.");
+                .put("description", "list_models/capabilities: native provider selector (codex, claude, gemini, custom, kompile-peer or registered id); omitted uses configured native chat.");
         properties.putObject("model").put("type", "string")
                 .put("description", "capabilities: exact provider model id to inspect/probe; use list_models to discover ids or supply an unlisted id. Pipeline execution selects processor.modelId or modelBindings.");
         properties.putObject("thinking").put("type", "string")
@@ -1016,7 +1016,7 @@ public final class PipelineTool implements CliTool {
             var pipeline = new LocalCrawlCapabilities.ResolvedPipeline(stage.getPipelineId(), "LLM", "auto", "no-op",
                     0, 0, options, stage.getProcessor());
             String protocol = String.valueOf(ChatModelPipelineRunner.previewSelection(root, pipeline).get("protocol"));
-            if (!Set.of("OPENAI_CHAT", "OPENAI_RESPONSES", "ANTHROPIC_MESSAGES", "PI_MESSAGES").contains(protocol)) {
+            if (!NativeChatModels.isInHostHttpProtocol(protocol)) {
                 throw new IllegalArgumentException("Product CHAT_MODEL requires an in-host HTTP route, not " + protocol);
             }
         }
