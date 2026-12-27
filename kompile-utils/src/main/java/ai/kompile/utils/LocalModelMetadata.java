@@ -82,15 +82,15 @@ public final class LocalModelMetadata {
         public boolean defaultThinkingEnabled() {
             if (ENABLED.equals(defaultValue)) return true;
             if (DISABLED.equals(defaultValue) || defaultValue.isEmpty()) return false;
-            String lower = defaultValue.toLowerCase(Locale.ROOT);
-            return !"none".equals(lower) && !"off".equals(lower) && !"false".equals(lower);
+            return !isOffLevel(defaultValue);
         }
 
         /** Selectable values: thinking off plus each level, or on/off for a bare switch. */
         public List<String> values() {
             List<String> values = new ArrayList<>();
             if (!efforts.isEmpty()) {
-                if (toggleArgument != null) values.add(DISABLED);
+                boolean hasOffEffort = efforts.stream().anyMatch(ThinkingControls::isOffLevel);
+                if (toggleArgument != null && !hasOffEffort) values.add(DISABLED);
                 values.addAll(efforts);
             } else if (toggleArgument != null) {
                 values.add(ENABLED);
@@ -129,11 +129,21 @@ public final class LocalModelMetadata {
             Map<String, Object> arguments = new LinkedHashMap<>();
             if (ENABLED.equals(matched) || DISABLED.equals(matched)) {
                 arguments.put(toggleArgument, ENABLED.equals(matched));
+            } else if (isOffLevel(matched)) {
+                if (toggleArgument != null) arguments.put(toggleArgument, false);
+                arguments.put(effortArgument, matched);
             } else {
                 if (toggleArgument != null) arguments.put(toggleArgument, true);
                 arguments.put(effortArgument, matched);
             }
             return Map.copyOf(arguments);
+        }
+
+        private static boolean isOffLevel(String level) {
+            if (level == null) return false;
+            String lower = level.trim().toLowerCase(Locale.ROOT);
+            return "none".equals(lower) || "off".equals(lower)
+                    || "disabled".equals(lower) || "false".equals(lower);
         }
 
         /**
@@ -583,29 +593,51 @@ public final class LocalModelMetadata {
                 || Pattern.compile(variable + "\\s*\\|\\s*default\\b").matcher(jinja).find();
     }
 
-    /** Literal level strings the template compares {@code name} against, in template order. */
-    private static List<String> comparedLevels(String jinja, String name) {
-        String variable = variable(name);
-        Set<String> levels = new LinkedHashSet<>();
-        Matcher equal = Pattern.compile(variable + "\\s*(?:==|!=)\\s*(['\"])" + LEVEL + "\\1").matcher(jinja);
-        while (equal.find()) levels.add(equal.group(2));
-        Matcher membership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s*[\\[(]([^\\])]+)[\\])]").matcher(jinja);
-        while (membership.find()) {
-            Matcher item = Pattern.compile("(['\"])" + LEVEL + "\\1").matcher(membership.group(1));
-            while (item.find()) levels.add(item.group(2));
+    /** Local template variables assigned directly from caller argument {@code name}. */
+    private static List<String> derivedVariables(String jinja, String name) {
+        Set<String> names = new LinkedHashSet<>();
+        names.add(name);
+        Matcher alias = Pattern.compile("\\bset\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*" + variable(name))
+                .matcher(jinja);
+        while (alias.find()) {
+            names.add(alias.group(1));
         }
-        // Handle dict-map lookup tables such as Muse Glimmer's:
-        // set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
-        // if reasoning_effort in reasoning_effort_map
-        Matcher mapMembership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s+([A-Za-z_][A-Za-z0-9_]*)").matcher(jinja);
-        while (mapMembership.find()) {
-            String mapName = mapMembership.group(1);
-            Matcher mapDef = Pattern.compile("\\bset\\s+" + Pattern.quote(mapName) + "\\s*=\\s*\\{([^}]+)}")
-                    .matcher(jinja);
-            while (mapDef.find()) {
-                Matcher key = Pattern.compile("(['\"])" + LEVEL + "\\1\\s*:").matcher(mapDef.group(1));
-                while (key.find()) levels.add(key.group(2));
+        return List.copyOf(names);
+    }
+
+    /** Literal level strings the template compares {@code name} (or its aliases) against, in template order. */
+    private static List<String> comparedLevels(String jinja, String name) {
+        List<String> targets = derivedVariables(jinja, name);
+        Set<String> enumLevels = new LinkedHashSet<>();
+        for (String target : targets) {
+            String variable = variable(target);
+            Matcher membership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s*[\\[(]([^\\])]+)[\\])]").matcher(jinja);
+            while (membership.find()) {
+                Matcher item = Pattern.compile("(['\"])" + LEVEL + "\\1").matcher(membership.group(1));
+                while (item.find()) enumLevels.add(item.group(2));
             }
+            // Handle dict-map lookup tables such as Muse Glimmer's:
+            // set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
+            // if reasoning_effort in reasoning_effort_map
+            Matcher mapMembership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s+([A-Za-z_][A-Za-z0-9_]*)").matcher(jinja);
+            while (mapMembership.find()) {
+                String mapName = mapMembership.group(1);
+                Matcher mapDef = Pattern.compile("\\bset\\s+" + Pattern.quote(mapName) + "\\s*=\\s*\\{([^}]+)}")
+                        .matcher(jinja);
+                while (mapDef.find()) {
+                    Matcher key = Pattern.compile("(['\"])" + LEVEL + "\\1\\s*:").matcher(mapDef.group(1));
+                    while (key.find()) enumLevels.add(key.group(2));
+                }
+            }
+        }
+        if (enumLevels.size() >= 2) {
+            return List.copyOf(enumLevels);
+        }
+        Set<String> levels = new LinkedHashSet<>(enumLevels);
+        for (String target : targets) {
+            String variable = variable(target);
+            Matcher equal = Pattern.compile(variable + "\\s*(?:==|!=)\\s*(['\"])" + LEVEL + "\\1").matcher(jinja);
+            while (equal.find()) levels.add(equal.group(2));
         }
         return List.copyOf(levels);
     }
@@ -615,6 +647,7 @@ public final class LocalModelMetadata {
         String variable = variable(name);
         List<Pattern> patterns = List.of(
                 Pattern.compile(variable + "\\s*\\|\\s*default\\(\\s*(['\"])" + LEVEL + "\\1"),
+                Pattern.compile(variable + "\\s+if\\s+" + name + "\\s+is\\s+not\\s+none\\s+else\\s*(['\"])" + LEVEL + "\\1"),
                 Pattern.compile("\\bset\\s+" + name + "\\s*=\\s*" + name + "\\s+if\\s+" + name
                         + "\\s+is\\s+defined\\s+else\\s*(['\"])" + LEVEL + "\\1"),
                 Pattern.compile("\\bset\\s+" + name + "\\s*=\\s*(['\"])" + LEVEL + "\\1"));

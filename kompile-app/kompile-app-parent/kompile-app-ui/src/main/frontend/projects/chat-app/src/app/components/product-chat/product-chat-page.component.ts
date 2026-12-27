@@ -8,6 +8,7 @@ import { LocalAgentChatService } from '@shared/services/local-agent-chat.service
 import { AgentService } from '@shared/services/agent.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
+import { ThemeService } from '@shared/services/theme.service';
 import { ChatHostEvent } from '../unified-chat/chat-host-context';
 import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { ProductChatContextService, ProductChatDescriptor } from './product-chat-context.service';
@@ -26,29 +27,86 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
   providers: [LocalAgentChatService, AgentService, FolderService, ConversationalRagService],
   template: `
     <main class="play-shell" *ngIf="profile as product">
-      <header>
-        <h1>{{ product.title }} <small>{{ subtitle }}</small></h1>
-        <button type="button" (click)="openProviderAuth()" [disabled]="busy">AI Providers &amp; Sign-In</button>
-        <button (click)="openSession()" [disabled]="busy || sessionOpen">Open / reattach {{ sessionLabel }}</button>
-        <button (click)="closeSession()" [disabled]="busy">Close {{ sessionLabel }}</button>
-        <button (click)="refreshPanels()" [disabled]="busy || !sessionOpen">Refresh confirmed state</button>
-        <a *ngIf="product.channels" class="channels-link" href="#/channels" target="_blank" rel="noopener"
-          title="Connect Discord, Slack, Telegram, WhatsApp or Email through the harness channels">Chat Channels</a>
-        <p role="status">{{ status }}</p><p role="alert" *ngIf="error">{{ error }}</p>
+      <header class="play-header">
+        <div class="header-row">
+          <div class="brand-group">
+            <span class="brand-mark" aria-hidden="true">
+              <mat-icon>auto_awesome</mat-icon>
+            </span>
+            <div class="brand-titles">
+              <h1>
+                {{ product.title }}
+                <small class="subtitle-pill">{{ subtitle }}</small>
+              </h1>
+            </div>
+            <span class="session-pill" [class.active]="sessionOpen">
+              <span class="status-dot"></span>
+              {{ sessionOpen ? 'Session attached' : 'Detached' }}
+            </span>
+          </div>
+
+          <div class="header-actions">
+            <button mat-stroked-button type="button" (click)="openProviderAuth()" [disabled]="busy">
+              <mat-icon>vpn_key</mat-icon>
+              <span>AI Providers &amp; Sign-In</span>
+            </button>
+            <button mat-flat-button color="primary" type="button" (click)="openSession()" [disabled]="busy || sessionOpen">
+              <mat-icon>play_arrow</mat-icon>
+              <span>Open / reattach {{ sessionLabel }}</span>
+            </button>
+            <button mat-stroked-button type="button" (click)="closeSession()" [disabled]="busy || !sessionOpen">
+              <mat-icon>stop_circle</mat-icon>
+              <span>Close {{ sessionLabel }}</span>
+            </button>
+            <button mat-stroked-button type="button" (click)="refreshPanels()" [disabled]="busy || !sessionOpen">
+              <mat-icon>refresh</mat-icon>
+              <span>Refresh confirmed state</span>
+            </button>
+            <a *ngIf="product.channels" mat-stroked-button class="channels-link" href="#/channels" target="_blank" rel="noopener"
+              title="Connect Discord, Slack, Telegram, WhatsApp or Email through the harness channels">
+              <mat-icon>forum</mat-icon>
+              <span>Chat Channels</span>
+            </a>
+            <button mat-icon-button type="button" class="theme-toggle-btn" (click)="toggleTheme()"
+              [attr.aria-label]="isDarkTheme ? 'Switch to light theme' : 'Switch to dark theme'"
+              [title]="isDarkTheme ? 'Switch to light theme' : 'Switch to dark theme'">
+              <mat-icon>{{ isDarkTheme ? 'light_mode' : 'dark_mode' }}</mat-icon>
+            </button>
+          </div>
+        </div>
+
+        <div class="status-strip" *ngIf="status || error">
+          <p class="status-line" role="status" *ngIf="status">{{ status }}</p>
+          <p class="error-banner" role="alert" *ngIf="error">{{ error }}</p>
+        </div>
       </header>
+
       <section class="play-layout">
         <section class="chat-pane">
-          <section *ngIf="sessionOpen" [attr.aria-label]="approvalsLabel">
-            <h2>{{ approvalsLabel }}</h2>
-            <button (click)="refreshApprovals()" [disabled]="busy || approvalBusy">Refresh pending approvals</button>
-            <p role="status">{{ approvalStatus }}</p>
-            <p *ngIf="!approvals.length">No pending content approvals shown.</p>
-            <div *ngFor="let approval of approvals">
-              <p>{{ approval.summary }}</p>
-              <button (click)="resolveApproval(approval.approvalId, true)" [disabled]="busy || approvalBusy">Approve</button>
-              <button (click)="resolveApproval(approval.approvalId, false)" [disabled]="busy || approvalBusy">Deny</button>
+          <section *ngIf="sessionOpen" class="approvals-card" [class.has-pending]="approvals.length > 0"
+            [attr.aria-label]="approvalsLabel">
+            <div class="approvals-header">
+              <h2>
+                <mat-icon class="inline-icon">verified_user</mat-icon>
+                <span>{{ approvalsLabel }}</span>
+                <span class="count-badge" *ngIf="approvals.length">{{ approvals.length }}</span>
+              </h2>
+              <button mat-stroked-button type="button" class="compact-btn" (click)="refreshApprovals()" [disabled]="busy || approvalBusy">
+                <mat-icon>sync</mat-icon>
+                <span>Refresh pending approvals</span>
+              </button>
+            </div>
+            <p class="approval-status" role="status" *ngIf="approvalStatus">{{ approvalStatus }}</p>
+            <p class="muted-hint" *ngIf="!approvals.length">No pending content approvals shown.</p>
+            <div class="approval-item" *ngFor="let approval of approvals">
+              <p class="approval-summary">{{ approval.summary }}</p>
+              <div class="approval-actions">
+                <button mat-flat-button color="primary" type="button" class="compact-btn" (click)="resolveApproval(approval.approvalId, true)" [disabled]="busy || approvalBusy">Approve</button>
+                <button mat-stroked-button color="warn" type="button" class="compact-btn" (click)="resolveApproval(approval.approvalId, false)" [disabled]="busy || approvalBusy">Deny</button>
+              </div>
             </div>
           </section>
+
           <ng-template #inlineToolCard let-presentation>
             <app-product-inline-board-card *ngIf="presentation.kind === 'elthoria.tactical-board'"
               [presentation]="presentation" [sessionId]="product.chat.id"
@@ -57,47 +115,536 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
               [presentation]="presentation" [sessionId]="product.chat.id"
               [runIdle]="inlineRunIdle"></app-product-inline-initiative-card>
           </ng-template>
-          <app-unified-chat *ngIf="sessionOpen" [hostContext]="product" (hostEvent)="observeChat($event)"
-            [toolPresentationTemplate]="inlineToolCard" [toolPresentationRegistrations]="inlineBoardRegistrations"></app-unified-chat>
-          <div *ngIf="!sessionOpen" class="signin-prompt">
-            <p>Sign in with a subscription (ChatGPT, Claude, Gemini, GitHub Copilot) or an API key (OpenRouter, Anthropic, OpenAI, Gemini, etc.) before opening your {{ sessionLabel }}. Opening a session does not request a model response.</p>
-            <button type="button" (click)="openProviderAuth()" [disabled]="busy">Sign in to an AI Provider</button>
+
+          <div class="chat-host-wrap" *ngIf="sessionOpen">
+            <app-unified-chat [hostContext]="product" (hostEvent)="observeChat($event)"
+              [toolPresentationTemplate]="inlineToolCard" [toolPresentationRegistrations]="inlineBoardRegistrations"></app-unified-chat>
+          </div>
+
+          <div *ngIf="!sessionOpen" class="signin-stage">
+            <div class="signin-prompt">
+              <div class="signin-icon">
+                <mat-icon>auto_awesome</mat-icon>
+              </div>
+              <h2>Ready to enter {{ product.title }}</h2>
+              <p>Sign in with a subscription (ChatGPT, Claude, Gemini, GitHub Copilot) or an API key (OpenRouter, Anthropic, OpenAI, Gemini, etc.) before opening your {{ sessionLabel }}. Opening a session does not request a model response.</p>
+              <div class="signin-actions">
+                <button mat-flat-button color="primary" type="button" (click)="openSession()" [disabled]="busy">
+                  <mat-icon>play_arrow</mat-icon>
+                  <span>Open / reattach {{ sessionLabel }}</span>
+                </button>
+                <button mat-stroked-button type="button" (click)="openProviderAuth()" [disabled]="busy">
+                  <mat-icon>vpn_key</mat-icon>
+                  <span>Sign in to an AI Provider</span>
+                </button>
+              </div>
+            </div>
           </div>
         </section>
+
         <section class="world-pane">
-          <fieldset *ngIf="customScopeFields.length" [disabled]="!sessionOpen || busy">
+          <fieldset *ngIf="customScopeFields.length" class="scope-card" [disabled]="!sessionOpen || busy">
             <legend>{{ product.title }} scope</legend>
-            <label *ngFor="let field of customScopeFields">{{ field.label }}
-              <input [type]="field.type" [(ngModel)]="customScope[field.key]">
-            </label>
-            <button (click)="attachPanels()">Attach panels</button>
+            <div class="scope-row">
+              <label class="scope-field" *ngFor="let field of customScopeFields">
+                <span>{{ field.label }}</span>
+                <input [type]="field.type" [(ngModel)]="customScope[field.key]">
+              </label>
+              <button mat-flat-button color="primary" type="button" class="scope-submit" (click)="attachPanels()" [disabled]="!sessionOpen || busy">
+                <mat-icon>link</mat-icon>
+                <span>Attach panels</span>
+              </button>
+            </div>
           </fieldset>
-          <fieldset *ngIf="!customScopeFields.length && isElthoria" [disabled]="!sessionOpen || busy">
+
+          <fieldset *ngIf="!customScopeFields.length && isElthoria" class="scope-card" [disabled]="!sessionOpen || busy">
             <legend>Explicit game selection — GM information, not player-safe</legend>
-            <label>Campaign ID <input type="number" min="1" [(ngModel)]="campaignId"></label>
-            <label>Simulation ID <input type="number" min="1" [(ngModel)]="simulationId"></label>
-            <label>Saved grid ID <input type="number" min="1" [(ngModel)]="savedGridId"></label>
-            <button (click)="attachPanels()">Inspect selected play</button>
+            <div class="scope-row">
+              <label class="scope-field"><span>Campaign ID</span><input type="number" min="1" [(ngModel)]="campaignId"></label>
+              <label class="scope-field"><span>Simulation ID</span><input type="number" min="1" [(ngModel)]="simulationId"></label>
+              <label class="scope-field"><span>Saved grid ID</span><input type="number" min="1" [(ngModel)]="savedGridId"></label>
+              <button mat-flat-button color="primary" type="button" class="scope-submit" (click)="attachPanels()" [disabled]="!sessionOpen || busy">
+                <mat-icon>visibility</mat-icon>
+                <span>Inspect selected play</span>
+              </button>
+            </div>
           </fieldset>
-          <p *ngIf="isElthoria">Confirmed state only. Board movement requires separate GM approval and is not rules-validated movement.</p>
+
+          <p class="world-notice" *ngIf="isElthoria">Confirmed state only. Board movement requires separate GM approval and is not rules-validated movement.</p>
+
           @if (panelsUrl) {
             <iframe #panels [src]="panelsUrl" [title]="panelTitle"
               sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
           }
-          <p role="status">{{ panelStatus }}</p>
+          <p class="panel-status" role="status" *ngIf="panelStatus">{{ panelStatus }}</p>
         </section>
       </section>
     </main>
-    <p role="alert" *ngIf="!profile && error">{{ error }}</p>
+    <p class="fatal-error" role="alert" *ngIf="!profile && error">{{ error }}</p>
   `,
-  styles: [`:host{display:block;height:100vh;color:#e8edf3;background:#141b25;font-family:system-ui}
-    .play-shell{height:100%;display:flex;flex-direction:column}header{padding:.75rem 1rem;border-bottom:1px solid #455166}
-    h1{margin:0 0 .5rem}small{font-size:.85rem;font-weight:normal}button,input{margin:.25rem;padding:.4rem}
-    .play-layout{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,1fr);flex:1;min-height:0}
-    .chat-pane{min-height:0;overflow:auto}.world-pane{display:flex;flex-direction:column;padding:.5rem;min-height:0}
-    iframe{width:100%;flex:1;min-height:340px;border:1px solid #455166;background:#fff}label{display:inline-block}
-    input{width:7rem}p{margin:.35rem 0}[role=alert]{color:#ffb0a7}
-    @media(max-width:850px){:host{height:auto;min-height:100vh}.play-layout{display:flex;flex-direction:column}.chat-pane{min-height:500px}}`]
+  styles: [`
+    :host {
+      display: block;
+      height: 100vh;
+      color: var(--text-primary);
+      background-color: var(--bg-body);
+      font-family: var(--font-family-base, 'Inter', 'Roboto', system-ui, sans-serif);
+    }
+
+    .play-shell {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    /* Kompile AppShell-aligned sticky header */
+    .play-header {
+      background-color: var(--bg-header);
+      border-bottom: 1px solid var(--border-color);
+      box-shadow: var(--shadow-sm);
+      padding: 10px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 10;
+    }
+
+    .header-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 34px;
+      height: 34px;
+      border-radius: var(--radius-md, 8px);
+      background: linear-gradient(135deg, var(--color-primary), var(--color-secondary));
+      color: var(--text-inverse, #fff);
+      box-shadow: var(--shadow-sm);
+      flex-shrink: 0;
+    }
+
+    .brand-mark mat-icon {
+      font-size: 20px;
+      width: 20px;
+      height: 20px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.1rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      letter-spacing: -0.01em;
+    }
+
+    .subtitle-pill {
+      font-size: 0.72rem;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: var(--radius-full, 9999px);
+      background: var(--status-neutral-bg);
+      border: 1px solid var(--border-color);
+      color: var(--text-secondary);
+    }
+
+    .session-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.74rem;
+      font-weight: 500;
+      padding: 3px 10px;
+      border-radius: var(--radius-full, 9999px);
+      background: var(--status-neutral-bg);
+      border: 1px solid var(--status-neutral-border);
+      color: var(--status-neutral-text);
+    }
+
+    .session-pill .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--status-neutral-icon);
+    }
+
+    .session-pill.active {
+      background: var(--status-success-bg);
+      border-color: var(--status-success-border);
+      color: var(--status-success-text);
+    }
+
+    .session-pill.active .status-dot {
+      background: var(--status-success-icon);
+    }
+
+    .header-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .header-actions button[mat-stroked-button],
+    .header-actions button[mat-flat-button],
+    .header-actions a[mat-stroked-button] {
+      height: 36px;
+      line-height: 36px;
+      font-size: 0.82rem;
+      border-radius: var(--radius-md, 8px);
+    }
+
+    .header-actions mat-icon {
+      font-size: 18px;
+      width: 18px;
+      height: 18px;
+    }
+
+    .channels-link {
+      text-decoration: none;
+    }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .status-line {
+      margin: 0;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .error-banner,
+    .fatal-error {
+      margin: 0;
+      padding: 6px 10px;
+      border-radius: var(--radius-md, 8px);
+      background: var(--status-error-bg);
+      border: 1px solid var(--status-error-border);
+      color: var(--status-error-text);
+      font-size: 0.8rem;
+      font-weight: 500;
+    }
+
+    /* Two-pane workspace */
+    .play-layout {
+      display: grid;
+      grid-template-columns: minmax(360px, 1.08fr) minmax(380px, 0.92fr);
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .chat-pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      min-width: 0;
+      background-color: var(--bg-body);
+      overflow: hidden;
+    }
+
+    .chat-host-wrap {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .chat-host-wrap app-unified-chat {
+      flex: 1;
+      min-height: 0;
+      display: block;
+    }
+
+    /* Approvals Bar */
+    .approvals-card {
+      margin: 10px 12px 0;
+      padding: 10px 12px;
+      border-radius: var(--radius-lg, 12px);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-color);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .approvals-card.has-pending {
+      background: var(--status-warning-bg);
+      border-color: var(--status-warning-border);
+    }
+
+    .approvals-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .approvals-header h2 {
+      margin: 0;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .inline-icon {
+      font-size: 16px;
+      width: 16px;
+      height: 16px;
+      color: var(--color-primary);
+    }
+
+    .count-badge {
+      padding: 1px 7px;
+      border-radius: var(--radius-full, 9999px);
+      background: var(--status-warning-accent);
+      color: #fff;
+      font-size: 0.72rem;
+      font-weight: 600;
+    }
+
+    .compact-btn {
+      height: 30px;
+      line-height: 30px;
+      font-size: 0.78rem;
+    }
+
+    .approval-status,
+    .muted-hint {
+      margin: 0;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .approval-item {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-md, 8px);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-color);
+    }
+
+    .approval-summary {
+      margin: 0;
+      font-size: 0.8rem;
+      font-family: var(--font-family-monospace, monospace);
+      color: var(--text-primary);
+      flex: 1 1 220px;
+      overflow-wrap: anywhere;
+    }
+
+    .approval-actions {
+      display: flex;
+      gap: 6px;
+    }
+
+    /* Onboarding Sign-In Card */
+    .signin-stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      overflow: auto;
+    }
+
+    .signin-prompt {
+      max-width: 480px;
+      width: 100%;
+      padding: 28px 24px;
+      border-radius: var(--radius-xl, 16px);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-color);
+      box-shadow: var(--shadow-md);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .signin-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: var(--radius-lg, 12px);
+      background: var(--status-info-bg);
+      border: 1px solid var(--status-info-border);
+      color: var(--color-primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .signin-prompt h2 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .signin-prompt p {
+      margin: 0;
+      font-size: 0.88rem;
+      line-height: 1.55;
+      color: var(--text-secondary);
+    }
+
+    .signin-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      margin-top: 6px;
+    }
+
+    /* Right-hand World & Boards Pane */
+    .world-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      min-height: 0;
+      min-width: 0;
+      background-color: var(--bg-body);
+      border-left: 1px solid var(--border-color);
+    }
+
+    .scope-card {
+      margin: 0;
+      padding: 10px 12px;
+      border: 1px solid var(--border-color);
+      border-radius: var(--radius-lg, 12px);
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .scope-card legend {
+      padding: 0 6px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+    }
+
+    .scope-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 10px;
+    }
+
+    .scope-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .scope-field input {
+      width: 7.5rem;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: var(--radius-md, 8px);
+      border: 1px solid var(--border-color);
+      background: var(--bg-surface-elevated);
+      color: var(--text-primary);
+      font-family: var(--font-family-monospace, monospace);
+      font-size: 0.82rem;
+      outline: none;
+      transition: border-color var(--transition-fast);
+    }
+
+    .scope-field input:focus {
+      border-color: var(--color-primary);
+    }
+
+    .scope-submit {
+      height: 34px;
+      line-height: 34px;
+      font-size: 0.82rem;
+      border-radius: var(--radius-md, 8px);
+    }
+
+    .world-notice {
+      margin: 0;
+      font-size: 0.76rem;
+      color: var(--text-tertiary);
+    }
+
+    iframe {
+      width: 100%;
+      flex: 1;
+      min-height: 340px;
+      border: 1px solid var(--border-color);
+      border-radius: var(--radius-lg, 12px);
+      background-color: var(--bg-body);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .panel-status {
+      margin: 0;
+      font-size: 0.76rem;
+      color: var(--text-secondary);
+      font-family: var(--font-family-monospace, monospace);
+    }
+
+    @media (max-width: 960px) {
+      :host {
+        height: auto;
+        min-height: 100vh;
+      }
+
+      .play-layout {
+        display: flex;
+        flex-direction: column;
+        overflow: visible;
+      }
+
+      .chat-pane {
+        min-height: 520px;
+      }
+
+      .world-pane {
+        border-left: none;
+        border-top: 1px solid var(--border-color);
+      }
+    }
+  `]
 })
 export class ProductChatPageComponent implements OnInit, OnDestroy {
   @ViewChild('panels') panels?: ElementRef<HTMLIFrameElement>;
@@ -132,6 +679,9 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   get panelProtocol(): string { return this.profile?.ui?.panelProtocol ?? (this.isElthoria ? ELTHORIA_PROTOCOL : DEFAULT_PROTOCOL); }
   get panelTitle(): string { return this.profile?.ui?.panelTitle ?? (this.isElthoria ? 'Elthoria board and reasoning' : `${this.profile?.title ?? 'Product'} panels`); }
   get customScopeFields() { return this.profile?.ui?.scopeFields ?? []; }
+  get isDarkTheme(): boolean { return this.theme?.isDark ?? true; }
+  toggleTheme(): void { this.theme?.toggle(); }
+
   private generation = 0;
   private operation = 0;
   private destroyed = false;
@@ -139,7 +689,8 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   private refreshPending = false;
   private readonly receive = (event: MessageEvent) => this.receivePanel(event);
   constructor(private readonly context: ProductChatContextService, private readonly http: HttpClient,
-    private readonly sanitizer: DomSanitizer, @Optional() private readonly dialog?: MatDialog) {}
+    private readonly sanitizer: DomSanitizer, @Optional() private readonly dialog?: MatDialog,
+    @Optional() private readonly theme?: ThemeService) {}
 
   openProviderAuth(): void {
     if (this.destroyed || this.busy || !this.dialog) return;

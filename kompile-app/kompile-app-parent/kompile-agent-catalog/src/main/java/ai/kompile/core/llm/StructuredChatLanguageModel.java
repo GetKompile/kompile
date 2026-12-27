@@ -15,6 +15,9 @@
  */
 package ai.kompile.core.llm;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -173,6 +176,31 @@ public interface StructuredChatLanguageModel {
                     ? Map.of()
                     : Map.copyOf(new LinkedHashMap<>(templateArguments));
             images = images == null ? List.of() : List.copyOf(images);
+        }
+
+        /**
+         * JSON factory so callers omitting {@code addGenerationPrompt} default to {@code true}
+         * (matching {@link #Request(List, List)}) rather than Jackson's primitive {@code false}.
+         */
+        @JsonCreator
+        static Request fromJson(
+                @JsonProperty("messages") List<Message> messages,
+                @JsonProperty("tools") List<Tool> tools,
+                @JsonProperty("addGenerationPrompt") Boolean addGenerationPrompt,
+                @JsonProperty("toolDefinitionFormat") ToolDefinitionFormat toolDefinitionFormat,
+                @JsonProperty("toolCallFormat") ToolCallFormat toolCallFormat,
+                @JsonProperty("toolChoice") ToolChoice toolChoice,
+                @JsonProperty("templateArguments") Map<String, Object> templateArguments,
+                @JsonProperty("images") List<InlineImage> images) {
+            return new Request(
+                    messages,
+                    tools,
+                    addGenerationPrompt == null || addGenerationPrompt,
+                    toolDefinitionFormat,
+                    toolCallFormat,
+                    toolChoice,
+                    templateArguments,
+                    images);
         }
 
         public Request(

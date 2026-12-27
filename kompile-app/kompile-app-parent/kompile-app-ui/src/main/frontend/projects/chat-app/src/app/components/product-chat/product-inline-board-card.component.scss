@@ -1,6 +1,78 @@
-:host { display: block; min-width: 0; }
-.inline-board-card { border: 1px solid #637184; border-radius: .5rem; padding: .65rem; }
-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
-p { margin: .45rem 0; overflow-wrap: anywhere; }
-button { padding: .35rem .6rem; }
-iframe { display: block; width: 100%; height: 430px; min-height: 300px; border: 1px solid #637184; background: #fff; }
+:host {
+  display: block;
+  min-width: 0;
+}
+
+.inline-board-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg, 12px);
+  padding: 12px 14px;
+  box-shadow: var(--shadow-sm);
+  color: var(--text-primary);
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+header strong {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+p {
+  margin: 6px 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+code {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm, 4px);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-color);
+  font-family: var(--font-family-monospace, monospace);
+  color: var(--text-primary);
+}
+
+button {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-md, 8px);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-family-base, system-ui, sans-serif);
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--transition-fast, 150ms ease), background var(--transition-fast, 150ms ease);
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--color-primary);
+  background: var(--status-info-bg);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+iframe {
+  display: block;
+  width: 100%;
+  height: 430px;
+  min-height: 300px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-body);
+}

@@ -540,6 +540,32 @@ class LlmGenerateControllerTest {
         assertTrue(ex.getMessage().contains("context_length_exceeded"));
     }
 
+    @Test
+    void chatRequestDefaultsOmittedAddGenerationPromptToTrueAndRespectsExplicitFalse() {
+        when(languageModel.isLoaded()).thenReturn(true);
+        when(languageModel.generateChat(any(StructuredChatLanguageModel.Request.class), eq(64)))
+                .thenReturn(new StructuredChatLanguageModel.Response(
+                        "391", "391", "", List.of(), List.of(), List.of()));
+
+        controller.chat(Map.of(
+                "request", Map.of("messages", List.of(Map.of("role", "user", "content", "17*23"))),
+                "maxTokens", 64));
+        controller.chat(Map.of(
+                "request", Map.of(
+                        "messages", List.of(Map.of("role", "user", "content", "17*23")),
+                        "addGenerationPrompt", false),
+                "maxTokens", 64));
+
+        ArgumentCaptor<StructuredChatLanguageModel.Request> captor =
+                ArgumentCaptor.forClass(StructuredChatLanguageModel.Request.class);
+        verify(languageModel, times(2)).generateChat(captor.capture(), eq(64));
+        List<StructuredChatLanguageModel.Request> captured = captor.getAllValues();
+        assertTrue(captured.get(0).addGenerationPrompt(),
+                "omitted addGenerationPrompt must default to true");
+        assertFalse(captured.get(1).addGenerationPrompt(),
+                "explicit addGenerationPrompt=false must be preserved");
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private static void assertOkWithErrorFinishReason(ResponseEntity<Map<String, Object>> resp) {
