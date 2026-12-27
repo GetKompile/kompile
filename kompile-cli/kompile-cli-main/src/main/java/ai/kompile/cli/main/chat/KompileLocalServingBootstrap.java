@@ -1652,6 +1652,10 @@ public final class KompileLocalServingBootstrap {
         putOptionalString(root, options, "activeKvQuantFormat");
         putOptionalBoolean(root, options, "enableAsyncDetokenization");
         putOptionalBoolean(root, options, "enableRuntimeLoraHooks");
+        putOptionalString(root, options, "speculativeDrafter");
+        putOptionalInteger(root, options, "maxSpeculativeTokens");
+        putOptionalString(root, options, "draftModelPath");
+        putOptionalString(root, options, "decodeStrategy");
         JsonNode deviceLimits = MAPPER.valueToTree(options.get("deviceMemoryLimitsBytes"));
         if (!deviceLimits.isNull()) {
             if (!deviceLimits.isArray() || deviceLimits.isEmpty()) {

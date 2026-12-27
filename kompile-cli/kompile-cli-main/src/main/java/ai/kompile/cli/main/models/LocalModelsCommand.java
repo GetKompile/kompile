@@ -152,6 +152,22 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: default max output tokens per turn (e.g. 8192, 16k, or 'auto').")
     private String maxNewTokens;
 
+    @CommandLine.Option(names = "--speculative-drafter",
+            description = "For config: speculative decoding drafter (AUTO | MTP_AUTO | MTP | NGRAM | DRAFT | NONE | default).")
+    private String speculativeDrafter;
+
+    @CommandLine.Option(names = "--max-speculative-tokens",
+            description = "For config: speculative draft window width K (0..16, or 'auto'/'default').")
+    private String maxSpeculativeTokens;
+
+    @CommandLine.Option(names = "--draft-model",
+            description = "For config: local model ID or path to draft decoder for DRAFT/AUTO speculation (or 'none').")
+    private String draftModelPath;
+
+    @CommandLine.Option(names = "--decode-strategy",
+            description = "For config: decode strategy override (AUTO | GREEDY | SAMPLE | SPECULATIVE | default).")
+    private String decodeStrategy;
+
     @CommandLine.Option(names = "--adapter-id",
             description = "For adapters: runtime LoRA adapter identifier to hot-load.")
     private String adapterId;
@@ -1050,7 +1066,11 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || runtimeLoraHooks != null
                 || idleUnloadMinutes != null
                 || maxResidentServers != null
-                || maxNewTokens != null;
+                || maxNewTokens != null
+                || speculativeDrafter != null
+                || maxSpeculativeTokens != null
+                || draftModelPath != null
+                || decodeStrategy != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -1097,6 +1117,14 @@ public final class LocalModelsCommand implements Callable<Integer> {
             if (reqMaxNewTokens != null && reqMaxNewTokens <= 0) {
                 throw new IllegalArgumentException("maxNewTokens must be > 0 or 'auto'");
             }
+            String reqSpecDrafter = speculativeDrafter != null
+                    ? LocalModelRuntimeConfig.parseSpeculativeDrafterSetting(speculativeDrafter) : null;
+            Integer reqSpecTokens = maxSpeculativeTokens != null
+                    ? LocalModelRuntimeConfig.parseMaxSpeculativeTokensSetting(maxSpeculativeTokens) : null;
+            String reqDraftModel = draftModelPath != null
+                    ? LocalModelRuntimeConfig.parseDraftModelPathSetting(draftModelPath) : null;
+            String reqDecodeStrategy = decodeStrategy != null
+                    ? LocalModelRuntimeConfig.parseDecodeStrategySetting(decodeStrategy) : null;
             updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
                     new LocalModelRuntimeConfig.RuntimePatch(
                             reqPrefill, maxPrefill != null,
@@ -1118,7 +1146,11 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqRuntimeLora, runtimeLoraHooks != null,
                             reqIdleUnloadMinutes, idleUnloadMinutes != null,
                             reqMaxResidentServers, maxResidentServers != null,
-                            reqMaxNewTokens, maxNewTokens != null));
+                            reqMaxNewTokens, maxNewTokens != null,
+                            reqSpecDrafter, speculativeDrafter != null,
+                            reqSpecTokens, maxSpeculativeTokens != null,
+                            reqDraftModel, draftModelPath != null,
+                            reqDecodeStrategy, decodeStrategy != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);

@@ -29,7 +29,7 @@ import java.util.Set;
  * Folder-local model lifecycle surface for stdio MCP agents.
  */
 public final class ModelRuntimeTool implements CliTool {
-    private static final Set<String> ACTIONS = Set.of("status", "bootstrap", "import", "convert", "optimize");
+    private static final Set<String> ACTIONS = Set.of("status", "configure", "bootstrap", "import", "convert", "optimize");
     private static final String[] OPTION_FIELDS = {
             "forceBootstrap", "localPath", "source", "repository",
             "revision", "format", "type",
@@ -142,6 +142,16 @@ public final class ModelRuntimeTool implements CliTool {
         properties.putObject("timeoutMinutes").put("type", "integer").put("default", 60);
         properties.putObject("environment").put("type", "object")
                 .put("description", "Environment overrides applied only to the request-scoped child process.");
+        properties.putObject("speculativeDrafter").put("type", "string")
+                .put("description", "For action=configure: speculative drafter mode (AUTO, MTP_AUTO, MTP, NGRAM, DRAFT, NONE, or default).");
+        properties.putObject("maxSpeculativeTokens").put("type", "integer")
+                .put("description", "For action=configure: speculative draft window width K (0..16; 0 disables speculation).");
+        properties.putObject("draftModelPath").put("type", "string")
+                .put("description", "For action=configure: local model ID or path to a draft decoder for DRAFT/AUTO speculation (or 'none').");
+        properties.putObject("decodeStrategy").put("type", "string")
+                .put("description", "For action=configure: decode strategy override (AUTO, GREEDY, SAMPLE, SPECULATIVE, or default).");
+        properties.putObject("enableNgramSpeculation").put("type", "boolean")
+                .put("description", "For action=configure: enable or disable zero-VRAM N-gram speculative drafting.");
         return schema;
     }
 
@@ -198,8 +208,68 @@ public final class ModelRuntimeTool implements CliTool {
                                 .map(ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model::id)
                                 .toList()));
                 response.set("slotBootstrap", new LocalModelBootstrapService().status(projectRoot, null));
+                try {
+                    Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+                    ObjectNode localStatus = ai.kompile.cli.main.models.LocalModelManagerService.status(
+                            kompileHome, projectRoot);
+                    response.set("localServing", localStatus);
+                } catch (Exception ignored) {
+                    // Best-effort live serving / decoding status
+                }
                 return ToolResult.success("model_runtime status", response.toPrettyString(),
                         Map.of("action", action, "projectRoot", projectRoot.toString()));
+            }
+            if ("configure".equals(action)) {
+                Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+                String targetModel = text(params, "modelId");
+                boolean setSpecDrafter = params.has("speculativeDrafter");
+                String reqSpecDrafter = setSpecDrafter
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseSpeculativeDrafterSetting(
+                                params.path("speculativeDrafter").asText(""))
+                        : null;
+                boolean setSpecTokens = params.has("maxSpeculativeTokens");
+                Integer reqSpecTokens = null;
+                if (setSpecTokens && !params.get("maxSpeculativeTokens").isNull()) {
+                    reqSpecTokens = ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseMaxSpeculativeTokensSetting(
+                            params.get("maxSpeculativeTokens").asText());
+                }
+                boolean setDraftModel = params.has("draftModelPath");
+                String reqDraftModel = setDraftModel
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseDraftModelPathSetting(
+                                params.path("draftModelPath").asText(""))
+                        : null;
+                boolean setDecodeStrategy = params.has("decodeStrategy");
+                String reqDecodeStrategy = setDecodeStrategy
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseDecodeStrategySetting(
+                                params.path("decodeStrategy").asText(""))
+                        : null;
+                boolean setNgram = params.has("enableNgramSpeculation");
+                Boolean reqNgram = (setNgram && !params.get("enableNgramSpeculation").isNull())
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseBooleanSetting(
+                                params.get("enableNgramSpeculation").asText(), "enableNgramSpeculation")
+                        : null;
+                ai.kompile.cli.main.models.LocalModelRuntimeConfig updated =
+                        ai.kompile.cli.main.models.LocalModelRuntimeConfig.applyPatch(
+                                kompileHome,
+                                targetModel,
+                                new ai.kompile.cli.main.models.LocalModelRuntimeConfig.RuntimePatch(
+                                        null, false, null, false, null, false,
+                                        null, false, null, false, null, false, null, false, null, false,
+                                        null, false, reqNgram, setNgram, null, false, null, false, null, false,
+                                        null, false, null, false, null, false, null, false,
+                                        null, false, null, false, null, false,
+                                        reqSpecDrafter, setSpecDrafter,
+                                        reqSpecTokens, setSpecTokens,
+                                        reqDraftModel, setDraftModel,
+                                        reqDecodeStrategy, setDecodeStrategy));
+                int recycled = ai.kompile.cli.main.models.LocalModelManagerService.recycleServersForConfigChange(
+                        kompileHome, targetModel);
+                response.put("scope", targetModel == null ? "global" : targetModel);
+                response.put("recycledServers", recycled);
+                response.set("runtimeConfig", updated.toJson());
+                return ToolResult.success("model_runtime configure", response.toPrettyString(),
+                        Map.of("action", action, "projectRoot", projectRoot.toString(),
+                                "recycledServers", String.valueOf(recycled)));
             }
 
             Map<String, Object> options = runtimeOptions(params);

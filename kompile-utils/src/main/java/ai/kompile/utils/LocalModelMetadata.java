@@ -54,6 +54,12 @@ public final class LocalModelMetadata {
             "model_max_length",
             "context_length");
 
+    private static final List<String> MTP_LAYER_CONFIG_KEYS = List.of(
+            "mtp_num_hidden_layers",
+            "num_nextn_predict_layers",
+            "num_mtp_layers",
+            "nextn_predict_layers");
+
     private static final Map<String, CachedControls> TEMPLATE_CACHE = new ConcurrentHashMap<>();
 
     private LocalModelMetadata() {
@@ -176,25 +182,37 @@ public final class LocalModelMetadata {
     public record ModelInfo(
             ThinkingControls thinking,
             int contextLength,
-            Boolean supportsImageInput) {
-        public static final ModelInfo EMPTY = new ModelInfo(ThinkingControls.NONE, 0, null);
+            Boolean supportsImageInput,
+            int mtpPredictorLayers) {
+        public static final ModelInfo EMPTY = new ModelInfo(ThinkingControls.NONE, 0, null, 0);
+
+        public ModelInfo(ThinkingControls thinking, int contextLength, Boolean supportsImageInput) {
+            this(thinking, contextLength, supportsImageInput, 0);
+        }
 
         public ModelInfo {
             thinking = thinking == null ? ThinkingControls.NONE : thinking;
             contextLength = Math.max(0, contextLength);
+            mtpPredictorLayers = Math.max(0, mtpPredictorLayers);
+        }
+
+        /** Whether this local model artifact declares or contains bundled NextN/MTP speculative layers. */
+        public boolean hasBundledMtp() {
+            return mtpPredictorLayers > 0;
         }
     }
 
     private record CachedControls(long modified, long size, ThinkingControls controls) {
     }
 
-    /** Inspect a local model file or directory for thinking controls, context length, and vision assets. */
+    /** Inspect a local model file or directory for thinking controls, context length, vision assets, and MTP layers. */
     public static ModelInfo inspectLocation(Path location) {
         if (location == null) return ModelInfo.EMPTY;
         ThinkingControls controls = thinkingForLocation(location);
         int contextLength = readContextLength(location);
         Boolean imageInput = detectImageInputSupport(location);
-        return new ModelInfo(controls, contextLength, imageInput);
+        int mtpLayers = detectBundledMtpLayers(location);
+        return new ModelInfo(controls, contextLength, imageInput, mtpLayers);
     }
 
     /** Thinking controls declared by the chat template kept with {@code location}, cached per file. */
@@ -325,6 +343,92 @@ public final class LocalModelMetadata {
             // Unknown
         }
         return null;
+    }
+
+    /**
+     * Detects bundled NextN/MTP speculative predictor layer count from a GGUF header/tensors,
+     * HuggingFace {@code config.json} ({@code mtp_num_hidden_layers} / {@code num_nextn_predict_layers}),
+     * or {@code model.safetensors.index.json}. Returns {@code 0} when no MTP layers are detected.
+     */
+    public static int detectBundledMtpLayers(Path location) {
+        if (location == null) return 0;
+        if (Files.isRegularFile(location) && isGguf(location)) {
+            int fromGguf = readMtpLayersFromGguf(location);
+            if (fromGguf > 0) return fromGguf;
+        }
+        Path directory = Files.isDirectory(location) ? location : location.toAbsolutePath().getParent();
+        if (directory == null || !Files.isDirectory(directory)) return 0;
+        Path configJson = directory.resolve("config.json");
+        if (Files.isRegularFile(configJson)) {
+            try {
+                int fromConfig = extractMtpLayersFromConfigJson(Files.readString(configJson));
+                if (fromConfig > 0) return fromConfig;
+            } catch (IOException ignored) {
+                // Best effort
+            }
+        }
+        Path gguf = findGgufInDirectory(directory);
+        if (gguf != null) {
+            int fromGguf = readMtpLayersFromGguf(gguf);
+            if (fromGguf > 0) return fromGguf;
+        }
+        Path stIndex = directory.resolve("model.safetensors.index.json");
+        if (Files.isRegularFile(stIndex)) {
+            try {
+                String indexContent = Files.readString(stIndex);
+                if (indexContent.contains("\"mtp.") || indexContent.contains(".nextn.")
+                        || indexContent.contains("\"model.mtp.")) {
+                    return 1;
+                }
+            } catch (IOException ignored) {
+                // Best effort
+            }
+        }
+        return 0;
+    }
+
+    private static int readMtpLayersFromGguf(Path gguf) {
+        Optional<GgufMetadataReader.GgufTypeInfo> infoOpt = GgufMetadataReader.inspect(gguf);
+        if (infoOpt.isEmpty()) return 0;
+        GgufMetadataReader.GgufTypeInfo info = infoOpt.get();
+        if (info.nextnPredictLayers() != null && info.nextnPredictLayers() > 0) {
+            return info.nextnPredictLayers();
+        }
+        return info.hasNextnTensors() ? 1 : 0;
+    }
+
+    static int extractMtpLayersFromConfigJson(String json) {
+        if (json == null || json.isBlank()) return 0;
+        int textConfigKey = findJsonKey(json, "text_config", 0);
+        if (textConfigKey >= 0) {
+            int colon = skipWhitespace(json, textConfigKey);
+            if (colon < json.length() && json.charAt(colon) == ':') {
+                int objStart = skipWhitespace(json, colon + 1);
+                if (objStart < json.length() && json.charAt(objStart) == '{') {
+                    int objEnd = findMatchingDelimiter(json, objStart, '{', '}');
+                    if (objEnd > objStart) {
+                        int nested = extractFirstSmallPositiveInt(json.substring(objStart, objEnd + 1), MTP_LAYER_CONFIG_KEYS);
+                        if (nested > 0) return nested;
+                    }
+                }
+            }
+        }
+        return extractFirstSmallPositiveInt(json, MTP_LAYER_CONFIG_KEYS);
+    }
+
+    private static int extractFirstSmallPositiveInt(String json, List<String> keys) {
+        for (String key : keys) {
+            Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*([0-9]{1,3})\\b").matcher(json);
+            if (m.find()) {
+                try {
+                    int parsed = Integer.parseInt(m.group(1));
+                    if (parsed > 0) return parsed;
+                } catch (NumberFormatException ignored) {
+                    // Try next key
+                }
+            }
+        }
+        return 0;
     }
 
     /** Parse thinking controls declared by one Jinja chat template string. */

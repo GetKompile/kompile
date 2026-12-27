@@ -77,7 +77,38 @@ public final class GgufMetadataReader {
             Integer blockCount,
             Integer expertCount,
             Integer expertUsedCount,
-            Map<String, Integer> tensorQuantCounts) {
+            Map<String, Integer> tensorQuantCounts,
+            Integer nextnPredictLayers,
+            boolean hasNextnTensors) {
+
+        /** Backward-compatible 16-arg constructor without MTP metadata. */
+        public GgufTypeInfo(
+                int version,
+                long tensorCount,
+                String generalType,
+                String architecture,
+                String modelName,
+                Integer fileTypeCode,
+                String fileTypeName,
+                Integer quantizationVersion,
+                Integer splitNo,
+                Integer splitCount,
+                Integer contextLength,
+                Integer embeddingLength,
+                Integer blockCount,
+                Integer expertCount,
+                Integer expertUsedCount,
+                Map<String, Integer> tensorQuantCounts) {
+            this(version, tensorCount, generalType, architecture, modelName,
+                    fileTypeCode, fileTypeName, quantizationVersion, splitNo, splitCount,
+                    contextLength, embeddingLength, blockCount, expertCount, expertUsedCount,
+                    tensorQuantCounts, null, false);
+        }
+
+        /** Whether this GGUF declares or contains bundled NextN/MTP speculative predictor layers. */
+        public boolean hasBundledMtp() {
+            return hasNextnTensors || (nextnPredictLayers != null && nextnPredictLayers > 0);
+        }
 
         /** Whether this file is a non-first shard of a split GGUF (metadata lives in shard 1). */
         public boolean isNonFirstShard() {
@@ -139,6 +170,9 @@ public final class GgufMetadataReader {
             }
             if (contextLength != null && contextLength > 0) {
                 sb.append(" ctx=").append(contextLength);
+            }
+            if (hasBundledMtp()) {
+                sb.append(" mtp=").append(nextnPredictLayers != null && nextnPredictLayers > 0 ? nextnPredictLayers : 1);
             }
             if (splitCount != null && splitCount > 1) {
                 int shardNum = splitNo != null ? (splitNo + 1) : 1;
@@ -329,6 +363,7 @@ public final class GgufMetadataReader {
             Integer expertCount = null;
             Integer expertUsedCount = null;
             Integer poolingType = null;
+            Integer nextnPredictLayers = null;
             boolean clipVision = false;
             boolean clipAudio = false;
 
@@ -417,6 +452,13 @@ public final class GgufMetadataReader {
                     } else if (v == null) {
                         skipValue(in, type);
                     }
+                } else if (key.endsWith(".nextn_predict_layers") || key.endsWith(".mtp_num_hidden_layers")) {
+                    Long v = readIntegralScalar(in, type);
+                    if (v != null && v > 0 && v <= Integer.MAX_VALUE) {
+                        nextnPredictLayers = v.intValue();
+                    } else if (v == null) {
+                        skipValue(in, type);
+                    }
                 } else {
                     skipValue(in, type);
                 }
@@ -424,10 +466,20 @@ public final class GgufMetadataReader {
 
             // Optionally scan tensor-info descriptors right after KV section to report actual tensor quant mix.
             Map<String, Integer> tensorQuantCounts = new LinkedHashMap<>();
+            boolean hasNextnTensors = false;
             if (tensorCount > 0 && tensorCount <= MAX_TENSOR_INFO_SCAN) {
                 try {
                     for (long t = 0; t < tensorCount; t++) {
-                        readKeyString(in); // tensor name
+                        String tensorName = readKeyString(in); // tensor name
+                        if (!hasNextnTensors && tensorName != null) {
+                            String lowerTensor = tensorName.toLowerCase(java.util.Locale.ROOT);
+                            if (lowerTensor.contains(".nextn.")
+                                    || lowerTensor.startsWith("nextn.")
+                                    || lowerTensor.startsWith("mtp.")
+                                    || lowerTensor.contains(".mtp.")) {
+                                hasNextnTensors = true;
+                            }
+                        }
                         long nDims = readU32(in);
                         if (nDims > 16) {
                             tensorQuantCounts.clear();
@@ -491,7 +543,9 @@ public final class GgufMetadataReader {
                     blockCount,
                     expertCount,
                     expertUsedCount,
-                    Collections.unmodifiableMap(tensorQuantCounts)));
+                    Collections.unmodifiableMap(tensorQuantCounts),
+                    nextnPredictLayers,
+                    hasNextnTensors));
         } catch (Exception e) {
             return Optional.empty();
         }

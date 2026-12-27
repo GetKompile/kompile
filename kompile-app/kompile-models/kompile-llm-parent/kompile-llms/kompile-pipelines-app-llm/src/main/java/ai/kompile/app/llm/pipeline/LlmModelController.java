@@ -433,6 +433,32 @@ public class LlmModelController {
         }
         response.put("continuousBatchStats", languageModel.getContinuousBatchStats());
         response.put("decodePipelineDepth", languageModel.getDecodePipelineDepth());
+        Map<String, Object> decoding = languageModel.getDecodingDiagnostics();
+        if (decoding != null && !decoding.isEmpty()) {
+            response.put("decoding", decoding);
+            for (String key : List.of(
+                    "activeDecodeMode",
+                    "activeSpeculativeDrafter",
+                    "configuredSpeculativeDrafter",
+                    "configuredDecodeStrategy",
+                    "maxSpeculativeTokens",
+                    "bundledMtpDetected",
+                    "bundledMtpActive",
+                    "bundledMtpDisabledReason",
+                    "speculativeSupported",
+                    "speculativeDisabledReason",
+                    "draftModelLoaded",
+                    "draftModelPath",
+                    "speculativeProposedTokens",
+                    "speculativeAcceptedTokens",
+                    "speculativeSteps",
+                    "speculativeAcceptanceRate",
+                    "meanTokensPerStep")) {
+                if (decoding.containsKey(key) && decoding.get(key) != null) {
+                    response.put(key, decoding.get(key));
+                }
+            }
+        }
         response.put("stagingUrl", defaultStagingUrl());
         response.put("cacheDir", cacheDir.toString());
         return ResponseEntity.ok(response);

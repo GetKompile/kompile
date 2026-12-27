@@ -58,6 +58,10 @@ public final class LocalServingRuntimePool {
     public static final String ASYNC_DETOKENIZATION_PROPERTY = "kompile.local.serving.enableAsyncDetokenization";
     public static final String RUNTIME_LORA_HOOKS_PROPERTY = "kompile.local.serving.enableRuntimeLoraHooks";
     public static final String MAX_NEW_TOKENS_PROPERTY = "kompile.local.serving.maxNewTokens";
+    public static final String SPECULATIVE_DRAFTER_PROPERTY = "kompile.local.serving.speculativeDrafter";
+    public static final String MAX_SPECULATIVE_TOKENS_PROPERTY = "kompile.local.serving.maxSpeculativeTokens";
+    public static final String DRAFT_MODEL_PATH_PROPERTY = "kompile.local.serving.draftModelPath";
+    public static final String DECODE_STRATEGY_PROPERTY = "kompile.local.serving.decodeStrategy";
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 1;
@@ -385,6 +389,18 @@ public final class LocalServingRuntimePool {
         if (effective.maxNewTokens() != null) {
             options.put("maxNewTokens", effective.maxNewTokens());
         }
+        if (effective.speculativeDrafter() != null) {
+            options.put("speculativeDrafter", effective.speculativeDrafter());
+        }
+        if (effective.maxSpeculativeTokens() != null) {
+            options.put("maxSpeculativeTokens", effective.maxSpeculativeTokens());
+        }
+        if (effective.draftModelPath() != null) {
+            options.put("draftModelPath", effective.draftModelPath());
+        }
+        if (effective.decodeStrategy() != null) {
+            options.put("decodeStrategy", effective.decodeStrategy());
+        }
     }
 
     /**
@@ -444,13 +460,26 @@ public final class LocalServingRuntimePool {
         Integer maxNewTokens = resolveNullablePositiveInt(
                 options, "maxNewTokens", MAX_NEW_TOKENS_PROPERTY,
                 persisted.maxNewTokens());
+        String speculativeDrafter = resolveNullableParsedString(
+                options, "speculativeDrafter", SPECULATIVE_DRAFTER_PROPERTY,
+                persisted.speculativeDrafter(), LocalModelRuntimeConfig::parseSpeculativeDrafterSetting);
+        Integer maxSpeculativeTokens = resolveNullableNonNegativeInt(
+                options, "maxSpeculativeTokens", MAX_SPECULATIVE_TOKENS_PROPERTY,
+                persisted.maxSpeculativeTokens());
+        String draftModelPath = resolveNullableParsedString(
+                options, "draftModelPath", DRAFT_MODEL_PATH_PROPERTY,
+                persisted.draftModelPath(), LocalModelRuntimeConfig::parseDraftModelPathSetting);
+        String decodeStrategy = resolveNullableParsedString(
+                options, "decodeStrategy", DECODE_STRATEGY_PROPERTY,
+                persisted.decodeStrategy(), LocalModelRuntimeConfig::parseDecodeStrategySetting);
         return new LocalModelRuntimeConfig.RuntimeOverrides(
                 maxPrefill, maxKv, prefillChunk,
                 maxStreams, pagedKvBlockSize, failClosed, decodePipelineDepth, pagedKvAttention,
                 maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
                 enablePersistentPrefixCache,
                 kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
-                null, null, maxNewTokens);
+                null, null, maxNewTokens,
+                speculativeDrafter, maxSpeculativeTokens, draftModelPath, decodeStrategy);
     }
 
     /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */
@@ -538,6 +567,34 @@ public final class LocalServingRuntimePool {
                 return null;
             }
             return Boolean.parseBoolean(prop.trim());
+        }
+        return persistedDefault;
+    }
+
+    private static String resolveNullableParsedString(
+            Map<String, Object> options,
+            String key,
+            String sysProp,
+            String persistedDefault,
+            java.util.function.Function<String, String> parser) {
+        if (options != null && options.containsKey(key)) {
+            Object raw = options.get(key);
+            if (raw == null) {
+                return null;
+            }
+            try {
+                return parser.apply(raw.toString());
+            } catch (IllegalArgumentException ignored) {
+                return persistedDefault;
+            }
+        }
+        String prop = System.getProperty(sysProp);
+        if (prop != null && !prop.isBlank()) {
+            try {
+                return parser.apply(prop);
+            } catch (IllegalArgumentException ignored) {
+                return persistedDefault;
+            }
         }
         return persistedDefault;
     }

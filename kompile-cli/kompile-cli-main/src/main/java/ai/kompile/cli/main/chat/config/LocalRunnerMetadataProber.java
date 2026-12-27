@@ -72,7 +72,24 @@ public final class LocalRunnerMetadataProber {
             int queuedStreams,
             int inFlightRequests,
             long idleShutdownMs,
-            long idleRemainingMs) {
+            long idleRemainingMs,
+            String activeDecodeMode,
+            String activeSpeculativeDrafter,
+            String configuredSpeculativeDrafter,
+            String configuredDecodeStrategy,
+            int maxSpeculativeTokens,
+            Boolean bundledMtpDetected,
+            Boolean bundledMtpActive,
+            String bundledMtpDisabledReason,
+            Boolean speculativeSupported,
+            String speculativeDisabledReason,
+            Boolean draftModelLoaded,
+            String draftModelPath,
+            long speculativeProposedTokens,
+            long speculativeAcceptedTokens,
+            long speculativeSteps,
+            double speculativeAcceptanceRate,
+            double meanTokensPerStep) {
         public KompileStatusMetadata(
                 String modelId,
                 int maxContextLength,
@@ -87,7 +104,9 @@ public final class LocalRunnerMetadataProber {
                     thinkingVariants, thinkingLabels, defaultThinking,
                     thinkingToggleArgument, thinkingEffortArgument,
                     0, 0, 0, 0, "", "", 0L, 0L,
-                    false, 1, 0, 0, 0, 0L, 0L);
+                    false, 1, 0, 0, 0, 0L, 0L,
+                    "", "", "", "", 0, null, null, "", null, "", null, "",
+                    0L, 0L, 0L, 0.0, 1.0);
         }
 
         public KompileStatusMetadata(
@@ -113,7 +132,45 @@ public final class LocalRunnerMetadataProber {
                     thinkingToggleArgument, thinkingEffortArgument,
                     declaredContextLength, maxPrefillLength, maxKvCacheLength, prefillChunkSize,
                     sizingMode, runtimeSizingSummary, estimatedMemoryBytes, availableMemoryBytes,
-                    false, 1, 0, 0, 0, 0L, 0L);
+                    false, 1, 0, 0, 0, 0L, 0L,
+                    "", "", "", "", 0, null, null, "", null, "", null, "",
+                    0L, 0L, 0L, 0.0, 1.0);
+        }
+
+        public KompileStatusMetadata(
+                String modelId,
+                int maxContextLength,
+                int maxOutputTokens,
+                Boolean supportsImageInput,
+                List<String> thinkingVariants,
+                Map<String, String> thinkingLabels,
+                String defaultThinking,
+                String thinkingToggleArgument,
+                String thinkingEffortArgument,
+                int declaredContextLength,
+                int maxPrefillLength,
+                int maxKvCacheLength,
+                int prefillChunkSize,
+                String sizingMode,
+                String runtimeSizingSummary,
+                long estimatedMemoryBytes,
+                long availableMemoryBytes,
+                boolean continuousBatching,
+                int maxStreams,
+                int activeStreams,
+                int queuedStreams,
+                int inFlightRequests,
+                long idleShutdownMs,
+                long idleRemainingMs) {
+            this(modelId, maxContextLength, maxOutputTokens, supportsImageInput,
+                    thinkingVariants, thinkingLabels, defaultThinking,
+                    thinkingToggleArgument, thinkingEffortArgument,
+                    declaredContextLength, maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    sizingMode, runtimeSizingSummary, estimatedMemoryBytes, availableMemoryBytes,
+                    continuousBatching, maxStreams, activeStreams, queuedStreams,
+                    inFlightRequests, idleShutdownMs, idleRemainingMs,
+                    "", "", "", "", 0, null, null, "", null, "", null, "",
+                    0L, 0L, 0L, 0.0, 1.0);
         }
 
         public KompileStatusMetadata {
@@ -134,6 +191,17 @@ public final class LocalRunnerMetadataProber {
             inFlightRequests = Math.max(0, inFlightRequests);
             idleShutdownMs = Math.max(0L, idleShutdownMs);
             idleRemainingMs = Math.max(0L, idleRemainingMs);
+            activeDecodeMode = activeDecodeMode == null ? "" : activeDecodeMode.trim();
+            activeSpeculativeDrafter = activeSpeculativeDrafter == null ? "" : activeSpeculativeDrafter.trim();
+            configuredSpeculativeDrafter = configuredSpeculativeDrafter == null ? "" : configuredSpeculativeDrafter.trim();
+            configuredDecodeStrategy = configuredDecodeStrategy == null ? "" : configuredDecodeStrategy.trim();
+            maxSpeculativeTokens = Math.max(0, maxSpeculativeTokens);
+            bundledMtpDisabledReason = bundledMtpDisabledReason == null ? "" : bundledMtpDisabledReason.trim();
+            speculativeDisabledReason = speculativeDisabledReason == null ? "" : speculativeDisabledReason.trim();
+            draftModelPath = draftModelPath == null ? "" : draftModelPath.trim();
+            speculativeProposedTokens = Math.max(0L, speculativeProposedTokens);
+            speculativeAcceptedTokens = Math.max(0L, speculativeAcceptedTokens);
+            speculativeSteps = Math.max(0L, speculativeSteps);
         }
 
         /**
@@ -308,13 +376,77 @@ public final class LocalRunnerMetadataProber {
                 Math.max(0, root.path("queuedRequests").asInt(0)));
         long idleShutdownMs = Math.max(0L, root.path("idleShutdownMs").asLong(0L));
         long idleRemainingMs = Math.max(0L, root.path("idleRemainingMs").asLong(0L));
+        JsonNode decoding = root.path("decoding");
+        String activeDecodeMode = textField(root, decoding, "activeDecodeMode");
+        String activeSpeculativeDrafter = textField(root, decoding, "activeSpeculativeDrafter");
+        String configuredSpeculativeDrafter = textField(root, decoding, "configuredSpeculativeDrafter");
+        String configuredDecodeStrategy = textField(root, decoding, "configuredDecodeStrategy");
+        int maxSpeculativeTokens = Math.max(0, intField(root, decoding, "maxSpeculativeTokens", 0));
+        Boolean bundledMtpDetected = nullableBoolField(root, decoding, "bundledMtpDetected");
+        Boolean bundledMtpActive = nullableBoolField(root, decoding, "bundledMtpActive");
+        String bundledMtpDisabledReason = textField(root, decoding, "bundledMtpDisabledReason");
+        Boolean speculativeSupported = nullableBoolField(root, decoding, "speculativeSupported");
+        String speculativeDisabledReason = textField(root, decoding, "speculativeDisabledReason");
+        Boolean draftModelLoaded = nullableBoolField(root, decoding, "draftModelLoaded");
+        String draftModelPath = textField(root, decoding, "draftModelPath");
+        long specProposed = Math.max(0L, longField(root, decoding, "speculativeProposedTokens", 0L));
+        long specAccepted = Math.max(0L, longField(root, decoding, "speculativeAcceptedTokens", 0L));
+        long specSteps = Math.max(0L, longField(root, decoding, "speculativeSteps", 0L));
+        double specAccRate = doubleField(root, decoding, "speculativeAcceptanceRate", 0.0);
+        double meanTokPerStep = doubleField(root, decoding, "meanTokensPerStep", 1.0);
         return Optional.of(new KompileStatusMetadata(
                 modelId, maxContext, maxOutput, supportsImage,
                 variants, labels, defaultThinking, toggleArg, effortArg,
                 declaredContext, maxPrefill, maxKv, prefillChunk,
                 sizingMode, sizingSummary, estMem, availMem,
                 continuousBatching, maxStreams, activeStreams, queuedStreams,
-                inFlight, idleShutdownMs, idleRemainingMs));
+                inFlight, idleShutdownMs, idleRemainingMs,
+                activeDecodeMode, activeSpeculativeDrafter, configuredSpeculativeDrafter,
+                configuredDecodeStrategy, maxSpeculativeTokens,
+                bundledMtpDetected, bundledMtpActive, bundledMtpDisabledReason,
+                speculativeSupported, speculativeDisabledReason,
+                draftModelLoaded, draftModelPath,
+                specProposed, specAccepted, specSteps, specAccRate, meanTokPerStep));
+    }
+
+    private static String textField(JsonNode root, JsonNode nested, String key) {
+        if (root.has(key) && root.get(key).isTextual()) return root.get(key).asText("").trim();
+        if (nested != null && nested.isObject() && nested.has(key) && nested.get(key).isTextual()) {
+            return nested.get(key).asText("").trim();
+        }
+        return "";
+    }
+
+    private static int intField(JsonNode root, JsonNode nested, String key, int def) {
+        if (root.has(key) && root.get(key).isNumber()) return root.get(key).asInt(def);
+        if (nested != null && nested.isObject() && nested.has(key) && nested.get(key).isNumber()) {
+            return nested.get(key).asInt(def);
+        }
+        return def;
+    }
+
+    private static long longField(JsonNode root, JsonNode nested, String key, long def) {
+        if (root.has(key) && root.get(key).isNumber()) return root.get(key).asLong(def);
+        if (nested != null && nested.isObject() && nested.has(key) && nested.get(key).isNumber()) {
+            return nested.get(key).asLong(def);
+        }
+        return def;
+    }
+
+    private static double doubleField(JsonNode root, JsonNode nested, String key, double def) {
+        if (root.has(key) && root.get(key).isNumber()) return root.get(key).asDouble(def);
+        if (nested != null && nested.isObject() && nested.has(key) && nested.get(key).isNumber()) {
+            return nested.get(key).asDouble(def);
+        }
+        return def;
+    }
+
+    private static Boolean nullableBoolField(JsonNode root, JsonNode nested, String key) {
+        if (root.has(key) && root.get(key).isBoolean()) return root.get(key).asBoolean();
+        if (nested != null && nested.isObject() && nested.has(key) && nested.get(key).isBoolean()) {
+            return nested.get(key).asBoolean();
+        }
+        return null;
     }
 
     static LiveModelDiscovery.Model toLiveModel(KompileStatusMetadata status) {
