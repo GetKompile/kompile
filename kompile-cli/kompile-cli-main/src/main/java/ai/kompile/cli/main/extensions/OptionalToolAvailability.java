@@ -47,7 +47,7 @@ public final class OptionalToolAvailability {
 
     /** Optional DynamicToolManager groups that depend on local-runtime or a remote server. */
     public static final Set<String> OPTIONAL_RUNTIME_GROUPS = Set.of(
-            "crawl", "graph_query", "graph_analysis", "graph_write");
+            "crawl", "graph", "graph_query", "graph_analysis", "graph_write");
 
     private static final Map<String, String> TOOL_TO_FAMILY = buildToolToFamily();
 
@@ -158,7 +158,7 @@ public final class OptionalToolAvailability {
         if (groupName == null || !OPTIONAL_RUNTIME_GROUPS.contains(groupName)) {
             return Optional.empty();
         }
-        if (groupName.startsWith("graph_")) {
+        if ("graph".equals(groupName) || groupName.startsWith("graph_")) {
             boolean ciInstalled = CompanionModuleDetector.detect().contextualIntelligenceInstalled();
             if (ciInstalled) {
                 return Optional.of("Tool group '" + groupName

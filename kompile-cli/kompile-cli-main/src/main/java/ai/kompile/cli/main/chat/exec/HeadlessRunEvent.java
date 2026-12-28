@@ -53,6 +53,7 @@ public record HeadlessRunEvent(
         ACTIVITY,
         STATUS,
         PROMPT_CONTEXT,
+        COMPACTION,
         TURN_STARTED,
         TURN_COMPLETE,
         SESSION_READY,
@@ -247,10 +248,22 @@ public record HeadlessRunEvent(
                 "", true, 0, 0, "", Map.of(), payload);
     }
 
+    /** Structured compaction event emitted when auto, overflow, or manual compaction commits. */
+    public static HeadlessRunEvent compaction(String sessionId, ObjectNode payload) {
+        return new HeadlessRunEvent(0, Type.COMPACTION, sessionId, "", "", "",
+                "", true, 0, 0, "", Map.of(), payload);
+    }
+
     public static HeadlessRunEvent completed(String sessionId, String text,
                                              int exitCode, int tools) {
+        return completed(sessionId, text, exitCode, tools, false);
+    }
+
+    public static HeadlessRunEvent completed(String sessionId, String text,
+                                             int exitCode, int tools, boolean hasMoreOutput) {
+        Map<String, String> meta = hasMoreOutput ? Map.of("hasMoreOutput", "true") : Map.of();
         return new HeadlessRunEvent(0, Type.RUN_COMPLETED, sessionId, "", "", "",
-                text, exitCode == 0, 0, exitCode, Integer.toString(tools), Map.of());
+                text, exitCode == 0, 0, exitCode, Integer.toString(tools), meta);
     }
 
     public static HeadlessRunEvent failed(String sessionId, String message, int exitCode) {

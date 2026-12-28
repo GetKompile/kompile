@@ -59,6 +59,9 @@ struct ChannelsView: View {
                     }
                     HStack {
                         TextField("Send message", text: $outgoingMessage)
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutPriority(1)
                         Button("Send") {
                             guard !outgoingMessage.isEmpty else { return }
                             let body = outgoingMessage
@@ -70,6 +73,7 @@ struct ChannelsView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Channels")
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -107,9 +111,13 @@ private struct ConnectChannelSheet: View {
                     Text("Local Relay").tag("local")
                 }
                 TextField("Channel Name", text: $name)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 TextField("Control-plane URL (optional)", text: $endpoint)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                 SecureField("Channel credential", text: $token)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Connect Channel")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

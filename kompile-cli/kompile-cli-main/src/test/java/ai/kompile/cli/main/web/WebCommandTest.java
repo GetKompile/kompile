@@ -155,4 +155,110 @@ class WebCommandTest {
         int exit = cmd.execute("--app", "unknown-app-xyz");
         assertEquals(1, exit);
     }
+
+    @Test
+    void startSubcommandHelpDocumentsDefaultChatHarnessAndStablePort() {
+        CommandLine cmd = new CommandLine(new WebCommand());
+        StringWriter out = new StringWriter();
+        cmd.setOut(new PrintWriter(out));
+
+        int exit = cmd.execute("start", "--help");
+        String help = out.toString();
+
+        assertEquals(0, exit);
+        assertTrue(help.contains("chat-harness"), "start --help must mention chat-harness:\n" + help);
+        assertTrue(help.contains("8081"), "start --help must mention default port 8081:\n" + help);
+        assertTrue(help.contains("--port"), "start --help must document --port:\n" + help);
+        assertTrue(help.contains("--no-open"), "start --help must document --no-open:\n" + help);
+    }
+
+    @Test
+    void projectModeRequiresExplicitProjectDirOrBuild(@TempDir Path temp) {
+        assertFalse(WebCommand.isExplicitProjectMode(null, false));
+        assertTrue(WebCommand.isExplicitProjectMode(temp.toFile(), false));
+        assertTrue(WebCommand.isExplicitProjectMode(null, true));
+        assertTrue(WebCommand.isExplicitProjectMode(temp.toFile(), true));
+    }
+
+    @Test
+    void helpDocumentsDaemonOptionOnWebAndWebStart() {
+        for (String[] args : new String[][]{{"--help"}, {"start", "--help"}}) {
+            CommandLine cmd = new CommandLine(new WebCommand());
+            StringWriter out = new StringWriter();
+            cmd.setOut(new PrintWriter(out));
+
+            int exit = cmd.execute(args);
+            String help = out.toString();
+
+            assertEquals(0, exit);
+            assertTrue(help.contains("--daemon"), "Help must document --daemon:\n" + help);
+            assertTrue(help.contains("-D"), "Help must document -D short flag:\n" + help);
+        }
+    }
+
+    @Test
+    void daemonOptionParsesOnWebAndWebStart() {
+        WebCommand root = new WebCommand();
+        new CommandLine(root).parseArgs("--daemon", "--no-open");
+        assertTrue(root.isDaemon());
+
+        WebCommand rootShort = new WebCommand();
+        new CommandLine(rootShort).parseArgs("-D");
+        assertTrue(rootShort.isDaemon());
+
+        WebCommand.StartCommand start = new WebCommand.StartCommand();
+        new CommandLine(start).parseArgs("--daemon", "--app", "chat-harness");
+        assertTrue(start.isDaemon());
+    }
+
+    @Test
+    void waitForDaemonReadyReturnsZeroWhenHealthyAndOneWhenChildExitsEarly(@TempDir Path temp) throws Exception {
+        Process exited = new ProcessBuilder(
+                System.getProperty("os.name", "").toLowerCase().contains("win")
+                        ? new String[]{"cmd", "/c", "exit 1"}
+                        : new String[]{"/bin/sh", "-c", "exit 1"})
+                .start();
+        exited.waitFor();
+
+        // Healthy daemon returns 0
+        int ok = WebCommand.waitForDaemonReady(
+                "test-web-8081",
+                8081,
+                temp.toFile(),
+                "kompile web stop --app chat-harness",
+                exited,
+                (port, timeout, proc) -> true,
+                name -> {});
+        assertEquals(0, ok);
+
+        // Unhealthy / dead daemon unregisters and returns 1
+        StringBuilder unregistered = new StringBuilder();
+        int fail = WebCommand.waitForDaemonReady(
+                "test-web-8081",
+                8081,
+                temp.toFile(),
+                "kompile web stop --app chat-harness",
+                exited,
+                (port, timeout, proc) -> false,
+                unregistered::append);
+        assertEquals(1, fail);
+        assertEquals("test-web-8081", unregistered.toString());
+    }
+
+    @Test
+    void serviceManagerDetachCommandUsesSetsidOnLinuxWhenAvailable() {
+        java.util.List<String> cmd = java.util.List.of("java", "-jar", "app.jar");
+        java.util.List<String> detached = ai.kompile.cli.main.manage.ServiceManager.detachCommandIfSupported(cmd);
+        boolean linux = System.getProperty("os.name", "").toLowerCase().contains("linux");
+        boolean hasSetsid = new java.io.File("/usr/bin/setsid").canExecute()
+                || new java.io.File("/bin/setsid").canExecute();
+        if (linux && hasSetsid) {
+            assertTrue(detached.get(0).endsWith("/setsid"), "Expected setsid prefix on Linux: " + detached);
+            assertEquals(cmd, detached.subList(1, detached.size()));
+            // Idempotent if already prefixed
+            assertEquals(detached, ai.kompile.cli.main.manage.ServiceManager.detachCommandIfSupported(detached));
+        } else {
+            assertEquals(cmd, detached);
+        }
+    }
 }

@@ -95,12 +95,17 @@ class AgenticChatLoopPlanningTest {
         var progressive = toolRegistry.buildProgressiveDirectToolDefinitions(coder);
 
         assertTrue(full.size() > 40, "the regression fixture must contain the real broad catalog");
-        assertTrue(progressive.size() <= 10,
+        assertTrue(progressive.size() <= 11,
                 () -> "local small-model core unexpectedly contains " + progressive.size() + " tools");
-        assertTrue(ToolSchemaOptimizer.estimateTokens(progressive) < 2_500,
-                () -> "local small-model core still costs about "
+        assertTrue(ToolSchemaOptimizer.estimateTokens(progressive) < 3_000,
+                () -> "progressive core (with eager memory) still costs about "
                         + ToolSchemaOptimizer.estimateTokens(progressive) + " schema tokens");
+        var localCompacted = loop.adaptToolDefinitionsForLocalWindow(progressive, "You are a coder.");
+        assertTrue(ToolSchemaOptimizer.estimateTokens(localCompacted) < 2_500,
+                () -> "local compacted core still costs about "
+                        + ToolSchemaOptimizer.estimateTokens(localCompacted) + " schema tokens");
         assertTrue(hasDirectTool(progressive, "activate_tools"));
+        assertTrue(hasDirectTool(progressive, "memory"));
         assertTrue(hasDirectTool(progressive, "read"));
         assertFalse(hasDirectTool(progressive, "crawl_discover"));
         assertFalse(hasDirectTool(progressive, "knowledge_graph"));

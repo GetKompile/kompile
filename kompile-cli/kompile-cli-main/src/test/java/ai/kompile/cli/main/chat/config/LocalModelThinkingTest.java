@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -189,6 +190,22 @@ class LocalModelThinkingTest {
         assertTrue(LocalModelThinking.liveModel("no-such-local-model", manager).variants().isEmpty());
         assertTrue(LocalModelThinking.liveModel("acme/not-cached", manager).variants().isEmpty(),
                 "an uncached HuggingFace id is never downloaded to read its template");
+    }
+
+    @Test
+    void templateDeclaresToolsDistinguishesExaoneFromToolCapableTemplates() {
+        String exaone35 = "{% for message in messages %}{% if loop.first and message['role'] != 'system' %}"
+                + "{{ '[|system|][|endofturn|]\\n' }}{% endif %}"
+                + "{{ '[|' + message['role'] + '|]' + message['content'] }}"
+                + "{% if message['role'] == 'user' %}{{ '\\n' }}{% else %}{{ '[|endofturn|]\\n' }}{% endif %}"
+                + "{% endfor %}{% if add_generation_prompt %}{{ '[|assistant|]' }}{% endif %}";
+        assertFalse(LocalModelThinking.templateDeclaresTools(exaone35),
+                "EXAONE-3.5 plain instruct template declares no tools");
+        assertTrue(LocalModelThinking.templateDeclaresTools(
+                "{%- if enable_thinking or tools -%}{{ tools }}{%- endif -%}"),
+                "Gemma-4 / tool-capable templates declare tools");
+        assertTrue(LocalModelThinking.templateDeclaresTools(""),
+                "missing/blank template fails open");
     }
 
     private static void writeGguf(Path file, String chatTemplate) throws IOException {

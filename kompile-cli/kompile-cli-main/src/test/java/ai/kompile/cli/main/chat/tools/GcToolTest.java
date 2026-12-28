@@ -281,4 +281,60 @@ class GcToolTest {
         assertFalse(draftRes.isError(), draftRes.getOutput());
         assertTrue(draftRes.getOutput().contains("drafts"), draftRes.getOutput());
     }
+
+    @Test
+    void parseCommandSupportsBareApplyDryRunDraftsAndHelpfulErrors(@TempDir Path project) {
+        for (String bare : List.of("--yes", "-y", "--apply", "--dry-run=false")) {
+            GcTool.Command cmd = GcTool.parseCommand(bare);
+            assertTrue(cmd.runs(), bare + ": " + cmd.message());
+            assertEquals("run", cmd.params().path("action").asText(), bare);
+            assertTrue(cmd.params().path("apply").asBoolean(), bare);
+            assertTrue(cmd.changes(), bare);
+        }
+
+        GcTool.Command allApply = GcTool.parseCommand("--all-projects --yes");
+        assertEquals("run", allApply.params().path("action").asText());
+        assertTrue(allApply.params().path("apply").asBoolean());
+        assertTrue(allApply.params().path("all_projects").asBoolean());
+
+        GcTool.Command reportApply = GcTool.parseCommand("report --yes");
+        assertFalse(reportApply.runs());
+        assertTrue(reportApply.message().contains("read-only"), reportApply.message());
+
+        GcTool.Command conflict = GcTool.parseCommand("run --yes --dry-run=true");
+        assertFalse(conflict.runs());
+        assertTrue(conflict.message().contains("Cannot combine"), conflict.message());
+
+        GcTool.Command unknownOpt = GcTool.parseCommand("run --bogus");
+        assertFalse(unknownOpt.runs());
+        assertTrue(unknownOpt.message().contains("Unknown option"), unknownOpt.message());
+
+        GcTool.Command drafts = GcTool.parseCommand("drafts --all-projects --apply");
+        assertTrue(drafts.runs(), drafts.message());
+        assertEquals("run", drafts.params().path("action").asText());
+        assertEquals("[\"drafts\"]", drafts.params().path("targets").toString());
+        assertTrue(drafts.params().path("all_projects").asBoolean());
+        assertTrue(drafts.params().path("apply").asBoolean());
+
+        GcTool.Command targetAsSub = GcTool.parseCommand("cache");
+        assertFalse(targetAsSub.runs());
+        assertTrue(targetAsSub.message().contains("/gc run cache"), targetAsSub.message());
+
+        // Report renders extra targets before total/Dry run without saying 'reclaimed'
+        ToolResult report = run(context(project), OM.createObjectNode().put("action", "report"));
+        String out = report.getOutput();
+        int extraIdx = out.indexOf("search-index");
+        int totalIdx = out.indexOf("total");
+        int dryIdx = out.indexOf("Dry run: nothing was changed.");
+        assertTrue(extraIdx >= 0 && extraIdx < totalIdx, out);
+        assertTrue(totalIdx < dryIdx, out);
+        assertFalse(out.contains("reclaimed"), "dry run report must use 'would reclaim', not 'reclaimed': " + out);
+
+        // Unknown target error dynamically lists external-caches
+        ObjectNode badTarget = OM.createObjectNode().put("action", "run");
+        badTarget.putArray("targets").add("not-a-target");
+        ToolResult err = run(context(project), badTarget);
+        assertTrue(err.isError());
+        assertTrue(err.getOutput().contains("external-caches"), err.getOutput());
+    }
 }

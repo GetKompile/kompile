@@ -224,6 +224,104 @@ class AgyAdapterTest {
         assertEquals("Fix Native GPU Sync", s3.title());
     }
 
+    @Test
+    void filtersInternalJudgeAndProbeRowsAndKeepsRealAndLegacyChats() throws Exception {
+        Path db = tempDir.resolve("conversation_summaries.db");
+        Path convDir = Files.createDirectories(tempDir.resolve("conversations"));
+        Files.writeString(convDir.resolve("probe-zero.db"), "probe-data");
+        Files.writeString(convDir.resolve("unindexed-chat.db"), "chat-data");
+
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
+             Statement st = conn.createStatement()) {
+            st.execute("""
+                    CREATE TABLE conversation_summaries (
+                        conversation_id text PRIMARY KEY,
+                        title text NOT NULL DEFAULT "",
+                        preview text NOT NULL DEFAULT "",
+                        step_count integer NOT NULL DEFAULT 0,
+                        last_modified_time datetime NOT NULL,
+                        workspace_uris text NOT NULL,
+                        parent_conversation_id text NOT NULL DEFAULT "",
+                        nesting_depth integer NOT NULL DEFAULT 0,
+                        last_user_input_step_index integer NOT NULL DEFAULT -1
+                    )
+                    """);
+            // 1. Real recent interactive chat (last_user_input_step_index >= 0, even with step_count = 2)
+            st.execute("""
+                    INSERT INTO conversation_summaries VALUES (
+                        'real-interactive-1', 'Fix Resume Listing', 'User prompt', 2,
+                        '2026-12-24 10:00:00+00:00', '["file:///home/user/repo"]', '', 0, 0
+                    )
+                    """);
+            // 2. Legacy multi-step real chat (last_user_input_step_index = -1, step_count > 4)
+            st.execute("""
+                    INSERT INTO conversation_summaries VALUES (
+                        'legacy-real-2', 'Older Real Chat', 'preview', 25,
+                        '2026-12-20 10:00:00+00:00', '["file:///home/user/repo"]', '', 0, -1
+                    )
+                    """);
+            // 3. Automated 2-step judge/utility row (last_user_input_step_index = -1, step_count = 2)
+            st.execute("""
+                    INSERT INTO conversation_summaries VALUES (
+                        'judge-noise-3', 'Some Judge Title', 'Some preview', 2,
+                        '2026-12-25 04:00:00+00:00', '["file:///home/user/repo"]', '', 0, -1
+                    )
+                    """);
+            // 4. Enforcer prompt prefix noise
+            st.execute("""
+                    INSERT INTO conversation_summaries VALUES (
+                        'enforcer-noise-4', '[ENFORCER RULES] Check bash', 'preview', 10,
+                        '2026-12-25 04:01:00+00:00', '["file:///home/user/repo"]', '', 0, 0
+                    )
+                    """);
+            // 5. Internal agy-probe 0-step row with 0001-01-01 timestamp (must not be resurrected by conversations/probe-zero.db)
+            st.execute("""
+                    INSERT INTO conversation_summaries VALUES (
+                        'probe-zero', '', '', 0,
+                        '0001-01-01 00:00:00+00:00', '["file:///home/user/.kompile/run/agy-probe"]', '', 0, -1
+                    )
+                    """);
+            // 6. Internal agy-utility workspace row
+            st.execute("""
+                    INSERT INTO conversation_summaries VALUES (
+                        'utility-ws-6', 'Utility Call', 'preview', 6,
+                        '2026-12-25 04:02:00+00:00', '["file:///home/user/.kompile/run/agy-utility"]', '', 0, 0
+                    )
+                    """);
+            // 7. Real chat with broken 0001-01-01 timestamp falls back to file mtime
+            Files.writeString(convDir.resolve("zero-ts-real.db"), "real-data");
+            st.execute("""
+                    INSERT INTO conversation_summaries VALUES (
+                        'zero-ts-real', 'Recovered Timestamp Chat', 'preview', 8,
+                        '0001-01-01 00:00:00+00:00', '["file:///home/user/repo"]', '', 0, 2
+                    )
+                    """);
+        }
+
+        AgyAdapter adapter = adapter();
+        List<ChatSessionSummary> repoOnly = adapter.list(Path.of("/home/user/repo"));
+        List<String> repoIds = repoOnly.stream().map(ChatSessionSummary::sessionId).toList();
+        assertTrue(repoIds.contains("real-interactive-1"));
+        assertTrue(repoIds.contains("legacy-real-2"));
+        assertTrue(repoIds.contains("zero-ts-real"));
+        assertFalse(repoIds.contains("judge-noise-3"));
+        assertFalse(repoIds.contains("enforcer-noise-4"));
+        assertFalse(repoIds.contains("probe-zero"));
+        assertFalse(repoIds.contains("utility-ws-6"));
+
+        ChatSessionSummary recovered = repoOnly.stream()
+                .filter(s -> "zero-ts-real".equals(s.sessionId()))
+                .findFirst().orElseThrow();
+        assertTrue(recovered.lastModifiedMillis() > 0L,
+                "0001-01-01 timestamp must fall back to conversation file mtime");
+
+        // Unscoped list also discovers unindexed .db conversation files while still excluding probe-zero.
+        List<String> allIds = adapter.list().stream().map(ChatSessionSummary::sessionId).toList();
+        assertTrue(allIds.contains("unindexed-chat"));
+        assertFalse(allIds.contains("probe-zero"));
+        assertFalse(allIds.contains("utility-ws-6"));
+    }
+
     private static byte[] pbVarint(int field, long value) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         writeVarint(out, ((long) field << 3));

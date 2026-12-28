@@ -27,9 +27,11 @@ public class ChatCompletionChunk {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class Choice {
         private int index;
         private Delta delta;
+        private ChatCompletionResponse.Logprobs logprobs;
 
         @JsonProperty("finish_reason")
         private String finishReason;

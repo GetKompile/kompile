@@ -474,6 +474,14 @@ class CrawlLlmDispatcher {
     }
 
     /**
+     * Remote native-chat structured routes (Anthropic/OpenAI/Gemini) do not contend on a single
+     * local GPU generation slot and can safely execute schema discovery batches concurrently.
+     */
+    boolean supportsConcurrentStructuredCalls() {
+        return !textOnlyRoute && nativeStructuredChat && nativeChatCompletion != null;
+    }
+
+    /**
      * Reports whether this dispatcher has any configured route that can execute a model prompt.
      *
      * <p>This is intentionally broader than {@link #hasLlmChat()} and
@@ -595,7 +603,8 @@ class CrawlLlmDispatcher {
         boolean firstColdCall = !localFirstCallServed;
         int effectiveTimeout = useServing ? effectiveLocalTimeoutSeconds(firstColdCall)
                 : llmCallTimeoutSeconds;
-        if (!localGenerationPermit.tryAcquire()) {
+        boolean acquireLocalPermit = !useNative;
+        if (acquireLocalPermit && !localGenerationPermit.tryAcquire()) {
             throw new IllegalStateException("Structured generation is still unwinding after a previous timeout");
         }
         Future<StructuredChatLanguageModel.Response> future;
@@ -633,11 +642,15 @@ class CrawlLlmDispatcher {
                     }
                     return structuredChatLanguageModel.generateChat(request, maxNewTokens);
                 } finally {
-                    localGenerationPermit.release();
+                    if (acquireLocalPermit) {
+                        localGenerationPermit.release();
+                    }
                 }
             });
         } catch (RejectedExecutionException e) {
-            localGenerationPermit.release();
+            if (acquireLocalPermit) {
+                localGenerationPermit.release();
+            }
             throw e;
         }
         trackJobFuture(job, future);

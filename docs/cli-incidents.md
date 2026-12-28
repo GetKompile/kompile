@@ -109,12 +109,12 @@ There is intentionally no delete action or automatic incident seeding/migration.
 - Scan at most 500 current records, return at most 100 matches, and read at most 64 KiB
   per record. Context is capped at 2,000 characters. Partial scans and malformed records
   are surfaced; missing matches or evidence are not a declaration of safety.
-- Symlinked store directories/files and unsafe ids are rejected. Record reads/writes
-  use securely opened, no-follow directory handles and relative atomic rename, so
-  replacing an opened ancestor does not redirect record I/O. Filesystems without
-  SecureDirectoryStream support fail explicitly (chat still continues without incident
-  context). Directory setup assumes a trusted project root; no filesystem sandbox or
-  automatic rollback claim is made.
+- Symlinked store directories/files and unsafe ids are rejected. On Linux, record
+  reads/writes use securely opened, no-follow `SecureDirectoryStream` directory handles and
+  relative atomic rename. On macOS and Windows (where OpenJDK does not provide
+  `SecureDirectoryStream`), record I/O falls back cleanly to symlink-checked `NOFOLLOW_LINKS`
+  channels and atomic-with-fallback replacement. Directory setup assumes a trusted project
+  root; no filesystem sandbox or automatic rollback claim is made.
 
 For performance incidents, name the workload, backend/environment and benchmark
 profile in scope/checks/evidence. Prefer a cheap structural reproducer when it captures

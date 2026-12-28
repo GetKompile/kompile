@@ -220,6 +220,7 @@ public final class AgyAcpSession implements AutoCloseable {
     private volatile RuntimeException listenerFailure;
     private final StringBuilder turnText = new StringBuilder();
     private final Map<String, String> toolNames = new ConcurrentHashMap<>();
+    private final Map<String, String> toolInputs = new ConcurrentHashMap<>();
     private final Set<String> announcedTools = ConcurrentHashMap.newKeySet();
     private final Set<String> settledTools = ConcurrentHashMap.newKeySet();
     private final Map<String, ContextUsage> sessionContextUsage = new ConcurrentHashMap<>();
@@ -452,6 +453,14 @@ public final class AgyAcpSession implements AutoCloseable {
      * only through the config option. Nothing is sent when the value is already current.
      */
     public void selectOption(String configId, String value) throws NotStartedException {
+        selectOption(configId, value, CONFIG_TIMEOUT_MS);
+    }
+
+    /**
+     * Same as {@link #selectOption(String, String)} with an explicit per-RPC timeout bound
+     * (used by read-only probes so a slow model switch cannot overrun their total budget).
+     */
+    public void selectOption(String configId, String value, long timeoutMs) throws NotStartedException {
         if (value == null || value.isBlank()) return;
         boolean model = "model".equals(configId);
         if (model && value.equals(currentModel)) return;
@@ -467,10 +476,11 @@ public final class AgyAcpSession implements AutoCloseable {
             sid = sessionId;
         }
         if (c == null || sid == null) throw new NotStartedException("No agy ACP session is open");
+        long rpcTimeout = timeoutMs > 0L ? timeoutMs : CONFIG_TIMEOUT_MS;
         ObjectNode params = mapper.createObjectNode().put("sessionId", sid).put("configId", configId).put("value", value);
         JsonNode response = null;
         try {
-            response = c.request("session/set_config_option", params, CONFIG_TIMEOUT_MS);
+            response = c.request("session/set_config_option", params, rpcTimeout);
         } catch (IOException configFailure) {
             if (!model) {
                 throw new NotStartedException("agy rejected " + configId + " '" + value + "': "
@@ -478,7 +488,7 @@ public final class AgyAcpSession implements AutoCloseable {
             }
             try {
                 c.request("session/set_model",
-                        mapper.createObjectNode().put("sessionId", sid).put("modelId", value), CONFIG_TIMEOUT_MS);
+                        mapper.createObjectNode().put("sessionId", sid).put("modelId", value), rpcTimeout);
             } catch (IOException modelFailure) {
                 throw new NotStartedException("agy does not offer model '" + value + "': "
                         + configFailure.getMessage());
@@ -536,6 +546,7 @@ public final class AgyAcpSession implements AutoCloseable {
             turnText.setLength(0);
         }
         toolNames.clear();
+        toolInputs.clear();
         announcedTools.clear();
         settledTools.clear();
         listenerFailure = null;
@@ -1122,20 +1133,74 @@ public final class AgyAcpSession implements AutoCloseable {
     }
 
     private void onToolUpdate(JsonNode update) {
-        String id = update.path("toolCallId").asText("");
+        String id = firstNonBlankText(update, "toolCallId", "id", "callId");
         if (id.isEmpty()) return;
-        String reported = update.path("name").asText("");
-        if (reported.isBlank()) reported = update.path("title").asText("");
-        if (!reported.isBlank()) toolNames.putIfAbsent(id, reported);
+        String reported = extractToolName(update);
+        String previousName = toolNames.get(id);
+        boolean nameUpgraded = false;
+        if (!reported.isBlank()) {
+            if (previousName == null || "tool".equals(previousName)) {
+                toolNames.put(id, reported);
+                nameUpgraded = previousName != null && !previousName.equals(reported);
+            }
+        }
         String name = toolNames.getOrDefault(id, reported.isBlank() ? "tool" : reported);
+        String inputText = extractToolInput(update);
         if (announcedTools.add(id)) {
-            JsonNode input = update.has("rawInput") ? update.get("rawInput") : update.path("args");
-            emit(new AcpEvent.ToolStarted(id, name, input.isMissingNode() || input.isNull() ? "" : input.toString()));
+            toolInputs.put(id, inputText);
+            emit(new AcpEvent.ToolStarted(id, name, inputText));
+        } else {
+            String prevInput = toolInputs.getOrDefault(id, "");
+            boolean inputUpdated = !inputText.isEmpty() && !inputText.equals(prevInput);
+            if (inputUpdated || nameUpgraded) {
+                String effectiveInput = inputText.isEmpty() ? prevInput : inputText;
+                toolInputs.put(id, effectiveInput);
+                emit(new AcpEvent.ToolUpdated(id, name, effectiveInput));
+            }
         }
-        String status = update.path("status").asText("");
-        if (("completed".equals(status) || "failed".equals(status)) && settledTools.add(id)) {
-            emit(new AcpEvent.ToolFinished(id, name, toolOutput(update), "failed".equals(status)));
+        String status = update.path("status").asText("").trim().toLowerCase(Locale.ROOT);
+        boolean completed = "completed".equals(status);
+        boolean failed = "failed".equals(status) || "error".equals(status)
+                || "cancelled".equals(status) || "canceled".equals(status)
+                || "denied".equals(status) || "rejected".equals(status);
+        if ((completed || failed) && settledTools.add(id)) {
+            emit(new AcpEvent.ToolFinished(id, name, toolOutput(update), failed));
         }
+    }
+
+    static String firstNonBlankText(JsonNode node, String... fields) {
+        if (node == null || !node.isObject()) return "";
+        for (String field : fields) {
+            String value = node.path(field).asText("");
+            if (!value.isBlank()) return value;
+        }
+        return "";
+    }
+
+    static String extractToolName(JsonNode update) {
+        String reported = firstNonBlankText(update, "name");
+        if (!reported.isBlank()) return reported;
+        JsonNode meta = update.path("_meta");
+        reported = firstNonBlankText(meta, "toolName", "tool_name", "name");
+        if (!reported.isBlank()) return reported;
+        return firstNonBlankText(update, "title");
+    }
+
+    static String extractToolInput(JsonNode update) {
+        for (String field : new String[]{"rawInput", "args", "arguments", "input"}) {
+            if (!update.has(field)) continue;
+            JsonNode input = update.get(field);
+            if (input == null || input.isMissingNode() || input.isNull()) continue;
+            if (input.isTextual()) {
+                String text = input.asText();
+                if (!text.isEmpty()) return text;
+            } else if (input.isObject() && input.isEmpty()) {
+                continue;
+            } else {
+                return input.toString();
+            }
+        }
+        return "";
     }
 
     private static String chunkText(JsonNode update) {
@@ -1143,7 +1208,7 @@ public final class AgyAcpSession implements AutoCloseable {
         return "text".equals(content.path("type").asText("text")) ? content.path("text").asText("") : "";
     }
 
-    /** The text a settled tool call carries: its content blocks, else its raw output. */
+    /** The text a settled tool call carries: its content blocks, else its raw output or error. */
     static String toolOutput(JsonNode update) {
         StringBuilder out = new StringBuilder();
         for (JsonNode block : update.path("content")) {
@@ -1155,6 +1220,19 @@ public final class AgyAcpSession implements AutoCloseable {
             JsonNode raw = update.path("rawOutput");
             if (raw.isTextual()) out.append(raw.asText());
             else if (!raw.isMissingNode() && !raw.isNull()) out.append(raw.toString());
+        }
+        if (out.length() == 0) {
+            JsonNode error = update.path("error");
+            if (error.isTextual()) out.append(error.asText());
+            else if (error.isObject()) {
+                String msg = firstNonBlankText(error, "message", "reason");
+                out.append(!msg.isBlank() ? msg : error.toString());
+            }
+        }
+        if (out.length() == 0) {
+            JsonNode result = update.path("result");
+            if (result.isTextual()) out.append(result.asText());
+            else if (!result.isMissingNode() && !result.isNull()) out.append(result.toString());
         }
         return out.toString();
     }

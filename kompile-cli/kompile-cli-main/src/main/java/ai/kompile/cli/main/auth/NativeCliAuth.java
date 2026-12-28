@@ -213,31 +213,70 @@ public final class NativeCliAuth {
         if (binary == null || binary.isBlank()) {
             return new AgyAccountState(false, null);
         }
+        return agySignInState(List.of(binary, "models"), 12_000L, NativeCliAuth::agyActiveAccount);
+    }
+
+    static AgyAccountState agySignInState(
+            List<String> command,
+            long timeoutMs,
+            java.util.function.Supplier<String> activeAccountSupplier) {
+        if (command == null || command.isEmpty()) {
+            return new AgyAccountState(false, null);
+        }
+        Process process = null;
         try {
-            Process process = new ProcessBuilder(List.of(binary, "models"))
+            process = new ProcessBuilder(command)
                     .redirectErrorStream(true).start();
-            StringBuilder output = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    output.append(line).append('\n');
-                }
+            try {
+                process.getOutputStream().close();
+            } catch (IOException ignored) {
+                // Best-effort stdin close so the probe never blocks waiting for input.
             }
-            if (!process.waitFor(45, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+            StringBuilder output = new StringBuilder();
+            Process started = process;
+            Thread reader = new Thread(() -> {
+                try (BufferedReader in = new BufferedReader(
+                        new InputStreamReader(started.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        if (output.length() < 64 * 1024) {
+                            output.append(line).append('\n');
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Process exited or was forcibly terminated.
+                }
+            }, "kompile-agy-models-probe-reader");
+            reader.setDaemon(true);
+            reader.start();
+            long boundedMs = Math.max(1L, timeoutMs);
+            if (!process.waitFor(boundedMs, TimeUnit.MILLISECONDS)) {
+                destroyProcessTree(process);
                 return new AgyAccountState(false, null);
             }
+            reader.join(500L);
             if (process.exitValue() != 0 || output.isEmpty()) {
                 return new AgyAccountState(false, null);
             }
-            return new AgyAccountState(true, agyActiveAccount());
+            return new AgyAccountState(true, activeAccountSupplier != null ? activeAccountSupplier.get() : null);
         } catch (IOException spawnOrReadFailure) {
             return new AgyAccountState(false, null);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+            destroyProcessTree(process);
             return new AgyAccountState(false, null);
         }
+    }
+
+    private static void destroyProcessTree(Process process) {
+        if (process == null || !process.isAlive()) {
+            return;
+        }
+        try {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+        } catch (RuntimeException ignored) {
+        }
+        process.destroyForcibly();
     }
 
     /**

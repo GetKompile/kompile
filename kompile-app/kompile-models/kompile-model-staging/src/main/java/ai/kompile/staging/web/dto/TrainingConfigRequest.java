@@ -60,4 +60,20 @@ public class TrainingConfigRequest {
     private String outputDir;
     @Builder.Default
     private int seed = 42;
+    @Builder.Default
+    private int maxSeqLength = 512;
+    @Builder.Default
+    private int maxTokensPerBatch = 0;
+    @Builder.Default
+    private boolean dspEnabled = true;
+    @Builder.Default
+    private String dspExecutionMode = "AUTO";
+    @Builder.Default
+    private String bucketStrategy = "BUCKETED";
+    @Builder.Default
+    private int seqBucketSize = 64;
+    @Builder.Default
+    private String dspPlanManagement = "BUCKET_GROUPED";
+    @Builder.Default
+    private int maxCachedPlans = 3;
 }

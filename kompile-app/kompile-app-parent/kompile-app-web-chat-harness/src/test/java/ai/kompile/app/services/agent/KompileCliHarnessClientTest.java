@@ -129,6 +129,26 @@ class KompileCliHarnessClientTest {
         assertTrue(caps.path("available").asBoolean(), "capabilities should parse JSON after non-JSON stdout lines: " + caps);
         assertEquals("lfm2.5", caps.path("model").asText());
     }
+
+    @Test
+    void contextBudgetForwardsSessionIdToCapabilities() throws Exception {
+        client = clientWith(new FakeProcess(
+                "{\"engine\":\"kompile-cli-main\",\"available\":true,\"provider\":\"kompile-local\","
+                        + "\"model\":\"DevQuasar-5/EXAONE-3.5-32B\",\"contextWindow\":32768,"
+                        + "\"maxOutputTokens\":8192,\"inputBudgetTokens\":24576,\"compactTriggerRatio\":0.85}\n",
+                "", 0));
+        Map<String, Object> budget = client.contextBudget("coder", tempDir.toString(), "browser-session-9");
+        assertEquals("DevQuasar-5/EXAONE-3.5-32B", budget.get("model"));
+        assertEquals(32768, budget.get("contextWindow"));
+        assertEquals(8192, budget.get("maxOutputTokens"));
+        assertEquals(24576, budget.get("inputBudgetTokens"));
+        List<String> cmd = capturedCommand.get();
+        assertTrue(cmd.contains("--capabilities"), cmd.toString());
+        assertTrue(cmd.contains("--resume"), cmd.toString());
+        assertEquals(
+                KompileCliHarnessClient.harnessSessionId(tempDir.toRealPath(), "browser-session-9"),
+                cmd.get(cmd.indexOf("--resume") + 1));
+    }
     @Test
     void commandUsesHarnessPersonaSessionAndStdinWithoutPuttingPromptInArgv() {
         client = clientWith(new FakeProcess("", "", 0));

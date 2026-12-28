@@ -169,6 +169,7 @@ public final class AcpClientSession implements AutoCloseable {
     private final Set<String> announcedTools = ConcurrentHashMap.newKeySet();
     private final Set<String> settledTools = ConcurrentHashMap.newKeySet();
     private final Map<String, String> toolNames = new ConcurrentHashMap<>();
+    private final Map<String, String> toolInputs = new ConcurrentHashMap<>();
     private volatile Consumer<AcpEvent> eventListener;
     private volatile Consumer<AcpSessionUpdate> updateListener;
     private volatile RuntimeException listenerFailure;
@@ -336,6 +337,7 @@ public final class AcpClientSession implements AutoCloseable {
         announcedTools.clear();
         settledTools.clear();
         toolNames.clear();
+        toolInputs.clear();
         listenerFailure = null;
         eventListener = onEvent;
         Consumer<AcpSessionUpdate> priorUpdate = updateListener;
@@ -747,22 +749,38 @@ public final class AcpClientSession implements AutoCloseable {
     }
 
     private void handleToolUpdate(JsonNode update) {
-        String id = update.path("toolCallId").asText("");
+        String id = AgyAcpSession.firstNonBlankText(update, "toolCallId", "id", "callId");
         if (id.isEmpty()) return;
-        String reported = update.path("name").asText("");
-        if (reported.isBlank()) reported = update.path("title").asText("");
-        if (!reported.isBlank()) toolNames.putIfAbsent(id, reported);
-        String name = toolNames.getOrDefault(id, reported.isBlank() ? "tool" : reported);
-        if (announcedTools.add(id)) {
-            JsonNode input = update.has("rawInput") ? update.get("rawInput") : update.path("args");
-            String inputText = (input == null || input.isMissingNode() || input.isNull()) ? "" : input.toString();
-            emitEvent(new AcpEvent.ToolStarted(id, name, inputText));
+        String reported = AgyAcpSession.extractToolName(update);
+        String previousName = toolNames.get(id);
+        boolean nameUpgraded = false;
+        if (!reported.isBlank()) {
+            if (previousName == null || "tool".equals(previousName)) {
+                toolNames.put(id, reported);
+                nameUpgraded = previousName != null && !previousName.equals(reported);
+            }
         }
-        String status = update.path("status").asText("");
-        if ((AcpProtocol.TOOL_STATUS_COMPLETED.equals(status) || AcpProtocol.TOOL_STATUS_FAILED.equals(status))
-                && settledTools.add(id)) {
-            emitEvent(new AcpEvent.ToolFinished(id, name, extractToolOutput(update),
-                    AcpProtocol.TOOL_STATUS_FAILED.equals(status)));
+        String name = toolNames.getOrDefault(id, reported.isBlank() ? "tool" : reported);
+        String inputText = AgyAcpSession.extractToolInput(update);
+        if (announcedTools.add(id)) {
+            toolInputs.put(id, inputText);
+            emitEvent(new AcpEvent.ToolStarted(id, name, inputText));
+        } else {
+            String prevInput = toolInputs.getOrDefault(id, "");
+            boolean inputUpdated = !inputText.isEmpty() && !inputText.equals(prevInput);
+            if (inputUpdated || nameUpgraded) {
+                String effectiveInput = inputText.isEmpty() ? prevInput : inputText;
+                toolInputs.put(id, effectiveInput);
+                emitEvent(new AcpEvent.ToolUpdated(id, name, effectiveInput));
+            }
+        }
+        String status = update.path("status").asText("").trim().toLowerCase(java.util.Locale.ROOT);
+        boolean completed = AcpProtocol.TOOL_STATUS_COMPLETED.equals(status);
+        boolean failed = AcpProtocol.TOOL_STATUS_FAILED.equals(status)
+                || "error".equals(status) || "cancelled".equals(status) || "canceled".equals(status)
+                || "denied".equals(status) || "rejected".equals(status);
+        if ((completed || failed) && settledTools.add(id)) {
+            emitEvent(new AcpEvent.ToolFinished(id, name, extractToolOutput(update), failed));
         }
     }
 
@@ -985,6 +1003,19 @@ public final class AcpClientSession implements AutoCloseable {
             JsonNode raw = update.path("rawOutput");
             if (raw.isTextual()) out.append(raw.asText());
             else if (!raw.isMissingNode() && !raw.isNull()) out.append(raw.toString());
+        }
+        if (out.length() == 0) {
+            JsonNode error = update.path("error");
+            if (error.isTextual()) out.append(error.asText());
+            else if (error.isObject()) {
+                String msg = AgyAcpSession.firstNonBlankText(error, "message", "reason");
+                out.append(!msg.isBlank() ? msg : error.toString());
+            }
+        }
+        if (out.length() == 0) {
+            JsonNode result = update.path("result");
+            if (result.isTextual()) out.append(result.asText());
+            else if (!result.isMissingNode() && !result.isNull()) out.append(result.toString());
         }
         return out.toString();
     }

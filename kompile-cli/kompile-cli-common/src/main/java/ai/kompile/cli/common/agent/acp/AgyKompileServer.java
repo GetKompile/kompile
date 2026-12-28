@@ -66,7 +66,7 @@ public final class AgyKompileServer {
             }
         }
         if (installDirectory == null) return null;
-        Path installed = installDirectory.resolve("bin").resolve("kompile").toAbsolutePath().normalize();
-        return Files.isRegularFile(installed) && Files.isExecutable(installed) ? installed.toString() : null;
+        Path installed = ai.kompile.cli.common.util.KompileCliLauncher.resolveInstalledLauncher(installDirectory);
+        return installed != null ? installed.toString() : null;
     }
 }

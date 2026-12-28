@@ -26,6 +26,7 @@ struct ProcessesAndLogsView: View {
                 default: hostControlSection
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .navigationTitle("Tasks, Processes & Logs")
         .toolbar {
@@ -52,6 +53,9 @@ struct ProcessesAndLogsView: View {
         Section("Todos") {
             HStack {
                 TextField("Add todo", text: $newTodoTitle)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                 Button("Add") {
                     guard !newTodoTitle.isEmpty else { return }
                     let t = newTodoTitle
@@ -166,6 +170,9 @@ struct ProcessesAndLogsView: View {
         Section("Launch Host Process") {
             HStack {
                 TextField("Command on desktop peer", text: $launchCommand)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                 Button("Launch") {
                     guard !launchCommand.isEmpty else { return }
                     let cmd = launchCommand

@@ -19,6 +19,9 @@ public sealed interface AcpEvent {
     /** A tool call began; {@code input} is its arguments as JSON, or empty. */
     record ToolStarted(String toolCallId, String name, String input) implements AcpEvent {}
 
+    /** A running tool call reported updated name or arguments ({@code tool_call_update}). */
+    record ToolUpdated(String toolCallId, String name, String input) implements AcpEvent {}
+
     /** A tool call settled; {@code output} is what it returned, when the agent reports it. */
     record ToolFinished(String toolCallId, String name, String output, boolean failed) implements AcpEvent {}
 

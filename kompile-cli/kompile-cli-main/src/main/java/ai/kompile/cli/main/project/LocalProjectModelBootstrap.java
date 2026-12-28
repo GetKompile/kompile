@@ -40,8 +40,6 @@ import java.util.stream.Stream;
  * classpath fallback.</p>
  */
 public final class LocalProjectModelBootstrap {
-    private static final String DEFAULT_CATALOG_MODEL = "lfm2.5-1.2b-instruct";
-
     private LocalProjectModelBootstrap() {
     }
 
@@ -114,9 +112,10 @@ public final class LocalProjectModelBootstrap {
                         + KompileProjectStore.MANIFEST_FILE
                         + "; initialize the project and provision the model with model_runtime first.");
             }
+            String requestedLabel = firstNonBlank(selection, stringOption(options, "modelId", null), "(unspecified)");
             throw new IOException("Read-only pipeline resolution cannot use project model '"
-                    + firstNonBlank(selection, DEFAULT_CATALOG_MODEL)
-                    + "' is not registered; provision it with model_runtime first.");
+                    + requestedLabel
+                    + "' because it is not registered; provision or select a model with model_runtime / model_library first.");
         }
         if ("SOURCE".equalsIgnoreCase(model.getMetadata().get("artifact.stage"))) {
             throw new IOException("Project model '" + modelId(model)
@@ -582,8 +581,12 @@ public final class LocalProjectModelBootstrap {
         }
 
         if (!allowCreate) return null;
+        if (requested == null || requested.isBlank()) {
+            throw new IllegalArgumentException(
+                    "A modelId is required to register a project model (no hardcoded default model).");
+        }
         KompileProjectModel created = new KompileProjectModel();
-        String id = requested == null ? DEFAULT_CATALOG_MODEL : requested;
+        String id = requested;
         created.setId(id);
         created.setModelId(id);
         created.setRegistryModelId(id);

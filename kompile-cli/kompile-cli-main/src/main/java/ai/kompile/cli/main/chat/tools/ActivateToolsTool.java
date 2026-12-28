@@ -61,13 +61,6 @@ public class ActivateToolsTool implements CliTool {
     private static final int BLOCK_AFTER_IDENTICAL = 5;
     private static final int BLOCK_AFTER_TOTAL = 10;
 
-    /** Historical group names seen in the wild; mapped instead of erroring. */
-    private static final Map<String, String> GROUP_ALIASES = Map.of(
-            "search", "code",
-            "network", "web",
-            "todo", "workflow",
-            "tools", "all");
-
     private final DynamicToolManager toolManager;
 
     public ActivateToolsTool(DynamicToolManager toolManager) {
@@ -88,10 +81,20 @@ public class ActivateToolsTool implements CliTool {
                     + "activation is a no-op. Use action='list' to see group names, or 'describe' "
                     + "to preview a group's tools. Never needed to unlock a tool you can call.";
         }
-        return "Load one focused tool group when the current task needs capabilities not already shown. "
-                + "Call action='activate' with group="
-                + (groups.isEmpty() ? "'all'" : String.join("|", groups))
-                + "; the tools appear on the next step. Use action='list' only when unsure.";
+        String groupList = groups.isEmpty() ? "all" : String.join("|", groups);
+        return "Load extra tools when needed: call action='activate' with group="
+                + groupList + " (or pass a specific tool name); tools appear on the next step. "
+                + "Use action='list' if unsure.";
+    }
+
+    @Override
+    public String compactHint() {
+        if (!toolManager.isDynamicMode()) {
+            return "Discovery helper: all tools are already active. action='list' or action='describe' with group=<name>.";
+        }
+        List<String> groups = toolManager.availableGroupNames();
+        String groupList = groups.isEmpty() ? "all" : String.join("|", groups);
+        return "Load tools: action='activate', group=" + groupList + " (or tool=<name>); action='list' to inspect.";
     }
 
     @Override
@@ -104,7 +107,7 @@ public class ActivateToolsTool implements CliTool {
         ObjectNode action = props.putObject("action");
         action.put("type", "string");
         action.putArray("enum").add("list").add("describe").add("activate");
-        action.put("description", "Use activate to load a group; list/describe are discovery helpers.");
+        action.put("description", "Use activate to load a group or tool; list/describe inspect groups.");
 
         ObjectNode group = props.putObject("group");
         group.put("type", "string");
@@ -113,7 +116,11 @@ public class ActivateToolsTool implements CliTool {
             groupEnum.add(groupName);
         }
         groupEnum.add("all");
-        group.put("description", "One focused group for describe/activate; use all only when explicitly necessary.");
+        group.put("description", "Group to describe/activate (use 'all' only when needed).");
+
+        ObjectNode tool = props.putObject("tool");
+        tool.put("type", "string");
+        tool.put("description", "Optional specific tool name to activate directly (e.g. 'lsp', 'websearch').");
 
         schema.putArray("required").add("action");
         return schema;
@@ -130,7 +137,9 @@ public class ActivateToolsTool implements CliTool {
             return new ActivateToolsTool(surface).execute(params, context);
         }
         String action = params.path("action").asText("list").trim().toLowerCase(Locale.ROOT);
-        String group = normalizeGroup(params.path("group").asText("").trim().toLowerCase(Locale.ROOT));
+        String rawGroup = params.path("group").asText("").trim().toLowerCase(Locale.ROOT);
+        String rawTool = params.path("tool").asText("").trim().toLowerCase(Locale.ROOT);
+        String group = normalizeGroup(rawGroup);
 
         return switch (action) {
             case "list" -> ToolResult.success("tool_groups",
@@ -148,13 +157,64 @@ public class ActivateToolsTool implements CliTool {
                     + "The activation action is 'activate' (action='activate', group='" + group + "').");
 
             case "activate" -> {
+                if (!rawTool.isEmpty() && rawGroup.isEmpty()) {
+                    yield activateSingleTool(context, rawTool);
+                }
                 if (group.isEmpty()) {
-                    yield ToolResult.error("group is required for activate action");
+                    yield ToolResult.error("group (or tool) is required for activate action");
+                }
+                // Forgiving fallback for smaller models: if they passed a specific tool name in `group`
+                // (e.g. group="lsp" or group="websearch") rather than a group name, activate that tool directly
+                // instead of forcing an extra retry round-trip.
+                if (!"all".equals(group) && !toolManager.isGroupKnown(group)
+                        && toolManager.isToolRegistered(rawGroup)) {
+                    yield activateSingleTool(context, rawGroup);
                 }
                 yield activate(context, group);
             }
 
             default -> ToolResult.error("Unknown action: " + action + ". Use list, describe, or activate.");
+        };
+    }
+
+    private ToolResult activateSingleTool(ToolContext context, String toolId) {
+        String sessionId = context == null ? "(anonymous)" : context.getSessionId();
+        int attempts = toolManager.activationCount(sessionId, "tool:" + toolId);
+        int sessionTotal = toolManager.totalActivations(sessionId);
+        if (toolManager.isActivationFrozen(sessionId)
+                || attempts >= BLOCK_AFTER_IDENTICAL || sessionTotal >= BLOCK_AFTER_TOTAL) {
+            toolManager.freezeActivations(sessionId);
+            return ToolResult.error(
+                    "Blocked: this session has attempted tool activation "
+                            + Math.max(attempts, sessionTotal)
+                            + " times. The harness has frozen activation for the rest of the "
+                            + "session; continue the task with the current tools.");
+        }
+        DynamicToolManager.ActivationResult result = toolManager.activateToolWithStatus(toolId);
+        sessionTotal = toolManager.recordActivation(sessionId, "tool:" + toolId);
+        List<String> owningGroups = toolManager.findGroupsForTool(toolId);
+        String groupNote = owningGroups.isEmpty()
+                ? ""
+                : " (group: " + String.join(", ", owningGroups) + ")";
+        return switch (result.status()) {
+            case ACTIVATED -> ToolResult.success("activated tool: " + toolId,
+                    "Activated tool: " + toolId + groupNote
+                            + "\nThis tool is available on the next model step.",
+                    Map.of("tool", toolId, "toolsAdded", 1));
+            case ALREADY_ACTIVE -> ToolResult.success("already active: " + toolId,
+                    "Tool '" + toolId + "' is already active and callable directly. "
+                            + describeActiveState(toolId) + " Re-activating changes nothing.",
+                    Map.of("tool", toolId, "toolsAdded", 0));
+            default -> {
+                String unavailable = OptionalToolAvailability.unavailableMessage(toolId).orElse(null);
+                if (unavailable != null) {
+                    yield ToolResult.success("no-op: " + toolId, unavailable,
+                            Map.of("tool", toolId, "toolsAdded", 0));
+                }
+                String names = String.join("|", toolManager.availableGroupNames());
+                yield ToolResult.error("Unknown tool: " + toolId
+                        + ". Valid groups: " + names + ". Use action='list' to see descriptions.");
+            }
         };
     }
 
@@ -272,7 +332,6 @@ public class ActivateToolsTool implements CliTool {
      * an error it will retry.
      */
     private static String normalizeGroup(String group) {
-        if (group == null || group.isBlank()) return "";
-        return GROUP_ALIASES.getOrDefault(group, group);
+        return DynamicToolManager.resolveGroupName(group);
     }
 }

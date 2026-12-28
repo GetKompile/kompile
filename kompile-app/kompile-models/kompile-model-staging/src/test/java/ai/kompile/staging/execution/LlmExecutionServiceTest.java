@@ -5,17 +5,23 @@
  */
 package ai.kompile.staging.execution;
 
+import ai.kompile.staging.web.dto.ChatMessage;
 import ai.kompile.staging.web.dto.DecoderConfigRequest;
 import ai.kompile.staging.web.dto.LlmGenerateRequest;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults.GenerationMode;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LlmExecutionServiceTest {
 
@@ -183,5 +189,141 @@ class LlmExecutionServiceTest {
                 () -> first.effectiveStopSequences().add("mutable"));
         assertThrows(UnsupportedOperationException.class,
                 () -> first.requestedSettings().put("maxTokens", 1));
+    }
+
+    @Test
+    void decoderConfigFallbacksApplyWhenRequestOmitsValues() {
+        DecoderConfigRequest decoder = DecoderConfigRequest.builder()
+                .eosTokenId(151645)
+                .minNewTokens(12)
+                .seed(99L)
+                .frequencyPenalty(0.4)
+                .presencePenalty(0.25)
+                .build();
+        LlmGenerateRequest request = LlmGenerateRequest.builder()
+                .maxTokens(256)
+                .build();
+
+        SamplingConfig resolved = LlmExecutionService.buildSamplingConfig(request, null, decoder);
+
+        assertEquals(151645, resolved.getEosTokenId());
+        assertEquals(12, resolved.getMinNewTokens());
+        assertEquals(99L, resolved.getSeed());
+        assertEquals(0.4, resolved.getFrequencyPenalty(), 1e-6);
+        assertEquals(0.25, resolved.getPresencePenalty(), 1e-6);
+    }
+
+    @Test
+    void advertisedSamplingPresetsMatchAppliedSamplingConfig() {
+        LlmExecutionService service = new LlmExecutionService();
+        for (var preset : service.getSamplingPresets()) {
+            String name = String.valueOf(preset.get("name"));
+            SamplingConfig applied = LlmExecutionService.buildSamplingConfig(
+                    LlmGenerateRequest.builder().presetName(name).maxTokens(64).build(),
+                    null);
+            assertEquals(((Number) preset.get("temperature")).doubleValue(), applied.getTemperature(), 1e-6,
+                    "temperature mismatch for preset " + name);
+            assertEquals(((Number) preset.get("topP")).doubleValue(), applied.getTopP(), 1e-6,
+                    "topP mismatch for preset " + name);
+            assertEquals((Boolean) preset.get("doSample"), applied.isDoSample(),
+                    "doSample mismatch for preset " + name);
+        }
+    }
+
+    @Test
+    void chatTemplateServiceHandlesNullAndBlankRolesSafely() {
+        ChatTemplateService svc = new ChatTemplateService();
+        List<ChatMessage> messages = List.of(
+                ChatMessage.builder().role(null).content("hello").build(),
+                ChatMessage.builder().role(" ").content("world").build());
+        for (String template : List.of("chatml", "llama2", "vicuna", "alpaca", "simple")) {
+            String formatted = svc.format(messages, template);
+            assertFalse(formatted.isBlank(), "template " + template + " produced blank output");
+        }
+    }
+
+    @Test
+    void autoSizeRuntimeEnvelopeEnabledByDefaultAndDisabledByExplicitOverrides() {
+        String prevAuto = System.getProperty(LlmExecutionService.AUTO_SIZE_PROP);
+        String prevBuckets = System.getProperty("kompile.llm.seqBuckets");
+        String prevPrefill = System.getProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP);
+        try {
+            System.clearProperty(LlmExecutionService.AUTO_SIZE_PROP);
+            System.clearProperty("kompile.llm.seqBuckets");
+            System.clearProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP);
+
+            DecoderConfigRequest defaultDecoder = DecoderConfigRequest.builder().build();
+            assertTrue(LlmExecutionService.shouldAutoSizeRuntimeEnvelope(KvCacheStrategy.STATIC, defaultDecoder));
+            assertFalse(LlmExecutionService.shouldAutoSizeRuntimeEnvelope(KvCacheStrategy.PAGED, defaultDecoder));
+
+            DecoderConfigRequest cappedDecoder = DecoderConfigRequest.builder().maxContextLength(4096).build();
+            assertFalse(LlmExecutionService.shouldAutoSizeRuntimeEnvelope(KvCacheStrategy.STATIC, cappedDecoder));
+
+            System.setProperty(LlmExecutionService.AUTO_SIZE_PROP, "false");
+            assertFalse(LlmExecutionService.shouldAutoSizeRuntimeEnvelope(KvCacheStrategy.STATIC, defaultDecoder));
+
+            System.setProperty(LlmExecutionService.AUTO_SIZE_PROP, "true");
+            assertTrue(LlmExecutionService.shouldAutoSizeRuntimeEnvelope(KvCacheStrategy.STATIC, cappedDecoder));
+        } finally {
+            if (prevAuto == null) System.clearProperty(LlmExecutionService.AUTO_SIZE_PROP);
+            else System.setProperty(LlmExecutionService.AUTO_SIZE_PROP, prevAuto);
+            if (prevBuckets == null) System.clearProperty("kompile.llm.seqBuckets");
+            else System.setProperty("kompile.llm.seqBuckets", prevBuckets);
+            if (prevPrefill == null) System.clearProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP);
+            else System.setProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP, prevPrefill);
+        }
+    }
+
+    @Test
+    void modelSamplingDefaultsResolveThinkingAndNonThinkingModes() {
+        SamplingConfig nonThinking = LlmExecutionService.modelSamplingDefaults(
+                "qwen3-8b", "qwen3", "Qwen3-8B-Q4_K_M.gguf", GenerationMode.NON_THINKING_TEXT);
+        SamplingConfig thinking = LlmExecutionService.modelSamplingDefaults(
+                "qwen3-8b", "qwen3", "Qwen3-8B-Q4_K_M.gguf", GenerationMode.THINKING_TEXT);
+        assertNotNull(nonThinking);
+        assertNotNull(thinking);
+        assertTrue(thinking.isDoSample());
+    }
+
+    @Test
+    void modelExecutionLaneRestoresDriftedDeviceAffinityAndCancelSetsFlag() throws Exception {
+        AtomicInteger currentDevice = new AtomicInteger(0);
+        AtomicInteger switches = new AtomicInteger(0);
+        LlmExecutionService.ModelDeviceContext fakeContext = new LlmExecutionService.ModelDeviceContext() {
+            @Override
+            public int selectDeviceForModel(long requiredBytes) {
+                return 2;
+            }
+
+            @Override
+            public int currentDevice() {
+                return currentDevice.get();
+            }
+
+            @Override
+            public void switchTo(int deviceId, String reason) {
+                currentDevice.set(deviceId);
+                switches.incrementAndGet();
+            }
+        };
+
+        LlmExecutionService svc = new LlmExecutionService(fakeContext);
+        try {
+            svc.setModelExecutionDeviceForTest(2);
+            String laneThread = svc.executeOnModelLane(() -> {
+                assertEquals(2, currentDevice.get(), "device must be restored before operation");
+                currentDevice.set(1); // simulate internal drift
+                return Thread.currentThread().getName();
+            });
+            assertEquals("staging-llm-execution-lane", laneThread);
+            assertEquals(2, currentDevice.get(), "device must be restored after operation");
+            assertEquals(2, switches.get());
+
+            assertFalse(svc.isCancelRequested());
+            svc.cancelGeneration();
+            assertTrue(svc.isCancelRequested());
+        } finally {
+            svc.shutdown();
+        }
     }
 }

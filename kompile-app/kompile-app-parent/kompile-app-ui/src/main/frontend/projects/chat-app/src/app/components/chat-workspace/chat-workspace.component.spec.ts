@@ -903,4 +903,60 @@ describe('Chat workspace', () => {
     expect(extra.nativeElement.querySelector('[data-testid="peer-browser-pane"]')).toBeNull();
     extra.destroy();
   });
+
+  it('sorts active chats and chats running active processes to the top across sidebar lists', () => {
+    const sortProjects = [
+      {
+        id: 'p-sort',
+        name: 'repo',
+        workingDirectory: '/work/repo',
+        chats: [
+          { id: 'idle-1', name: 'Idle First' },
+          { id: 'proc-1', name: 'Build Process Chat' },
+          { id: 'cli-1', name: 'CLI Active Chat' },
+          { id: 'idle-2', name: 'Idle Second' }
+        ]
+      }
+    ];
+    const extra = TestBed.createComponent(ChatWorkspaceComponent);
+    extra.detectChanges();
+    http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({
+      enabled: true,
+      workingDirectory: '/work/repo',
+      projects: sortProjects,
+      activeCliSessions: ['cli-1', 'proc-1'],
+      activeProcessSessions: { 'proc-1': 2 },
+      activeSessionReasons: { 'cli-1': 'CLI responding', 'proc-1': '2 active processes' }
+    });
+    http.expectOne(r => r.url.endsWith('/native-sources')).flush([{ source: 'codex', name: 'Codex' }]);
+    http.expectOne(r => r.url.endsWith('/peer-sources')).flush([]);
+    http.expectOne(r => r.url.endsWith('/projects/p-sort/native-folders/codex')).flush({
+      source: 'codex',
+      name: 'Codex',
+      chats: [
+        { sessionId: 'codex-idle', title: 'Old Codex' },
+        { sessionId: 'codex-live', title: 'Live Codex' }
+      ],
+      activeSessionReasons: { 'codex-live': 'Codex working' }
+    });
+    extra.detectChanges();
+
+    const ws = extra.componentInstance;
+    const orderedKompile = ws.workspaceChats(ws.projects[0]).map(c => c.id);
+    expect(orderedKompile.slice(0, 2)).toEqual(['proc-1', 'cli-1']);
+    expect(ws.activity('proc-1')).toEqual({ active: true, label: '2 active processes', tone: 'work' });
+    expect(ws.activity('cli-1')).toEqual({ active: true, label: 'CLI responding', tone: 'agent' });
+
+    const codexFolder = ws.nativeFolders['p-sort'][0];
+    const orderedNative = ws.nativeChats(codexFolder).map(c => c.sessionId);
+    expect(orderedNative).toEqual(['codex-live', 'codex-idle']);
+    expect(ws.nativeChatActivity(codexFolder, codexFolder.chats[1]).active).toBeTrue();
+
+    // Open idle-1 then proc-1: orderedOpened floats proc-1 (active process) ahead of idle-1.
+    ws.open(ws.projects[0], sortProjects[0].chats[0]);
+    ws.open(ws.projects[0], sortProjects[0].chats[1]);
+    extra.detectChanges();
+    expect(ws.orderedOpened.map(item => item.chat.id)).toEqual(['proc-1', 'idle-1']);
+    extra.destroy();
+  });
 });

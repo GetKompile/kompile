@@ -241,7 +241,7 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
 
                 if (history.available() && historySession == null) {
                     historySession = history.find(meta.sessionId(), indexed.sessionId(), fallbackId);
-                    if (historySession == null && meta.queuedPrompt()) {
+                    if (historySession == null && meta.queuedPrompt() && isUnattendedQueuedTask(meta)) {
                         continue;
                     }
                 }
@@ -997,7 +997,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         String model = null;
         String thinkingLevel = null;
         String gitBranch = null;
+        String entrypoint = null;
         boolean queuedPrompt = false;
+        boolean hasAssistantResponse = false;
         boolean sidechain = false;
 
         try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
@@ -1025,6 +1027,12 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                             cwd = candidate;
                         }
                     }
+                    if (entrypoint == null) {
+                        String candidate = node.path("entrypoint").asText(null);
+                        if (candidate != null && !candidate.isBlank()) {
+                            entrypoint = candidate.trim();
+                        }
+                    }
                     String candidateModel = extractNodeModel(node);
                     if (candidateModel != null) {
                         model = candidateModel;
@@ -1039,6 +1047,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                     }
 
                     String type = node.path("type").asText("");
+                    if ("assistant".equals(type)) {
+                        hasAssistantResponse = true;
+                    }
                     if ("queue-operation".equals(type)
                             && "enqueue".equals(node.path("operation").asText(""))) {
                         queuedPrompt = true;
@@ -1091,7 +1102,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 lastPrompt,
                 cwd,
                 queuedPrompt,
+                hasAssistantResponse,
                 sidechain,
+                entrypoint,
                 model,
                 thinkingLevel,
                 gitBranch);
@@ -1104,9 +1117,11 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         String slug = null;
         String agentName = null;
         String lastPrompt = null;
+        String entrypoint = null;
         String model = null;
         String thinkingLevel = null;
         String gitBranch = null;
+        boolean hasAssistantResponse = false;
         boolean sidechain = false;
 
         try (SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ)) {
@@ -1139,6 +1154,12 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 try {
                     JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
                     sidechain = sidechain || node.path("isSidechain").asBoolean(false);
+                    if (entrypoint == null) {
+                        String candidateEntrypoint = node.path("entrypoint").asText(null);
+                        if (candidateEntrypoint != null && !candidateEntrypoint.isBlank()) {
+                            entrypoint = candidateEntrypoint.trim();
+                        }
+                    }
                     String candidateModel = extractNodeModel(node);
                     if (candidateModel != null) {
                         model = candidateModel;
@@ -1152,6 +1173,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                         gitBranch = candidateBranch.trim();
                     }
                     String type = node.path("type").asText("");
+                    if ("assistant".equals(type)) {
+                        hasAssistantResponse = true;
+                    }
                     if ("custom-title".equals(type)) {
                         String candidate = node.path("customTitle").asText(null);
                         if (candidate != null && !candidate.isBlank()) {
@@ -1193,10 +1217,29 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 lastPrompt,
                 null,
                 false,
+                hasAssistantResponse,
                 sidechain,
+                entrypoint,
                 model,
                 thinkingLevel,
                 gitBranch);
+    }
+
+    private static boolean isUnattendedQueuedTask(SessionMeta meta) {
+        // Modern Claude Code CLI, Kompile, and SDK sessions emit queue-operation: enqueue on every
+        // prompt and do not write interactive ~/.claude/history.jsonl entries. Only treat a queued
+        // transcript absent from history.jsonl as a print-mode task stub when it has neither an
+        // assistant reply nor an interactive/managed entrypoint ("kompile", "cli", "sdk-cli").
+        if (meta.hasAssistantResponse()) {
+            return false;
+        }
+        String ep = meta.entrypoint();
+        if (ep != null && ("kompile".equalsIgnoreCase(ep)
+                || "cli".equalsIgnoreCase(ep)
+                || "sdk-cli".equalsIgnoreCase(ep))) {
+            return false;
+        }
+        return true;
     }
 
     private static String extractNodeModel(JsonNode node) {
@@ -1230,7 +1273,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 firstNonBlank(tail.lastPrompt(), header.lastPrompt()),
                 firstNonBlank(header.workingDirectory(), tail.workingDirectory()),
                 header.queuedPrompt(),
+                header.hasAssistantResponse() || tail.hasAssistantResponse(),
                 header.sidechain() || tail.sidechain(),
+                firstNonBlank(header.entrypoint(), tail.entrypoint()),
                 firstNonBlank(tail.model(), header.model()),
                 firstNonBlank(tail.thinkingLevel(), header.thinkingLevel()),
                 firstNonBlank(tail.gitBranch(), header.gitBranch()));
@@ -1552,13 +1597,15 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
             String lastPrompt,
             String workingDirectory,
             boolean queuedPrompt,
+            boolean hasAssistantResponse,
             boolean sidechain,
+            String entrypoint,
             String model,
             String thinkingLevel,
             String gitBranch) {
         private static final SessionMeta EMPTY =
                 new SessionMeta(
-                        null, null, null, null, null, null, null, null, false, false, null, null, null);
+                        null, null, null, null, null, null, null, null, false, false, false, null, null, null, null);
     }
 
     private record IndexedSession(

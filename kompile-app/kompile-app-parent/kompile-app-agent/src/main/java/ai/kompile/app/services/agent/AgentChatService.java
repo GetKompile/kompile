@@ -154,8 +154,9 @@ public class AgentChatService {
 
     private static final String COMPACTION_SUMMARY_SYSTEM_PROMPT =
             "You are a conversation summarizer. Produce a concise, information-dense summary of the "
-                    + "conversation transcript you are given: the user's goals, key facts and decisions, "
-                    + "unresolved questions, and the current state of the work. Write it so the "
+                    + "VCC UI View transcript you are given: the user's goals, key facts and decisions, "
+                    + "unresolved questions, and the current state of the work. Preserve any (vcc:start-end) "
+                    + "line-range pointers attached to key decisions or artifacts. Write it so the "
                     + "conversation can continue seamlessly from the summary alone. Output only the summary.";
 
     // RAG prompt template

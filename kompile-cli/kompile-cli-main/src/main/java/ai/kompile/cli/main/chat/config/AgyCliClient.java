@@ -6,6 +6,7 @@ package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpContent;
+import ai.kompile.cli.common.agent.acp.AcpEvent;
 import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
@@ -463,6 +464,20 @@ final class AgyCliClient implements AutoCloseable {
         }
     }
 
+    /**
+     * Dedicated scratch workspace for internal tool-free judge/enforcer/utility turns so their
+     * ephemeral sessions do not pollute the user's project workspace in agy's conversation catalog.
+     */
+    private static Path resolveUtilityWorkDir(String fallbackWorkingDirectory) {
+        Path dir = ai.kompile.cli.common.KompileHome.runtimeDirectory().toPath().resolve("agy-utility");
+        try {
+            Files.createDirectories(dir);
+            return dir;
+        } catch (IOException e) {
+            return Path.of(fallbackWorkingDirectory);
+        }
+    }
+
     /** Ask agy to stop the running turn; the server and conversation stay usable. */
     void cancelActiveRun() {
         acp.cancel();
@@ -536,6 +551,17 @@ final class AgyCliClient implements AutoCloseable {
                 Consumer<PassthroughStreamParser.PassthroughEvent> onEvent,
                 Consumer<AgyAcpSession.ContextUsage> onContextUsage)
             throws TurnNotStartedException, TurnFailedException {
+        return sendAcp(model, prompt, attachments, AgyAcpEvents.forwardingTo(onEvent), onContextUsage);
+    }
+
+    /**
+     * Run one agy turn, delivering raw {@link AcpEvent}s (preserving ACP {@code toolCallId}
+     * and late {@link AcpEvent.ToolUpdated} input/name updates) to {@code onAcpEvent}.
+     */
+    String sendAcp(String model, String prompt, List<AcpContent> attachments,
+                   Consumer<AcpEvent> onAcpEvent,
+                   Consumer<AgyAcpSession.ContextUsage> onContextUsage)
+            throws TurnNotStartedException, TurnFailedException {
         if (prompt == null || prompt.isBlank()) {
             throw new TurnFailedException("The agy turn prompt is empty");
         }
@@ -591,7 +617,8 @@ final class AgyCliClient implements AutoCloseable {
                 + "|" + new TreeMap<>(extraEnvironment)
                 + "|mcp=" + sessionMcpServers
                 + "|gate=" + (gateFile == null ? "" : gateFile);
-        AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, Path.of(workingDirectory),
+        Path launchWorkDir = utilityToolFree ? resolveUtilityWorkDir(workingDirectory) : Path.of(workingDirectory);
+        AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, launchWorkDir,
                 environment -> {
                     populateLaunchEnvironment(environment, selected, parentSession, depth,
                             runEnvironment, serverEnvironment, gateFile);
@@ -633,33 +660,53 @@ final class AgyCliClient implements AutoCloseable {
         nativeSessionId = sessionId;
 
         AtomicReference<String> failure = new AtomicReference<>();
-        Map<String, ArrayDeque<String>> toolInputs = new HashMap<>();
+        Map<String, String> toolInputsById = new HashMap<>();
         turnToolCalls.set(0);
         lastToolName = null;
         acp.setRawLineObserver(depth <= 0 ? null : line -> {
             String delegated = SubagentContainment.violationInLine("agy", line);
             if (delegated != null) failure.compareAndSet(null, "agy " + delegated);
         });
-        Consumer<PassthroughStreamParser.PassthroughEvent> events = event -> {
+        Consumer<AcpEvent> events = event -> {
             if (failure.get() != null) return;
-            if (event instanceof PassthroughStreamParser.ToolUse use) {
+            if (event instanceof AcpEvent.ToolStarted started) {
                 turnToolCalls.incrementAndGet();
-                lastToolName = use.name();
+                lastToolName = started.name();
                 if (depth > 0) {
-                    String violation = SubagentContainment.violation("agy", use.name());
+                    String violation = SubagentContainment.violation("agy", started.name());
                     if (violation != null) {
                         failure.compareAndSet(null, "agy " + violation);
                         return;
                     }
                 }
+                if (started.toolCallId() != null && !started.toolCallId().isEmpty()) {
+                    toolInputsById.put(started.toolCallId(), started.input() == null ? "" : started.input());
+                }
+            } else if (event instanceof AcpEvent.ToolUpdated updated) {
+                if (updated.name() != null && !updated.name().isBlank()) {
+                    lastToolName = updated.name();
+                }
+                if (depth > 0) {
+                    String violation = SubagentContainment.violation("agy", updated.name());
+                    if (violation != null) {
+                        failure.compareAndSet(null, "agy " + violation);
+                        return;
+                    }
+                }
+                if (updated.toolCallId() != null && !updated.toolCallId().isEmpty()
+                        && updated.input() != null && !updated.input().isEmpty()) {
+                    toolInputsById.put(updated.toolCallId(), updated.input());
+                }
+            } else if (event instanceof AcpEvent.ToolFinished finished) {
+                String input = finished.toolCallId() == null ? null : toolInputsById.remove(finished.toolCallId());
+                if (!finished.failed()) compactionReload.recordToolUse(finished.name(), input, finished.output());
             }
-            observeForReload(event, toolInputs);
-            onEvent.accept(event);
+            if (onAcpEvent != null) onAcpEvent.accept(event);
         };
         AgyAcpSession.TurnResult result;
         try {
             // No time limit: a turn ends when agy ends it, the user cancels, or agy exits.
-            result = acp.prompt(prompt, attachments, AgyAcpEvents.forwardingTo(events),
+            result = acp.prompt(prompt, attachments, events,
                     () -> cancellationCheck.getAsBoolean() || failure.get() != null, 0L);
         } catch (AgyAcpSession.NotStartedException e) {
             throw new TurnNotStartedException(e.getMessage());

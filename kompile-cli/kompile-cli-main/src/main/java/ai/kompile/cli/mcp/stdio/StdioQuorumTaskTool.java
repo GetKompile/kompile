@@ -109,6 +109,11 @@ public class StdioQuorumTaskTool {
         role.put("type", "string");
         role.put("description", "Optional role to assign to all agents. When omitted, each agent's persisted role assignment is used. Roles may define per-agent launch defaults.");
 
+        props.putObject("task_type").put("type", "string").put("description",
+                "Optional eval category / task type (e.g. coding, reasoning, grounding). When supplied without explicit model+provider (or with model='auto'), PeerTaskScheduler distributes kompile voters across the top-ranked peer+model candidates for that task type.");
+        props.putObject("local_only").put("type", "boolean").put("default", false).put("description",
+                "When peer-scheduling quorum voters via task_type, restrict candidates to locally hosted models.");
+
         schema.putArray("required").add("description").add("prompt").add("agents");
         return schema;
     }
@@ -124,6 +129,8 @@ public class StdioQuorumTaskTool {
         String provider = (String) arguments.get("provider");
         String authenticationMethod = (String) arguments.get("authentication_method");
         String credential = (String) arguments.get("credential");
+        String taskType = arguments.get("task_type") instanceof String s ? s.trim() : null;
+        boolean localOnly = Boolean.TRUE.equals(arguments.get("local_only"));
         // Pool threads do not inherit the caller's usage scope: bind it so instance tokens attribute here.
         ModelUsageScope.Handle usageScope = ModelUsageScope.current();
 
@@ -162,12 +169,29 @@ public class StdioQuorumTaskTool {
         }
         Map<String, Integer> seenByAgent = new HashMap<>();
 
+        // Resolve top-N distinct peer+model candidates when task_type (or model/provider=auto) is set
+        List<ai.kompile.cli.main.sync.PeerTaskRouteResolver.ResolvedRoute> scheduledRoutes =
+                ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveTopRoutesForTask(
+                        workDir, taskType, model, provider, roleName, desc + " " + prompt, localOnly, agentNames.size());
+        int scheduledIdx = 0;
+
         for (String agentName : agentNames) {
             int instance = seenByAgent.merge(agentName, 1, Integer::sum);
             String label = totalByAgent.get(agentName) > 1 ? agentName + "#" + instance : agentName;
+            String voterModel = model;
+            String voterProvider = provider;
+            if (!scheduledRoutes.isEmpty() && KompileNativeTaskRunner.supports(agentName)) {
+                var route = scheduledRoutes.get(scheduledIdx % scheduledRoutes.size());
+                scheduledIdx++;
+                voterProvider = route.provider();
+                voterModel = route.model();
+                label = label + "[" + route.peer() + "/" + route.candidate().model() + "]";
+            }
+            final String fModel = voterModel;
+            final String fProvider = voterProvider;
             futures.add(new AgentFuture(label,
                 completions.submit(ModelUsageScope.bind(usageScope, TaskLineage.wrapNamed("quorum:" + label,
-                        () -> runAgent(agentName, prompt, roleName, model, thinking, provider, authenticationMethod, credential, desc, stop))))));
+                        () -> runAgent(agentName, prompt, roleName, fModel, thinking, fProvider, authenticationMethod, credential, desc, stop))))));
         }
 
         // A backgrounded quorum announces each voter as it answers, in completion order; the

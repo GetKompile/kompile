@@ -1478,6 +1478,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: 12px 16px;
   background-color: var(--bg-body);
   display: flex;
@@ -3061,6 +3062,20 @@
   display: none;
 }
 
+.tool-call-marker {
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.tool-call-card[open] > .tool-call-row .tool-call-marker {
+  transform: rotate(90deg);
+}
+
+.no-details-toggle-btn.active {
+  color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
 .tool-call-name {
   font-weight: bold;
 }
@@ -3128,6 +3143,62 @@
 .tool-call-body code {
   background: none;
   padding: 0;
+}
+
+.tool-call-screenshots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 0 6px 1.2em;
+}
+
+.tool-call-screenshot-item {
+  margin: 0;
+  max-width: 420px;
+}
+
+.tool-call-screenshot-frame {
+  position: relative;
+  display: inline-block;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-surface-elevated);
+}
+
+.tool-call-screenshot-img {
+  display: block;
+  max-width: 100%;
+  max-height: 260px;
+  height: auto;
+}
+
+.tool-call-crosshair {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+  border: 2px solid #ef4444;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.85);
+  pointer-events: none;
+}
+
+.tool-call-crosshair::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  background: #ef4444;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.tool-call-screenshot-caption {
+  margin-top: 3px;
+  font-size: 0.78rem;
 }
 
 :host ::ng-deep .tool-call-diff .diff-meta {
@@ -3891,6 +3962,103 @@
 
 .folder-toggle-btn {
   margin-left: 8px;
+}
+
+/* Computer Use status pill in header */
+.computer-status-pill.mat-mdc-outlined-button {
+  min-width: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border-color: rgba(148, 163, 184, 0.42);
+  background: rgba(148, 163, 184, 0.12);
+  font-size: 0.72em;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.computer-pill-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.computer-status-pill:hover,
+.computer-status-pill.active {
+  border-color: rgba(37, 99, 235, 0.55);
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.computer-status-pill.ready {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.computer-status-pill.sandbox {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.computer-status-pill.unavailable {
+  border-color: rgba(148, 163, 184, 0.35);
+  opacity: 0.78;
+}
+
+.computer-status-pill.controlling {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(239, 68, 68, 0.16);
+  color: #b91c1c;
+}
+
+.computer-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
+.computer-status-pill.ready .computer-pill-dot {
+  background: #10b981;
+}
+
+.computer-status-pill.sandbox .computer-pill-dot {
+  background: #2563eb;
+}
+
+.computer-status-pill.controlling .computer-pill-dot {
+  background: #ef4444;
+  animation: computer-pill-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes computer-pill-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(1.3);
+  }
+}
+
+.computer-pill-perm {
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 0.88em;
+  background: rgba(148, 163, 184, 0.22);
+  letter-spacing: 0.04em;
+}
+
+.computer-pill-perm.perm-allow {
+  background: rgba(16, 185, 129, 0.22);
+  color: #047857;
+}
+
+.computer-pill-perm.perm-deny {
+  background: rgba(239, 68, 68, 0.2);
+  color: #b91c1c;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════════

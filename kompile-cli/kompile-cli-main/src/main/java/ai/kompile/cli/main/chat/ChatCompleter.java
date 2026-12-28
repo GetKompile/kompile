@@ -92,7 +92,7 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/auto-compact", "Configure automatic model-aware compaction");
         COMMANDS.put("/local-runtime", "Show or override local model prefill/KV/chunk sizing (auto by default)");
         COMMANDS.put("/memory", "Show, search or compact memory");
-        COMMANDS.put("/gc", "Garbage-collect stores: report/run/chats/purge/memory/pin/unpin/restore");
+        COMMANDS.put("/gc", "Inspect & clean disk stores (/gc = dry-run report, /gc --yes = clean defaults, /gc help)");
         COMMANDS.put("/blob-store", "Configure, sync, search, read, restore, or serve remote archive/transcript blob stores");
         COMMANDS.put("/sources", "Unified harness sources (peers + blob stores + local dirs + harnesses) for memories, transcripts, skills, roles & configs");
         COMMANDS.put("/source", "Alias for /sources");
@@ -166,6 +166,8 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/processes", "Show processes & subagents");
         COMMANDS.put("/process-monitors", "List or cancel process monitors");
         COMMANDS.put("/process-config", "Background process timeouts and limits, for this session or global");
+        COMMANDS.put("/process-enforcer", "Configure process enforcer toggle and regex bans for process/shell commands");
+        COMMANDS.put("/build-enforcer", "Configure build enforcer toggle and regex bans for build commands");
         COMMANDS.put("/process-kill", "Kill a running process");
         COMMANDS.put("/process-output", "View process output");
         COMMANDS.put("/process-logs", "Browse, tail, page, search, or grep managed process & runtime logs");
@@ -419,11 +421,13 @@ public class ChatCompleter implements Completer {
                 new String[]{"on", "Enable memory"},
                 new String[]{"off", "Disable memory"}));
         SUB_ARGS.put("/gc", List.of(
-                new String[]{"run", "Clean default targets (add --yes; targets: chats, logs, temp, session-tmp, process-output, aux-state, compress)"},
-                new String[]{"compress", "Losslessly compress pre-existing archives & legacy trees in place (add --yes)"},
-                new String[]{"chats", "Archive and pack old sessions (--older-than N; add --yes)"},
-                new String[]{"purge", "Delete packed archives past the grace period (IRREVERSIBLE; --grace N, --yes)"},
-                new String[]{"memory", "Report or apply the memory dedupe plan (add apply)"},
+                new String[]{"report", "Dry-run breakdown of every store (default without --yes)"},
+                new String[]{"run", "Clean default targets (chats, logs, temp, session-tmp, process-output, aux-state, compress, native-libs) or opt-in (cache, external-caches, search-index, memory, drafts); add --yes"},
+                new String[]{"compress", "Losslessly compress archived chats & idle logs in place (add --yes)"},
+                new String[]{"chats", "Archive and pack idle sessions (--older-than N; add --yes)"},
+                new String[]{"purge", "Compact journals & search-index (--grace N, --yes; 'trash --delete-conversations' to delete archived chats)"},
+                new String[]{"memory", "Report or apply the memory dedupe plan (add --yes)"},
+                new String[]{"drafts", "Repack loose JGit objects in .kompile/drafts.git (add --yes)"},
                 new String[]{"pin", "Protect a session from retention: /gc pin <session-id>"},
                 new String[]{"unpin", "Allow retention again: /gc unpin <session-id>"},
                 new String[]{"restore", "Restore an archived session: /gc restore <session-id>"},
@@ -611,6 +615,24 @@ public class ChatCompleter implements Completer {
                 new String[]{"grace", "Delay in seconds before the worker auto-resume fires"},
                 new String[]{"failover", "Configure saved fallback routes and thinking"},
                 new String[]{"help", "Show subagent policy usage"}
+        ));
+        SUB_ARGS.put("/process-enforcer", List.of(
+                new String[]{"status", "Show process enforcer status and saved regex bans"},
+                new String[]{"on", "Enable the process enforcer"},
+                new String[]{"off", "Disable the process enforcer without deleting saved bans"},
+                new String[]{"ban", "Add a regex pattern blocking matching process/shell commands"},
+                new String[]{"unban", "Remove a saved process ban pattern (exact text or 1-based index)"},
+                new String[]{"clear-bans", "Remove all saved process ban patterns"},
+                new String[]{"help", "Show process enforcer usage"}
+        ));
+        SUB_ARGS.put("/build-enforcer", List.of(
+                new String[]{"status", "Show build enforcer status, built-in tools, and saved regex bans"},
+                new String[]{"on", "Enable the build enforcer (raw-shell redirect + regex bans)"},
+                new String[]{"off", "Disable the build enforcer without deleting saved bans"},
+                new String[]{"ban", "Add a regex pattern blocking matching build commands"},
+                new String[]{"unban", "Remove a saved build ban pattern (exact text or 1-based index)"},
+                new String[]{"clear-bans", "Remove all saved build ban patterns"},
+                new String[]{"help", "Show build enforcer usage"}
         ));
         SUB_ARGS.put("/resources", List.of(
                 new String[]{"setup", "Interactive resource configuration wizard"},
@@ -1029,14 +1051,30 @@ public class ChatCompleter implements Completer {
     /**
      * Builds a system terminal that works in both JVM and GraalVM native image modes.
      * <p>
-     * JLine's default {@code TerminalBuilder.builder().system(true).build()} falls back
-     * to {@code DumbTerminal} in native images because JNI/JNA/FFM providers fail.
-     * This method explicitly tries the "exec" provider first (which uses {@code stty}
-     * and {@code tput} via {@code ProcessBuilder}, always available in native images),
-     * then falls back to the default builder if that fails.
+     * In GraalVM native images, JLine's native JNI/JNA/FFM providers are unavailable and
+     * fall back to {@code DumbTerminal}, so native-image launches prefer the {@code exec}
+     * provider ({@code stty}/{@code tput} subprocesses). On the JVM, prefer the default
+     * in-process provider first (avoiding subprocess forks on every {@code terminal.getSize()}
+     * resize check) and fall back to {@code exec} only if the default fails or produces a
+     * {@code DumbTerminal}.
      */
     public static Terminal buildSystemTerminal() throws IOException {
-        // Try exec provider first — works in native images on POSIX systems
+        boolean nativeImage = ai.kompile.utils.NativeImageInfo.isRunningInNativeImage();
+        if (!nativeImage) {
+            try {
+                Terminal term = TerminalBuilder.builder()
+                        .system(true)
+                        .build();
+                if (!(term instanceof org.jline.terminal.impl.DumbTerminal)) {
+                    return term;
+                }
+                term.close();
+            } catch (Exception ignored) {
+                // Default provider failed, try exec fallback below
+            }
+        }
+
+        // Native image (or JVM fallback when default yielded DumbTerminal): use exec provider
         try {
             Terminal term = TerminalBuilder.builder()
                     .system(true)
@@ -1045,13 +1083,11 @@ public class ChatCompleter implements Completer {
             if (!(term instanceof org.jline.terminal.impl.DumbTerminal)) {
                 return term;
             }
-            // Got a DumbTerminal even with exec — close and try default
             term.close();
         } catch (Exception ignored) {
-            // exec provider failed, try default
+            // exec provider failed, fall back to default
         }
 
-        // Default fallback
         return TerminalBuilder.builder()
                 .system(true)
                 .build();

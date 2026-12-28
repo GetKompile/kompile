@@ -71,8 +71,10 @@ class MemoryResponseMandateTest {
     @Test
     void recallClassifierRequiresKompileMemoryAndExplicitRecallWithTextQuery() {
         String recall = "{\"action\":\"recall\",\"query\":\" build \"}";
+        String search = "{\"action\":\"search\",\"query\":\" build \"}";
         for (String tool : List.of("memory", "mcp__kompile__memory", "kompile_memory", "mcp_kompile_memory")) {
             assertTrue(MemoryResponseMandate.isRecall(tool, recall), tool);
+            assertTrue(MemoryResponseMandate.isRecall(tool, search), tool + " search");
         }
         for (String tool : List.of("mcp__other__memory", "mcp__other__kompile_memory", "semantic_memory")) {
             assertFalse(MemoryResponseMandate.isRecall(tool, recall), tool);
@@ -83,9 +85,25 @@ class MemoryResponseMandateTest {
                 "{\"action\":\"save\",\"query\":\"build\"}", "{\"action\":[\"recall\"],\"query\":\"build\"}",
                 "{\"action\":\"save\",\"action\":\"recall\",\"query\":\"build\"}",
                 "{\"action\":\"recall\",\"memoryType\":\"project\"}", "{\"action\":\"recall\",\"query\":\" \\t\"}",
+                "{\"action\":\"search\",\"query\":\"   \"}",
                 "{\"action\":\"recall\",\"query\":7}", "{\"action\":\"recall\",\"query\":null}")) {
             assertFalse(MemoryResponseMandate.isRecall("memory", args), args);
         }
+    }
+
+    @Test
+    void directModePromptsOmitToolSearchWhenMemoryIsAlreadyLoaded() {
+        String directive = MemoryResponseMandate.withTurnDirective("fix tests", true);
+        assertTrue(directive.contains("already active"), directive);
+        assertFalse(directive.contains("ToolSearch"), directive);
+
+        String refusal = MemoryResponseMandate.toolGateRefusal("read", true);
+        assertTrue(refusal.contains("already active"), refusal);
+        assertFalse(refusal.contains("ToolSearch"), refusal);
+
+        String correction = MemoryResponseMandate.correctionPrompt(1, 2, true);
+        assertTrue(correction.contains("already active"), correction);
+        assertFalse(correction.contains("ToolSearch"), correction);
     }
 
     @Test

@@ -92,7 +92,9 @@ private struct ConnectIntegrationSheet: View {
         NavigationStack {
             Form {
                 SecureField("Access token or secret", text: $secret)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Connect \(item.displayName)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

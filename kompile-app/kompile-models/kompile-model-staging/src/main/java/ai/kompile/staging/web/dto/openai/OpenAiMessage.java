@@ -7,6 +7,9 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.List;
+import java.util.Map;
+
 @Data
 @Builder
 @NoArgsConstructor
@@ -17,4 +20,9 @@ public class OpenAiMessage {
     private String content;
     @JsonProperty("reasoning_content")
     private String reasoningContent;
+    @JsonProperty("tool_calls")
+    private List<Map<String, Object>> toolCalls;
+    @JsonProperty("tool_call_id")
+    private String toolCallId;
+    private String name;
 }

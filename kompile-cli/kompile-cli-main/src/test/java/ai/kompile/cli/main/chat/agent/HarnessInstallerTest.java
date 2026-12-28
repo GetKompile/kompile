@@ -461,4 +461,48 @@ class HarnessInstallerTest {
         // 5. Unknown harness returns null
         assertNull(HarnessInstaller.discoverDesktopInstall("gemini", Map.of(), macHome.toString(), false, null));
     }
+
+    @Test
+    void discoverAntigravityDesktopInstallFindsWindowsPathWingetScoopAndFallbackLocalAppData(@TempDir Path tmp)
+            throws Exception {
+        // 1. Missing LOCALAPPDATA falls back to <home>/AppData/Local/Programs/Antigravity/Antigravity.exe
+        Path fallbackHome = Files.createDirectories(tmp.resolve("fallback-home"));
+        Path fallbackExe = Files.createDirectories(
+                fallbackHome.resolve("AppData").resolve("Local").resolve("Programs").resolve("Antigravity"))
+                .resolve("Antigravity.exe");
+        Files.writeString(fallbackExe, "stub");
+        assertEquals(fallbackExe.toAbsolutePath().toString(),
+                HarnessInstaller.discoverAntigravityDesktopInstall(Map.of(), fallbackHome.toString(), true, null));
+
+        // 2. Windows PATH entry pointing at ...\Antigravity\bin discovers parent Antigravity.exe (quoted or unquoted)
+        Path customInstall = Files.createDirectories(tmp.resolve("custom-root").resolve("Antigravity"));
+        Path customBin = Files.createDirectories(customInstall.resolve("bin"));
+        Files.writeString(customBin.resolve("antigravity.cmd"), "@echo off\n");
+        Path customExe = customInstall.resolve("Antigravity.exe");
+        Files.writeString(customExe, "stub");
+        Path emptyHome = Files.createDirectories(tmp.resolve("empty-home"));
+        assertEquals(customExe.toAbsolutePath().toString(),
+                HarnessInstaller.discoverAntigravityDesktopInstall(
+                        Map.of("Path", "C:\\Windows\\System32;\"" + customBin + "\""),
+                        emptyHome.toString(), true, null));
+
+        // 3. WinGet package layout (%LocalAppData%\Microsoft\WinGet\Packages\Google.Antigravity_*\Antigravity.exe)
+        Path wingetLocal = Files.createDirectories(tmp.resolve("winget-local"));
+        Path wingetExe = Files.createDirectories(wingetLocal.resolve("Microsoft").resolve("WinGet")
+                .resolve("Packages").resolve("Google.Antigravity_8wekyb3d8bbwe")).resolve("Antigravity.exe");
+        Files.writeString(wingetExe, "stub");
+        assertEquals(wingetExe.toAbsolutePath().toString(),
+                HarnessInstaller.discoverAntigravityDesktopInstall(
+                        Map.of("LocalAppData", wingetLocal.toString()),
+                        emptyHome.toString(), true, null));
+
+        // 4. Scoop layout (<home>\scoop\apps\antigravity\current\Antigravity.exe)
+        Path scoopHome = Files.createDirectories(tmp.resolve("scoop-home"));
+        Path scoopExe = Files.createDirectories(
+                scoopHome.resolve("scoop").resolve("apps").resolve("antigravity").resolve("current"))
+                .resolve("Antigravity.exe");
+        Files.writeString(scoopExe, "stub");
+        assertEquals(scoopExe.toAbsolutePath().toString(),
+                HarnessInstaller.discoverAntigravityDesktopInstall(Map.of(), scoopHome.toString(), true, null));
+    }
 }

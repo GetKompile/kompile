@@ -243,6 +243,20 @@ public final class KompileLocalModels {
     }
 
     /**
+     * Whether {@code modelId}'s local chat template declares tool-calling support.
+     * Models like EXAONE-3.5-Instruct have a plain user/assistant template with no {@code tools}
+     * block and cannot emit native tool calls.
+     */
+    public static boolean supportsToolCalling(String modelId) {
+        if (modelId == null || modelId.isBlank()) return true;
+        try {
+            return LocalModelThinking.supportsToolCalling(modelId, new KompileModelManager());
+        } catch (RuntimeException unavailable) {
+            return true;
+        }
+    }
+
+    /**
      * Chat-template arguments for the configured local model and thinking choice, probing an
      * active local serving endpoint before falling back to the staging server when artifacts are
      * not on standard local disk paths.
@@ -252,7 +266,7 @@ public final class KompileLocalModels {
         if (thinking == null || thinking.isBlank()) return Map.of();
         LocalModelMetadata.ThinkingControls controls = inspectModel(modelId, null).thinking();
         if (controls.supported()) {
-            return controls.templateArguments(thinking);
+            return resolveTemplateArguments(controls, thinking);
         }
         // Fallback when the model is served on an active local serving child or staging server:
         List<String> probeUrls = new ArrayList<>(2);
@@ -274,11 +288,39 @@ public final class KompileLocalModels {
                         .filter(v -> !LocalModelMetadata.ENABLED.equalsIgnoreCase(v)
                                 && !LocalModelMetadata.DISABLED.equalsIgnoreCase(v))
                         .toList();
-                return new LocalModelMetadata.ThinkingControls(toggle, effort, efforts, status.defaultThinking())
-                        .templateArguments(thinking);
+                return resolveTemplateArguments(
+                        new LocalModelMetadata.ThinkingControls(toggle, effort, efforts, status.defaultThinking()),
+                        thinking);
             }
         }
         return LocalModelThinking.templateArguments(modelId, thinking);
+    }
+
+    private static Map<String, Object> resolveTemplateArguments(
+            LocalModelMetadata.ThinkingControls controls, String thinking) {
+        Map<String, Object> direct = controls.templateArguments(thinking);
+        if (!direct.isEmpty()) {
+            return direct;
+        }
+        String lower = thinking.trim().toLowerCase(Locale.ROOT);
+        if ("off".equals(lower) || "none".equals(lower)
+                || "disabled".equals(lower) || "false".equals(lower)) {
+            for (String allowed : controls.values()) {
+                String a = allowed.trim().toLowerCase(Locale.ROOT);
+                if ("disabled".equals(a) || "off".equals(a) || "none".equals(a) || "false".equals(a)) {
+                    Map<String, Object> mapped = controls.templateArguments(allowed);
+                    if (!mapped.isEmpty()) {
+                        return mapped;
+                    }
+                }
+            }
+        } else if ("on".equals(lower) || "enabled".equals(lower) || "true".equals(lower)) {
+            Map<String, Object> mapped = controls.templateArguments(LocalModelMetadata.ENABLED);
+            if (!mapped.isEmpty()) {
+                return mapped;
+            }
+        }
+        return Map.of();
     }
 
     /**

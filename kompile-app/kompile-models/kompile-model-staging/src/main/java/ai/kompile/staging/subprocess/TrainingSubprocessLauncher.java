@@ -172,7 +172,22 @@ public class TrainingSubprocessLauncher implements ai.kompile.core.staging.Train
                         ? objectMapper.writeValueAsString(request.getPeftConfig()) : null)
                 .updaterConfigJson(request.getUpdaterConfig() != null
                         ? objectMapper.writeValueAsString(request.getUpdaterConfig()) : null)
+                .options(buildDspAndBatchOptions(request))
                 .build();
+    }
+
+    private static Map<String, Object> buildDspAndBatchOptions(TrainingConfigRequest request) {
+        Map<String, Object> opts = new LinkedHashMap<>();
+        if (request == null) return opts;
+        if (request.getMaxSeqLength() > 0) opts.put("maxSeqLength", request.getMaxSeqLength());
+        if (request.getMaxTokensPerBatch() > 0) opts.put("maxTokensPerBatch", request.getMaxTokensPerBatch());
+        opts.put("dspEnabled", request.isDspEnabled());
+        if (hasText(request.getDspExecutionMode())) opts.put("dspExecutionMode", request.getDspExecutionMode().trim());
+        if (hasText(request.getBucketStrategy())) opts.put("bucketStrategy", request.getBucketStrategy().trim());
+        if (request.getSeqBucketSize() > 0) opts.put("seqBucketSize", request.getSeqBucketSize());
+        if (hasText(request.getDspPlanManagement())) opts.put("dspPlanManagement", request.getDspPlanManagement().trim());
+        if (request.getMaxCachedPlans() > 0) opts.put("maxCachedPlans", request.getMaxCachedPlans());
+        return opts;
     }
 
     TrainingSubprocessArgs createDistillationArgs(String jobId, DistillationConfigRequest request) throws IOException {
@@ -224,6 +239,7 @@ public class TrainingSubprocessLauncher implements ai.kompile.core.staging.Train
                 .updaterConfigJson(training.getUpdaterConfig() != null
                         ? objectMapper.writeValueAsString(training.getUpdaterConfig()) : null)
                 .distillationConfigJson(objectMapper.writeValueAsString(request))
+                .options(buildDspAndBatchOptions(training))
                 .build();
     }
 

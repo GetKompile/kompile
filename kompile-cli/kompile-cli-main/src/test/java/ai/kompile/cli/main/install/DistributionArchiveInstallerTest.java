@@ -37,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -316,6 +317,107 @@ class DistributionArchiveInstallerTest {
         IOException ex = assertThrows(IOException.class, () -> installer.install(
                 req, new PrintWriter(new StringWriter(), true), new PrintWriter(new StringWriter(), true)));
         assertTrue(ex.getMessage().toLowerCase().contains("symbolic link"), ex.getMessage());
+    }
+
+    @Test
+    void windowsBaseUpdateStagesVerifiedPayloadAndHandsOffToDeferredPromoter(@TempDir Path tempDir) throws Exception {
+        Path installRoot = tempDir.resolve("install");
+        Files.createDirectories(installRoot.resolve("lib"));
+        Files.createDirectories(installRoot.resolve("bin"));
+        Files.createDirectories(installRoot.resolve("config"));
+        String oldDistInfo = """
+                {
+                  "version": "1.0.0",
+                  "variant": "cli-only",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "none",
+                  "distributionClassifier": "cli-only-windows-x86_64"
+                }
+                """;
+        Files.writeString(installRoot.resolve(".dist-info.json"), oldDistInfo);
+        Files.writeString(installRoot.resolve("lib/kompile-cli.jar"), "old-win-jar-v1");
+        Files.writeString(installRoot.resolve("bin/kompile.cmd"), "@echo off\r\necho v1\r\n");
+        Files.writeString(installRoot.resolve("config/user.json"), "{\"keep\":true}");
+        String oldManifest = sha256(Files.readAllBytes(installRoot.resolve(".dist-info.json"))) + "  .dist-info.json\n"
+                + sha256(Files.readAllBytes(installRoot.resolve("lib/kompile-cli.jar"))) + "  lib/kompile-cli.jar\n"
+                + sha256(Files.readAllBytes(installRoot.resolve("bin/kompile.cmd"))) + "  bin/kompile.cmd\n";
+        Files.writeString(installRoot.resolve("manifest.sha256"), oldManifest);
+
+        String newDistInfo = """
+                {
+                  "version": "2.0.0",
+                  "variant": "cli-only",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "none",
+                  "distributionClassifier": "cli-only-windows-x86_64"
+                }
+                """;
+        byte[] zipBytes = buildDistributionZip(
+                "kompile-dist-2.0.0-cli-only-windows-x86_64",
+                Map.of(
+                        ".dist-info.json", newDistInfo.getBytes(StandardCharsets.UTF_8),
+                        "lib/kompile-cli.jar", "new-win-jar-v2".getBytes(StandardCharsets.UTF_8),
+                        "bin/kompile.cmd", "@echo off\r\necho v2\r\n".getBytes(StandardCharsets.UTF_8),
+                        "config/user.json", "{\"keep\":false}".getBytes(StandardCharsets.UTF_8)
+                ));
+        Path mirror = tempDir.resolve("mirror");
+        Files.createDirectories(mirror);
+        String archiveName = "kompile-dist-2.0.0-cli-only-windows-x86_64.zip";
+        Path zipPath = mirror.resolve(archiveName);
+        Files.write(zipPath, zipBytes);
+        Path shaPath = mirror.resolve(archiveName + ".sha256");
+        Files.writeString(shaPath, sha256(zipBytes) + "  " + archiveName + "\n");
+
+        AtomicReference<Path> launchedScript = new AtomicReference<>();
+        AtomicReference<Path> launchedPlan = new AtomicReference<>();
+        AtomicReference<Path> launchedLog = new AtomicReference<>();
+        DistributionArchiveInstaller installer = new DistributionArchiveInstaller(
+                new ResumableDownloader(),
+                DistributionArchiveInstaller.defaultPolicy(),
+                JsonUtils.standardMapper(),
+                (script, plan, log) -> {
+                    launchedScript.set(script);
+                    launchedPlan.set(plan);
+                    launchedLog.set(log);
+                });
+
+        // 1. Local modification without --force fails BEFORE handoff and cleans up lock.
+        Files.writeString(installRoot.resolve("lib/kompile-cli.jar"), "locally-edited");
+        DistributionArchiveInstaller.InstallRequest strictReq = new DistributionArchiveInstaller.InstallRequest(
+                installRoot, "2.0.0", "cli-only", "windows-x86_64", "none", "cli-only-windows-x86_64",
+                archiveName, zipPath.toUri(), shaPath.toUri(), true, false, false, false, 0);
+        IOException modErr = assertThrows(IOException.class, () -> installer.install(
+                strictReq, new PrintWriter(new StringWriter(), true), new PrintWriter(new StringWriter(), true)));
+        assertTrue(modErr.getMessage().contains("modified locally"), modErr.getMessage());
+        assertEquals(null, launchedScript.get());
+        assertFalse(Files.exists(installRoot.resolve(".update.lock")));
+
+        // 2. Restore original file -> clean handoff stages plan + PS1 script and preserves workDir/lockDir for promoter.
+        Files.writeString(installRoot.resolve("lib/kompile-cli.jar"), "old-win-jar-v1");
+        StringWriter out = new StringWriter();
+        installer.install(strictReq, new PrintWriter(out, true), new PrintWriter(new StringWriter(), true));
+
+        assertTrue(launchedScript.get() != null && Files.isRegularFile(launchedScript.get()));
+        assertTrue(launchedPlan.get() != null && Files.isRegularFile(launchedPlan.get()));
+        assertEquals(installRoot.resolve(DistributionArchiveInstaller.WINDOWS_UPDATE_LOG_NAME), launchedLog.get());
+
+        JsonNode plan = JsonUtils.standardMapper().readTree(launchedPlan.get().toFile());
+        assertEquals(installRoot.toString(), plan.path("installRoot").asText());
+        assertTrue(plan.path("parentPid").asLong() > 0);
+        assertTrue(Files.isDirectory(Path.of(plan.path("stagedRoot").asText())));
+        assertTrue(Files.isDirectory(Path.of(plan.path("lockDir").asText())));
+        assertTrue(Files.isRegularFile(Path.of(plan.path("manifestFile").asText())));
+        assertEquals(2, plan.path("nonBinManaged").size()); // .dist-info.json, lib/kompile-cli.jar
+        assertEquals(1, plan.path("binManaged").size());    // bin/kompile.cmd
+        assertEquals("bin/kompile.cmd", plan.path("binManaged").get(0).asText());
+        assertEquals(1, plan.path("stateSeedFiles").size()); // config/user.json
+        assertEquals("config/user.json", plan.path("stateSeedFiles").get(0).asText());
+
+        String ps1 = Files.readString(launchedScript.get());
+        assertTrue(ps1.contains("Move-WithRetry"));
+        assertTrue(ps1.contains("Rolling back partial Windows update"));
+        assertTrue(ps1.contains("Kompile Windows update applied successfully."));
+        assertTrue(out.toString().contains("detached promoter started"));
     }
 
     private static void seedBaseCliHarnessInstall(Path root) throws Exception {

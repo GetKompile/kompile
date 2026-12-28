@@ -1655,6 +1655,7 @@ public final class KompileLocalServingBootstrap {
         putOptionalString(root, options, "speculativeDrafter");
         putOptionalInteger(root, options, "maxSpeculativeTokens");
         putOptionalString(root, options, "draftModelPath");
+        putOptionalString(root, options, "mtpHeadPath");
         putOptionalString(root, options, "decodeStrategy");
         JsonNode deviceLimits = MAPPER.valueToTree(options.get("deviceMemoryLimitsBytes"));
         if (!deviceLimits.isNull()) {

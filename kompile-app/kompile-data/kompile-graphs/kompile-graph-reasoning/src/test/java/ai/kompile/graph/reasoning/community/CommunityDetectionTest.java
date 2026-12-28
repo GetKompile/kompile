@@ -372,6 +372,31 @@ class CommunityDetectionTest {
             assertThrows(IllegalArgumentException.class, () -> new LouvainDetector(-1.0, 50, true));
             assertThrows(IllegalArgumentException.class, () -> new LouvainDetector(1.0, 0, true));
         }
+
+        @Test
+        @DisplayName("Scale regression (Fix #19): 25,000-node sparse graph runs Louvain + LPA in O(V+E) without 5GB dense matrix OOM")
+        void scaleRegression_twentyFiveThousandNodes() {
+            MutableReasoningGraph g = new MutableReasoningGraph();
+            // 500 disconnected 50-node chains (25,000 nodes, 24,500 edges — would require 5.0 GB with dense double[n][n])
+            for (int c = 0; c < 500; c++) {
+                for (int k = 0; k < 50; k++) {
+                    String id = "n_" + c + "_" + k;
+                    g.addEntity(id, "NODE", id);
+                    if (k > 0) {
+                        g.addRelation("e_" + c + "_" + k, "n_" + c + "_" + (k - 1), id, "NEXT", 1.0);
+                    }
+                }
+            }
+            long t0 = System.nanoTime();
+            CommunityAssignment louvain = new LouvainDetector().detect(g, 42L);
+            long louvainMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertEquals(25_000, louvain.assignments().size());
+            assertTrue(louvain.modularity() > 0.5, "Modularity should be high on 500 chains: " + louvain.modularity());
+            assertTrue(louvainMs < 15_000L, "25k-node sparse Louvain should finish quickly, took " + louvainMs + "ms");
+
+            CommunityAssignment lpa = new LabelPropagationDetector(5).detect(g, 42L);
+            assertEquals(25_000, lpa.assignments().size());
+        }
     }
 
     @Nested

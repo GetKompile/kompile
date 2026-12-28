@@ -93,7 +93,7 @@ public class KompileTui {
     private static final int MAX_TEMPORARY_COMMAND_OUTPUT_LINES = 20;
     private static final int MAX_COMMAND_PARTIAL_BYTES = 16 * 1024;
     private static final long MIN_ASYNC_FRAME_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
-    private static final long RESIZE_POLL_MILLIS = 100L;
+    private static final long RESIZE_POLL_MILLIS = 500L;
     private static final String SCROLL_TO_BOTTOM_CONTROL = "[↓ Scroll to bottom]";
     private static final String SIDEBAR_LATEST_CONTROL = "[↓ Latest]";
     private static final Pattern WEB_LINK = Pattern.compile("https?://[^\\s\\p{Cntrl}<>\"│]+");
@@ -1626,6 +1626,11 @@ public class KompileTui {
         }
         // Terminal I/O may block. Do not prevent switching while sampling geometry.
         Size size = active.getSize();
+        int sampledHeight = size.getRows() > 0 ? size.getRows() : 24;
+        int sampledWidth = size.getColumns() > 0 ? size.getColumns() : 80;
+        if (sampledHeight == terminalHeight && sampledWidth == terminalWidth) {
+            return;
+        }
         attachmentLock.writeLock().lock();
         try {
             if (!started || terminal != active || attachmentVersion != version) return;

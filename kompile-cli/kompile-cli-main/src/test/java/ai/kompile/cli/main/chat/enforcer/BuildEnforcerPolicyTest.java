@@ -20,6 +20,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -137,5 +141,44 @@ class BuildEnforcerPolicyTest {
         assertNull(ShellMandatePolicy.evaluateCommand("script", "mvn whatever"));
         assertNull(ShellMandatePolicy.evaluateCommand("script_manager", "mvn whatever"));
         assertNull(ShellMandatePolicy.evaluateCommand("grep", "mvn"));
+    }
+
+    @Test
+    void customRegexBansBlockBuildToolAndShellMandate() throws Exception {
+        Path configFile = CommandEnforcerConfig.buildPath();
+        boolean existed = Files.exists(configFile);
+        byte[] previous = existed ? Files.readAllBytes(configFile) : null;
+        try {
+            new CommandEnforcerConfig(true, List.of("mvn.*deploy", "cargo\\s+publish"))
+                    .save(configFile);
+            BuildEnforcerPolicy.resetCache();
+
+            // Pattern violation triggers directly and through serialized build tool args
+            String violation = BuildEnforcerPolicy.patternViolation("mvn -Pprod deploy");
+            assertNotNull(violation);
+            assertTrue(violation.contains("mvn.*deploy"));
+
+            EnforcerToolCallDecision buildToolDecision = ShellMandatePolicy.evaluateFromSerializedArgs(
+                    "build", "{\"command\":\"mvn clean deploy\",\"description\":\"release\"}");
+            assertNotNull(buildToolDecision);
+            assertFalse(buildToolDecision.isAllowed());
+
+            // Non-matching build command stays allowed on the build tool
+            assertNull(ShellMandatePolicy.evaluateFromSerializedArgs(
+                    "build", "{\"command\":\"mvn test\",\"description\":\"tests\"}"));
+
+            // Disabling build enforcer suspends custom pattern bans too
+            BuildEnforcerPolicy.testOverride = false;
+            assertNull(BuildEnforcerPolicy.patternViolation("mvn -Pprod deploy"));
+            assertNull(ShellMandatePolicy.evaluateFromSerializedArgs(
+                    "build", "{\"command\":\"mvn clean deploy\",\"description\":\"release\"}"));
+        } finally {
+            if (existed) {
+                Files.write(configFile, previous);
+            } else {
+                Files.deleteIfExists(configFile);
+            }
+            BuildEnforcerPolicy.resetCache();
+        }
     }
 }

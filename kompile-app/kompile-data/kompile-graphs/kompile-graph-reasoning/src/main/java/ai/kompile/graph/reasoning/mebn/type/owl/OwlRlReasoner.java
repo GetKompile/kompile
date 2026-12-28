@@ -76,6 +76,15 @@ public final class OwlRlReasoner implements OwlReasoner {
     private static final double TYPE_THRESHOLD = 0.5;
 
     /**
+     * Guardrail for the supplemental PSL/FOL pass: pairwise grounding in {@link FolInferenceService}
+     * scales quadratically with graph size and rule count, whereas {@link #computeTypeEntailments},
+     * {@link #computeFuzzyTypeEntailments}, {@link #computeTransitiveClosure}, and
+     * {@link #detectDisjointViolations} compute all crisp/fuzzy OWL-RL entailments directly in O(V+E).
+     */
+    private static final int MAX_FOL_ENTITIES = 512;
+    private static final int MAX_FOL_RULES = 64;
+
+    /**
      * {@link OwlRlRuleCompiler} instance — stateless, reused across calls.
      */
     private final OwlRlRuleCompiler compiler = new OwlRlRuleCompiler();
@@ -114,15 +123,23 @@ public final class OwlRlReasoner implements OwlReasoner {
         // ── Step 2: build a working graph that includes the transitive edges ──────
         MutableReasoningGraph workingGraph = buildWorkingGraph(graph, transitiveRelations);
 
-        // ── Step 3: compile TBox → FolRuleSet and run FOL inference ─────────────
-        FolRuleSet ruleSet = compiler.compile(ontology);
-        log.debug("OwlRlRuleCompiler produced {} rules", ruleSet.size());
-
+        // ── Step 3: compile TBox → FolRuleSet and run supplemental FOL inference only when bounded ─
+        // Authoritative crisp/fuzzy type closure (cax-sco, cls-oo, prp-dom, prp-rng), transitive
+        // closure (prp-trp), and disjointness detection (cax-dw) are computed deterministically in
+        // O(V+E) below. Running pairwise PSL grounding on large multi-thousand-entity graphs (such
+        // as 10-K / Treasury table graphs with 100+ derived TABLE_ROW subclasses) allocates millions
+        // of ground atoms and OOMs without contributing additional type entailments.
         List<InferredFact> facts;
-        if (ruleSet.isEmpty()) {
-            facts = List.of();
+        if (workingGraph.entityCount() <= MAX_FOL_ENTITIES && hasNonTypeFolRules(ontology)) {
+            FolRuleSet ruleSet = compiler.compile(ontology);
+            log.debug("OwlRlRuleCompiler produced {} rules", ruleSet.size());
+            if (ruleSet.isEmpty() || ruleSet.size() > MAX_FOL_RULES) {
+                facts = List.of();
+            } else {
+                facts = folService.inferFacts(workingGraph, ruleSet);
+            }
         } else {
-            facts = folService.inferFacts(workingGraph, ruleSet);
+            facts = List.of();
         }
         log.debug("FolInferenceService emitted {} inferred facts", facts.size());
 
@@ -145,6 +162,16 @@ public final class OwlRlReasoner implements OwlReasoner {
                 inferredFuzzyTypes.values().stream().mapToInt(Map::size).sum(), inconsistencies.size());
 
         return OwlRlResult.ofWithFuzzyTypes(transitiveRelations, inferredTypes, inferredFuzzyTypes, inconsistencies);
+    }
+
+    private static boolean hasNonTypeFolRules(OwlOntology ontology) {
+        for (OwlObjectProperty prop : ontology.objectProperties().values()) {
+            if (prop.isSymmetric() || prop.isFunctional() || prop.isInverseFunctional()
+                    || (prop.inverseOfIri() != null && !prop.inverseOfIri().isBlank())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ─── BFS transitive closure ───────────────────────────────────────────────────

@@ -183,6 +183,29 @@ class NormalChatProjectContextTest {
     }
 
     @Test
+    void nativeClaudeOmitsClaudeDirectorySkillsAlreadyLoadedByClaudeCode() throws Exception {
+        Path project = Files.createDirectories(tempDir.resolve("claude-skills-dedup"));
+        Path claudeSkillDir = Files.createDirectories(project.resolve(".claude/skills/native-only-skill"));
+        Files.writeString(claudeSkillDir.resolve("SKILL.md"),
+                "---\nname: native-only-skill\ndescription: Loaded natively by Claude Code\n---\nBody\n");
+        Path kompileSkillDir = Files.createDirectories(project.resolve(".kompile/skills/kompile-only-skill"));
+        Files.writeString(kompileSkillDir.resolve("SKILL.md"),
+                "---\nname: kompile-only-skill\ndescription: Loaded only by Kompile\n---\nBody\n");
+
+        ProjectChatContext context = ProjectChatContext.load(project);
+        String nativePrompt = context.renderSystemPrompt(true);
+        String standardPrompt = context.renderSystemPrompt(false);
+
+        assertFalse(nativePrompt.contains("/native-only-skill"),
+                "native Claude already loads .claude/skills in its own skill_listing");
+        assertTrue(nativePrompt.contains("/kompile-only-skill"),
+                "Kompile-only skills must still be listed for native Claude");
+        assertTrue(standardPrompt.contains("/native-only-skill"),
+                "non-Claude providers still need .claude/skills listed");
+        assertTrue(standardPrompt.contains("/kompile-only-skill"));
+    }
+
+    @Test
     void nativeClaudeKeepsInstructionsWhenImportIsOnlyAnExampleOrComment() throws Exception {
         Path project = Files.createDirectories(tempDir.resolve("example-project"));
         Files.writeString(project.resolve("AGENTS.md"), "REQUIRED_RULES");

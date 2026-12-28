@@ -79,6 +79,11 @@ final class HarnessViewModel: ObservableObject {
     @Published var peerChatLoading: Bool = false
     @Published var peerChatError: String? = nil
 
+    @Published var remoteComputerPeer: String? = nil
+    @Published var remoteComputer: HarnessPeerComputerResponse? = nil
+    @Published var remoteComputerLoading: Bool = false
+    @Published var remoteComputerError: String? = nil
+
     // MARK: - Tasks, Logs, Peer-Delegated Desktop Host Control
     @Published var todos: [HarnessTodoItem] = []
     @Published var progressReports: [HarnessProgressReport] = []
@@ -309,6 +314,16 @@ final class HarnessViewModel: ObservableObject {
                         self.appendThinkingToAssistant(id: assistantId, text: ev.text)
                     case "usage":
                         self.updateAssistantUsage(id: assistantId, input: ev.inputTokens, output: ev.outputTokens)
+                    case "compaction":
+                        self.activeTurnPhase = "Compacted context…"
+                        let label = ev.text.isEmpty ? "Context compacted" : ev.text
+                        if let idx = self.harnessMessages.firstIndex(where: { $0.id == assistantId }) {
+                            self.harnessMessages.insert(HarnessChatTurnMessage(role: "compaction", content: label), at: idx)
+                        } else {
+                            self.harnessMessages.append(HarnessChatTurnMessage(role: "compaction", content: label))
+                        }
+                        self.statusBanner = label
+                        self.contextBudget = await self.gateway.fetchContextBudget(sessionId: self.activeSessionId)
                     case "tool_call":
                         self.activeTurnPhase = ev.toolName.isEmpty ? "Running tool…" : "Running tool: \(ev.toolName)…"
                         if let dispatcher = graphToolDispatcher {
@@ -362,7 +377,7 @@ final class HarnessViewModel: ObservableObject {
 
     func selectSession(_ sessionId: String) async {
         activeSessionId = sessionId
-        harnessMessages = []
+        harnessMessages = await gateway.readSessionMessages(sessionId: sessionId)
         contextBudget = await gateway.fetchContextBudget(sessionId: sessionId)
     }
 
@@ -389,6 +404,7 @@ final class HarnessViewModel: ObservableObject {
         switch await gateway.compactSession(sessionId: activeSessionId) {
         case .success(let summary):
             statusBanner = summary
+            harnessMessages.append(HarnessChatTurnMessage(role: "compaction", content: summary))
             contextBudget = await gateway.fetchContextBudget(sessionId: activeSessionId)
         case .failure(let err):
             errorBanner = err.localizedDescription
@@ -470,13 +486,14 @@ final class HarnessViewModel: ObservableObject {
     }
 
     func saveSessionSettings(_ value: HarnessSessionSettings) async {
-        sessionSettings = value
-        activeConfig.planMode = value.planMode
-        activeConfig.thinking = value.thinking
-        handleVoidResult(
-            await gateway.saveSessionSettings(sessionId: activeSessionId, settings: value),
-            successMessage: "Saved session settings."
-        )
+        let res = await gateway.saveSessionSettings(sessionId: activeSessionId, settings: value)
+        handleVoidResult(res, successMessage: "Saved session settings.")
+        if case .success = res {
+            activeConfig.planMode = value.planMode
+            activeConfig.thinking = value.thinking
+            sessionSettings = await gateway.fetchSessionSettings(sessionId: activeSessionId)
+            contextBudget = await gateway.fetchContextBudget(sessionId: activeSessionId)
+        }
     }
 
     func addReminder(text: String) async {
@@ -699,6 +716,47 @@ final class HarnessViewModel: ObservableObject {
     func closePeerChat() {
         activePeerChat = nil
         peerChatError = nil
+    }
+
+    func openRemoteComputer(peerName: String) async {
+        guard !peerName.isEmpty else { return }
+        remoteComputerPeer = peerName
+        remoteComputer = nil
+        remoteComputerError = nil
+        await refreshRemoteComputerScreenshot(peerName: peerName)
+    }
+
+    func closeRemoteComputer() {
+        remoteComputerPeer = nil
+        remoteComputer = nil
+        remoteComputerError = nil
+        remoteComputerLoading = false
+    }
+
+    func refreshRemoteComputerScreenshot(peerName: String) async {
+        guard !peerName.isEmpty else { return }
+        remoteComputerLoading = true
+        remoteComputerError = nil
+        switch await gateway.peerComputerAction(peerName: peerName, subAction: "screenshot", extra: [:]) {
+        case .success(let resp):
+            remoteComputer = resp
+        case .failure(let err):
+            remoteComputerError = err.localizedDescription
+        }
+        remoteComputerLoading = false
+    }
+
+    func sendRemoteComputerAction(peerName: String, subAction: String, extra: [String: Any] = [:]) async {
+        guard !peerName.isEmpty else { return }
+        remoteComputerLoading = true
+        remoteComputerError = nil
+        switch await gateway.peerComputerAction(peerName: peerName, subAction: subAction, extra: extra) {
+        case .success(let resp):
+            remoteComputer = resp
+        case .failure(let err):
+            remoteComputerError = err.localizedDescription
+        }
+        remoteComputerLoading = false
     }
 
     func refreshHostProcessesAndEnforcers() async {

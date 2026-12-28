@@ -141,6 +141,8 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
         /** How many committed projection entries the ledger already holds. */
         private volatile int ledgerFlushed;
         private final LoopDetector loopDetector = new LoopDetector();
+        private final ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker failedEditTracker =
+                new ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker();
         private final AtomicInteger overflowRecoveryCount = new AtomicInteger();
         private final ConcurrentLinkedQueue<String> followUps = new ConcurrentLinkedQueue<>();
         /** Exit gate: whether this run posted a progress report, and how often it was asked to. */
@@ -1371,6 +1373,19 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                             session.parentContext);
                     continue;
                 }
+                EnforcerToolCallDecision failedEditDecision = session.failedEditTracker.evaluate(
+                        tc.name, rawInput, session.parentContext.getWorkingDirectory());
+                if (failedEditDecision != null) {
+                    String failedEditRefusal = "Not executed: " + failedEditDecision.blockMessage()
+                            + "\n" + failedEditDecision.getCorrectionPrompt();
+                    session.compactor.appendToolResult(tc.name, tc.id, failedEditRefusal);
+                    session.transcript.toolComplete(tc.id, failedEditRefusal, true);
+                    toolResults.add(new ToolCallResultInput(tc.id, tc.name, failedEditRefusal, true));
+                    emitActivity(session.id, callSummary + " ✗ pending failed edit must be applied first",
+                            renderer.renderSubagentToolCall(tc.name, rawInput, ToolResult.error(failedEditRefusal)),
+                            session.parentContext);
+                    continue;
+                }
                 ToolContext subContext = new ToolContext(
                         session.id,
                         session.agent,
@@ -1403,6 +1418,8 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                             });
                     loopDetector.afterToolResult(tc.name, executedArguments.get(),
                             toolResult.getOutput(), toolResult.isError());
+                    session.failedEditTracker.observeToolResult(tc.name, executedArguments.get(),
+                            toolResult, session.parentContext.getWorkingDirectory());
                     session.breakdown.recordTool(tc.name, String.valueOf(executedArguments.get()),
                             toolResult.getOutput(), toolResult.isError());
                     if (!toolResult.isError() && SubagentReportGate.isReportPost(tc.name, executedArguments.get())) {

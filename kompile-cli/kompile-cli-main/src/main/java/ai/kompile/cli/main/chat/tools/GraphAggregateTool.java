@@ -93,6 +93,15 @@ public class GraphAggregateTool implements CliTool {
         groupBySubtype.put("type", "boolean");
         groupBySubtype.put("description", "If true, the response includes a perSubtypeBreakdown map. Default: false");
 
+        ObjectNode filters = props.putObject("filters");
+        filters.put("type", "object");
+        filters.put("description", "Optional exact/numeric attribute filter map applied before aggregation "
+                + "(e.g. {\"placing\": \"1\"} or {\"country\": \"United Kingdom\"}).");
+
+        ObjectNode tableName = props.putObject("table_name");
+        tableName.put("type", "string");
+        tableName.put("description", "Optional table name filter when aggregating over TABLE_ROW or table member entities.");
+
         schema.putArray("required").add("root_type");
         return schema;
     }

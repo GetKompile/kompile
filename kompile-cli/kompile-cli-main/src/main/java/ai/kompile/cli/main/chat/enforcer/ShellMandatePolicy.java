@@ -272,6 +272,18 @@ public final class ShellMandatePolicy {
         }
 
         Set<String> violations = new LinkedHashSet<>();
+        String processCommandBan = ProcessEnforcerPolicy.commandViolation(commandText);
+        if (processCommandBan != null) {
+            violations.add(processCommandBan
+                    + (commandText.length() > 120 ? "" : ": `" + commandText + "`"));
+            return buildDecision(violations);
+        }
+        String buildCommandBan = BuildEnforcerPolicy.patternViolation(commandText);
+        if (buildCommandBan != null) {
+            violations.add(buildCommandBan
+                    + (commandText.length() > 120 ? "" : ": `" + commandText + "`"));
+            return buildDecision(violations);
+        }
         if (containsShellLoop(commandText)) {
             violations.add("Shell loops (`for`/`while`/`until`/`select`) are banned — launch work with "
                     + "`process action=launch` and use its host-enforced completion monitor or a dedicated job-status tool; "
@@ -347,6 +359,15 @@ public final class ShellMandatePolicy {
                 } catch (JsonProcessingException | InvalidPathException ignored) {
                     // Malformed read args are rejected by the tool itself.
                 }
+            }
+            return null;
+        }
+        if ("build".equals(canonical)) {
+            String cmd = extractCommandFromJson(toolInput);
+            String buildPatternBan = BuildEnforcerPolicy.patternViolation(cmd);
+            if (buildPatternBan != null) {
+                return buildDecision(Set.of(buildPatternBan
+                        + (cmd != null && cmd.length() <= 120 ? ": `" + cmd + "`" : "")));
             }
             return null;
         }
@@ -597,6 +618,19 @@ public final class ShellMandatePolicy {
         }
 
         String head = headCommand(tokens);
+
+        // User-configured process & build regex bans (evaluated per segment too so
+        // anchored patterns like ^pkill match inside chained commands).
+        String segmentProcessBan = ProcessEnforcerPolicy.commandViolation(text);
+        if (segmentProcessBan != null) {
+            violations.add(segmentProcessBan + (text.length() > 120 ? "" : ": `" + text + "`"));
+            return;
+        }
+        String segmentBuildPatternBan = BuildEnforcerPolicy.patternViolation(text);
+        if (segmentBuildPatternBan != null) {
+            violations.add(segmentBuildPatternBan + (text.length() > 120 ? "" : ": `" + text + "`"));
+            return;
+        }
 
         // Script enforcer: blanket interpreter ban (default on, see ScriptEnforcerPolicy).
         String scriptBan = ScriptEnforcerPolicy.headViolation(head);

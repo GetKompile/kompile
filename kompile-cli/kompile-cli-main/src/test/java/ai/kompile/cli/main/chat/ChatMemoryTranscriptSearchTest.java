@@ -129,4 +129,19 @@ class ChatMemoryTranscriptSearchTest {
         assertTrue(hitNewest.contains("newest-session"), hitNewest);
         assertNull(memory.searchTranscripts("alpha"), "oldest session beyond cap should not be loaded");
     }
+
+    @Test void oversizedTranscriptFileIsSkippedDuringInlineRefresh() throws Exception {
+        Path conversationsDir = Path.of(System.getProperty("user.home"), ".kompile", "conversations");
+        Files.createDirectories(conversationsDir);
+        seedTranscript("small-session", "compact startup topic", "compact reply");
+        Path huge = conversationsDir.resolve("huge-session.txt");
+        Files.writeString(huge, "> huge-unique-token\n" + "x".repeat((int) ChatMemory.MAX_TRANSCRIPT_SCAN_BYTES + 1024));
+
+        ChatMemory memory = new ChatMemory(null, "current-session", true, project);
+        memory.refreshCacheIfNeeded(10, 4_000_000, 16_384, 1_500L);
+
+        assertEquals(1, memory.cachedSessionCount());
+        assertNotNull(memory.searchTranscripts("compact"));
+        assertNull(memory.searchTranscripts("huge-unique-token"));
+    }
 }

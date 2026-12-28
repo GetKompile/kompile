@@ -109,6 +109,16 @@ public final class FakeAcpServer {
                     echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":8}}}'
                     continue
                   fi
+                  if [[ $line == *LATE_TOOL_UPDATE* ]]; then
+                    up "$sid" '{"sessionUpdate":"tool_call","toolCallId":"tc-late","title":"tool","status":"pending"}'
+                    up "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"tc-late","name":"call_mcp_tool","rawInput":"{\\"ServerName\\":\\"kompile\\",\\"ToolName\\":\\"process\\",\\"Arguments\\":{\\"action\\":\\"monitor\\",\\"process_id\\":\\"proc-1\\"}}","status":"in_progress"}'
+                    up "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"tc-late","status":"completed","rawOutput":"monitoring proc-1"}'
+                    up "$sid" '{"sessionUpdate":"tool_call","toolCallId":"tc-denied","name":"schedule","rawInput":{"DurationSeconds":300},"status":"in_progress"}'
+                    up "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"tc-denied","status":"denied","error":{"message":"BLOCKED: schedule disabled"}}'
+                    up "$sid" '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}'
+                    echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":6,"outputTokens":4}}}'
+                    continue
+                  fi
                   up "$sid" '{"sessionUpdate":"tool_call","toolCallId":"t1","name":"read_file","rawInput":{"Path":"a.txt"},"status":"in_progress","kind":"read"}'
                   echo '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"'"$sid"'","toolCall":{"toolCallId":"t1"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
                   IFS= read -r answer; echo "ANSWER $answer" >> "$log"

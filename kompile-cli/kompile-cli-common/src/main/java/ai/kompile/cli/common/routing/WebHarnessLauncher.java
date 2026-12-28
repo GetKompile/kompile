@@ -245,21 +245,12 @@ public final class WebHarnessLauncher {
                 return p;
             }
         }
-        Path homeBin = KompileHome.homeDirectory().toPath().resolve("bin").resolve("kompile").toAbsolutePath().normalize();
-        if (Files.isExecutable(homeBin)) {
+        Path homeBin = ai.kompile.cli.common.util.KompileCliLauncher
+                .resolveInstalledLauncher(KompileHome.homeDirectory().toPath());
+        if (homeBin != null) {
             return homeBin;
         }
-        String pathEnv = System.getenv("PATH");
-        if (pathEnv != null && !pathEnv.isBlank()) {
-            for (String dir : pathEnv.split(File.pathSeparator)) {
-                if (dir == null || dir.isBlank()) continue;
-                Path candidate = Path.of(dir, "kompile").toAbsolutePath().normalize();
-                if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
-                    return candidate;
-                }
-            }
-        }
-        return null;
+        return ai.kompile.cli.common.util.KompileCliLauncher.findLauncherOnPath();
     }
 
     static String extractUrlFromLog(Path logFile) {

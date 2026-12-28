@@ -340,8 +340,12 @@ public class AgentRegistry {
             Guidelines:
             - Read files before modifying them to understand existing code
             - %s
-            - Use the edit tool for targeted changes, write tool for new files
-            - Use bash for running builds, tests, and system commands
+            - Use the edit tool for targeted changes, write tool for new files, and dedicated file/search tools (read, grep, glob, list) instead of shell equivalents (cat, grep, ls, sed, head/tail, shell loops)
+            - Follow Kompile's audited execution lanes:
+              - Build systems (mvn, gradle, make, cmake, cargo, go, npm, etc.) -> `build` tool (one command per call, no `&&` chaining)
+              - Direct compiler/interpreter execution (javac, java, python3, node, etc.) -> register via `script_manager` (create_script/update_script) and run via `script`; do not invoke them directly through bash or ad-hoc scratch `.sh` wrappers
+              - Git and other system commands -> `bash` (or `process` for long-running work)
+            - When Kompile MCP tools are deferred, load the tools you need for the task together in a single `ToolSearch` / `activate_tools` call (for example `memory`, `build`, `script_manager`, `script`)
             - Delegate research and analysis to subagents via the task tool
             - Always explain what you're doing and why
             - Be careful with destructive operations (ask if unsure)
@@ -379,6 +383,7 @@ public class AgentRegistry {
             Tool Result Persistence:
             - Every tool call output is saved to disk under the session's tool-results/ directory
             - After context compaction, compacted tool results include the file path where the full output was saved
+            - Compacted summaries also include a <kompile_vcc_trace> lossless full-view handle and (handle:start-end) pointers: jump straight to exact pre-compaction lines with fetch_result(result_id=handle, offset=start, limit=end-start+1), or run transcript_search(action='vcc_grep'|'vcc_ui'|'vcc_full', session_id=...) for role-tagged adaptive views
             - Use the `read` tool with the saved file path to access any previous tool output
             - Use `glob` to list all saved result files in the tool-results/ directory
             """.formatted(CodeNavigationGuidance.RULE);

@@ -353,7 +353,8 @@ public final class HeadlessAgentRunner {
                         new WebCommandResolver.RunPermissions(opts.agentName(), opts.roleName(), opts.autoApproveTools(),
                                 opts.serverBaseUrl() != null || WorkflowSessionContext.current() != null));
         boolean durableResume = WebDurableSubagents.isResume(webResolution);
-        if (webResolution != null && webResolution.isCommandOutcome() && !durableResume) {
+        boolean compactCommand = isWebCompactCommand(webResolution);
+        if (webResolution != null && webResolution.isCommandOutcome() && !durableResume && !compactCommand) {
             events.publish(HeadlessRunEvent.started(opts.sessionId(), null,
                     opts.workingDirectory().toString(), Map.of("mode", "command")));
             events.publish(HeadlessRunEvent.commandOutcome(opts.sessionId(), webResolution));
@@ -586,19 +587,38 @@ public final class HeadlessAgentRunner {
 
         // ── Mode-specific raw-text sink (writes to the REAL stdout) ─────────
         final StreamingTextCapture streamedText = new StreamingTextCapture();
+        final TurnThinkingCapture turnThinking = new TurnThinkingCapture();
+        final Path liveConversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
+        final boolean recordLiveEvents = opts.sessionId() != null && !opts.sessionId().isBlank()
+                && !ai.kompile.cli.main.chat.agent.SubagentDelegationGuard.isSubagent();
         final Consumer<String> textSink = switch (opts.outputMode()) {
             case TEXT -> chunk -> {
+                turnThinking.markBoundary();
+                if (recordLiveEvents && chunk != null && !chunk.isEmpty()) {
+                    ai.kompile.cli.common.chat.sources.CliLiveEventLog.chunk(
+                            liveConversationsDir, opts.sessionId(), chunk);
+                }
                 if (events.isClosed()) return;
                 streamedText.append(chunk);
                 events.publish(HeadlessRunEvent.assistantDelta(opts.sessionId(), chunk));
                 realOut.print(chunk);
             };
             case JSON -> chunk -> {
+                turnThinking.markBoundary();
+                if (recordLiveEvents && chunk != null && !chunk.isEmpty()) {
+                    ai.kompile.cli.common.chat.sources.CliLiveEventLog.chunk(
+                            liveConversationsDir, opts.sessionId(), chunk);
+                }
                 if (events.isClosed()) return;
                 streamedText.append(chunk);
                 events.publish(HeadlessRunEvent.assistantDelta(opts.sessionId(), chunk));
             };
             case QUIET -> chunk -> {
+                turnThinking.markBoundary();
+                if (recordLiveEvents && chunk != null && !chunk.isEmpty()) {
+                    ai.kompile.cli.common.chat.sources.CliLiveEventLog.chunk(
+                            liveConversationsDir, opts.sessionId(), chunk);
+                }
                 if (events.isClosed()) return;
                 streamedText.append(chunk);
                 events.publish(HeadlessRunEvent.assistantDelta(opts.sessionId(), chunk));
@@ -606,8 +626,14 @@ public final class HeadlessAgentRunner {
         };
 
         // Thinking deltas are events only (never stdout) so TEXT/QUIET pipe
-        // consumers keep receiving answer text exclusively.
+        // consumers keep receiving answer text exclusively, while retaining
+        // reasoning in the turn transcript and live event log.
         final Consumer<String> thinkingSink = chunk -> {
+            turnThinking.append(chunk);
+            if (recordLiveEvents && chunk != null && !chunk.isEmpty()) {
+                ai.kompile.cli.common.chat.sources.CliLiveEventLog.thinking(
+                        liveConversationsDir, opts.sessionId(), chunk);
+            }
             if (events.isClosed()) return;
             events.publish(HeadlessRunEvent.thinkingDelta(opts.sessionId(), chunk));
         };
@@ -717,6 +743,11 @@ public final class HeadlessAgentRunner {
         loop.setToolActivityListener(new AgenticChatLoop.ToolActivityListener() {
             @Override
             public void onToolStart(String callId, String toolName, String rawInput) {
+                turnThinking.markBoundary();
+                if (recordLiveEvents) {
+                    ai.kompile.cli.common.chat.sources.CliLiveEventLog.toolStart(
+                            liveConversationsDir, opts.sessionId(), callId, toolName, rawInput);
+                }
                 ChatRepl.TimelineLifecycle timeline = webTimeline.get();
                 if (timeline != null) timeline.toolStarted(callId, toolName);
                 String key = callId == null ? "" : callId;
@@ -765,6 +796,13 @@ public final class HeadlessAgentRunner {
                     synchronized (output) {
                         displayResult = new ToolResult(result.getTitle(), output.toString(), result.getMetadata(), result.isError());
                     }
+                }
+                if (recordLiveEvents) {
+                    boolean ok = displayResult == null || !displayResult.isError();
+                    String outText = displayResult == null ? null : displayResult.getOutput();
+                    ai.kompile.cli.common.chat.sources.CliLiveEventLog.toolEnd(
+                            liveConversationsDir, opts.sessionId(), callId, toolName, rawInput,
+                            ok, ok ? outText : null, ok ? null : outText);
                 }
                 JsonNode detail = toolDetail(mapper, toolName, rawInput, displayResult);
                 if (productSession != null && detail instanceof ObjectNode object) {
@@ -818,6 +856,42 @@ public final class HeadlessAgentRunner {
                 events.publish(HeadlessRunEvent.promptContext(opts.sessionId(), report.toJson(mapper)));
             }
         });
+        java.util.concurrent.atomic.AtomicReference<ChatHistory> compactionHistoryRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final String compactionStatusModel = config.getModel();
+        loop.setCompactionStartListener(statusMessage -> {
+            if (!events.isClosed() && statusMessage != null && !statusMessage.isBlank()) {
+                events.publish(HeadlessRunEvent.status(
+                        opts.sessionId(), "compacting", statusMessage,
+                        compactionStatusModel, null, 0L));
+            }
+        });
+        loop.setCompactionEventListener(event -> {
+            if (event == null) return;
+            ChatHistory hist = compactionHistoryRef.get();
+            if (hist != null) {
+                hist.logCompaction(
+                        event.tokensBefore(), event.tokensAfter(), event.contextWindow(),
+                        event.model(), event.usedFallback(), event.strategy(), event.summary());
+            }
+            if (!events.isClosed()) {
+                ObjectNode payload = mapper.createObjectNode();
+                payload.put("tokensBefore", event.tokensBefore());
+                payload.put("tokensAfter", event.tokensAfter());
+                payload.put("contextWindow", event.contextWindow());
+                if (event.model() != null && !event.model().isBlank()) {
+                    payload.put("model", event.model());
+                }
+                if (event.summary() != null && !event.summary().isBlank()) {
+                    payload.put("summary", event.summary());
+                }
+                payload.put("usedFallback", event.usedFallback());
+                if (event.strategy() != null && !event.strategy().isBlank()) {
+                    payload.put("strategy", event.strategy());
+                }
+                events.publish(HeadlessRunEvent.compaction(opts.sessionId(), payload));
+            }
+        });
 
         AtomicBoolean cancel = new AtomicBoolean(false);
         loop.setCancelSignal(cancel);
@@ -839,7 +913,7 @@ public final class HeadlessAgentRunner {
         }
 
         // ── Restore prior session (for --continue / --resume) ───────────────
-        if ((opts.resume() || carriedOver) && ChatHistory.exists(opts.sessionId())) {
+        if ((opts.resume() || carriedOver || compactCommand) && ChatHistory.exists(opts.sessionId())) {
             try {
                 List<ChatHistory.Turn> turns = new ChatHistory(opts.sessionId()).readTurns();
                 if (turns != null && !turns.isEmpty()) {
@@ -849,6 +923,11 @@ public final class HeadlessAgentRunner {
                 realErr.println("Warning: could not restore session history: " + e.getMessage());
             }
         }
+        if (compactCommand) {
+            return runWebCompactCommand(opts, webResolution, loop, directClient,
+                    processManager, coordinationManager, events, realOut,
+                    serverMode ? opts.serverBaseUrl() : "(local)", effectiveAgent, effectiveRag);
+        }
 
         // ── Persist this run's turns so future --resume picks them up ───────
         boolean priorTranscript = ChatHistory.exists(opts.sessionId());
@@ -856,6 +935,7 @@ public final class HeadlessAgentRunner {
         try {
             history.open(serverMode ? opts.serverBaseUrl() : "(local)", effectiveAgent,
                     effectiveRag, opts.workingDirectory());
+            compactionHistoryRef.set(history);
         } catch (Exception ignored) {
             // Transcript persistence is best-effort; never block the run on it.
         }
@@ -997,6 +1077,7 @@ public final class HeadlessAgentRunner {
                         metrics.beginUsageTurn(prompt);
                         String turnId = productSession.currentTurnId();
                         synchronized (productPresentations) { productPresentations.clear(); }
+                        turnThinking.reset();
                         long turnStart = System.currentTimeMillis();
                         String text = "";
                         try {
@@ -1004,13 +1085,14 @@ public final class HeadlessAgentRunner {
                             return text;
                         } finally {
                             long elapsed = System.currentTimeMillis() - turnStart;
+                            String thinking = turnThinking.consume();
                             List<ai.kompile.cli.common.chat.sources.ProductDisplayTurn.ToolPresentation> presentations;
                             synchronized (productPresentations) {
                                 presentations = List.copyOf(productPresentations.values());
                                 productPresentations.clear();
                             }
                             // Completed tool actions stay completed even if display storage is unavailable.
-                            try { history.logProductAgentResponse(effectiveAgent, text, elapsed, turnId, presentations); }
+                            try { history.logProductAgentResponse(effectiveAgent, text, thinking, elapsed, turnId, presentations); }
                             catch (RuntimeException unavailable) {
                                 realErr.println("Warning: Product display history unavailable; do not resubmit completed actions.");
                             }
@@ -1025,17 +1107,21 @@ public final class HeadlessAgentRunner {
                         String outbound = reminderManager.decorateUserTurn(prompt);
                         if (!firstLiveTurn.getAndSet(false)) history.logUserMessage(outbound);
                         metrics.beginUsageTurn(prompt);
+                        turnThinking.reset();
                         long turnStart = System.currentTimeMillis();
                         ChatRepl.TimelineLifecycle timeline = webTimeline.get();
                         String timelineTurn = timeline == null ? null : timeline.turnStarted("web-run-owner");
                         String text;
                         try {
-                            text = loop.chat(outbound, opts.sessionId(), turnAgent, serverAgent, effectiveRag);
+                            text = executeChatWithAutoContinue(
+                                    loop, new ai.kompile.cli.main.chat.ContinueManager(mapper, opts.workingDirectory()),
+                                    outbound, opts.sessionId(), turnAgent, serverAgent, effectiveRag,
+                                    cancel, events);
                         } finally {
                             if (timelineTurn != null) timeline.turnFinished(timelineTurn);
                         }
                         long turnDuration = System.currentTimeMillis() - turnStart;
-                        history.logAgentResponse(effectiveAgent, text, turnDuration);
+                        history.logAgentResponse(effectiveAgent, text, turnThinking.consume(), turnDuration);
                         metrics.recordAssistantTurn(text, turnDuration);
                         return text;
                     },
@@ -1100,7 +1186,9 @@ public final class HeadlessAgentRunner {
         long durationMs = System.currentTimeMillis() - start;
 
         try {
-            if (webControls == null && productSession == null) history.logAgentResponse(effectiveAgent, response, durationMs);
+            if (webControls == null && productSession == null) {
+                history.logAgentResponse(effectiveAgent, response, turnThinking.consume(), durationMs);
+            }
         } catch (Exception ignored) {
             // best-effort
         }
@@ -1115,7 +1203,7 @@ public final class HeadlessAgentRunner {
         HeadlessRunEvent terminalEvent = exitCode == 1
                 ? HeadlessRunEvent.failed(opts.sessionId(), failureMessage, exitCode, failureDiagnostics)
                 : HeadlessRunEvent.completed(
-                opts.sessionId(), response, exitCode, toolCounter.count());
+                opts.sessionId(), response, exitCode, toolCounter.count(), loop.lastTurnHasMoreOutput());
         events.publishTerminal(terminalEvent);
 
         // ── Final output per mode ───────────────────────────────────────────
@@ -1139,6 +1227,123 @@ public final class HeadlessAgentRunner {
             realErr.println("[timed out after " + (opts.timeoutMs() / 1000) + "s]");
         }
         return new Result(exitCode, response, opts.sessionId());
+    }
+
+    private static boolean isWebCompactCommand(WebCommandResolver.Resolution resolution) {
+        return resolution != null
+                && resolution.data() != null
+                && "compact".equals(resolution.data().path("action").asText(""));
+    }
+
+    private Result runWebCompactCommand(
+            Options opts,
+            WebCommandResolver.Resolution intent,
+            AgenticChatLoop loop,
+            DirectLlmClient directClient,
+            BackgroundProcessManager processManager,
+            CoordinationStateManager coordinationManager,
+            EventPublisher events,
+            PrintStream realOut,
+            String serverLabel,
+            String effectiveAgent,
+            boolean effectiveRag) {
+        String focus = intent.data() == null ? null : intent.data().path("focus").asText(null);
+        if (focus != null && focus.isBlank()) focus = null;
+        try {
+            AgenticChatLoop.ForceCompactResult compactResult = loop.forceCompact(focus);
+            int contextWindow = loop.resolvedContextWindowTokens();
+            String model = directClient != null ? directClient.getConfiguredModel() : "";
+            ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+            data.put("action", "compact");
+            data.put("compacted", compactResult.isSuccess());
+            data.put("status", compactResult.getStatus().name());
+            data.put("tokensBefore", compactResult.getTokensBefore());
+            data.put("tokensAfter", compactResult.getTokensAfter());
+            data.put("preservedTurns", compactResult.getPreservedTurns());
+            data.put("contextWindow", contextWindow);
+            data.put("model", model == null ? "" : model);
+            data.put("usedFallback", compactResult.isUsedFallback());
+            if (compactResult.getSummary() != null) {
+                data.put("summary", compactResult.getSummary());
+            }
+            String text;
+            WebCommandResolver.Status status;
+            if (compactResult.isSuccess()) {
+                try {
+                    ChatHistory compactHistory = new ChatHistory(opts.sessionId());
+                    compactHistory.open(serverLabel, effectiveAgent, effectiveRag, opts.workingDirectory());
+                    compactHistory.logCompaction(
+                            compactResult.getTokensBefore(), compactResult.getTokensAfter(),
+                            contextWindow, model, compactResult.isUsedFallback(),
+                            compactResult.isUsedFallback() ? "deterministic-digest" : "llm-summary",
+                            compactResult.getSummary());
+                    compactHistory.close();
+                } catch (Exception ignored) {
+                    // Best-effort transcript marker persistence.
+                }
+                text = "Context compacted: ~" + compactResult.getTokensBefore()
+                        + " -> ~" + compactResult.getTokensAfter() + " tokens"
+                        + (model != null && !model.isBlank() ? " (" + model + ")" : "")
+                        + (compactResult.isUsedFallback() ? " [deterministic digest]" : "");
+                status = WebCommandResolver.Status.COMPLETED;
+            } else {
+                text = compactResult.getMessage() != null && !compactResult.getMessage().isBlank()
+                        ? compactResult.getMessage()
+                        : "Nothing to compact.";
+                data.put("reason", text);
+                status = compactResult.getStatus() == AgenticChatLoop.ForceCompactResult.Status.NOOP
+                        ? WebCommandResolver.Status.COMPLETED
+                        : WebCommandResolver.Status.INVALID;
+            }
+            WebCommandResolver.Resolution outcome = new WebCommandResolver.Resolution(
+                    status, intent.command(), text, null, data);
+            events.publish(HeadlessRunEvent.commandOutcome(opts.sessionId(), outcome));
+            events.publishTerminal(HeadlessRunEvent.completed(
+                    opts.sessionId(), outcome.text(), outcome.exitCode(), 0));
+            if (opts.outputMode() != OutputMode.JSON) realOut.println(outcome.text());
+            return new Result(outcome.exitCode(), outcome.text(), opts.sessionId());
+        } finally {
+            if (directClient != null) directClient.close();
+            processManager.close();
+            coordinationManager.shutdown();
+        }
+    }
+
+    private String executeChatWithAutoContinue(
+            AgenticChatLoop loop,
+            ai.kompile.cli.main.chat.ContinueManager continueManager,
+            String outboundPrompt,
+            String sessionId,
+            String turnAgent,
+            String serverAgent,
+            boolean effectiveRag,
+            AtomicBoolean cancel,
+            EventPublisher events) {
+        String merged = loop.chat(outboundPrompt, sessionId, turnAgent, serverAgent, effectiveRag);
+        if (merged == null) merged = "";
+        if (continueManager == null || !continueManager.isEnabled() || cancel.get()) {
+            return merged;
+        }
+        String latest = merged;
+        while (!cancel.get()) {
+            ai.kompile.cli.main.chat.ContinueManager.Decision decision =
+                    continueManager.decide(latest, true, loop.isPlanningMode());
+            if (!decision.fire() || decision.reply() == null || decision.reply().isBlank()) {
+                break;
+            }
+            events.publish(HeadlessRunEvent.status(
+                    sessionId, "continue",
+                    "Auto-continuing (" + decision.describe() + ")",
+                    null, null, 0L));
+            continueManager.noteAutoReplySent();
+            String nextText = loop.chat(decision.reply(), sessionId, turnAgent, serverAgent, effectiveRag);
+            if (nextText == null || nextText.isBlank()) {
+                break;
+            }
+            merged = DirectLlmClient.mergeMultiTurnOutputs(merged, nextText);
+            latest = nextText;
+        }
+        return merged;
     }
 
     private Result runDurableCommand(Options opts, WebCommandResolver.Resolution intent, AgenticChatLoop loop,
@@ -1696,6 +1901,39 @@ public final class HeadlessAgentRunner {
 
         synchronized String captured() {
             return text.toString();
+        }
+    }
+
+    /** Thread-safe per-turn reasoning capture for persisting thinking in the transcript. */
+    static final class TurnThinkingCapture {
+        private final StringBuilder text = new StringBuilder();
+        private boolean boundary;
+
+        synchronized void append(String chunk) {
+            if (chunk == null || chunk.isEmpty()) return;
+            if (boundary && !text.isEmpty()) {
+                text.append("\n\n");
+            }
+            boundary = false;
+            text.append(chunk);
+        }
+
+        synchronized void markBoundary() {
+            if (!text.isEmpty()) {
+                boundary = true;
+            }
+        }
+
+        synchronized void reset() {
+            text.setLength(0);
+            boundary = false;
+        }
+
+        synchronized String consume() {
+            String trimmed = text.toString().trim();
+            text.setLength(0);
+            boundary = false;
+            return trimmed.isEmpty() ? null : trimmed;
         }
     }
 

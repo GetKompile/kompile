@@ -351,14 +351,31 @@ public final class McpDashboardController implements AutoCloseable {
     }
 
     static String effectiveToolName(String toolName, String rawInput, ObjectMapper mapper) {
-        if (!"mcp_tool_call".equals(toolName)) return toolName == null ? "" : toolName;
-        if (rawInput == null || rawInput.isBlank()) return "";
-        try {
-            JsonNode arguments = mapper.readTree(rawInput);
-            return arguments.path("tool").asText("").trim();
-        } catch (Exception ignored) {
-            return "";
+        if (toolName == null || toolName.isBlank()) return "";
+        String normalized = toolName.trim();
+        if ("mcp_tool_call".equals(normalized) || "call_mcp_tool".equalsIgnoreCase(normalized)) {
+            if (rawInput == null || rawInput.isBlank()) return "";
+            try {
+                JsonNode arguments = mapper.readTree(rawInput);
+                for (String key : new String[]{"tool", "ToolName", "toolName", "tool_name"}) {
+                    String inner = arguments.path(key).asText("").trim();
+                    if (!inner.isEmpty()) return inner;
+                }
+                return "";
+            } catch (Exception ignored) {
+                return "";
+            }
         }
+        if (normalized.startsWith("mcp__kompile__")) {
+            return normalized.substring("mcp__kompile__".length());
+        }
+        if (normalized.startsWith("mcp_kompile_")) {
+            return normalized.substring("mcp_kompile_".length());
+        }
+        if (normalized.startsWith("kompile_")) {
+            return normalized.substring("kompile_".length());
+        }
+        return normalized;
     }
 
     private static String sanitize(String value) {

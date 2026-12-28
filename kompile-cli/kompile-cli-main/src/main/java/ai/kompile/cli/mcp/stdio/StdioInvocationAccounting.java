@@ -32,15 +32,33 @@ public final class StdioInvocationAccounting {
     private final ObjectMapper mapper;
     private final ai.kompile.cli.common.metrics.ToolUsageRecorder recorder;
     private ai.kompile.cli.common.metrics.ToolInvocationDetails details;
+    private java.util.concurrent.Executor detailsExecutor;
     private final Map<String, TokenMeasurement> arguments = java.util.Collections.synchronizedMap(
             new java.util.LinkedHashMap<>() {
                 @Override protected boolean removeEldestEntry(Map.Entry<String, TokenMeasurement> eldest) {
                     return size() > 2048;
                 }
             });
+    private final Map<String, String> argumentsJson = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>() {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > 2048;
+                }
+            });
 
     public StdioInvocationAccounting withDetails(ai.kompile.cli.common.metrics.ToolInvocationDetails store) {
+        return withDetails(store, null);
+    }
+
+    /**
+     * Enables invocation detail persistence. When {@code executor} is non-null, request and
+     * result content are combined into a single compressed bundle write submitted off the
+     * MCP tool-call critical path.
+     */
+    public StdioInvocationAccounting withDetails(ai.kompile.cli.common.metrics.ToolInvocationDetails store,
+                                                 java.util.concurrent.Executor executor) {
         this.details = store;
+        this.detailsExecutor = executor;
         return this;
     }
 
@@ -57,8 +75,15 @@ public final class StdioInvocationAccounting {
                 ? Map.of() : mapper.convertValue(requestArguments, Map.class);
         arguments.put(ctx.invocationId(), counter.measureArgumentsJsonV1(value, mapper));
         if (details != null) {
-            try { details.request(ctx, mapper.writeValueAsString(value)); }
-            catch (Exception e) { System.err.println("[MCP] detail recording failure: " + e.getMessage()); }
+            try {
+                String serializedArgs = mapper.writeValueAsString(value);
+                argumentsJson.put(ctx.invocationId(), serializedArgs);
+                if (detailsExecutor == null) {
+                    details.request(ctx, serializedArgs);
+                }
+            } catch (Exception e) {
+                System.err.println("[MCP] detail recording failure: " + e.getMessage());
+            }
         }
         return ctx;
     }
@@ -181,12 +206,53 @@ public final class StdioInvocationAccounting {
                     modelEvents == null ? List.of() : modelEvents,
                     payload == null,
                     payload == null ? "no payload measurement available" : null);
-            if (details != null && recordContent) {
-                try {
-                    details.result(ctx, result == null ? null : result.getOutput(),
-                            rawResultBeforeReferenceSubstitution == null ? null : rawResultBeforeReferenceSubstitution.getOutput(),
-                            structured);
-                } catch (Exception e) { System.err.println("[MCP] detail recording failure: " + e.getMessage()); }
+            if (details != null) {
+                final var detailStore = details;
+                final var detailExec = detailsExecutor;
+                if (recordContent) {
+                    final String output = result == null ? null : result.getOutput();
+                    final String rawOutput = rawResultBeforeReferenceSubstitution == null
+                            ? null : rawResultBeforeReferenceSubstitution.getOutput();
+                    final String capturedStructured = structured;
+                    final String capturedArgs = argumentsJson.remove(ctx.invocationId());
+                    Runnable writeTask = () -> {
+                        try {
+                            if (capturedArgs != null) {
+                                detailStore.recordComplete(ctx, capturedArgs, output, rawOutput, capturedStructured);
+                            } else {
+                                detailStore.result(ctx, output, rawOutput, capturedStructured);
+                            }
+                        } catch (Exception e) {
+                            System.err.println("[MCP] detail recording failure: " + e.getMessage());
+                        }
+                    };
+                    if (detailExec != null) {
+                        try {
+                            detailExec.execute(writeTask);
+                        } catch (Exception e) {
+                            System.err.println("[MCP] detail recording failure: " + e.getMessage());
+                        }
+                    } else {
+                        writeTask.run();
+                    }
+                } else if (detailExec != null) {
+                    // Background ACK: persist request arguments off-thread while the background task
+                    // runs; final completion will later overwrite with the full bundle via recordComplete.
+                    final String capturedArgs = argumentsJson.get(ctx.invocationId());
+                    if (capturedArgs != null) {
+                        try {
+                            detailExec.execute(() -> {
+                                try {
+                                    detailStore.request(ctx, capturedArgs);
+                                } catch (Exception e) {
+                                    System.err.println("[MCP] detail recording failure: " + e.getMessage());
+                                }
+                            });
+                        } catch (Exception e) {
+                            System.err.println("[MCP] detail recording failure: " + e.getMessage());
+                        }
+                    }
+                }
             }
             if (recorder != null) {
                 recorder.record(usage);

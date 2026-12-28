@@ -156,9 +156,11 @@ class RemoteOnlyHarnessAvailabilityTest {
         dtm.register("memory", "Persistent memory", mapper.createObjectNode());
         dtm.register("semantic_memory", "Semantic memory", mapper.createObjectNode());
 
-        // Activating 'memory' must ONLY expose registered tools (never unregistered rag_search/knowledge_search)
+        // Core 'memory' is already active; activating 'knowledge' (or legacy alias 'memory')
+        // must ONLY expose registered tools (never unregistered rag_search/knowledge_search).
+        assertTrue(dtm.isActive("memory"), "memory must already be active in core");
         List<String> added = dtm.activateGroup("memory");
-        assertEquals(List.of("memory", "semantic_memory"), added);
+        assertEquals(List.of("semantic_memory"), added);
         Set<String> active = dtm.getActiveToolIds();
         assertTrue(active.contains("memory"));
         assertTrue(active.contains("semantic_memory"));
@@ -169,11 +171,11 @@ class RemoteOnlyHarnessAvailabilityTest {
         String summary = dtm.describeAvailableGroups();
         assertTrue(summary.contains("Inactive optional runtime groups"));
         assertTrue(summary.contains("crawl"));
-        assertTrue(summary.contains("graph_query"));
+        assertTrue(summary.contains("graph"));
         assertTrue(summary.contains("kompile install contextual-intelligence"));
         assertTrue(summary.contains("kompile install local-runtime"));
 
-        // Activating an inactive optional group via activate_tools explains how to install/launch it
+        // Activating an inactive optional group (new 'graph' or legacy 'graph_query') explains how to install/launch it
         var activateTool = new ActivateToolsTool(dtm);
         ToolResult graphGroupRes = activateTool.execute(
                 mapper.createObjectNode().put("action", "activate").put("group", "graph_query"),

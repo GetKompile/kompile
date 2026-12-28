@@ -345,6 +345,94 @@ class LocalProjectRagSearchTest {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
+    @Test
+    void bm25RanksCompactRareTermTableAboveLongStopwordRichChunks() throws Exception {
+        Path directory = Files.createDirectories(projectRoot.resolve("data/crawls/financial-kb"));
+        // Long distractor chunks packed with words containing substring stopwords ("in", "the", "for", "was")
+        // and generic financial words ("year", "amount") that previously drowned out rare table terms.
+        String longPension = ("Defined benefit pension plan obligations in the financial year including "
+                + "inflation assumptions, contributions, principal income, information for the other "
+                + "regions, remaining amount and indexation within the pension fund. ").repeat(12);
+        String compactTable = "| Segment | 2019 | 2018 | 2017 |\n| Sensors | 914 | 918 | 814 |\n| Appliances | 680 | 774 | 676 |";
+        Files.writeString(directory.resolve("documents.jsonl"), """
+                {"documentId":"pension-1","relativePath":"pension-1.txt"}
+                {"documentId":"pension-2","relativePath":"pension-2.txt"}
+                {"documentId":"segments","relativePath":"segments.txt"}
+                """, StandardCharsets.UTF_8);
+        Files.writeString(directory.resolve("chunks.jsonl"),
+                mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "pension-1").put("chunkId", "pension-1#0").put("text", longPension)) + "\n"
+                + mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "pension-2").put("chunkId", "pension-2#0").put("text", longPension)) + "\n"
+                + mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "segments").put("chunkId", "segments#0").put("text", compactTable)) + "\n",
+                StandardCharsets.UTF_8);
+
+        LocalProjectRagSearch search = new LocalProjectRagSearch(mapper,
+                (root, ignored) -> {
+                    throw new IllegalStateException("local encoder is not materialized");
+                });
+
+        ToolResult sensors = search.search(projectRoot, List.of(directory),
+                "In which year was the amount for Sensors the largest?", null, 1);
+        assertFalse(sensors.isError(), sensors.getOutput());
+        JsonNode sensorsEvidence = mapper.valueToTree(sensors.getMetadata().get("evidence"));
+        assertEquals("segments#0", sensorsEvidence.get(0).path("chunkId").asText(),
+                "Rare term 'Sensors' must rank compact table chunk #1 over long stopword-heavy distractors");
+
+        ToolResult appliances = search.search(projectRoot, List.of(directory),
+                "What was the change in the amount for Appliances in 2019 from 2018?", null, 1);
+        assertFalse(appliances.isError(), appliances.getOutput());
+        JsonNode appliancesEvidence = mapper.valueToTree(appliances.getMetadata().get("evidence"));
+        assertEquals("segments#0", appliancesEvidence.get(0).path("chunkId").asText(),
+                "Rare term 'Appliances' + years must rank compact table chunk #1");
+    }
+
+    @Test
+    void bm25RetrievesNonLatinMultilingualChunksAcrossArabicThaiJapaneseRussianKorean() throws Exception {
+        Path directory = Files.createDirectories(projectRoot.resolve("data/crawls/multilingual-kb"));
+        Files.writeString(directory.resolve("documents.jsonl"), """
+                {"documentId":"th","relativePath":"th.txt"}
+                {"documentId":"ar","relativePath":"ar.txt"}
+                {"documentId":"ja","relativePath":"ja.txt"}
+                {"documentId":"ru","relativePath":"ru.txt"}
+                {"documentId":"ko","relativePath":"ko.txt"}
+                """, StandardCharsets.UTF_8);
+        Files.writeString(directory.resolve("chunks.jsonl"),
+                mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "th").put("chunkId", "th#0")
+                        .put("text", "ปัจจุบันจังหวัดพระนครศรีอยุธยาประกอบด้วย 16 อำเภอ")) + "\n"
+                + mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "ar").put("chunkId", "ar#0")
+                        .put("text", "توج منتخب الأوروغواي ببطولة كأس العالم لكرة القدم بطولتين")) + "\n"
+                + mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "ja").put("chunkId", "ja#0")
+                        .put("text", "パリはフランス共和国の首都であり最大の都市である")) + "\n"
+                + mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "ru").put("chunkId", "ru#0")
+                        .put("text", "Египетский мост в Санкт-Петербурге был построен в 1825—1826 годах")) + "\n"
+                + mapper.writeValueAsString(mapper.createObjectNode()
+                        .put("documentId", "ko").put("chunkId", "ko#0")
+                        .put("text", "이순신 장군은 조선 시대의 위대한 군사령관이었다")) + "\n",
+                StandardCharsets.UTF_8);
+
+        LocalProjectRagSearch search = new LocalProjectRagSearch(mapper,
+                (root, ignored) -> {
+                    throw new IllegalStateException("local encoder is not materialized");
+                });
+
+        assertEquals("th#0", mapper.valueToTree(search.search(projectRoot, List.of(directory),
+                "อยุธยามีกี่อำเภอ ?", null, 1).getMetadata().get("evidence")).get(0).path("chunkId").asText());
+        assertEquals("ar#0", mapper.valueToTree(search.search(projectRoot, List.of(directory),
+                "كم عدد مرات فوز الأوروغواي ببطولة كأس العالم؟", null, 1).getMetadata().get("evidence")).get(0).path("chunkId").asText());
+        assertEquals("ja#0", mapper.valueToTree(search.search(projectRoot, List.of(directory),
+                "フランス共和国の首都はどこですか", null, 1).getMetadata().get("evidence")).get(0).path("chunkId").asText());
+        assertEquals("ru#0", mapper.valueToTree(search.search(projectRoot, List.of(directory),
+                "Когда был построен Египетский мост?", null, 1).getMetadata().get("evidence")).get(0).path("chunkId").asText());
+        assertEquals("ko#0", mapper.valueToTree(search.search(projectRoot, List.of(directory),
+                "이순신의 직책은 무엇이었는가?", null, 1).getMetadata().get("evidence")).get(0).path("chunkId").asText());
+    }
+
     private Path writeKnowledgeBase() throws Exception {
         Path directory = Files.createDirectories(projectRoot.resolve("data/crawls/local-kb"));
         Files.writeString(directory.resolve("documents.jsonl"), """

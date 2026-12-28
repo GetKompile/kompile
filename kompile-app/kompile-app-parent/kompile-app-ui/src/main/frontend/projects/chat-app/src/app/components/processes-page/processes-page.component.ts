@@ -27,6 +27,7 @@ import { MatTooltipModule } from '@angular/material/tooltip';
 import { finalize } from 'rxjs/operators';
 import { formatProcessDuration, processStateIcon } from '../unified-chat/harness-processes';
 import {
+  CommandEnforcerConfigDto,
   CoordinatedAgentEntry,
   DurableSubagentDetailResponse,
   DurableSubagentRow,
@@ -75,6 +76,8 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
   cleaningUp = false;
   savingProcessConfig = false;
   savingSubagentConfig = false;
+  savingProcessEnforcer = false;
+  savingBuildEnforcer = false;
 
   error = '';
   workingDirectory = '';
@@ -173,6 +176,15 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
   subWorkerAutoResume = true;
   subWorkerResumeGraceSeconds = 0;
   subRoutesError = '';
+
+  // Process & Build Enforcers (/process-enforcer, /build-enforcer)
+  processEnforcerPath = '';
+  processEnforcerEnabled = true;
+  processEnforcerBansText = '';
+  buildEnforcerPath = '';
+  buildEnforcerEnabled = true;
+  buildEnforcerBansText = '';
+  buildEnforcerBuiltInTools: string[] = [];
 
   private routeQuerySub?: Subscription;
 
@@ -283,6 +295,7 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
     this.loadProcesses(false);
     this.loadSubagents(false);
     this.loadProcessConfig();
+    this.loadEnforcers();
   }
 
   onTabChanged(index: number): void {
@@ -775,6 +788,80 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
         },
         error: err => {
           this.error = this.errMsg(err, 'Failed to save subagent policy.');
+        }
+      });
+  }
+
+  loadEnforcers(): void {
+    if (typeof this.service.getEnforcers !== 'function') return;
+    this.service.getEnforcers().subscribe({
+      next: res => {
+        if (res.processEnforcer) this.populateProcessEnforcerForm(res.processEnforcer);
+        if (res.buildEnforcer) this.populateBuildEnforcerForm(res.buildEnforcer);
+      },
+      error: () => { /* non-fatal on initial load */ }
+    });
+  }
+
+  private populateProcessEnforcerForm(cfg: CommandEnforcerConfigDto): void {
+    this.processEnforcerPath = cfg.path || '';
+    this.processEnforcerEnabled = cfg.enabled !== false;
+    this.processEnforcerBansText = (cfg.bannedPatterns || []).join('\n');
+  }
+
+  private populateBuildEnforcerForm(cfg: CommandEnforcerConfigDto): void {
+    this.buildEnforcerPath = cfg.path || '';
+    this.buildEnforcerEnabled = cfg.enabled !== false;
+    this.buildEnforcerBansText = (cfg.bannedPatterns || []).join('\n');
+    this.buildEnforcerBuiltInTools = cfg.builtInBuildTools || [];
+  }
+
+  saveProcessEnforcer(): void {
+    if (this.savingProcessEnforcer) return;
+    const payload = {
+      enabled: this.processEnforcerEnabled,
+      bannedPatterns: this.splitLines(this.processEnforcerBansText)
+    };
+    this.savingProcessEnforcer = true;
+    this.error = '';
+    this.service.saveProcessEnforcer(payload)
+      .pipe(finalize(() => this.savingProcessEnforcer = false))
+      .subscribe({
+        next: res => {
+          if (!res.ok) {
+            this.error = res.error || res.message || 'Process enforcer policy rejected.';
+            return;
+          }
+          if (res.config) this.populateProcessEnforcerForm(res.config);
+          this.toast(res.message || 'Process enforcer saved.');
+        },
+        error: err => {
+          this.error = this.errMsg(err, 'Failed to save process enforcer policy.');
+        }
+      });
+  }
+
+  saveBuildEnforcer(): void {
+    if (this.savingBuildEnforcer) return;
+    const payload = {
+      enabled: this.buildEnforcerEnabled,
+      bannedPatterns: this.splitLines(this.buildEnforcerBansText)
+    };
+    this.savingBuildEnforcer = true;
+    this.error = '';
+    this.service.saveBuildEnforcer(payload)
+      .pipe(finalize(() => this.savingBuildEnforcer = false))
+      .subscribe({
+        next: res => {
+          if (!res.ok) {
+            this.error = res.error || res.message || 'Build enforcer policy rejected.';
+            return;
+          }
+          if (res.config) this.populateBuildEnforcerForm(res.config);
+          this.toast(res.message || 'Build enforcer saved.');
+        },
+        error: err => {
+          this.error = this.errMsg(err, 'Failed to save build enforcer policy.');
         }
       });
   }

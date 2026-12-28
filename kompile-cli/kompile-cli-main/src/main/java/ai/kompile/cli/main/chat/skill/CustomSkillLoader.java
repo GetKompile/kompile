@@ -112,6 +112,28 @@ public class CustomSkillLoader {
         return skills;
     }
 
+    /**
+     * Lowercase names of skills that Claude Code loads natively from its own skill directories
+     * ({@code ~/.claude/skills} and {@code <workingDirectory>/.claude/skills}) without being
+     * overridden by Kompile-owned skills ({@code ~/.kompile/skills} or {@code .kompile/skills}).
+     * Native Claude routes omit these from Kompile's appended skills catalog to avoid injecting
+     * identical skill descriptions twice.
+     */
+    public Set<String> nativeClaudeSkillNames() {
+        Map<String, SkillConfig> claudeSkills = new LinkedHashMap<>();
+        Path userHome = Path.of(System.getProperty("user.home"));
+        loadFromDirectory(userHome.resolve(".claude/skills"), claudeSkills, false);
+        loadFromDirectory(workingDirectory.resolve(".claude").resolve("skills"), claudeSkills, true);
+        if (claudeSkills.isEmpty()) {
+            return Set.of();
+        }
+        Map<String, SkillConfig> kompileOverrides = new LinkedHashMap<>();
+        loadFromDirectory(KompileHome.homeDirectory().toPath().resolve("skills"), kompileOverrides, true);
+        loadFromDirectory(workingDirectory.resolve(".kompile").resolve("skills"), kompileOverrides, true);
+        claudeSkills.keySet().removeAll(kompileOverrides.keySet());
+        return Set.copyOf(claudeSkills.keySet());
+    }
+
     private void loadFromDirectory(Path dir, Map<String, SkillConfig> skills, boolean overwrite) {
         if (SkillPathPolicy.hasSymlinkComponent(dir)
                 || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return;

@@ -190,7 +190,13 @@ public final class ToolJournalCompactor {
                 try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) { channel.force(true); }
                 // Atomic replacement is required; no truncate/in-place rewrite fallback.
                 Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                try (FileChannel parent = FileChannel.open(file.getParent(), StandardOpenOption.READ)) { parent.force(true); }
+                try (FileChannel parent = FileChannel.open(file.getParent(), StandardOpenOption.READ)) {
+                    parent.force(true);
+                } catch (java.nio.file.AccessDeniedException | UnsupportedOperationException unsupported) {
+                    if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
+                        throw unsupported;
+                    }
+                }
             }
             return new FileResult(file.getFileName().toString(), original, retained, removed);
         } finally { if (temporary != null) Files.deleteIfExists(temporary); }

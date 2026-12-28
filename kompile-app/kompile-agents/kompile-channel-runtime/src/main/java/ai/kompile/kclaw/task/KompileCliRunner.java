@@ -248,11 +248,16 @@ public class KompileCliRunner {
         File installFile = KompileHome.installDirectory();
         Path installDir = installFile != null ? installFile.toPath() : null;
         List<String> binaryCandidates = new ArrayList<>();
+        List<String> launcherNames = ai.kompile.cli.common.util.KompileCliLauncher.executableNames();
         if (installDir != null) {
-            binaryCandidates.add(installDir.resolve("bin/kompile").toString());
+            for (String name : launcherNames) {
+                binaryCandidates.add(installDir.resolve("bin").resolve(name).toString());
+            }
         }
-        binaryCandidates.add(home + "/.kompile/bin/kompile");
-        binaryCandidates.add(userDir + "/kompile-cli/kompile-cli-main/target/kompile-cli-main");
+        for (String name : launcherNames) {
+            binaryCandidates.add(Path.of(home, ".kompile", "bin", name).toString());
+        }
+        binaryCandidates.add(Path.of(userDir, "kompile-cli", "kompile-cli-main", "target", "kompile-cli-main").toString());
         for (String c : binaryCandidates) {
             if (isExecutable(c)) {
                 return List.of(c);
@@ -324,16 +329,7 @@ public class KompileCliRunner {
     }
 
     private static String whichKompile() {
-        String pathEnv = System.getenv("PATH");
-        if (pathEnv == null) {
-            return null;
-        }
-        for (String dir : pathEnv.split(File.pathSeparator)) {
-            File candidate = new File(dir, "kompile");
-            if (candidate.isFile() && candidate.canExecute()) {
-                return candidate.getAbsolutePath();
-            }
-        }
-        return null;
+        Path found = ai.kompile.cli.common.util.KompileCliLauncher.findLauncherOnPath();
+        return found != null ? found.toString() : null;
     }
 }

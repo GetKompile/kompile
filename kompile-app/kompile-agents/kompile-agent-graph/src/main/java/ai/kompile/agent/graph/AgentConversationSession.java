@@ -609,6 +609,10 @@ public final class AgentConversationSession {
         try (FileChannel channel = FileChannel.open(
                 directory, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             channel.force(true);
+        } catch (java.nio.file.AccessDeniedException | UnsupportedOperationException unsupported) {
+            if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
+                throw unsupported;
+            }
         }
     }
 

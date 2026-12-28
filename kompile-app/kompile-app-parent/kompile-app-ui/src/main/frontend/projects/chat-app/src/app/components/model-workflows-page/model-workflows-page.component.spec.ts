@@ -194,4 +194,276 @@ describe('ModelWorkflowsPageComponent', () => {
     // Refreshes catalog after registration
     http.expectOne('/api/agents/chat/models/workflows/catalog').flush(sampleCatalog);
   });
+
+  it('sends post-training options for masked SFT, inspects datasets, launches pipelines, and compares runs', () => {
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush({
+      ...sampleCatalog,
+      datasets: [
+        {
+          id: 'coding-sft',
+          name: 'coding-sft',
+          schema: 'SFT_CONVERSATIONS',
+          trainRows: 40,
+          valRows: 4,
+          trainPath: '/tmp/coding-sft/train.jsonl'
+        }
+      ]
+    });
+    http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
+
+    // 1. Masked SFT with postTrainOptions
+    component.selectWorkflow('finetune');
+    component.datasetMode = 'managed';
+    component.selectedManagedDatasetId = 'coding-sft';
+    component.chatTemplate = 'QWEN';
+    component.maskPromptTokens = true;
+    component.lrSchedule = 'cosine';
+    component.gradientAccumulationSteps = 4;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const sftReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(sftReq.request.body.datasetPath).toBe('coding-sft');
+    expect(sftReq.request.body.postTrainOptions.chatTemplate).toBe('QWEN');
+    expect(sftReq.request.body.postTrainOptions.maskPromptTokens).toBeTrue();
+    expect(sftReq.request.body.postTrainOptions.lrSchedule).toBe('cosine');
+    expect(sftReq.request.body.postTrainOptions.gradientAccumulationSteps).toBe(4);
+    sftReq.flush({ ok: true, jobId: 'wf-sft-1', workflowType: 'FINETUNE', status: 'COMPLETED', dryRun: true });
+
+    // 2. Dataset inspection with prompt-mask preview
+    component.inspectDatasetPath('coding-sft', true);
+    const inspReq = http.expectOne('/api/agents/chat/models/datasets/inspect');
+    expect(inspReq.request.method).toBe('POST');
+    expect(inspReq.request.body.datasetPath).toBe('coding-sft');
+    inspReq.flush({
+      ok: true,
+      path: '/tmp/coding-sft/train.jsonl',
+      fileName: 'train.jsonl',
+      sizeBytes: 2048,
+      schema: 'SFT_CONVERSATIONS',
+      chatTemplate: 'CHATML',
+      totalRows: 40,
+      uniqueRows: 39,
+      duplicateCount: 1,
+      emptyRows: 0,
+      avgChars: 240,
+      p95Chars: 512,
+      withToolCalls: 8,
+      withThinking: 4,
+      withPreferencePairs: 0,
+      withVerifiableTargets: 0,
+      warnings: ['1 duplicate row detected'],
+      recommendedWorkflows: ['finetune'],
+      previews: [
+        {
+          index: 0,
+          schema: 'SFT_CONVERSATIONS',
+          segments: [
+            { role: 'user', text: 'Explain DPO', masked: true },
+            { role: 'assistant', text: 'DPO optimizes preference pairs.', masked: false }
+          ]
+        }
+      ]
+    });
+    expect(component.activeTab).toBe(2);
+    expect(component.datasetInspection?.schema).toBe('SFT_CONVERSATIONS');
+
+    // 3. Multi-stage recipe pipeline launch
+    component.pipelineName = 'sft-dpo-eval';
+    component.dryRun = true;
+    component.launchPipeline();
+    const pipeReq = http.expectOne('/api/agents/chat/models/workflows/pipeline');
+    expect(pipeReq.request.method).toBe('POST');
+    expect(pipeReq.request.body.stages.length).toBeGreaterThanOrEqual(2);
+    pipeReq.flush({ ok: true, jobId: 'wf-pipeline-1', workflowType: 'PIPELINE', status: 'COMPLETED', dryRun: true });
+
+    // 4. Side-by-side run comparison & SVG curve builder
+    component.toggleCompareJob('wf-sft-1', true);
+    component.toggleCompareJob('wf-dpo-1', true);
+    component.runComparison();
+    const cmpReq = http.expectOne('/api/agents/chat/models/workflows/compare?jobIds=wf-sft-1,wf-dpo-1');
+    cmpReq.flush({
+      ok: true,
+      count: 2,
+      runs: [
+        { jobId: 'wf-sft-1', workflowType: 'FINETUNE', status: 'COMPLETED', loss: 0.42 },
+        { jobId: 'wf-dpo-1', workflowType: 'ALIGN', status: 'COMPLETED', loss: 0.18 }
+      ]
+    });
+    expect(component.comparedRuns.length).toBe(2);
+
+    const pts = component.buildSeriesPolyline(
+      [{ step: 1, loss: 2.0 }, { step: 2, loss: 1.5 }, { step: 3, loss: 1.0 }],
+      component.lossSelector
+    );
+    expect(pts.split(' ').length).toBe(3);
+  });
+
+  it('saves/tests RL environments, launches multi-turn RLE alignment, and loads trajectories', () => {
+    const rleCatalog = {
+      ...sampleCatalog,
+      workflows: [
+        ...sampleCatalog.workflows,
+        {
+          id: 'align',
+          label: 'Alignment & RLVR',
+          description: 'DPO/GRPO/DAPO',
+          requiresDataset: true,
+          supportsPeft: true,
+          supportsTeacher: false,
+          supportsReward: true,
+          producesModel: true,
+          defaultOutputSuffix: '-aligned'
+        }
+      ],
+      environmentTypes: ['VERIFIER', 'SANDBOX_SHELL', 'HTTP', 'MCP'],
+      environmentPresets: [
+        { id: 'coding-sandbox', name: 'Coding Sandbox', envType: 'SANDBOX_SHELL', maxTurns: 6, rlEpochs: 2, gamma: 0.99 }
+      ],
+      environments: []
+    };
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush(rleCatalog);
+    http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
+
+    // 1. Save & test RL environment
+    component.envDraft.id = 'my-sandbox';
+    component.envDraft.name = 'My Sandbox';
+    component.saveEnvironmentDraft();
+    const saveReq = http.expectOne('/api/agents/chat/models/environments');
+    expect(saveReq.request.method).toBe('POST');
+    saveReq.flush({ ok: true, environment: { id: 'my-sandbox', name: 'My Sandbox', envType: 'SANDBOX_SHELL', maxTurns: 4 } });
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush(rleCatalog);
+
+    component.testEnvironmentDraft('my-sandbox');
+    const testReq = http.expectOne('/api/agents/chat/models/environments/test');
+    expect(testReq.request.method).toBe('POST');
+    expect(testReq.request.body.envId).toBe('my-sandbox');
+    testReq.flush({ ok: true, envId: 'my-sandbox', observation: '42', latencyMs: 14 });
+    expect(component.envTestResult?.ok).toBeTrue();
+
+    // 2. Launch multi-turn DAPO RLE with full postTrainOptions
+    component.selectWorkflow('align');
+    component.alignmentAlgorithm = 'DAPO';
+    component.datasetMode = 'file';
+    component.datasetPath = '/tmp/rlvr.jsonl';
+    component.onSelectRunEnvironment('coding-sandbox');
+    component.rleMaxTurns = 5;
+    component.rleEpochs = 3;
+    component.rleDynamicSampling = true;
+    component.rleCurriculumEnabled = true;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const rlReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(rlReq.request.body.alignmentAlgorithm).toBe('DAPO');
+    expect(rlReq.request.body.postTrainOptions.envType).toBe('SANDBOX_SHELL');
+    expect(rlReq.request.body.postTrainOptions.maxTurns).toBe(5);
+    expect(rlReq.request.body.postTrainOptions.rlEpochs).toBe(3);
+    expect(rlReq.request.body.postTrainOptions.dynamicSampling).toBeTrue();
+    expect(rlReq.request.body.postTrainOptions.curriculumEnabled).toBeTrue();
+    rlReq.flush({ ok: true, jobId: 'wf-dapo-1', workflowType: 'ALIGN', status: 'COMPLETED', dryRun: true });
+
+    // 3. Load rollout trajectories for inspector
+    component.loadJobTrajectories('wf-dapo-1');
+    const trajReq = http.expectOne('/api/agents/chat/models/workflows/jobs/wf-dapo-1/trajectories');
+    expect(trajReq.request.method).toBe('GET');
+    trajReq.flush({
+      ok: true,
+      jobId: 'wf-dapo-1',
+      envType: 'SANDBOX_SHELL',
+      count: 1,
+      criterionAverages: { tests_pass: 0.9 },
+      trajectories: [
+        {
+          taskId: 'task-0-e1-g0',
+          envType: 'SANDBOX_SHELL',
+          promptPreview: 'Fix bug',
+          totalReward: 0.9,
+          discountedReturn: 0.95,
+          advantage: 1.0,
+          passed: true,
+          truncated: false,
+          policyTokens: 20,
+          envTokens: 12,
+          turnCount: 2,
+          criterionScores: { tests_pass: 1.0 },
+          turns: [
+            { turnIndex: 1, role: 'assistant', content: 'run tests', policyGenerated: true, tokenCount: 20, stepReward: 0.05 },
+            { turnIndex: 1, role: 'tool', content: 'exit_code=0', policyGenerated: false, tokenCount: 12, stepReward: 0.0 }
+          ]
+        }
+      ]
+    });
+    expect(component.activeTrajectories.length).toBe(1);
+    expect(component.activeTrajectories[0].turns.length).toBe(2);
+  });
+
+  it('sends DSP training, maxTokensPerBatch, and cross-batch plan management options in launch and pipeline, and renders DSP telemetry', () => {
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush({
+      ...sampleCatalog,
+      dspExecutionModes: ['AUTO', 'CUDA_GRAPHS', 'TRITON', 'SLOT_BY_SLOT'],
+      bucketStrategies: ['BUCKETED', 'FIXED', 'DYNAMIC'],
+      planManagementModes: ['BUCKET_GROUPED', 'STRICT_SINGLE_PLAN', 'AUTO']
+    });
+    http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
+
+    component.selectWorkflow('finetune');
+    component.datasetMode = 'file';
+    component.datasetPath = '/tmp/sft.jsonl';
+    component.maxSeqLength = 1024;
+    component.maxTokensPerBatch = 4096;
+    component.dspEnabled = true;
+    component.dspExecutionMode = 'CUDA_GRAPHS';
+    component.bucketStrategy = 'FIXED';
+    component.seqBucketSize = 128;
+    component.dspPlanManagement = 'STRICT_SINGLE_PLAN';
+    component.maxCachedPlans = 2;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const runReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(runReq.request.body.maxSeqLength).toBe(1024);
+    expect(runReq.request.body.postTrainOptions.maxTokensPerBatch).toBe(4096);
+    expect(runReq.request.body.postTrainOptions.dspEnabled).toBeTrue();
+    expect(runReq.request.body.postTrainOptions.dspExecutionMode).toBe('CUDA_GRAPHS');
+    expect(runReq.request.body.postTrainOptions.bucketStrategy).toBe('FIXED');
+    expect(runReq.request.body.postTrainOptions.seqBucketSize).toBe(128);
+    expect(runReq.request.body.postTrainOptions.dspPlanManagement).toBe('STRICT_SINGLE_PLAN');
+    expect(runReq.request.body.postTrainOptions.maxCachedPlans).toBe(2);
+    runReq.flush({
+      ok: true,
+      jobId: 'wf-dsp-ui-1',
+      workflowType: 'FINETUNE',
+      status: 'COMPLETED',
+      dryRun: true,
+      metrics: {
+        dspEnabled: true,
+        dspExecutionMode: 'CUDA_GRAPHS',
+        dspActive: true,
+        dspPlanReuses: 12,
+        dspPlanCompilations: 1,
+        dspShapeSwitches: 0,
+        dspDistinctShapes: 1,
+        bucketStrategy: 'FIXED',
+        maxTokensPerBatch: 4096
+      }
+    });
+
+    // Pipeline stages inherit DSP & maxTokensPerBatch settings
+    component.pipelineName = 'dsp-recipe';
+    component.launchPipeline();
+    const pipeReq = http.expectOne('/api/agents/chat/models/workflows/pipeline');
+    expect(pipeReq.request.body.stages[0].dspEnabled).toBeTrue();
+    expect(pipeReq.request.body.stages[0].dspExecutionMode).toBe('CUDA_GRAPHS');
+    expect(pipeReq.request.body.stages[0].maxTokensPerBatch).toBe(4096);
+    expect(pipeReq.request.body.stages[0].bucketStrategy).toBe('FIXED');
+    expect(pipeReq.request.body.stages[0].dspPlanManagement).toBe('STRICT_SINGLE_PLAN');
+    pipeReq.flush({ ok: true, jobId: 'wf-dsp-pipe-1', workflowType: 'PIPELINE', status: 'COMPLETED', dryRun: true });
+  });
 });

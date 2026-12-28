@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.models.LocalModelRuntimeConfig;
 import ai.kompile.core.llm.ModelContextWindows;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -72,7 +74,7 @@ public class ModelContextResolver {
     public record ModelLimits(int contextWindow, int maxOutputTokens) {}
 
     /** What a serving status reported for its loaded model; imageInput is null when it didn't say. */
-    private record ServedModel(ModelLimits limits, Boolean imageInput) {}
+    private record ServedModel(ModelLimits limits, Boolean imageInput, int declaredContextLength) {}
 
     private record CachedStatus(ServedModel served, long expiresAtMs) {}
 
@@ -93,6 +95,48 @@ public class ModelContextResolver {
      */
     public int resolveContextWindow(ChatConfig config, String modelOverride) {
         return resolveLimits(config, modelOverride).contextWindow();
+    }
+
+    /**
+     * Resolve the model's true native maximum context window, ignoring user-configured
+     * {@code ChatConfig.contextWindowTokens} and {@code LocalModelRuntimeConfig.maxKvCacheLength}
+     * overrides. Returns {@code 0} when no authoritative maximum is known.
+     */
+    public int resolveNativeMaxContextWindow(ChatConfig config, String modelOverride) {
+        String provider = config != null ? config.routeProvider() : null;
+        String model = effectiveModel(config, modelOverride);
+        if (model == null || model.isBlank()) return 0;
+        String baseUrl = config != null ? config.resolveBaseUrl() : null;
+
+        if (KOMPILE_LOCAL.equals(provider)) {
+            if (isLocalEndpoint(baseUrl)) {
+                int probedDeclared = probeLocal(baseUrl, provider, model)
+                        .map(ServedModel::declaredContextLength)
+                        .filter(v -> v > 0)
+                        .orElse(0);
+                if (probedDeclared > 0) return probedDeclared;
+            }
+            int localCtx = KompileLocalModels.localContextLength(model);
+            if (localCtx > 0) return localCtx;
+            return 0;
+        }
+
+        LiveModelDiscovery.Model metadata = ModelDiscoveryHttp.knownModel(config, model).orElse(null);
+        if (metadata != null && metadata.contextWindow() > 0) {
+            return metadata.contextWindow();
+        }
+        if (servedStatusDecides(provider, model, baseUrl)) {
+            int probedDeclared = probeLocal(baseUrl, provider, model)
+                    .map(s -> s.declaredContextLength() > 0 ? s.declaredContextLength() : s.limits().contextWindow())
+                    .filter(v -> v > 0)
+                    .orElse(0);
+            if (probedDeclared > 0) return probedDeclared;
+        }
+        if (ModelContextWindows.isKnown(provider, model)) {
+            int known = ModelContextWindows.getContextWindow(provider, model);
+            if (known > 0) return known;
+        }
+        return 0;
     }
 
     /** Resolve both limits using explicit overrides, provider-qualified metadata, and local status. */
@@ -162,12 +206,34 @@ public class ModelContextResolver {
             }
         }
 
-        // Before a kompile-local serving child starts (e.g. /model or setup), read the model's
+        // Before a kompile-local serving child starts (e.g. /model, setup, or web context-budget),
+        // honor persisted LocalModelRuntimeConfig sizing overrides first, then read the model's
         // declared context length from config.json or GGUF header rather than falling back to 128K.
-        if (context == 0 && KOMPILE_LOCAL.equals(provider) && model != null && !model.isBlank()) {
-            int localCtx = KompileLocalModels.localContextLength(model);
-            if (localCtx > 0) {
-                context = localCtx;
+        if (KOMPILE_LOCAL.equals(provider) && model != null && !model.isBlank()) {
+            try {
+                LocalModelRuntimeConfig.RuntimeOverrides overrides =
+                        LocalModelRuntimeConfig.resolveForModel(KompileHome.homeDirectory().toPath(), model);
+                if (context == 0) {
+                    if (overrides.maxKvCacheLength() != null && overrides.maxKvCacheLength() > 0) {
+                        context = overrides.maxKvCacheLength();
+                    } else if (overrides.maxPrefillLength() != null && overrides.maxPrefillLength() > 0) {
+                        context = overrides.maxPrefillLength();
+                    }
+                }
+                if (output == 0 && overrides.maxNewTokens() != null && overrides.maxNewTokens() > 0) {
+                    output = overrides.maxNewTokens();
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort override lookup.
+            }
+            if (context == 0) {
+                int localCtx = KompileLocalModels.localContextLength(model);
+                if (localCtx > 0) {
+                    context = localCtx;
+                }
+            }
+            if (output == 0) {
+                output = 8192;
             }
         }
 
@@ -268,9 +334,11 @@ public class ModelContextResolver {
                 effectiveContext = declared;
             }
             JsonNode imageInput = status.path("supportsImageInput");
+            int nativeMax = declared > 0 ? declared : maxContext;
             return new ServedModel(
                     new ModelLimits(effectiveContext, output),
-                    imageInput.isBoolean() ? imageInput.booleanValue() : null);
+                    imageInput.isBoolean() ? imageInput.booleanValue() : null,
+                    nativeMax);
         } catch (Exception ignored) {
             // Unreachable/foreign local server.
             return null;

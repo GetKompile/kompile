@@ -58,18 +58,65 @@ let nextCard = 0;
       <p class="hint">Live read-only order. Turn advancement requires an explicit GM command.</p>
     </section>
   `,
-  styles: [`:host{display:block}
-    .inline-initiative-card{border:1px solid #455166;border-radius:4px;padding:.5rem;background:#1a2330}
-    header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:.4rem}
-    .turn-marker{font-size:.85rem;color:#9ab}
-    .initiative-list{list-style:none;margin:0;padding:0}
-    .initiative-list li{display:flex;align-items:center;gap:.5rem;padding:.2rem .3rem;border-radius:3px}
-    .initiative-list li.current{background:#2a3a4d;font-weight:600}
-    .init-total{min-width:2.2rem;text-align:right;font-variant-numeric:tabular-nums;color:#cda}
-    .init-name{flex:1}
-    .init-badge{font-size:.7rem;color:#7ac;border:1px solid #7ac;border-radius:2px;padding:0 .25rem}
-    .init-now{font-size:.8rem;color:#fd6}
-    .hint{margin-top:.4rem;font-size:.75rem;color:#789}`]
+  styles: [`
+    :host { display: block; }
+    .inline-initiative-card {
+      border: 1px solid var(--border-color);
+      border-radius: var(--radius-lg, 12px);
+      padding: 12px 14px;
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      box-shadow: var(--shadow-sm);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border-color);
+    }
+    .turn-marker {
+      font-size: 0.78rem;
+      font-family: var(--font-family-monospace, monospace);
+      color: var(--text-secondary);
+    }
+    .initiative-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+    .initiative-list li {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: var(--radius-md, 8px);
+      background: var(--bg-surface-elevated);
+      border: 1px solid transparent;
+    }
+    .initiative-list li.current {
+      background: var(--status-info-bg);
+      border-color: var(--status-info-border);
+      font-weight: 600;
+    }
+    .init-total {
+      min-width: 2.2rem;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-family: var(--font-family-monospace, monospace);
+      color: var(--color-primary);
+      font-weight: 600;
+    }
+    .init-name { flex: 1; color: var(--text-primary); }
+    .init-badge {
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: var(--status-info-text);
+      background: var(--status-info-bg);
+      border: 1px solid var(--status-info-border);
+      border-radius: var(--radius-full, 9999px);
+      padding: 1px 7px;
+    }
+    .init-now { font-size: 0.78rem; color: var(--status-warning-text); font-weight: 600; }
+    .hint { margin: 8px 0 0; font-size: 0.74rem; color: var(--text-tertiary); }
+  `]
 })
 export class ProductInlineInitiativeCardComponent implements OnChanges, OnDestroy {
   @Input() presentation?: ToolPresentation;

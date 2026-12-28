@@ -157,4 +157,40 @@ class MainCommandTest {
         assertEquals("chat", chatParsed.subcommand().commandSpec().name());
         assertTrue(chatParsed.subcommand().hasMatchedOption("-p"));
     }
+
+    @Test
+    void metadataAndProtocolInvocationsSkipStartupMaintenance() {
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"--version"}));
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"-V"}));
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"--help"}));
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"-h"}));
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"gc", "--help"}));
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"gc", "-h"}));
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"chat", "--help"}));
+        assertTrue(MainCommand.isMetadataOnlyRequest(new String[]{"passthrough", "--help"}));
+        assertFalse(MainCommand.isMetadataOnlyRequest(new String[]{"passthrough", "claude", "--help"}));
+        assertFalse(MainCommand.isMetadataOnlyRequest(new String[]{"chat"}));
+        assertFalse(MainCommand.isMetadataOnlyRequest(new String[]{"gc", "--yes"}));
+
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"gc"}, true));
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"gc", "--help"}, true));
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"chat", "--help"}, true));
+        assertTrue(MainCommand.shouldBootstrapNativeLibraries(new String[]{"chat"}, true));
+
+        // On JVM launches, chat / mcp-stdio / doctor defer multi-GB native extraction until local-runtime use
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"chat"}, false));
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"mcp-stdio"}, false));
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"doctor"}, false));
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"passthrough"}, false));
+        assertFalse(MainCommand.shouldBootstrapNativeLibraries(new String[]{"resume"}, false));
+        assertTrue(MainCommand.shouldBootstrapNativeLibraries(new String[]{"crawl"}, false));
+
+        assertFalse(MainCommand.shouldRunStartupMaintenance(new String[]{"--version"}));
+        assertFalse(MainCommand.shouldRunStartupMaintenance(new String[]{"gc"}));
+        assertFalse(MainCommand.shouldRunStartupMaintenance(new String[]{"gc", "--help"}));
+        assertFalse(MainCommand.shouldRunStartupMaintenance(new String[]{"mcp-stdio"}));
+        assertFalse(MainCommand.shouldRunStartupMaintenance(new String[]{"serve"}));
+        assertFalse(MainCommand.shouldRunStartupMaintenance(new String[]{"daemon"}));
+        assertTrue(MainCommand.shouldRunStartupMaintenance(new String[]{"chat"}));
+    }
 }

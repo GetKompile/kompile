@@ -62,7 +62,7 @@ public final class ContextualIntelligenceGuidance {
                 .append(String.join(", ", present))
                 .append("). When answering questions about domain facts, relationships, policies, ")
                 .append("ontologies, or entailment, query and verify against these tools rather than guessing ")
-                .append("(activate `graph_query` / `graph_analysis` / `graph_write` via `activate_tools` if progressive tool loading is on).");
+                .append("(activate `graph` via `activate_tools` if progressive tool loading is on).");
         if (contextualIntelligenceUrl != null && !contextualIntelligenceUrl.isBlank()) {
             sb.append(" Dedicated Contextual Intelligence UI: ").append(contextualIntelligenceUrl).append(".");
         }

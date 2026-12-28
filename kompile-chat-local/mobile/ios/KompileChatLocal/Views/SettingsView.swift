@@ -33,6 +33,7 @@ struct SettingsView: View {
                 aboutSection
                 resetSection
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Settings")
             .onAppear {
                 stagingBase = appSettings.modelStagingBaseUrl
@@ -168,11 +169,15 @@ struct SettingsView: View {
     private var stagingSection: some View {
         Section {
             TextField("https://staging.example", text: $stagingBase)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
 
             TextField("owner/repository or Hugging Face URL", text: $huggingFaceReference)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
 
@@ -214,7 +219,9 @@ struct SettingsView: View {
     @ViewBuilder
     private func stagingURLField(_ title: String, text: Binding<String>) -> some View {
         TextField(title, text: text)
-            .font(.caption)
+            .font(.subheadline)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .keyboardType(.URL)

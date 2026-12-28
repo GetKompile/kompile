@@ -337,7 +337,10 @@ public class SyncCommand implements Callable<Integer> {
                                 ? localHome
                                 : ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
                         SyncArtifactDeployer.executeLocal(artifactPlan, targetHome, System.out::println);
-                        resolvedRemoteBinary = targetHome.resolve("bin/kompile").toAbsolutePath().normalize().toString();
+                        Path localLauncher = ai.kompile.cli.common.util.KompileCliLauncher.resolveInstalledLauncher(targetHome);
+                        resolvedRemoteBinary = (localLauncher != null
+                                ? localLauncher
+                                : targetHome.resolve("bin/kompile").toAbsolutePath().normalize()).toString();
                     } else {
                         String ssh = peer.path("ssh").asText();
                         int port = peer.path("port").asInt(-1);

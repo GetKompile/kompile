@@ -110,6 +110,12 @@ public final class PeerService {
             case "chats" -> peerChats(args);
             case "chat_read", "chat-read" -> peerChatRead(args);
             case "chat_resume", "chat-resume" -> peerChatResume(args);
+            case "evals" -> peerEvals(args);
+            case "eval_categories", "eval-categories" -> peerEvalCategories(args);
+            case "eval_leaderboard", "eval-leaderboard" -> peerEvalLeaderboard(args);
+            case "eval_report", "eval-report" -> peerEvalReport(args);
+            case "resources" -> peerResources(args);
+            case "schedule" -> peerSchedule(args);
             case "inbox" -> {
                 var result = ok().put("coordinationSessionId", coordination.getSessionId());
                 result.set("messages", ai.kompile.cli.common.util.JsonUtils.standardMapper().valueToTree(coordination.readMessages(args.path("limit").asInt(20))));
@@ -120,7 +126,7 @@ public final class PeerService {
             case "search" -> search(args);
             case "read" -> readPeer(args);
             case "status", "agents", "send", "judge" -> remote(args);
-            case "host_processes", "host_enforcers", "host_terminal", "host_companions" -> remoteHostControl(args);
+            case "host_processes", "host_enforcers", "host_terminal", "host_companions", "host_computer" -> remoteHostControl(args);
             default -> throw new IllegalArgumentException("Unknown peer action: " + action);
         };
     }
@@ -130,6 +136,97 @@ public final class PeerService {
             return PeerModelClient.listPeerModels(home, peerName);
         }
         return PeerModelClient.discoverAllPeerModels(home);
+    }
+
+    private ObjectNode peerEvals(JsonNode args) {
+        String peerScope = args.path("peer").asText("all").trim();
+        if (peerScope.isEmpty()) peerScope = "all";
+        Double minScore = args.hasNonNull("minScore") && args.get("minScore").isNumber()
+                ? args.get("minScore").asDouble() : null;
+        var filter = new ai.kompile.cli.main.chat.harness.eval.EvalTrackerStore.QueryFilter(
+                optText(args, "category"),
+                optText(args, "family"),
+                optText(args, "suite"),
+                optText(args, "model"),
+                optText(args, "provider"),
+                null,
+                optText(args, "source"),
+                optText(args, "query"),
+                minScore,
+                optText(args, "sortBy"),
+                args.path("limit").asInt(100),
+                Math.max(0, args.path("offset").asInt(0)));
+        return PeerEvalClient.browseTracker(home, workDir, peerScope, filter);
+    }
+
+    private ObjectNode peerEvalCategories(JsonNode args) {
+        String peerScope = args.path("peer").asText("all").trim();
+        return PeerEvalClient.listCategories(home, workDir, peerScope.isEmpty() ? "all" : peerScope);
+    }
+
+    private ObjectNode peerEvalLeaderboard(JsonNode args) {
+        String peerScope = args.path("peer").asText("all").trim();
+        int limit = args.path("limit").asInt(50);
+        return PeerEvalClient.leaderboard(home, workDir, optText(args, "category"),
+                peerScope.isEmpty() ? "all" : peerScope, limit);
+    }
+
+    private ObjectNode peerEvalReport(JsonNode args) throws IOException {
+        String peerName = args.path("peer").asText("local").trim();
+        String reportId = args.path("reportId").asText(args.path("path").asText("")).trim();
+        if (reportId.isEmpty()) {
+            throw new IllegalArgumentException("reportId is required for peer eval_report.");
+        }
+        return PeerEvalClient.fetchReport(home, workDir, peerName, reportId);
+    }
+
+    private ObjectNode peerResources(JsonNode args) {
+        String peerScope = args.path("peer").asText("all").trim();
+        var res = PeerEvalClient.probeAllResources(home, workDir, coordination,
+                peerScope.isEmpty() ? "all" : peerScope);
+        return PeerEvalClient.resourcesToJson(res);
+    }
+
+    private ObjectNode peerSchedule(JsonNode args) {
+        String taskType = args.path("taskType").asText(args.path("category").asText("")).trim();
+        if (taskType.isEmpty()) {
+            throw new IllegalArgumentException("taskType (or category) is required for peer schedule.");
+        }
+        List<String> allowed = new java.util.ArrayList<>();
+        if (args.path("allowedPeers").isArray()) {
+            args.path("allowedPeers").forEach(n -> { if (n.isTextual() && !n.asText().isBlank()) allowed.add(n.asText().trim()); });
+        } else {
+            String singlePeer = optText(args, "peer");
+            if (singlePeer != null && !"all".equalsIgnoreCase(singlePeer)) {
+                allowed.add(singlePeer);
+            }
+        }
+        List<String> excluded = new java.util.ArrayList<>();
+        if (args.path("excludedPeers").isArray()) {
+            args.path("excludedPeers").forEach(n -> { if (n.isTextual() && !n.asText().isBlank()) excluded.add(n.asText().trim()); });
+        }
+        var req = new PeerTaskScheduler.ScheduleRequest(
+                taskType,
+                args.path("localOnly").asBoolean(false),
+                optText(args, "model"),
+                optText(args, "provider"),
+                allowed,
+                excluded,
+                args.hasNonNull("minScore") && args.get("minScore").isNumber() ? args.get("minScore").asDouble() : null,
+                args.hasNonNull("minFreeVramMb") && args.get("minFreeVramMb").isNumber() ? args.get("minFreeVramMb").asLong() : null,
+                args.hasNonNull("minFreeRamMb") && args.get("minFreeRamMb").isNumber() ? args.get("minFreeRamMb").asLong() : null,
+                args.hasNonNull("maxCpuLoad") && args.get("maxCpuLoad").isNumber() ? args.get("maxCpuLoad").asDouble() : null,
+                args.hasNonNull("weightQuality") && args.get("weightQuality").isNumber() ? args.get("weightQuality").asDouble() : null,
+                args.hasNonNull("weightAvailability") && args.get("weightAvailability").isNumber() ? args.get("weightAvailability").asDouble() : null,
+                args.hasNonNull("weightPerformance") && args.get("weightPerformance").isNumber() ? args.get("weightPerformance").asDouble() : null,
+                args.path("limit").asInt(10));
+        return PeerTaskScheduler.toJson(PeerTaskScheduler.schedule(home, workDir, coordination, req));
+    }
+
+    private static String optText(JsonNode args, String key) {
+        if (args == null || !args.hasNonNull(key)) return null;
+        String v = args.get(key).asText("").trim();
+        return v.isEmpty() ? null : v;
     }
 
     private ObjectNode peerLogs(JsonNode args) throws IOException {
@@ -392,6 +489,7 @@ public final class PeerService {
                 allowModels = args.path("allowModels").asBoolean(false),
                 allowSearch = args.path("allowSearch").asBoolean(true),
                 allowLogs = args.path("allowLogs").asBoolean(true),
+                allowEvals = args.path("allowEvals").asBoolean(true),
                 allowHostControl = args.path("allowHostControl").asBoolean(false),
                 broadcast = args.path("broadcast").asBoolean(true);
         int discoveryPort = args.path("discoveryPort").asInt(PeerDiscovery.DEFAULT_UDP_PORT);
@@ -428,6 +526,7 @@ public final class PeerService {
                         .put("allowSearch", allowSearch)
                         .put("allowChats", allowChats)
                         .put("allowLogs", allowLogs)
+                        .put("allowEvals", allowEvals)
                         .put("allowArtifacts", allowArtifacts)
                         .put("allowModels", allowModels)
                         .put("allowHostControl", allowHostControl)
@@ -448,7 +547,7 @@ public final class PeerService {
                         PeerTls.serverContext(identity.resolve("identity.p12"), identity.resolve("password")),
                         tokenSecret,
                         () -> handler(mounts, components, coordination, judge, delete, allowArtifacts,
-                                allowModels, allowSearch, allowLogs, allowHostControl, searchableComponents, writeLock, null, null, workDir),
+                                allowModels, allowSearch, allowLogs, allowEvals, allowHostControl, searchableComponents, writeLock, null, null, null, workDir),
                         discoverySupplier);
             } catch (BindException bindErr) {
                 throw new IOException("Port " + requestedPort + " is already in use (another peer listener or process is already bound to it). Stop the existing process or choose another port.", bindErr);
@@ -498,6 +597,7 @@ public final class PeerService {
                     .put("allowSearch", allowSearch)
                     .put("allowChats", allowChats)
                     .put("allowLogs", allowLogs)
+                    .put("allowEvals", allowEvals)
                     .put("broadcast", broadcast)
                     .put("discoveryPort", discoveryPort)
                     .put("startedAt", Instant.now().toString());
@@ -532,7 +632,7 @@ public final class PeerService {
                     .put("allowDelete", delete)
                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
                     .put("allowHostControl", allowHostControl).put("allowSearch", allowSearch)
-                    .put("allowChats", allowChats)
+                    .put("allowChats", allowChats).put("allowLogs", allowLogs).put("allowEvals", allowEvals)
                     .put("broadcast", broadcast).put("discoveryPort", discoveryPort);
             if (parentPid > 1 && parentPid != selfPid) out.put("parentPid", parentPid);
             if (!logFile.isBlank()) out.put("logFile", logFile);
@@ -864,7 +964,7 @@ public final class PeerService {
 
     private static void copyListenerFields(ObjectNode source, ObjectNode target) {
         for (String field : List.of("pid", "bind", "port", "fingerprint", "homeId", "identityDir", "project",
-                "components", "searchableComponents", "allowSearch", "allowLogs", "allowArtifacts",
+                "components", "searchableComponents", "allowSearch", "allowLogs", "allowEvals", "allowArtifacts",
                 "allowModels", "allowHostControl", "allowDelete", "allowJudge", "broadcast", "discoveryPort", "startedAt", "logFile")) {
             if (source.has(field)) {
                 target.set(field, source.get(field).deepCopy());
@@ -947,6 +1047,19 @@ public final class PeerService {
             PeerModelHandler.ChatExecutor modelExecutor,
             PeerModelHandler.AudioExecutor audioExecutor,
             Path fallbackProjectDir) {
+        return handler(mounts, components, coordination, allowJudge, allowDelete, allowArtifacts,
+                allowModels, allowSearch, allowLogs, true, allowHostControl, searchableComponents,
+                writeLock, advisoryJudge, modelExecutor, audioExecutor, fallbackProjectDir);
+    }
+
+    static Function<JsonNode, ObjectNode> handler(SyncPaths mounts, List<String> components,
+            CoordinationStateManager coordination, boolean allowJudge, boolean allowDelete, boolean allowArtifacts,
+            boolean allowModels, boolean allowSearch, boolean allowLogs, boolean allowEvals, boolean allowHostControl, List<String> searchableComponents,
+            ReentrantLock writeLock,
+            Function<JsonNode, ObjectNode> advisoryJudge,
+            PeerModelHandler.ChatExecutor modelExecutor,
+            PeerModelHandler.AudioExecutor audioExecutor,
+            Path fallbackProjectDir) {
         List<String> effectiveSearchable = searchableComponents == null ? components : List.copyOf(searchableComponents);
         ReentrantLock effectiveLock = writeLock != null ? writeLock : new ReentrantLock();
         Path projectDir = coordination != null ? coordination.getProjectRoot() : fallbackProjectDir;
@@ -961,6 +1074,7 @@ public final class PeerService {
             private PeerModelHandler models;
             private PeerLogHandler logs;
             private PeerChatHandler chats;
+            private PeerEvalHandler evals;
             private PeerHostControlHandler hostControl;
             private final boolean allowChats = allowSearch && effectiveSearchable.contains(SyncCatalog.TRANSCRIPTS);
             @Override public ObjectNode apply(JsonNode request) {
@@ -996,6 +1110,12 @@ public final class PeerService {
                         if (chats == null) chats = new PeerChatHandler(mounts.scopeRoot(), allowChats);
                         return chats.handle(request);
                     }
+                    if (PeerEvalHandler.isEvalOp(op)) {
+                        if (evals == null) evals = new PeerEvalHandler(
+                                mounts.scopeRoot(), resolveInstallRootFor(mounts.scopeRoot()),
+                                projectDir, coordination, allowEvals, allowModels, allowHostControl);
+                        return evals.handle(request);
+                    }
                     if (PeerHostControlHandler.isHostControlOp(op)) {
                         if (hostControl == null) hostControl = new PeerHostControlHandler(
                                 mounts.scopeRoot(), projectDir, coordination, allowHostControl);
@@ -1007,6 +1127,7 @@ public final class PeerService {
                                     .put("allowJudge", allowJudge).put("allowDelete", allowDelete)
                                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
                                     .put("allowSearch", allowSearch).put("allowChats", allowChats).put("allowLogs", allowLogs)
+                                    .put("allowEvals", allowEvals)
                                     .put("allowHostControl", allowHostControl)
                                     .put("hostname", KompileHomeIdentity.localHostname())
                                     .put("mountIdentity", mounts.mountIdentity());
@@ -1098,7 +1219,7 @@ public final class PeerService {
                 } catch (Exception e) {
                     if ((PeerArtifactHandler.isArtifactOp(op) || PeerSearchHandler.isSearchOp(op)
                             || PeerModelHandler.isModelOp(op) || PeerLogHandler.isLogOp(op)
-                            || PeerChatHandler.isChatOp(op)
+                            || PeerChatHandler.isChatOp(op) || PeerEvalHandler.isEvalOp(op)
                             || OP_REGISTER_PEER.equals(op) || "send".equals(op))
                             && e.getMessage() != null && !e.getMessage().isBlank()) {
                         return SyncProtocol.error(id, e.getMessage());
@@ -1232,10 +1353,12 @@ public final class PeerService {
             case "host_enforcers" -> PeerHostControlHandler.OP_HOST_ENFORCERS;
             case "host_terminal" -> PeerHostControlHandler.OP_HOST_TERMINAL;
             case "host_companions" -> PeerHostControlHandler.OP_HOST_COMPANIONS;
+            case "host_computer" -> PeerHostControlHandler.OP_HOST_COMPUTER;
             default -> throw new IllegalArgumentException("Unknown host control action: " + action);
         };
         String subAction = args.path("subAction").asText("").trim().toLowerCase(Locale.ROOT);
-        if (List.of("kill", "cleanup", "config_set", "set_process", "set_build", "launch", "input", "stop", "remove")
+        if (List.of("kill", "cleanup", "config_set", "set_process", "set_build", "launch", "input", "stop", "remove",
+                "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "batch")
                 .contains(subAction)) {
             confirm(args);
         }
@@ -1450,10 +1573,10 @@ public final class PeerService {
         return resolveInstallRootFor(home);
     }
 
-    private static Path resolveInstallRootFor(Path scopeHome) {
+    static Path resolveInstallRootFor(Path scopeHome) {
         if (Files.isDirectory(scopeHome.resolve("lib"))
                 || Files.isDirectory(scopeHome.resolve("extensions"))
-                || Files.isRegularFile(scopeHome.resolve("bin/kompile"))
+                || ai.kompile.cli.common.util.KompileCliLauncher.resolveInstalledLauncher(scopeHome) != null
                 || Files.isRegularFile(scopeHome.resolve(".dist-info.json"))) {
             return scopeHome;
         }
@@ -1570,6 +1693,14 @@ public final class PeerService {
         var values = new java.util.ArrayList<String>(); args.path("artifacts").forEach(n -> values.add(n.asText()));
         return SyncCatalog.validateArtifacts(values);
     }
+    /** Open a persistent mTLS connection to a named peer (caller owns closing it). */
+    public PeerConnection openConnection(String peerName) throws Exception {
+        if (peerName == null || peerName.isBlank()) {
+            throw new IllegalArgumentException("peer name is required");
+        }
+        return connection(SyncProtocol.mapper().createObjectNode().put("peer", peerName.trim()));
+    }
+
     private PeerConnection connection(JsonNode args) throws Exception {
         JsonNode peer = args.hasNonNull("address") ? args : peers.loadPeer(required(args, "peer")).orElseThrow(() -> new IOException("Unknown peer."));
         if (!args.hasNonNull("address")
@@ -1766,7 +1897,7 @@ public final class PeerService {
                 req.put("listenerBind", bind);
                 req.put("fingerprint", listenerFp);
                 req.put("token", token);
-                for (String cap : List.of("allowSearch", "allowChats", "allowLogs", "allowArtifacts", "allowModels",
+                for (String cap : List.of("allowSearch", "allowChats", "allowLogs", "allowEvals", "allowArtifacts", "allowModels",
                         "allowHostControl", "allowDelete", "allowJudge")) {
                     if (meta.has(cap)) req.put(cap, meta.path(cap).asBoolean(false));
                 }

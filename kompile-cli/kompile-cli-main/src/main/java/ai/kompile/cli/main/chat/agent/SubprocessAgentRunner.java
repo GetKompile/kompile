@@ -1002,12 +1002,26 @@ public class SubprocessAgentRunner {
 
         String path = System.getenv("PATH");
         if (path != null) {
-            for (String dir : path.split(File.pathSeparator)) {
+            boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+            for (String rawDir : path.split(File.pathSeparator)) {
+                String dir = rawDir.trim();
+                if (dir.length() >= 2 && dir.startsWith("\"") && dir.endsWith("\"")) {
+                    dir = dir.substring(1, dir.length() - 1).trim();
+                }
+                if (dir.isEmpty()) continue;
+                if (windows) {
+                    for (String ext : new String[]{".exe", ".cmd", ".bat"}) {
+                        File candidateExt = new File(dir, binary + ext);
+                        if (candidateExt.isFile() && candidateExt.canExecute()) return candidateExt.getAbsolutePath();
+                    }
+                }
                 File candidate = new File(dir, binary);
-                if (candidate.canExecute()) return candidate.getAbsolutePath();
-                for (String ext : new String[]{".exe", ".cmd", ".bat"}) {
-                    File candidateExt = new File(dir, binary + ext);
-                    if (candidateExt.canExecute()) return candidateExt.getAbsolutePath();
+                if (candidate.isFile() && candidate.canExecute()) return candidate.getAbsolutePath();
+                if (!windows) {
+                    for (String ext : new String[]{".exe", ".cmd", ".bat"}) {
+                        File candidateExt = new File(dir, binary + ext);
+                        if (candidateExt.isFile() && candidateExt.canExecute()) return candidateExt.getAbsolutePath();
+                    }
                 }
             }
         }

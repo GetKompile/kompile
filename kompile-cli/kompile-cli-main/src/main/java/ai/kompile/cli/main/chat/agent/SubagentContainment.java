@@ -58,12 +58,12 @@ public final class SubagentContainment {
     /** OpenCode's sub-agent tool and the permission key that governs it. */
     static final Set<String> OPENCODE_TOOLS = Set.of("task");
     /**
-     * Antigravity's sub-agent tools: its stream-json {@code init} list plus {@code swarm}, which
-     * only its ACP server declares (verified live, agy 1.5.18).
+     * Antigravity's sub-agent, workflow, background-task and timer-polling tools: its stream-json
+     * {@code init} list plus ACP-only tools ({@code swarm}, {@code run_workflow}, {@code manage_task}).
      */
     static final Set<String> AGY_TOOLS = Set.of(
             "invoke_subagent", "define_subagent", "manage_subagents", "browser_subagent",
-            "send_message", "schedule", "swarm");
+            "send_message", "schedule", "swarm", "run_workflow", "manage_task");
     /** Qwen Code's sub-agent tool. */
     static final Set<String> QWEN_TOOLS = Set.of("agent");
 

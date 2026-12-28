@@ -1896,6 +1896,15 @@ public final class LocalModelManagerService {
                     if (!live.draftModelPath().isBlank()) {
                         target.put("draftModelPath", live.draftModelPath());
                     }
+                    if (!live.mtpHeadSource().isBlank()) {
+                        target.put("mtpHeadSource", live.mtpHeadSource());
+                    }
+                    if (!live.mtpHeadFormat().isBlank()) {
+                        target.put("mtpHeadFormat", live.mtpHeadFormat());
+                    }
+                    if (!live.mtpHeadPath().isBlank()) {
+                        target.put("mtpHeadPath", live.mtpHeadPath());
+                    }
                     if (live.speculativeSteps() > 0L || live.speculativeProposedTokens() > 0L) {
                         target.put("speculativeProposedTokens", live.speculativeProposedTokens());
                         target.put("speculativeAcceptedTokens", live.speculativeAcceptedTokens());

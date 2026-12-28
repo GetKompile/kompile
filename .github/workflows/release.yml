@@ -141,8 +141,12 @@ on:
 permissions:
   contents: write          # needed to create the GitHub Release
 
+# Serialize same-distribution builds for the same version so long mobile-apps
+# AOT builds never queue unrelated distributions (e.g. cli-harness, local-runtime).
+# Shared GitHub Release tag/asset mutations are serialized on the `release` job
+# below, and `mirror-r2` holds its own tag-scoped R2 manifest lock.
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+  group: release-${{ github.event_name == 'push' && format('{0}-tag', github.ref_name) || format('v{0}-{1}', inputs.version, inputs.distribution) }}
   cancel-in-progress: false
 
 env:
@@ -1023,6 +1027,11 @@ jobs:
     name: Publish GitHub Release
     needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot, mobile-android-app, mobile-ios-app]
     runs-on: ${{ vars.KOMPILE_RELEASE_RUNNER || 'ubuntu-22.04' }}
+    concurrency:
+      # Shared with publish-release.yml and publish-external-aws-release.yml so only
+      # one job mutates the canonical GitHub Release / prerelease tag at a time.
+      group: release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+      cancel-in-progress: false
     if: >-
       always() &&
       !contains(needs.*.result, 'failure') &&
@@ -1055,10 +1064,15 @@ jobs:
               EXISTING_PRERELEASE="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease 2>/dev/null || true)"
             fi
             if [ "${IS_PRERELEASE}" = "true" ] && [ "${EXISTING_PRERELEASE}" = "true" ]; then
-              echo "Updating existing prerelease tag ${RELEASE_TAG} from ${EXISTING_SHA} to ${GITHUB_SHA}."
-              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
-                -f sha="${GITHUB_SHA}" \
-                -F force=true >/dev/null
+              COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${EXISTING_SHA}" --jq .status 2>/dev/null || true)"
+              if [ "${COMPARE_STATUS}" = "ahead" ]; then
+                echo "Keeping prerelease tag ${RELEASE_TAG} at newer commit ${EXISTING_SHA} (not rewinding to ancestor ${GITHUB_SHA})."
+              else
+                echo "Updating existing prerelease tag ${RELEASE_TAG} from ${EXISTING_SHA} to ${GITHUB_SHA}."
+                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
+                  -f sha="${GITHUB_SHA}" \
+                  -F force=true >/dev/null
+              fi
             else
               echo "ERROR: ${RELEASE_TAG} already targets ${EXISTING_SHA}, not selected commit ${GITHUB_SHA}." >&2
               echo "Choose a new version; release publication never moves an existing tag." >&2

@@ -169,13 +169,28 @@ public class ModelRouter {
     }
 
     private String pickBestAlternativeModel(String agentName, String currentModel, String taskType) {
-        // 1. Check performance store for best model
+        // 1. Check local performance store for best model
         String best = store.getBestModelForTask(taskType, chatConfig.getProvider());
         if (best != null && !best.equals(currentModel) && !isInCooldown(best)) {
             return best;
         }
 
-        // 2. Fall through to candidate list
+        // 2. Consult peer-based task scheduler across local + paired peers for the task category
+        try {
+            var scheduled = ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveForTask(
+                    null, taskType, "auto", chatConfig.getProvider(), agentName, "", false, null, null);
+            if (scheduled.isPresent()) {
+                String candidate = scheduled.get().model();
+                if (candidate != null && !candidate.isBlank()
+                        && !candidate.equals(currentModel) && !isInCooldown(candidate)) {
+                    return candidate;
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort: fall through to configured candidate list
+        }
+
+        // 3. Fall through to candidate list
         return pickNextAvailableModel(agentName, currentModel, taskType);
     }
 

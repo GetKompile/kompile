@@ -164,6 +164,10 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: local model ID or path to draft decoder for DRAFT/AUTO speculation (or 'none').")
     private String draftModelPath;
 
+    @CommandLine.Option(names = "--mtp-head",
+            description = "For config: local model ID or path to external sidecar MTP / EAGLE-1/2 / EAGLE-3 predictor head (SafeTensors dir/file or .gguf, or 'none').")
+    private String mtpHeadPath;
+
     @CommandLine.Option(names = "--decode-strategy",
             description = "For config: decode strategy override (AUTO | GREEDY | SAMPLE | SPECULATIVE | default).")
     private String decodeStrategy;
@@ -1070,6 +1074,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || speculativeDrafter != null
                 || maxSpeculativeTokens != null
                 || draftModelPath != null
+                || mtpHeadPath != null
                 || decodeStrategy != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
@@ -1123,6 +1128,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     ? LocalModelRuntimeConfig.parseMaxSpeculativeTokensSetting(maxSpeculativeTokens) : null;
             String reqDraftModel = draftModelPath != null
                     ? LocalModelRuntimeConfig.parseDraftModelPathSetting(draftModelPath) : null;
+            String reqMtpHead = mtpHeadPath != null
+                    ? LocalModelRuntimeConfig.parseDraftModelPathSetting(mtpHeadPath) : null;
             String reqDecodeStrategy = decodeStrategy != null
                     ? LocalModelRuntimeConfig.parseDecodeStrategySetting(decodeStrategy) : null;
             updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
@@ -1150,7 +1157,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqSpecDrafter, speculativeDrafter != null,
                             reqSpecTokens, maxSpeculativeTokens != null,
                             reqDraftModel, draftModelPath != null,
-                            reqDecodeStrategy, decodeStrategy != null));
+                            reqDecodeStrategy, decodeStrategy != null,
+                            reqMtpHead, mtpHeadPath != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);

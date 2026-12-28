@@ -400,6 +400,180 @@ class PeerModelServingTest {
         }
     }
 
+    @Test
+    void chatModelPipelineAllowsKompilePeerListModelsAndForwardsGenerationControlsOverModelChatStream() throws Exception {
+        Path serverHome = Files.createDirectories(temp.resolve("srv-pipeline"));
+        Path clientUser = Files.createDirectories(temp.resolve("cli-pipeline-user"));
+        Path clientHome = Files.createDirectories(clientUser.resolve(".kompile"));
+        Path project = Files.createDirectories(temp.resolve("proj-pipeline"));
+        Path cacheDir = Files.createDirectories(temp.resolve("hf-pipeline-cache"));
+
+        Path cachedModelDir = Files.createDirectories(cacheDir.resolve("Qwen_Qwen2.5-0.5B-Instruct-GGUF"));
+        Files.writeString(cachedModelDir.resolve("qwen2.5-0.5b-q4_k_m.gguf"), "GGUF-DATA", StandardCharsets.UTF_8);
+
+        Path idDir = serverHome.resolve("peer/identity");
+        PeerTls.init(idDir);
+        String token = PeerTls.readSecret(idDir.resolve("token"));
+        String fingerprint = PeerTls.fingerprint(idDir.resolve("identity.p12"), idDir.resolve("password"));
+        SyncPaths mounts = SyncPaths.configured(serverHome, SyncScope.GLOBAL, temp);
+        CoordinationStateManager coord = new CoordinationStateManager(project, "spark", SyncProtocol.mapper());
+
+        List<ObjectNode> capturedPayloads = new java.util.concurrent.CopyOnWriteArrayList<>();
+        PeerModelHandler.ChatExecutor streamingExecutor = new PeerModelHandler.ChatExecutor() {
+            @Override
+            public PeerModelHandler.ChatResult execute(String modelId, ObjectNode requestPayload) {
+                throw new AssertionError("Expected model_chat_stream, not blocking model_chat");
+            }
+
+            @Override
+            public PeerModelHandler.ChatResult executeStreaming(
+                    String modelId, ObjectNode requestPayload, java.util.function.Consumer<String> deltaConsumer) {
+                capturedPayloads.add(requestPayload.deepCopy());
+                String answer = "{\"ok\":true}";
+                deltaConsumer.accept(answer);
+                String doneJson = """
+                        {
+                          "rawText": "{\\"ok\\":true}",
+                          "content": "{\\"ok\\":true}",
+                          "reasoningContent": "",
+                          "toolCalls": [],
+                          "parseErrors": [],
+                          "finishReason": "completed",
+                          "promptTokens": 712,
+                          "completionTokens": 6
+                        }
+                        """;
+                return new PeerModelHandler.ChatResult(200, doneJson, "persistent-local-serving", true);
+            }
+        };
+
+        String prevCache = System.getProperty(LocalModelManagerService.CACHE_DIR_PROP);
+        String prevStaging = System.getProperty(LocalModelManagerService.STAGING_URL_PROP);
+        String prevUserHome = System.getProperty("user.home");
+        System.setProperty(LocalModelManagerService.CACHE_DIR_PROP, cacheDir.toString());
+        System.setProperty(LocalModelManagerService.STAGING_URL_PROP, "http://127.0.0.1:1");
+        System.setProperty("user.home", clientUser.toString());
+        try (PeerServer server = new PeerServer("127.0.0.1", 0,
+                PeerTls.serverContext(idDir.resolve("identity.p12"), idDir.resolve("password")),
+                token,
+                () -> PeerService.handler(mounts, List.of("skills"), coord, false, false, false,
+                        true, true, List.of("skills"), new ReentrantLock(), null, streamingExecutor))) {
+
+            registerPeer(clientHome, "spark", "127.0.0.1", server.port(), fingerprint, token);
+
+            // 1. No API-key or OAuth credentials configured: ChatConfig must skip credential checks.
+            ChatConfig peerCfg = new ChatConfig("kompile-peer", null, "spark/Qwen/Qwen2.5-0.5B-Instruct-GGUF", null);
+            assertNull(peerCfg.resolveRequestAuth(), "kompile-peer must skip API-key/OAuth credential checks");
+            assertTrue(ai.kompile.cli.main.project.NativeChatModels.isInHostHttpProtocol(
+                    DirectLlmClient.WireProtocol.KOMPILE_PEER));
+
+            // 2. PipelineTool(action: "list_models", provider: "kompile-peer") discovers paired peer models
+            //    even in product (httpOnly=true) mode with zero credentials configured.
+            var mapper = SyncProtocol.mapper();
+            var perms = new ai.kompile.cli.main.chat.permission.PermissionService();
+            perms.setUserOverride("pipeline", ai.kompile.cli.main.chat.permission.PermissionService.PermissionLevel.ALLOW);
+            var ctx = new ai.kompile.cli.main.chat.tools.ToolContext(
+                    "peer-pipeline-agent",
+                    ai.kompile.cli.main.chat.agent.AgentConfig.builder("peer-pipeline-agent")
+                            .enabledTools(java.util.Set.of("pipeline")).build(),
+                    perms, project, new ai.kompile.cli.main.chat.tools.ToolRegistry(mapper));
+            ctx.setAutoApproveAll(true);
+            ctx.linkProductManagedWork(new ai.kompile.cli.main.chat.tools.ProductManagedWorkTracker());
+            var pipelineTool = new ai.kompile.cli.main.chat.tools.grounding.PipelineTool(mapper);
+
+            ObjectNode listReq = mapper.createObjectNode()
+                    .put("action", "list_models")
+                    .put("provider", "kompile-peer");
+            var listRes = pipelineTool.execute(listReq, ctx);
+            assertFalse(listRes.isError(), listRes.getOutput());
+            JsonNode listJson = mapper.readTree(listRes.getOutput());
+            assertEquals("kompile-peer", listJson.path("provider").asText());
+            assertEquals("SUCCESS", listJson.path("catalogStatus").asText(), listJson.toPrettyString());
+            assertEquals("kompile-peer-discovery", listJson.path("catalogSource").asText());
+            assertTrue(listJson.path("models").findValuesAsText("id")
+                    .contains("spark/Qwen/Qwen2.5-0.5B-Instruct-GGUF"), listJson.toPrettyString());
+
+            // 3. Create & run a product CHAT_MODEL pipeline on kompile-peer with generation controls,
+            //    non-thinking toggle ("off"), and strict jsonSchema over consecutive model_chat_stream turns.
+            ObjectNode def = mapper.createObjectNode()
+                    .put("pipelineId", "spark-peer-chat")
+                    .put("kind", "LLM")
+                    .put("topology", "SEQUENCE");
+            ObjectNode processor = def.putObject("processor")
+                    .put("type", "CHAT_MODEL")
+                    .put("provider", "kompile-peer")
+                    .put("modelId", "spark/Qwen/Qwen2.5-0.5B-Instruct-GGUF")
+                    .put("thinking", "off")
+                    .put("systemPrompt", "Static 700-token system contract.")
+                    .put("maxOutputTokens", 256)
+                    .put("temperature", 0.2)
+                    .put("top_p", 0.9);
+            processor.putObject("jsonSchema")
+                    .put("type", "object")
+                    .putObject("properties")
+                    .putObject("ok")
+                    .put("type", "boolean");
+
+            ObjectNode createReq = mapper.createObjectNode().put("action", "create");
+            createReq.set("definition", def);
+            var createRes = pipelineTool.execute(createReq, ctx);
+            assertFalse(createRes.isError(), createRes.getOutput());
+
+            for (int turn = 1; turn <= 2; turn++) {
+                ObjectNode runReq = mapper.createObjectNode()
+                        .put("action", "run")
+                        .put("pipelineId", "spark-peer-chat");
+                runReq.putObject("input").put("text", "Turn " + turn);
+                var runRes = pipelineTool.execute(runReq, ctx);
+                assertFalse(runRes.isError(), "Turn " + turn + " failed to start: " + runRes.getOutput());
+                String runId = mapper.readTree(runRes.getOutput()).path("runId").asText();
+                assertFalse(runId.isBlank(), runRes.getOutput());
+                JsonNode statusJson = null;
+                long deadline = System.currentTimeMillis() + 10_000L;
+                while (System.currentTimeMillis() < deadline) {
+                    ObjectNode statusReq = mapper.createObjectNode()
+                            .put("action", "status")
+                            .put("runId", runId);
+                    var statusRes = pipelineTool.execute(statusReq, ctx);
+                    assertFalse(statusRes.isError(), statusRes.getOutput());
+                    statusJson = mapper.readTree(statusRes.getOutput());
+                    String state = statusJson.path("status").asText("");
+                    if ("COMPLETED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state)) {
+                        break;
+                    }
+                    Thread.sleep(25);
+                }
+                assertNotNull(statusJson);
+                assertEquals("COMPLETED", statusJson.path("status").asText(),
+                        "Turn " + turn + " did not complete: " + statusJson.toPrettyString());
+            }
+
+            assertEquals(2, capturedPayloads.size(), "Expected two consecutive model_chat_stream requests");
+            for (ObjectNode seen : capturedPayloads) {
+                assertEquals(256, seen.path("maxTokens").asInt(), seen.toPrettyString());
+                assertEquals(0.2, seen.path("temperature").asDouble(), 1e-6, seen.toPrettyString());
+                assertEquals(0.9, seen.path("top_p").asDouble(), 1e-6, seen.toPrettyString());
+                assertEquals("json_schema", seen.path("response_format").path("type").asText(), seen.toPrettyString());
+                assertTrue(seen.path("jsonSchema").isObject(), seen.toPrettyString());
+                JsonNode tplArgs = seen.path("request").path("templateArguments");
+                assertTrue(tplArgs.path("enable_thinking").isBoolean(), seen.toPrettyString());
+                assertFalse(tplArgs.path("enable_thinking").asBoolean(), seen.toPrettyString());
+                assertTrue(seen.path("thinking").isMissingNode(), "wrapper thinking key must be consumed by PeerModelHandler");
+            }
+            // Consecutive turns keep identical system message + templateArguments prefix for hot prefix cache reuse.
+            assertEquals(
+                    capturedPayloads.get(0).path("request").path("messages").path(0),
+                    capturedPayloads.get(1).path("request").path("messages").path(0));
+            assertEquals(
+                    capturedPayloads.get(0).path("request").path("templateArguments"),
+                    capturedPayloads.get(1).path("request").path("templateArguments"));
+        } finally {
+            restoreProp(LocalModelManagerService.CACHE_DIR_PROP, prevCache);
+            restoreProp(LocalModelManagerService.STAGING_URL_PROP, prevStaging);
+            restoreProp("user.home", prevUserHome);
+        }
+    }
+
     private static void registerPeer(Path clientHome, String name, String host, int port,
                                      String fingerprint, String token) throws IOException {
         Path tok = clientHome.resolve("peer/tokens/" + name + ".token");

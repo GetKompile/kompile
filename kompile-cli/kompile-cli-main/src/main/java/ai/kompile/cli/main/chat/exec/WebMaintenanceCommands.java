@@ -207,9 +207,6 @@ final class WebMaintenanceCommands {
                     + "in the agent menu and send the command to it. Nothing was done.";
             case "image", "file", "attach", "attachments" -> "/" + name + " manages the terminal's pending attachments. "
                     + "Here, attach files with the attach button; they go with your next message. Nothing was done.";
-            case "compact" -> "/compact compacts a running terminal conversation in memory. Web runs rebuild their "
-                    + "context from the transcript and follow the auto-compaction settings (/auto-compact). "
-                    + "Nothing was changed.";
             case "auto-dequeue" -> "/auto-dequeue toggles a running terminal session's queue flag. /queue-status shows "
                     + "this chat's queue. Nothing was changed.";
             case "direction" -> "/direction steers a running terminal session's direction judge. /judge shows this "

@@ -103,16 +103,34 @@ public class SkillsMarkdownGenerator {
      * @param skills the collection of skills
      * @return compact listing, or null if empty
      */
+    private static final int COMPACT_DESCRIPTION_MAX_CHARS = 110;
+
     public static String generateCompact(Collection<SkillConfig> skills) {
         if (skills == null || skills.isEmpty()) return null;
 
         StringBuilder md = new StringBuilder();
         md.append("Available skills (invoke with `/skillname [args]`):\n");
         for (SkillConfig skill : skills) {
-            md.append("- /").append(skill.getName())
-                    .append(": ").append(skill.getDescription()).append("\n");
+            md.append("- /").append(skill.getName());
+            String desc = summarizeCompactDescription(skill.getDescription());
+            if (!desc.isEmpty()) {
+                md.append(": ").append(desc);
+            }
+            md.append("\n");
         }
         return md.toString();
+    }
+
+    private static String summarizeCompactDescription(String description) {
+        if (description == null) return "";
+        String clean = description.replaceAll("\\s+", " ").trim();
+        if (clean.length() >= 2 && clean.startsWith("\"") && clean.endsWith("\"")) {
+            clean = clean.substring(1, clean.length() - 1).trim();
+        }
+        if (clean.length() <= COMPACT_DESCRIPTION_MAX_CHARS) {
+            return clean;
+        }
+        return clean.substring(0, COMPACT_DESCRIPTION_MAX_CHARS - 3).trim() + "...";
     }
 
     private static String capitalize(String s) {

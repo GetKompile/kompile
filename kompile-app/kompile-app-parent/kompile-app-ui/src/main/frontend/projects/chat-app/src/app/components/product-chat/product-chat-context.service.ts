@@ -26,12 +26,19 @@ export interface ProductChannelsConfig {
   readonly defaultAgent?: string;
 }
 
+export interface ProductActiveRoute {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly local: boolean;
+}
+
 export interface ProductChatDescriptor extends ChatHostContext {
   readonly panelsUrl: string;
   readonly domainBaseUrl: string;
   readonly status: string;
   readonly ui?: ProductUiConfig;
   readonly channels?: ProductChannelsConfig;
+  readonly activeRoute?: ProductActiveRoute;
 }
 
 /** Generic routes a product may open beside /play, each gated by its installed policy. */
@@ -100,12 +107,24 @@ export function readProductChatDescriptor(value: unknown, origin: string): Produ
     }
     channels = Object.freeze(defaultAgent ? { defaultAgent } : {});
   }
+  let activeRoute: ProductActiveRoute | undefined;
+  if (source['activeRoute'] !== undefined && source['activeRoute'] !== null) {
+    const rawRoute = object(source['activeRoute']);
+    const provider = rawRoute['provider'] !== undefined ? text(rawRoute['provider'], 128) : undefined;
+    const model = rawRoute['model'] !== undefined ? text(rawRoute['model'], 256) : undefined;
+    activeRoute = Object.freeze({
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      local: rawRoute['local'] === true || provider === 'kompile-local'
+    });
+  }
   return Object.freeze({ ...identity,
     panelsUrl: productPath(source['panelsUrl'], PRODUCT_PATH + '/assets/index.html', origin),
     domainBaseUrl: productPath(source['domainBaseUrl'], PRODUCT_PATH + '/domain', origin),
     status: text(source['status'] ?? 'STOPPED', 64),
     ...(ui ? { ui } : {}),
-    ...(channels ? { channels } : {}) });
+    ...(channels ? { channels } : {}),
+    ...(activeRoute ? { activeRoute } : {}) });
 }
 
 /** Resolve before creating generic chat chrome or any product view. No eager constructor I/O. */

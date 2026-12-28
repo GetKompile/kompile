@@ -79,6 +79,14 @@ public final class ShellMandateHook {
                 error.println(memoryRefusal);
                 return 2;
             }
+            // Failed-edit mandate: while any edit in this turn failed and has not yet succeeded,
+            // block all unrelated operations until every failed edit is applied cleanly.
+            EnforcerToolCallDecision failedEdit = FailedEditMandate.evaluateClaudeTranscript(
+                    event, toolName, args.toString(), cwd);
+            if (failedEdit != null) {
+                error.println(failedEdit.getCorrectionPrompt());
+                return 2;
+            }
             return 0;
         } catch (Exception e) {
             error.println("[kompile] Shell mandate hook failed; refusing execution: " + e.getMessage());

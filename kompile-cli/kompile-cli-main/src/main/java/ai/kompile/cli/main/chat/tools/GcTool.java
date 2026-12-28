@@ -61,16 +61,33 @@ public class GcTool implements CliTool {
     }
 
     public static final String COMMAND_HELP = """
-            /gc                       sizes every store and reports what a run would reclaim (dry run)
-            /gc run [targets] [--yes]          clean default targets (chats, logs, temp, session-tmp, process-output, aux-state, compress, native-libs)
-            /gc compress [--yes]               losslessly compress pre-existing archives & legacy stores in place
-            /gc chats [--older-than N] [--yes] archive+pack old sessions only (reversible)
-            /gc purge [targets] [--grace N] [--yes] compact journals/search-index (never deletes conversations unless 'trash --delete-conversations' is passed)
-            /gc memory [apply]        report or apply the memory dedupe plan (current project)
-            /gc pin|unpin|restore <session-id>
-            --all-projects            with /gc, run, purge or compress: also clean every known project's
-                                      .kompile (logs, process-output, aux-state, compress, drafts);
-                                      without it only the current project's .kompile is touched""";
+            /gc                                 Dry-run report of every store
+            /gc --yes                           Clean default safe targets (shorthand for /gc run --yes)
+            /gc run [targets...] [--yes]        Clean default targets (chats, logs, temp, session-tmp, process-output,
+                                                aux-state, compress, native-libs) or only named targets
+                                                Opt-in targets: cache, external-caches, search-index, memory, drafts
+            /gc compress [--yes]                Losslessly compress archived chats & idle logs in place
+            /gc chats [--older-than N] [--yes]  Archive and pack idle chat sessions (reversible)
+            /gc purge [targets...] [--grace N] [--yes]
+                                                Compact journals & search-index (conversations are never deleted
+                                                unless 'trash --delete-conversations' is passed)
+            /gc memory [--yes]                  Report or apply the memory dedupe plan (project + global)
+            /gc drafts [--all-projects] [--yes] Repack loose JGit objects in .kompile/drafts.git
+            /gc pin|unpin|restore <session-id>  Protect, unprotect, or restore a chat session
+            Flags: --yes (-y, --apply, --dry-run=false) to apply | --dry-run to preview | --all-projects to include
+                   every known project's .kompile (logs, process-output, aux-state, compress, cache, drafts)""";
+
+    /** Returns true when {@code id} is a registered GcService target or one of GcTool's extra targets. */
+    public static boolean isKnownTarget(String id) {
+        if (id == null || id.isBlank()) return false;
+        String norm = id.trim().toLowerCase(Locale.ROOT);
+        return EXTRA_TARGETS.contains(norm) || GcService.withDefaultTargets().target(norm).isPresent();
+    }
+
+    /** Returns true when {@code id} requires {@code purge} rather than {@code run}. */
+    public static boolean isIrreversiblePurgeTarget(String id) {
+        return id != null && IRREVERSIBLE_PURGE_TARGETS.contains(id.trim().toLowerCase(Locale.ROOT));
+    }
 
     /**
      * A parsed {@code /gc} command line: the tool parameters to run, or the text to show instead
@@ -91,30 +108,84 @@ public class GcTool implements CliTool {
     /** The {@code /gc} grammar shared by the terminal and web input. */
     public static Command parseCommand(String rest) {
         String[] parts = rest == null || rest.isBlank() ? new String[0] : rest.strip().split("\\s+");
-        String sub = parts.length == 0 ? "" : parts[0].toLowerCase(Locale.ROOT);
+        if (parts.length == 0) {
+            ObjectNode params = new ObjectMapper().createObjectNode();
+            params.put("action", "report");
+            return new Command(params, null, false);
+        }
+        String sub = parts[0].toLowerCase(Locale.ROOT);
+        if (sub.equals("help") || sub.equals("--help") || sub.equals("-h")) {
+            return new Command(null, COMMAND_HELP, false);
+        }
+        // Bare flags without an action (e.g. "/gc --yes", "/gc --all-projects", "/gc --dry-run=false")
+        if (sub.startsWith("-")) {
+            return parseBareFlags(parts);
+        }
         ObjectNode params = new ObjectMapper().createObjectNode();
-        boolean notice = false;
         switch (sub) {
-            case "", "report", "--all-projects" -> {
+            case "report" -> {
+                boolean allProjects = false;
+                for (int i = 1; i < parts.length; i++) {
+                    String token = parts[i].toLowerCase(Locale.ROOT);
+                    if (token.equals("--all-projects")) allProjects = true;
+                    else if (token.equals("--dry-run") || token.equals("--dry-run=true")) { /* already dry run */ }
+                    else if (isApplyToken(token)) {
+                        return new Command(null, "/gc report is read-only (dry run). "
+                                + "To clean default targets, run: /gc --yes (or /gc run --yes).", false);
+                    } else {
+                        return new Command(null, "Unknown option for /gc report: '" + parts[i] + "'. Try /gc help.", false);
+                    }
+                }
                 params.put("action", "report");
-                if (List.of(parts).contains("--all-projects")) params.put("all_projects", true);
+                if (allProjects) params.put("all_projects", true);
+                return new Command(params, null, false);
             }
             case "run", "purge" -> {
                 boolean purge = sub.equals("purge");
                 params.put("action", purge ? "purge" : "run");
-                boolean apply = false;
+                boolean explicitApply = false;
+                boolean explicitDryRun = false;
                 boolean deleteConversations = false;
                 boolean allProjects = false;
                 List<String> targets = new ArrayList<>();
                 long grace = -1;
+                long older = -1;
+                String sessionId = null;
                 for (int i = 1; i < parts.length; i++) {
-                    String token = parts[i].toLowerCase(Locale.ROOT);
-                    if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
+                    String raw = parts[i];
+                    String token = raw.toLowerCase(Locale.ROOT);
+                    if (isApplyToken(token)) explicitApply = true;
+                    else if (isDryRunTrueToken(token)) explicitDryRun = true;
                     else if (token.equals("--delete-conversations")) deleteConversations = true;
                     else if (token.equals("--all-projects")) allProjects = true;
-                    else if (token.startsWith("--grace=")) grace = parseDays(token.substring("--grace=".length()));
-                    else if (token.equals("--grace") && i + 1 < parts.length) grace = parseDays(parts[++i]);
-                    else targets.add(token);
+                    else if (token.startsWith("--grace=")) {
+                        grace = parseDays(raw.substring("--grace=".length()));
+                        if (grace <= 0) return new Command(null, "Invalid --grace value: " + raw + " (must be >= 1)", false);
+                    } else if (token.equals("--grace")) {
+                        if (i + 1 >= parts.length) return new Command(null, "Missing value for --grace", false);
+                        grace = parseDays(parts[++i]);
+                        if (grace <= 0) return new Command(null, "Invalid --grace value: " + parts[i] + " (must be >= 1)", false);
+                    } else if (token.startsWith("--older-than=")) {
+                        older = parseDays(raw.substring("--older-than=".length()));
+                        if (older <= 0) return new Command(null, "Invalid --older-than value: " + raw + " (must be >= 1)", false);
+                    } else if (token.equals("--older-than")) {
+                        if (i + 1 >= parts.length) return new Command(null, "Missing value for --older-than", false);
+                        older = parseDays(parts[++i]);
+                        if (older <= 0) return new Command(null, "Invalid --older-than value: " + parts[i] + " (must be >= 1)", false);
+                    } else if (token.startsWith("--session=")) {
+                        sessionId = raw.substring("--session=".length()).trim();
+                        if (sessionId.isEmpty()) return new Command(null, "Missing value for --session", false);
+                    } else if (token.equals("--session")) {
+                        if (i + 1 >= parts.length) return new Command(null, "Missing value for --session", false);
+                        sessionId = parts[++i].trim();
+                    } else if (token.startsWith("-")) {
+                        return new Command(null, "Unknown option '" + raw + "'. Try /gc help.", false);
+                    } else {
+                        targets.add(token);
+                    }
+                }
+                if (explicitApply && explicitDryRun) {
+                    return new Command(null, "Cannot combine --yes/--apply with --dry-run=true.", false);
                 }
                 if (purge && targets.remove("chats") && targets.isEmpty()) {
                     // Chats go through run; dropping the only target must not widen the purge to every store.
@@ -123,51 +194,169 @@ public class GcTool implements CliTool {
                 }
                 if (!targets.isEmpty()) targets.forEach(params.putArray("targets")::add);
                 if (grace > 0) params.put("grace_days", grace);
+                if (older > 0) params.put("older_than_days", older);
+                if (sessionId != null && !sessionId.isEmpty()) params.put("session_id", sessionId);
                 if (deleteConversations) params.put("allow_conversation_deletion", true);
                 if (allProjects) params.put("all_projects", true);
-                params.put("apply", apply);
-                notice = !apply;
+                params.put("apply", explicitApply);
+                return new Command(params, null, !explicitApply);
             }
             case "chats" -> {
                 params.put("action", "run");
-                boolean apply = false;
+                boolean explicitApply = false;
+                boolean explicitDryRun = false;
                 long older = -1;
                 for (int i = 1; i < parts.length; i++) {
-                    String token = parts[i].toLowerCase(Locale.ROOT);
-                    if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
-                    else if (token.startsWith("--older-than=")) older = parseDays(token.substring("--older-than=".length()));
-                    else if (token.equals("--older-than") && i + 1 < parts.length) older = parseDays(parts[++i]);
+                    String raw = parts[i];
+                    String token = raw.toLowerCase(Locale.ROOT);
+                    if (isApplyToken(token)) explicitApply = true;
+                    else if (isDryRunTrueToken(token)) explicitDryRun = true;
+                    else if (token.startsWith("--older-than=")) {
+                        older = parseDays(raw.substring("--older-than=".length()));
+                        if (older <= 0) return new Command(null, "Invalid --older-than value: " + raw + " (must be >= 1)", false);
+                    } else if (token.equals("--older-than")) {
+                        if (i + 1 >= parts.length) return new Command(null, "Missing value for --older-than", false);
+                        older = parseDays(parts[++i]);
+                        if (older <= 0) return new Command(null, "Invalid --older-than value: " + parts[i] + " (must be >= 1)", false);
+                    } else {
+                        return new Command(null, "Unknown option for /gc chats: '" + raw + "'. Try /gc help.", false);
+                    }
+                }
+                if (explicitApply && explicitDryRun) {
+                    return new Command(null, "Cannot combine --yes/--apply with --dry-run=true.", false);
                 }
                 params.putArray("targets").add("chats");
                 if (older > 0) params.put("older_than_days", older);
-                params.put("apply", apply);
-                notice = !apply;
+                params.put("apply", explicitApply);
+                return new Command(params, null, !explicitApply);
             }
-            case "compress" -> {
+            case "compress", "drafts" -> {
                 params.put("action", "run");
-                params.putArray("targets").add("compress");
-                List<String> flags = List.of(parts).subList(1, parts.length).stream()
-                        .map(token -> token.toLowerCase(Locale.ROOT)).toList();
-                boolean apply = flags.stream().anyMatch(Set.of("apply", "--yes", "-y")::contains);
-                if (flags.contains("--all-projects")) params.put("all_projects", true);
-                params.put("apply", apply);
-                notice = !apply;
+                params.putArray("targets").add(sub);
+                boolean explicitApply = false;
+                boolean explicitDryRun = false;
+                boolean allProjects = false;
+                for (int i = 1; i < parts.length; i++) {
+                    String raw = parts[i];
+                    String token = raw.toLowerCase(Locale.ROOT);
+                    if (isApplyToken(token)) explicitApply = true;
+                    else if (isDryRunTrueToken(token)) explicitDryRun = true;
+                    else if (token.equals("--all-projects")) allProjects = true;
+                    else return new Command(null, "Unknown option for /gc " + sub + ": '" + raw + "'. Try /gc help.", false);
+                }
+                if (explicitApply && explicitDryRun) {
+                    return new Command(null, "Cannot combine --yes/--apply with --dry-run=true.", false);
+                }
+                if (allProjects) params.put("all_projects", true);
+                params.put("apply", explicitApply);
+                return new Command(params, null, !explicitApply);
             }
             case "memory" -> {
                 params.put("action", "run");
                 params.putArray("targets").add("memory");
-                params.put("apply", List.of(parts).subList(1, parts.length).stream()
-                        .anyMatch(token -> Set.of("apply", "--yes", "-y").contains(token.toLowerCase(Locale.ROOT))));
+                boolean explicitApply = false;
+                boolean explicitDryRun = false;
+                for (int i = 1; i < parts.length; i++) {
+                    String raw = parts[i];
+                    String token = raw.toLowerCase(Locale.ROOT);
+                    if (isApplyToken(token)) explicitApply = true;
+                    else if (isDryRunTrueToken(token)) explicitDryRun = true;
+                    else return new Command(null, "Unknown option for /gc memory: '" + raw + "'. Try /gc help.", false);
+                }
+                if (explicitApply && explicitDryRun) {
+                    return new Command(null, "Cannot combine --yes/--apply with --dry-run=true.", false);
+                }
+                params.put("apply", explicitApply);
+                return new Command(params, null, false);
             }
             case "pin", "unpin", "restore" -> {
-                if (parts.length < 2) return new Command(null, "Usage: /gc " + sub + " <session-id>", false);
+                String sessionId = null;
+                for (int i = 1; i < parts.length; i++) {
+                    String raw = parts[i];
+                    String lower = raw.toLowerCase(Locale.ROOT);
+                    if (lower.startsWith("--session=")) sessionId = raw.substring("--session=".length()).trim();
+                    else if (lower.equals("--session") && i + 1 < parts.length) sessionId = parts[++i].trim();
+                    else if (!raw.startsWith("-") && sessionId == null) sessionId = raw.trim();
+                    else return new Command(null, "Usage: /gc " + sub + " <session-id>", false);
+                }
+                if (sessionId == null || sessionId.isEmpty()) {
+                    return new Command(null, "Usage: /gc " + sub + " <session-id>", false);
+                }
                 params.put("action", sub);
-                params.put("session_id", parts[1]);
+                params.put("session_id", sessionId);
+                return new Command(params, null, false);
             }
-            case "help", "--help", "-h" -> { return new Command(null, COMMAND_HELP, false); }
-            default -> { return new Command(null, "Unknown /gc subcommand '" + sub + "'. Try /gc help.", false); }
+            default -> {
+                if (isIrreversiblePurgeTarget(sub)) {
+                    return new Command(null, "'" + sub + "' is a purge target, not a subcommand. Use: /gc purge " + sub
+                            + ("trash".equals(sub) ? " --delete-conversations --yes" : " [--yes]"), false);
+                }
+                if (isKnownTarget(sub)) {
+                    return new Command(null, "'" + sub + "' is a gc target, not a subcommand. Use: /gc run " + sub + " [--yes]", false);
+                }
+                return new Command(null, "Unknown /gc subcommand '" + sub + "'. Try /gc help.", false);
+            }
         }
-        return new Command(params, null, notice);
+    }
+
+    private static Command parseBareFlags(String[] parts) {
+        boolean explicitApply = false;
+        boolean explicitDryRun = false;
+        boolean allProjects = false;
+        long older = -1;
+        String sessionId = null;
+        for (int i = 0; i < parts.length; i++) {
+            String raw = parts[i];
+            String token = raw.toLowerCase(Locale.ROOT);
+            if (token.equals("--help") || token.equals("-h")) {
+                return new Command(null, COMMAND_HELP, false);
+            } else if (isApplyToken(token)) {
+                explicitApply = true;
+            } else if (isDryRunTrueToken(token)) {
+                explicitDryRun = true;
+            } else if (token.equals("--all-projects")) {
+                allProjects = true;
+            } else if (token.startsWith("--older-than=")) {
+                older = parseDays(raw.substring("--older-than=".length()));
+                if (older <= 0) return new Command(null, "Invalid --older-than value: " + raw + " (must be >= 1)", false);
+            } else if (token.equals("--older-than")) {
+                if (i + 1 >= parts.length) return new Command(null, "Missing value for --older-than", false);
+                older = parseDays(parts[++i]);
+                if (older <= 0) return new Command(null, "Invalid --older-than value: " + parts[i] + " (must be >= 1)", false);
+            } else if (token.startsWith("--session=")) {
+                sessionId = raw.substring("--session=".length()).trim();
+                if (sessionId.isEmpty()) return new Command(null, "Missing value for --session", false);
+            } else if (token.equals("--session")) {
+                if (i + 1 >= parts.length) return new Command(null, "Missing value for --session", false);
+                sessionId = parts[++i].trim();
+            } else {
+                return new Command(null, "Unknown option '" + raw + "'. Try /gc help.", false);
+            }
+        }
+        if (explicitApply && explicitDryRun) {
+            return new Command(null, "Cannot combine --yes/--apply with --dry-run=true.", false);
+        }
+        ObjectNode params = new ObjectMapper().createObjectNode();
+        if (explicitApply) {
+            params.put("action", "run");
+            params.put("apply", true);
+        } else {
+            params.put("action", "report");
+        }
+        if (allProjects) params.put("all_projects", true);
+        if (older > 0) params.put("older_than_days", older);
+        if (sessionId != null && !sessionId.isEmpty()) params.put("session_id", sessionId);
+        return new Command(params, null, false);
+    }
+
+    private static boolean isApplyToken(String token) {
+        return token.equals("--yes") || token.equals("-y")
+                || token.equals("--apply") || token.equals("apply")
+                || token.equals("--dry-run=false");
+    }
+
+    private static boolean isDryRunTrueToken(String token) {
+        return token.equals("--dry-run") || token.equals("--dry-run=true");
     }
 
     private static long parseDays(String raw) {
@@ -179,14 +368,14 @@ public class GcTool implements CliTool {
     @Override
     public String description() {
         return "Garbage-collect the Kompile home. Actions: report (dry run, always safe), run "
-                + "(clean default targets: chats, logs, temp, session-tmp, process-output, aux-state, compress), purge "
-                + "(compact journals/search-index by default; never permanently deletes conversations unless "
+                + "(clean default targets: chats, logs, temp, session-tmp, process-output, aux-state, compress, native-libs), "
+                + "purge (compact journals/search-index by default; never permanently deletes conversations unless "
                 + "targets=['trash'] AND allow_conversation_deletion=true are both explicitly passed), restore <sessionId> "
                 + "(restores and auto-pins), pin/unpin <sessionId>. session-tmp cleans "
                 + "per-session scratch dirs (conversations/<id>/tmp) written by the /tmp write-ban "
                 + "redirect: pass session_id to empty one session's scratch now, otherwise scratch "
                 + "idle past sessionTmpMaxIdleDays is swept (the current session is protected). "
-                + "search-index, memory, and drafts are optional targets. Without apply=true, run/purge is a "
+                + "Opt-in run targets: cache, external-caches, search-index, memory, drafts. Without apply=true, run/purge is a "
                 + "dry run that only reports. The report lists every known project's .kompile store; run/purge "
                 + "clean only the current project's .kompile unless all_projects=true.";
     }
@@ -210,12 +399,13 @@ public class GcTool implements CliTool {
         schema.put("type", "object");
         ObjectNode props = schema.putObject("properties");
         addEnumProp(props, "action", "report | run | purge | restore | pin | unpin", true);
-        addArrayProp(props, "targets", "Target ids to include in run/purge (chats, trash, journals, "
-                + "logs, temp, session-tmp, process-output, aux-state, compress, search-index, memory, drafts); "
-                + "omitted = default targets for the action");
+        addArrayProp(props, "targets", "Target ids to include in run/purge. Default run targets: chats, logs, temp, "
+                + "session-tmp, process-output, aux-state, compress, native-libs. Opt-in run targets: cache, "
+                + "external-caches, search-index, memory, drafts. Purge targets: journals, search-index, trash. "
+                + "Omitted = default targets for the action.");
         addBooleanProp(props, "apply", "Required true for run/purge to change anything; false = dry run (default)");
         addBooleanProp(props, "all_projects", "Also clean every known project's .kompile (logs, process-output, "
-                + "aux-state, compress, drafts), not just the current project's (default false)");
+                + "aux-state, compress, cache, drafts), not just the current project's (default false)");
         addBooleanProp(props, "allow_conversation_deletion",
                 "Explicitly allow irreversible deletion of archived conversations when targeting trash (default false; without it, conversations are only compressed)");
         addIntegerProp(props, "older_than_days", "Archive sessions idle longer than this (chats target)");
@@ -266,12 +456,13 @@ public class GcTool implements CliTool {
     private ToolResult report(ToolContext context, JsonNode params, Path kompileHome, Path workingDirectory)
             throws IOException {
         GcOptions options = options(context, kompileHome, workingDirectory, params);
-        GcReport gcReport = GcService.withDefaultTargets().report(options);
-        List<GcResult> extras = List.of(
-                runSearchIndexGc(kompileHome, true, List.of()),
-                runMemoryGc(workingDirectory, true, false),
-                runDraftsGc(options.projectRoots(), true));
-        return ToolResult.success("gc report (dry run)", gcReport.render() + renderExtraResults(extras));
+        GcReport gcReport = GcService.withDefaultTargets().report(options)
+                .withAdditionalResults(List.of(
+                        runSearchIndexGc(kompileHome, true, List.of()),
+                        runMemoryGc(workingDirectory, true, false),
+                        runDraftsGc(options.projectRoots(), true)));
+        return ToolResult.success("gc report (dry run)",
+                gcReport.render() + "Run '/gc --yes' (or 'kompile gc --yes') to clean default targets.\n");
     }
 
     private ToolResult runOrPurge(ToolContext context, JsonNode params, Path kompileHome, Path workingDirectory,
@@ -282,7 +473,7 @@ public class GcTool implements CliTool {
 
         ExecutionOutcome outcome = executeRunOrPurge(kompileHome, workingDirectory, options, targetIds, purge, apply);
         StringBuilder text = new StringBuilder(outcome.rendered());
-        if (!apply) text.append("Pass apply=true to actually clean.\n");
+        if (!apply) text.append("Pass apply=true (or --yes) to actually clean.\n");
         return ToolResult.success((purge ? "gc purge" : "gc run") + (apply ? "" : " (dry run)"),
                 text.toString(), Map.of("targets", outcome.targets()));
     }
@@ -316,7 +507,7 @@ public class GcTool implements CliTool {
             throw new IllegalArgumentException(
                     "Refusing to permanently delete archived conversations without --delete-conversations "
                             + "(allow_conversation_deletion=true). Conversations are preserved by default; "
-                            + "use /gc compress --yes to losslessly compress archives.");
+                            + "use 'compress --yes' to losslessly compress archives.");
         }
 
         List<String> serviceTargets = null;
@@ -329,40 +520,32 @@ public class GcTool implements CliTool {
             }
         }
 
-        StringBuilder text = new StringBuilder();
-        boolean hasFailures = false;
+        List<GcResult> allResults = new ArrayList<>();
         if (serviceTargets == null || !serviceTargets.isEmpty()) {
             GcReport gcReport = service.run(serviceTargets, options, !apply);
-            text.append(gcReport.render());
-            hasFailures |= gcReport.hasFailures();
-        } else if (!apply) {
-            text.append("Dry run — nothing was deleted.\n");
+            allResults.addAll(gcReport.results());
         }
-
-        List<GcResult> extraResults = new ArrayList<>();
         if (extraTargets.contains("search-index")) {
-            extraResults.add(runSearchIndexGc(kompileHome, !apply,
+            allResults.add(runSearchIndexGc(kompileHome, !apply,
                     purge ? List.of("purge drops retired rows and atomically rebuilds a compact projection")
                           : List.of()));
         }
         if (extraTargets.contains("memory")) {
-            extraResults.add(runMemoryGc(workingDirectory, !apply, apply));
+            allResults.add(runMemoryGc(workingDirectory, !apply, apply));
         }
         if (extraTargets.contains("drafts")) {
-            extraResults.add(runDraftsGc(options.projectRoots(), !apply));
+            allResults.add(runDraftsGc(options.projectRoots(), !apply));
         }
-        if (!extraResults.isEmpty()) {
-            text.append(renderExtraResults(extraResults));
-            for (GcResult r : extraResults) {
-                if (!r.failures().isEmpty()) hasFailures = true;
-            }
-        }
+
+        GcReport combined = new GcReport(!apply, allResults);
         List<String> allIds = new ArrayList<>(service.targets().stream().map(t -> t.id()).toList());
         allIds.addAll(EXTRA_TARGETS);
-        return new ExecutionOutcome(text.toString(), hasFailures, allIds);
+        return new ExecutionOutcome(combined.render(), combined.hasFailures(), allIds);
     }
 
     private static void validateTargets(GcService service, List<String> targetIds, boolean purge) {
+        List<String> validIds = new ArrayList<>(service.targets().stream().map(t -> t.id()).toList());
+        validIds.addAll(EXTRA_TARGETS.stream().sorted().toList());
         for (String id : targetIds) {
             if (!purge && IRREVERSIBLE_PURGE_TARGETS.contains(id)) {
                 throw new IllegalArgumentException("Target '" + id
@@ -370,9 +553,7 @@ public class GcTool implements CliTool {
             }
             if (EXTRA_TARGETS.contains(id)) continue;
             service.target(id).orElseThrow(() -> new IllegalArgumentException(
-                    "Unknown gc target: " + id + ". Valid: chats, trash, journals, logs, temp, "
-                            + "session-tmp, process-output, aux-state, compress, search-index, memory, drafts, "
-                            + "models, components, native-libs, code-index, lib, backups, cache"));
+                    "Unknown gc target: " + id + ". Valid: " + String.join(", ", validIds)));
         }
     }
 
@@ -572,9 +753,10 @@ public class GcTool implements CliTool {
     public static String renderExtraResults(List<GcResult> results) {
         StringBuilder text = new StringBuilder();
         for (GcResult result : results) {
-            text.append(String.format(Locale.ROOT, "%-14s scanned %10s   reclaimed %10s   items %d%n",
+            String reclaimLabel = result.dryRun() ? "would reclaim" : "reclaimed";
+            text.append(String.format(Locale.ROOT, "%-15s scanned %10s   %s %10s   items %d%n",
                     result.targetId(), GcReport.formatBytes(result.scannedBytes()),
-                    GcReport.formatBytes(result.reclaimedBytes()), result.items()));
+                    reclaimLabel, GcReport.formatBytes(result.reclaimedBytes()), result.items()));
             for (String note : result.notes()) text.append("    ").append(note).append('\n');
             for (String failure : result.failures()) text.append("    FAILED: ").append(failure).append('\n');
         }

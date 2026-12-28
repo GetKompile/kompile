@@ -227,11 +227,11 @@ public final class LouvainDetector implements CommunityDetector {
 
                 // Collect neighbour community → sum of weights from u to that community
                 Map<Integer, Double> neighCommWeight = new HashMap<>();
-                for (int v = 0; v < n; v++) {
-                    if (view.adj[u][v] > 0.0) {
-                        int cv = labels[v];
-                        neighCommWeight.merge(cv, view.adj[u][v], Double::sum);
-                    }
+                int[] nbrs = view.neighborIds[u];
+                double[] nbrWeights = view.neighborWeights[u];
+                for (int k = 0; k < nbrs.length; k++) {
+                    int cv = labels[nbrs[k]];
+                    neighCommWeight.merge(cv, nbrWeights[k], Double::sum);
                 }
 
                 // Temporarily remove u from community cu
@@ -302,22 +302,26 @@ public final class LouvainDetector implements CommunityDetector {
             labelToSuperNode[e.getKey()] = e.getValue();
         }
 
-        // Build super-node adjacency matrix
-        double[][] superAdj = new double[numSuperNodes][numSuperNodes];
+        // Build sparse super-node adjacency lists (O(E), never O(numSuperNodes^2))
+        List<Map<Integer, Double>> superAdj = new ArrayList<>(numSuperNodes);
+        for (int i = 0; i < numSuperNodes; i++) {
+            superAdj.add(new HashMap<>(4));
+        }
         for (int u = 0; u < n; u++) {
             int su = commToSuper.getOrDefault(labels[u], 0);
-            for (int v = 0; v < n; v++) {
-                if (view.adj[u][v] > 0.0) {
-                    int sv = commToSuper.getOrDefault(labels[v], 0);
-                    superAdj[su][sv] += view.adj[u][v];
-                }
+            int[] nbrs = view.neighborIds[u];
+            double[] nbrWeights = view.neighborWeights[u];
+            Map<Integer, Double> suRow = superAdj.get(su);
+            for (int k = 0; k < nbrs.length; k++) {
+                int sv = commToSuper.getOrDefault(labels[nbrs[k]], 0);
+                suRow.merge(sv, nbrWeights[k], Double::sum);
             }
         }
 
         List<String> superNodeIds = new ArrayList<>(numSuperNodes);
         for (int i = 0; i < numSuperNodes; i++) superNodeIds.add("_super_" + i);
 
-        GraphUndirectedView superView = new GraphUndirectedView(superNodeIds, superAdj, numSuperNodes);
+        GraphUndirectedView superView = new GraphUndirectedView(superNodeIds, superAdj);
         return new SuperNodeResult(superView, labelToSuperNode);
     }
 

@@ -171,6 +171,8 @@ public class EditBatchTool implements CliTool {
         int filesFailed = 0;
         int editsApplied = 0;
         boolean halted = false;
+        List<String> succeededFiles = new ArrayList<>();
+        Map<String, String> failedFiles = new LinkedHashMap<>();
 
         for (Map.Entry<Path, List<Edit>> entry : perFile.entrySet()) {
             if (halted) {
@@ -181,6 +183,7 @@ public class EditBatchTool implements CliTool {
             if (outcome.error == null) {
                 filesEdited++;
                 editsApplied += entry.getValue().size();
+                succeededFiles.add(entry.getKey().toAbsolutePath().normalize().toString());
                 out.append("+ ").append(display(context, entry.getKey()))
                         .append(" (").append(entry.getValue().size())
                         .append(entry.getValue().size() == 1 ? " edit" : " edits").append(")");
@@ -188,6 +191,7 @@ public class EditBatchTool implements CliTool {
                 out.append('\n');
             } else {
                 filesFailed++;
+                failedFiles.put(entry.getKey().toAbsolutePath().normalize().toString(), outcome.error);
                 out.append("! ").append(display(context, entry.getKey()))
                         .append(" FAILED (file unchanged) — ").append(outcome.error).append('\n');
                 if (stopOnError) halted = true;
@@ -201,7 +205,9 @@ public class EditBatchTool implements CliTool {
         Map<String, Object> metadata = Map.of(
                 "filesEdited", filesEdited,
                 "filesFailed", filesFailed,
-                "editsApplied", editsApplied);
+                "editsApplied", editsApplied,
+                "succeededFiles", List.copyOf(succeededFiles),
+                "failedFiles", Map.copyOf(failedFiles));
 
         // Only an all-files failure is a tool error; partial success reports per-file.
         if (filesEdited == 0 && filesFailed > 0) {

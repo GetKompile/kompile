@@ -25,6 +25,7 @@ import ai.kompile.cli.main.chat.config.TokenCountResult;
 import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
+import ai.kompile.cli.main.chat.context.VccCompactionSupport;
 
 import java.util.List;
 import java.util.function.Consumer;
@@ -102,12 +103,95 @@ public class ConversationSummarizer {
                         && result.text != null && result.text.length() <= summaryChars);
     }
 
+    /**
+     * Summarize a VCC-compiled conversation bundle (arXiv:2603.29678). Feeds the compact
+     * VCC UI View with line-range pointers into the lossless Full View instead of dumping raw
+     * tool I/O, cutting summarizer token consumption while preserving exact recovery pointers.
+     */
+    public SummaryResult summarizeCompiled(VccCompactionSupport.CompiledBundle bundle,
+                                           String focusInstruction,
+                                           String modelOverride) {
+        if (bundle == null) {
+            return new SummaryResult("", 0, 0);
+        }
+        String transcript = bundle.summarizerTranscript();
+        if (transcript.isBlank()) {
+            return new SummaryResult("", 0, 0);
+        }
+        int summaryChars = Math.min(MAX_SUMMARY_CHARS, Math.max(512, transcript.length() / 2));
+        String prompt = buildPrompt(transcript, focusInstruction, summaryChars, true, bundle.refLabel());
+        return runOneShotPrompt(prompt, modelOverride, summaryChars, SUMMARY_OUTPUT_TOKENS);
+    }
+
+    /**
+     * Budget-bounded VCC compaction summarization for local models with tight prefill ceilings.
+     */
+    public SummaryResult summarizeCompiledWithinBudget(VccCompactionSupport.CompiledBundle bundle,
+                                                       String focusInstruction,
+                                                       String modelOverride,
+                                                       int maxInputTokensBudget) {
+        if (bundle == null) {
+            return new SummaryResult("", 0, 0);
+        }
+        if (maxInputTokensBudget <= 0) {
+            return summarizeCompiled(bundle, focusInstruction, modelOverride);
+        }
+        String fullTranscript = bundle.summarizerTranscript();
+        if (fullTranscript.isBlank()) {
+            return new SummaryResult("", 0, 0);
+        }
+        int maxTranscriptChars = Math.max(1_200, (int) ((maxInputTokensBudget - 480) * 3.0d));
+        int maxOutputTokens = Math.min(2_048, Math.max(256, maxInputTokensBudget / 3));
+        if (fullTranscript.length() <= maxTranscriptChars) {
+            int summaryChars = Math.min(MAX_SUMMARY_CHARS, Math.max(512, maxTranscriptChars / 2));
+            String prompt = buildPrompt(fullTranscript, focusInstruction, summaryChars, true, bundle.refLabel());
+            return runOneShotPrompt(prompt, modelOverride, summaryChars, maxOutputTokens);
+        }
+
+        int maxChunks = 4;
+        java.util.List<String> chunks = partitionTranscript(fullTranscript, maxTranscriptChars, maxChunks);
+        String runningSummary = "";
+        long totalIn = 0L;
+        long totalOut = 0L;
+        int targetSummaryChars = Math.min(4_000, Math.max(512, maxTranscriptChars / 3));
+        for (int i = 0; i < chunks.size(); i++) {
+            String chunkBody = runningSummary.isEmpty()
+                    ? chunks.get(i)
+                    : "[PRIOR CONTINUATION SUMMARY]\n" + runningSummary + "\n\n[NEXT VCC UI VIEW CHUNK]\n" + chunks.get(i);
+            if (chunkBody.length() > maxTranscriptChars) {
+                chunkBody = chunkBody.substring(0, maxTranscriptChars);
+            }
+            String prompt = buildPrompt(chunkBody, focusInstruction, targetSummaryChars, true, bundle.refLabel());
+            SummaryResult part = runOneShotPrompt(prompt, modelOverride, targetSummaryChars, maxOutputTokens);
+            totalIn += part.getInputTokens();
+            totalOut += part.getOutputTokens();
+            if (!part.isSuccessful() || part.isEmpty()) {
+                return new SummaryResult("", totalIn, totalOut, false);
+            }
+            runningSummary = part.getSummary();
+        }
+        return new SummaryResult(runningSummary, totalIn, totalOut, !runningSummary.isBlank());
+    }
+
     private String buildPrompt(String transcript, String focusInstruction, int summaryChars) {
+        return buildPrompt(transcript, focusInstruction, summaryChars, false, null);
+    }
+
+    private String buildPrompt(String transcript, String focusInstruction, int summaryChars,
+                               boolean vccMode, String vccRefLabel) {
         StringBuilder sb = new StringBuilder();
         sb.append("Summarize the transcript into a concise continuation state, not a chronological narrative. ");
         sb.append("Use at most ").append(summaryChars).append(" characters including headings. ");
         sb.append("Prioritize the latest user corrections, active constraints, unresolved work and exact ");
         sb.append("identifiers needed next. Do not enumerate all user messages or every file examined.\n\n");
+
+        if (vccMode) {
+            sb.append("Trace format (VCC UI View): tool calls are collapsed to one-line summaries with line-range ");
+            sb.append("pointers into the lossless full transcript (e.g. (")
+                    .append(vccRefLabel == null || vccRefLabel.isBlank() ? "vcc" : vccRefLabel)
+                    .append(":start-end)). Keep the exact line-range pointers next to important decisions, file edits, ");
+            sb.append("errors, or findings so the assistant can jump straight to verbatim details after compaction.\n\n");
+        }
 
         if (focusInstruction != null && !focusInstruction.isBlank()) {
             sb.append("Additional focus from the user: ").append(focusInstruction.trim()).append("\n\n");
@@ -231,6 +315,11 @@ public class ConversationSummarizer {
             String transcript, String focusInstruction, String modelOverride,
             int summaryChars, int outputTokens) {
         String prompt = buildPrompt(transcript, focusInstruction, summaryChars);
+        return runOneShotPrompt(prompt, modelOverride, summaryChars, outputTokens);
+    }
+
+    private SummaryResult runOneShotPrompt(
+            String prompt, String modelOverride, int summaryChars, int outputTokens) {
         Consumer<String> previousOutput = directLlmClient.getOutputConsumer();
         Consumer<String> previousThinking = directLlmClient.getThinkingConsumer();
         DirectLlmClient.StreamResult result;

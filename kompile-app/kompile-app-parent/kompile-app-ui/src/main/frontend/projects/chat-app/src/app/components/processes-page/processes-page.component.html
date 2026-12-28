@@ -508,6 +508,67 @@
             </button>
           </div>
         </mat-card>
+
+        <mat-card class="section-card" data-testid="process-enforcer-card">
+          <div class="card-head">
+            <div>
+              <h2>Process Enforcer (<code>/process-enforcer</code>)</h2>
+              <p class="muted small">
+                Blocks shell and background process commands matching case-insensitive regex patterns.
+                <span *ngIf="processEnforcerPath"> Stored in {{ processEnforcerPath }}</span>
+              </p>
+            </div>
+            <mat-slide-toggle [(ngModel)]="processEnforcerEnabled" color="primary" data-testid="process-enforcer-toggle">
+              Enforce process bans
+            </mat-slide-toggle>
+          </div>
+          <div class="form-grid">
+            <mat-form-field appearance="outline" class="span-2">
+              <mat-label>Banned process command patterns (regex per line)</mat-label>
+              <textarea matInput rows="3" [(ngModel)]="processEnforcerBansText"
+                data-testid="process-enforcer-patterns"
+                placeholder="e.g. pkill\s+-9"></textarea>
+            </mat-form-field>
+          </div>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" type="button" (click)="saveProcessEnforcer()"
+              [disabled]="savingProcessEnforcer" data-testid="save-process-enforcer-btn">
+              <mat-icon>save</mat-icon> {{ savingProcessEnforcer ? 'Saving…' : 'Save Process Enforcer' }}
+            </button>
+          </div>
+        </mat-card>
+
+        <mat-card class="section-card" data-testid="build-enforcer-card">
+          <div class="card-head">
+            <div>
+              <h2>Build Enforcer (<code>/build-enforcer</code>)</h2>
+              <p class="muted small">
+                Redirects raw-shell build tools to the tracked <code>build</code> tool and blocks build commands matching regex patterns.
+                <span *ngIf="buildEnforcerPath"> Stored in {{ buildEnforcerPath }}</span>
+              </p>
+              <p class="muted small" *ngIf="buildEnforcerBuiltInTools.length">
+                Built-in redirected tools: {{ buildEnforcerBuiltInTools.join(', ') }}
+              </p>
+            </div>
+            <mat-slide-toggle [(ngModel)]="buildEnforcerEnabled" color="primary" data-testid="build-enforcer-toggle">
+              Enforce build policy
+            </mat-slide-toggle>
+          </div>
+          <div class="form-grid">
+            <mat-form-field appearance="outline" class="span-2">
+              <mat-label>Banned build command patterns (regex per line)</mat-label>
+              <textarea matInput rows="3" [(ngModel)]="buildEnforcerBansText"
+                data-testid="build-enforcer-patterns"
+                placeholder="e.g. mvn.*deploy"></textarea>
+            </mat-form-field>
+          </div>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" type="button" (click)="saveBuildEnforcer()"
+              [disabled]="savingBuildEnforcer" data-testid="save-build-enforcer-btn">
+              <mat-icon>save</mat-icon> {{ savingBuildEnforcer ? 'Saving…' : 'Save Build Enforcer' }}
+            </button>
+          </div>
+        </mat-card>
       </div>
     </mat-tab>
 
@@ -539,7 +600,7 @@
             <button mat-flat-button color="primary" type="button" (click)="loadBrowserLogs(true)" [disabled]="loadingLogsList">
               <mat-icon>search</mat-icon> Search Logs
             </button>
-            <a mat-stroked-button href="#/sources?tab=local-models&amp;section=diagnostics"
+            <a mat-stroked-button href="#/models?section=diagnostics"
               data-testid="logs-configure-log-level-link"
               matTooltip="Configure Serving Log Level and DSP / Native Diagnostics">
               <mat-icon>tune</mat-icon> Log Level &amp; Diagnostics

@@ -23,6 +23,7 @@ import {
   InsightsSettings, InsightsSettingsView, InsightsTopicReport, LocalAgentChatService, ToolUsageReport
 } from '@shared/services/local-agent-chat.service';
 import { AUTO_REFRESH_MS, InsightsPageComponent } from './insights-page.component';
+import { HarnessEvalsService } from '../evals-page/evals-page.service';
 
 /** ActivatedRoute whose query parameters the Router fake merges as a real navigation would. */
 class RouteStub {
@@ -104,7 +105,8 @@ describe('InsightsPageComponent', () => {
       providers: [
         { provide: LocalAgentChatService, useValue: chatService },
         { provide: ActivatedRoute, useValue: route },
-        { provide: Router, useValue: router }
+        { provide: Router, useValue: router },
+        { provide: HarnessEvalsService, useValue: { listReports: () => of({ ok: true, reports: [] }) } }
       ]
     });
   });
@@ -362,6 +364,18 @@ describe('InsightsPageComponent', () => {
     create({ topic: 'weather', window: 'last fortnight' });
     expect(lastRead()).toEqual(['overview', undefined, undefined]);
     answer(0, report('overview'));
+    fixture.destroy();
+  }));
+
+  it('links from the dashboard header to the long-context quality and cost/token eval', fakeAsync(() => {
+    create();
+    answer(0, report('overview'));
+    const btn = query<HTMLButtonElement>('[data-testid="open-long-context-eval"]');
+    expect(btn).toBeTruthy();
+    btn!.click();
+    expect(router.navigate).toHaveBeenCalledWith(['/evals'], {
+      queryParams: { suite: 'long-context-economics' }
+    });
     fixture.destroy();
   }));
 

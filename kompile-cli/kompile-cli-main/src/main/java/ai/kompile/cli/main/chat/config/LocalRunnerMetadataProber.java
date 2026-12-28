@@ -89,7 +89,67 @@ public final class LocalRunnerMetadataProber {
             long speculativeAcceptedTokens,
             long speculativeSteps,
             double speculativeAcceptanceRate,
-            double meanTokensPerStep) {
+            double meanTokensPerStep,
+            String mtpHeadSource,
+            String mtpHeadFormat,
+            String mtpHeadPath) {
+        public KompileStatusMetadata(
+                String modelId,
+                int maxContextLength,
+                int maxOutputTokens,
+                Boolean supportsImageInput,
+                List<String> thinkingVariants,
+                Map<String, String> thinkingLabels,
+                String defaultThinking,
+                String thinkingToggleArgument,
+                String thinkingEffortArgument,
+                int declaredContextLength,
+                int maxPrefillLength,
+                int maxKvCacheLength,
+                int prefillChunkSize,
+                String sizingMode,
+                String runtimeSizingSummary,
+                long estimatedMemoryBytes,
+                long availableMemoryBytes,
+                boolean continuousBatching,
+                int maxStreams,
+                int activeStreams,
+                int queuedStreams,
+                int inFlightRequests,
+                long idleShutdownMs,
+                long idleRemainingMs,
+                String activeDecodeMode,
+                String activeSpeculativeDrafter,
+                String configuredSpeculativeDrafter,
+                String configuredDecodeStrategy,
+                int maxSpeculativeTokens,
+                Boolean bundledMtpDetected,
+                Boolean bundledMtpActive,
+                String bundledMtpDisabledReason,
+                Boolean speculativeSupported,
+                String speculativeDisabledReason,
+                Boolean draftModelLoaded,
+                String draftModelPath,
+                long speculativeProposedTokens,
+                long speculativeAcceptedTokens,
+                long speculativeSteps,
+                double speculativeAcceptanceRate,
+                double meanTokensPerStep) {
+            this(modelId, maxContextLength, maxOutputTokens, supportsImageInput,
+                    thinkingVariants, thinkingLabels, defaultThinking,
+                    thinkingToggleArgument, thinkingEffortArgument,
+                    declaredContextLength, maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    sizingMode, runtimeSizingSummary, estimatedMemoryBytes, availableMemoryBytes,
+                    continuousBatching, maxStreams, activeStreams, queuedStreams,
+                    inFlightRequests, idleShutdownMs, idleRemainingMs,
+                    activeDecodeMode, activeSpeculativeDrafter, configuredSpeculativeDrafter,
+                    configuredDecodeStrategy, maxSpeculativeTokens,
+                    bundledMtpDetected, bundledMtpActive, bundledMtpDisabledReason,
+                    speculativeSupported, speculativeDisabledReason,
+                    draftModelLoaded, draftModelPath,
+                    speculativeProposedTokens, speculativeAcceptedTokens, speculativeSteps,
+                    speculativeAcceptanceRate, meanTokensPerStep, "", "", "");
+        }
         public KompileStatusMetadata(
                 String modelId,
                 int maxContextLength,
@@ -202,6 +262,9 @@ public final class LocalRunnerMetadataProber {
             speculativeProposedTokens = Math.max(0L, speculativeProposedTokens);
             speculativeAcceptedTokens = Math.max(0L, speculativeAcceptedTokens);
             speculativeSteps = Math.max(0L, speculativeSteps);
+            mtpHeadSource = mtpHeadSource == null ? "" : mtpHeadSource.trim();
+            mtpHeadFormat = mtpHeadFormat == null ? "" : mtpHeadFormat.trim();
+            mtpHeadPath = mtpHeadPath == null ? "" : mtpHeadPath.trim();
         }
 
         /**
@@ -394,6 +457,9 @@ public final class LocalRunnerMetadataProber {
         long specSteps = Math.max(0L, longField(root, decoding, "speculativeSteps", 0L));
         double specAccRate = doubleField(root, decoding, "speculativeAcceptanceRate", 0.0);
         double meanTokPerStep = doubleField(root, decoding, "meanTokensPerStep", 1.0);
+        String mtpHeadSource = textField(root, decoding, "mtpHeadSource");
+        String mtpHeadFormat = textField(root, decoding, "mtpHeadFormat");
+        String mtpHeadPath = textField(root, decoding, "mtpHeadPath");
         return Optional.of(new KompileStatusMetadata(
                 modelId, maxContext, maxOutput, supportsImage,
                 variants, labels, defaultThinking, toggleArg, effortArg,
@@ -406,7 +472,8 @@ public final class LocalRunnerMetadataProber {
                 bundledMtpDetected, bundledMtpActive, bundledMtpDisabledReason,
                 speculativeSupported, speculativeDisabledReason,
                 draftModelLoaded, draftModelPath,
-                specProposed, specAccepted, specSteps, specAccRate, meanTokPerStep));
+                specProposed, specAccepted, specSteps, specAccRate, meanTokPerStep,
+                mtpHeadSource, mtpHeadFormat, mtpHeadPath));
     }
 
     private static String textField(JsonNode root, JsonNode nested, String key) {

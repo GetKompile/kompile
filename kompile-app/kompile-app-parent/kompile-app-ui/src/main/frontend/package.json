@@ -59,6 +59,7 @@
     "@angular/platform-browser": "19.2.11",
     "@angular/platform-browser-dynamic": "19.2.11",
     "@angular/router": "19.2.11",
+    "@elthoria/map-ui": "file:vendor/elthoria-map-ui-1.0.0.tgz",
     "@stomp/stompjs": "^7.0.0",
     "@xterm/addon-fit": "0.10.0",
     "@xterm/xterm": "5.5.0",

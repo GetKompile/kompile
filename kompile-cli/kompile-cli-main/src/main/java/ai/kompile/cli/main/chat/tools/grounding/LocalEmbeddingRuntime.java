@@ -909,21 +909,34 @@ public final class LocalEmbeddingRuntime {
             }
         }
 
+        private static final AtomicBoolean NATIVE_BOOTSTRAPPED = new AtomicBoolean(false);
+
+        private static void ensureNativeLibrariesReady() {
+            if (NATIVE_BOOTSTRAPPED.compareAndSet(false, true)) {
+                ai.kompile.utils.NativeLibraryResolver.bootstrapCoreOrThrow();
+            }
+        }
+
         @Override
         public INDArray embed(String text) {
             List<float[]> rows = embedBatch(List.of(text));
+            ensureNativeLibrariesReady();
             return rows.isEmpty() ? Nd4j.empty() : Nd4j.create(rows.get(0));
         }
 
         @Override
         public INDArray embed(List<String> texts) {
             List<float[]> rows = embedBatch(texts);
+            ensureNativeLibrariesReady();
             return rows.isEmpty() ? Nd4j.empty() : Nd4j.create(rows.toArray(float[][]::new));
         }
 
         @Override
         public INDArray embedDocuments(List<Document> documents) {
-            if (documents == null || documents.isEmpty()) return Nd4j.empty();
+            if (documents == null || documents.isEmpty()) {
+                ensureNativeLibrariesReady();
+                return Nd4j.empty();
+            }
             return embed(documents.stream().map(Document::getText).toList());
         }
 

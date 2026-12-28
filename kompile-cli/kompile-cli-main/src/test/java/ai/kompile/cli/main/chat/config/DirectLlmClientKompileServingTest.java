@@ -98,7 +98,7 @@ class DirectLlmClientKompileServingTest {
                     structured.path("toolDefinitionFormat").asText());
             assertEquals("MODEL",
                     structured.path("toolCallFormat").asText());
-            assertEquals(1024, request.path("maxTokens").asInt());
+            assertEquals(8192, request.path("maxTokens").asInt());
         } finally {
             server.stop(0);
         }
@@ -574,6 +574,187 @@ class DirectLlmClientKompileServingTest {
         sink3.flushTail();
         assertEquals("Need memory.", thinking3.toString());
         assertEquals("", content3.toString());
+
+        // 4. Text-echoed "[Tool call ...]" mid-line (e.g. from older compacted transcripts)
+        // must be suppressed live across arbitrary chunk boundaries so it never leaks to the user.
+        String echoedTool = "<|channel>thought\nNeed memory.<channel|>"
+                + "Recalling relevant context before confirming."
+                + "[Tool call memory call_0] {\"action\":\"recall\",\"query\":\"disk space cleanup plan approval\",\"top_k\":5}";
+        StringBuilder thinking4 = new StringBuilder();
+        StringBuilder content4 = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink4 =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking4::append, content4::append, () -> false);
+        for (int i = 0; i < echoedTool.length(); i++) {
+            sink4.accept(echoedTool.substring(i, i + 1));
+        }
+        sink4.flushTail();
+        assertEquals("Need memory.", thinking4.toString());
+        assertEquals("Recalling relevant context before confirming.", content4.toString());
+        assertFalse(content4.toString().contains("[Tool call"));
+    }
+
+    @Test
+    void streamsThoughtTagBlocksCleanlyAcrossSingleCharacterChunks() {
+        String raw = "<thought>Step 1: analyze prompt.\nStep 2: verify.</thought>Short final answer.";
+        StringBuilder thinking = new StringBuilder();
+        StringBuilder content = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking::append, content::append, () -> false);
+        for (int i = 0; i < raw.length(); i++) {
+            sink.accept(raw.substring(i, i + 1));
+        }
+        sink.flushTail();
+        assertEquals("Step 1: analyze prompt.\nStep 2: verify.", thinking.toString());
+        assertEquals("Short final answer.", content.toString());
+        assertTrue(sink.emittedThinking());
+        assertTrue(sink.emittedContent());
+    }
+
+    @Test
+    void classifiesHttp200ContextLengthExceededAsContextOverflow() throws Exception {
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat", exchange -> {
+            try {
+                exchange.getRequestBody().readAllBytes();
+                byte[] resp = """
+                        {"rawText":"","content":"","reasoningContent":"","toolCalls":[],
+                         "parseErrors":["context_length_exceeded: input prompt (5200 tokens) exceeds local model active context length (4096 tokens)."],
+                         "finishReason":"error: context_length_exceeded: input prompt (5200 tokens) exceeds local model active context length (4096 tokens).",
+                         "errorKind":"CONTEXT_LENGTH_EXCEEDED","promptTokens":5200,"maxContextLength":4096}
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            client.setOutputConsumer(ignored -> { });
+            DirectLlmClient.StreamResult res = client.streamChat("huge message", null, null, null);
+            assertTrue(res.failed);
+            assertEquals(FailureKind.CONTEXT_OVERFLOW, res.failureKind);
+            assertTrue(res.isContextOverflow());
+            assertTrue(res.canRetryAfterContextOverflow());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void autoContinuesOnLengthCutoffAndMergesMultiTurnOutputsIntoOne() throws Exception {
+        List<JsonNode> requests = new ArrayList<>();
+        AtomicInteger calls = new AtomicInteger();
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat", exchange -> {
+            try {
+                requests.add(mapper.readTree(exchange.getRequestBody()));
+                int call = calls.incrementAndGet();
+                String json = switch (call) {
+                    case 1 -> """
+                            {"rawText":"Part one of the long answer",
+                             "content":"Part one of the long answer",
+                             "reasoningContent":"","toolCalls":[],"parseErrors":[],
+                             "finishReason":"length","promptTokens":120,"completionTokens":64}
+                            """;
+                    case 2 -> """
+                            {"rawText":"long answer continues seamlessly here.",
+                             "content":"long answer continues seamlessly here.",
+                             "reasoningContent":"","toolCalls":[],"parseErrors":[],
+                             "finishReason":"completed","promptTokens":190,"completionTokens":40}
+                            """;
+                    default -> """
+                            {"rawText":"Follow up ok.",
+                             "content":"Follow up ok.",
+                             "reasoningContent":"","toolCalls":[],"parseErrors":[],
+                             "finishReason":"completed","promptTokens":240,"completionTokens":10}
+                            """;
+                };
+                byte[] resp = json.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            client.setContextWindowTokens(4096);
+            StringBuilder streamed = new StringBuilder();
+            client.setOutputConsumer(streamed::append);
+
+            DirectLlmClient.StreamResult res = client.streamChat("Write a long answer", null, null, null);
+            assertFalse(res.failed);
+            assertFalse(res.hasMoreOutput());
+            assertEquals("Part one of the long answer continues seamlessly here.", res.text);
+            assertEquals("Part one of the long answer continues seamlessly here.", streamed.toString());
+            assertEquals(104, res.outputTokens);
+            assertEquals(190, res.contextInputTokens());
+            assertEquals(2, requests.size());
+
+            // Next user turn should see ONE merged assistant message in history.
+            DirectLlmClient.StreamResult next = client.streamChat("Thanks", null, null, null);
+            assertFalse(next.failed);
+            assertEquals(3, requests.size());
+            JsonNode thirdMsgs = requests.get(2).path("request").path("messages");
+            assertEquals(1, countRole(requests.get(2), "assistant"));
+            assertEquals("Part one of the long answer continues seamlessly here.",
+                    thirdMsgs.get(1).path("content").asText());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void setsHasMoreOutputWhenLocalLengthContinuationsAreExhausted() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat", exchange -> {
+            try {
+                exchange.getRequestBody().readAllBytes();
+                int n = calls.incrementAndGet();
+                String json = "{\"rawText\":\" chunk" + n + "\",\"content\":\" chunk" + n
+                        + "\",\"reasoningContent\":\"\",\"toolCalls\":[],\"parseErrors\":[],"
+                        + "\"finishReason\":\"length\",\"promptTokens\":100,\"completionTokens\":32}";
+                byte[] resp = json.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            client.setContextWindowTokens(8192);
+            client.setOutputConsumer(ignored -> { });
+            DirectLlmClient.StreamResult res = client.streamChat("Keep writing", null, null, null);
+            assertFalse(res.failed, "exhausted continuations should preserve partial merged output");
+            assertTrue(res.hasMoreOutput());
+            assertEquals(5, calls.get());
+            assertEquals(" chunk1 chunk2 chunk3 chunk4 chunk5", res.text);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void mergeContinuationSegmentStripsDoneAndDeduplicatesOverlap() {
+        assertEquals("", DirectLlmClient.mergeContinuationSegment("Already complete.", "DONE"));
+        assertEquals("", DirectLlmClient.mergeContinuationSegment("Already complete.", "  done. "));
+        assertEquals(" world!", DirectLlmClient.mergeContinuationSegment("Hello brave", "brave world!"));
+        assertEquals(" continues cleanly.",
+                DirectLlmClient.mergeContinuationSegment("The first half ends here", "ends here continues cleanly."));
+        assertEquals("First paragraph.\n\nSecond paragraph.",
+                DirectLlmClient.mergeMultiTurnOutputs("First paragraph.", "Second paragraph."));
     }
 
     private int countRole(JsonNode request, String role) {

@@ -66,11 +66,18 @@ public final class MemoryResponseMandate {
     public static final String MARKER = "[kompile] MEMORY MANDATE";
     /** Section header of the per-turn directive inside the turn's {@code <memory_context>}. */
     public static final String TURN_DIRECTIVE_HEADER = "[Memory mandate]\n";
-    static final String TURN_DIRECTIVE = "Before responding to the user, complete a successful `memory` "
-            + "recall (action=recall query=<nonblank topic relevant to this request>). A successful recall "
-            + "with no matches counts. Save durable facts, decisions, or corrections separately "
-            + "(action=save); saving does not satisfy this requirement. Without a successful recall in "
-            + "this turn, your response is held back and you will be asked to give it again.";
+    static final String TURN_DIRECTIVE = "Call `memory` (action=recall query=<nonblank topic "
+            + "relevant to this request>) FIRST and ALONE, and wait for its result before calling "
+            + "Read, Edit, Write, bash, or any other tool (parallel tool calls batched in the same "
+            + "turn as `memory` are blocked until recall completes; if `memory` is deferred, load it "
+            + "via ToolSearch/activate_tools first, then run recall alone). A successful recall with "
+            + "no matches counts. Save durable facts, decisions, or corrections separately "
+            + "(action=save); saving does not satisfy this requirement. Without a successful recall "
+            + "in this turn, your response is held back and you will be asked to give it again.";
+    static final String DIRECT_TURN_DIRECTIVE = "Call `memory` with {\"action\":\"recall\",\"query\":\"<topic>\"} "
+            + "FIRST and ALONE before calling other tools or answering (`memory` is already active — "
+            + "do not call activate_tools to load it). A successful recall with no matches counts; "
+            + "save durable facts separately with action='save'.";
 
     /**
      * Environment variable naming the file a provider's own tool gate reads (OpenCode's guard
@@ -221,8 +228,10 @@ public final class MemoryResponseMandate {
 
     private static boolean isRecallArguments(JsonNode arguments) {
         if (arguments == null || !arguments.isObject()) return false;
+        String action = arguments.path("action").textValue();
         String query = arguments.path("query").textValue();
-        return "recall".equals(arguments.path("action").textValue()) && query != null && !query.isBlank();
+        return ("recall".equals(action) || "search".equals(action))
+                && query != null && !query.isBlank();
     }
 
     /**
@@ -240,12 +249,21 @@ public final class MemoryResponseMandate {
 
     /** The refusal a tool call gets while the turn has no successful recall yet. */
     public static String toolGateRefusal(String toolName) {
+        return toolGateRefusal(toolName, false);
+    }
+
+    /**
+     * Tool-gate refusal tailored for whether {@code memory} is already active in the current
+     * session's toolset (omits ToolSearch/activate_tools noise when memory is already loaded).
+     */
+    public static String toolGateRefusal(String toolName, boolean memoryAlreadyLoaded) {
+        String loadHint = memoryAlreadyLoaded
+                ? " (`memory` is already active — call it directly)."
+                : " If `memory` is not loaded, load it first (ToolSearch select:mcp__kompile__memory, or activate_tools).";
         return MARKER + ": `" + toolName + "` was not run. Complete a successful `memory` recall "
                 + "(action=recall query=<nonblank topic relevant to this request>) before retrying this tool "
                 + "or answering the user. A successful recall with no matches counts; saving is separate "
-                + "and does not count. If `memory` is not loaded, load it first "
-                + "(ToolSearch select:mcp__kompile__memory, or activate_tools). "
-                + "Then retry this call.";
+                + "and does not count." + loadHint + " Then retry this call.";
     }
 
     /**
@@ -341,12 +359,20 @@ public final class MemoryResponseMandate {
 
     /** The instruction fed back to an agent that tried to answer without a successful recall. */
     public static String correctionPrompt(int attempt, int maxCorrections) {
+        return correctionPrompt(attempt, maxCorrections, false);
+    }
+
+    /** Correction prompt tailored for whether {@code memory} is already active in the session. */
+    public static String correctionPrompt(int attempt, int maxCorrections, boolean memoryAlreadyLoaded) {
+        String loadSentence = memoryAlreadyLoaded
+                ? " (`memory` is already active — call it directly, do not call activate_tools).\n"
+                : " If `memory` is not loaded, load it with ToolSearch or activate_tools first.\n";
         return MARKER + " (correction " + attempt + "/" + maxCorrections + "): you tried to end this "
                 + "turn without a successful `memory` recall.\n"
                 + "1. Complete a `memory` recall now (action=recall query=<nonblank topic relevant to this "
                 + "request>). Wait for it to succeed; a successful no-match result counts. Saving durable "
-                + "facts, decisions, or corrections (action=save) is separate and does not count. If `memory` "
-                + "is not loaded, load it with ToolSearch or activate_tools first.\n"
+                + "facts, decisions, or corrections (action=save) is separate and does not count."
+                + loadSentence
                 + "2. Then give your final response to the user again, complete — do not just say "
                 + "you called memory.";
     }
@@ -359,10 +385,16 @@ public final class MemoryResponseMandate {
      * correction is the exception rather than the rule.
      */
     public static String withTurnDirective(String message) {
+        return withTurnDirective(message, false);
+    }
+
+    /** Turn directive variant that omits ToolSearch/activate_tools instructions when memory is already active. */
+    public static String withTurnDirective(String message, boolean memoryAlreadyLoaded) {
         if (message == null || message.isBlank()) return message;
         String request = ReminderManager.stripReminderBlock(message);
         String reminders = message.substring(0, message.length() - request.length());
-        String section = TURN_DIRECTIVE_HEADER + TURN_DIRECTIVE + "\n";
+        String directive = memoryAlreadyLoaded ? DIRECT_TURN_DIRECTIVE : TURN_DIRECTIVE;
+        String section = TURN_DIRECTIVE_HEADER + directive + "\n";
         if (request.startsWith(CONTEXT_OPEN)) {
             int close = request.indexOf(CONTEXT_CLOSE, CONTEXT_OPEN.length());
             if (close >= 0) {

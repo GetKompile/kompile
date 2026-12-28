@@ -171,10 +171,8 @@ public final class SessionChannelInbox {
         writeAtomic(reqFile, MAPPER.writeValueAsBytes(request));
 
         long deadlineNs = System.nanoTime() + Math.max(1_000L, timeout.toMillis()) * 1_000_000L;
-        try (WatchService watcher = FileSystems.getDefault().newWatchService()) {
-            dir.register(watcher,
-                    StandardWatchEventKinds.ENTRY_CREATE,
-                    StandardWatchEventKinds.ENTRY_MODIFY);
+        WatchService watcher = tryOpenWatcher(dir);
+        try {
             while (System.nanoTime() < deadlineNs) {
                 if (Files.isRegularFile(resFile)) {
                     Response response = MAPPER.readValue(resFile.toFile(), Response.class);
@@ -189,10 +187,14 @@ public final class SessionChannelInbox {
                             Instant.now().toString());
                 }
                 long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
-                WatchKey key = watcher.poll(Math.min(2_000L, remainingMs), TimeUnit.MILLISECONDS);
-                if (key != null) {
-                    key.pollEvents();
-                    key.reset();
+                if (watcher != null) {
+                    WatchKey key = watcher.poll(Math.min(2_000L, remainingMs), TimeUnit.MILLISECONDS);
+                    if (key != null) {
+                        key.pollEvents();
+                        key.reset();
+                    }
+                } else {
+                    Thread.sleep(Math.min(50L, remainingMs));
                 }
             }
             Files.deleteIfExists(reqFile);
@@ -203,13 +205,21 @@ public final class SessionChannelInbox {
         } catch (InterruptedException e) {
             Files.deleteIfExists(reqFile);
             throw e;
+        } finally {
+            if (watcher != null) {
+                try {
+                    watcher.close();
+                } catch (IOException ignored) {
+                    // Best effort during cleanup.
+                }
+            }
         }
     }
 
     /**
      * Watches the session channel inbox using OS-native filesystem notifications
-     * ({@link WatchService} / Linux {@code inotify}) with zero polling, invoking
-     * {@code onRequestAvailable} immediately whenever a channel enqueues a new request.
+     * ({@link WatchService} / Linux {@code inotify}) with zero polling, falling back
+     * to a lightweight directory poll if OS watch instances (e.g. Linux inotify) are exhausted.
      */
     public static AutoCloseable watchRequests(
             Path conversationsDir,
@@ -217,14 +227,28 @@ public final class SessionChannelInbox {
             Runnable onRequestAvailable) throws IOException {
         Path dir = inboxDir(conversationsDir, sessionId);
         Files.createDirectories(dir);
-        WatchService watcher = FileSystems.getDefault().newWatchService();
-        dir.register(watcher,
-                StandardWatchEventKinds.ENTRY_CREATE,
-                StandardWatchEventKinds.ENTRY_MODIFY);
+        WatchService watcher = tryOpenWatcher(dir);
         AtomicBoolean active = new AtomicBoolean(true);
         Thread thread = new Thread(() -> {
             // Drain any requests that landed before the watch registered.
             safeInvoke(onRequestAvailable);
+            if (watcher == null) {
+                while (active.get()) {
+                    try {
+                        Thread.sleep(100L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    if (!active.get()) {
+                        break;
+                    }
+                    if (hasPendingRequestFiles(dir)) {
+                        safeInvoke(onRequestAvailable);
+                    }
+                }
+                return;
+            }
             while (active.get()) {
                 WatchKey key;
                 try {
@@ -262,13 +286,52 @@ public final class SessionChannelInbox {
         thread.start();
         return () -> {
             active.set(false);
-            try {
-                watcher.close();
-            } catch (IOException ignored) {
-                // Best effort during shutdown.
+            if (watcher != null) {
+                try {
+                    watcher.close();
+                } catch (IOException ignored) {
+                    // Best effort during shutdown.
+                }
             }
             thread.interrupt();
         };
+    }
+
+    private static WatchService tryOpenWatcher(Path dir) {
+        try {
+            WatchService watcher = FileSystems.getDefault().newWatchService();
+            try {
+                dir.register(watcher,
+                        StandardWatchEventKinds.ENTRY_CREATE,
+                        StandardWatchEventKinds.ENTRY_MODIFY);
+                return watcher;
+            } catch (IOException registerFailure) {
+                try {
+                    watcher.close();
+                } catch (IOException ignored) {
+                    // Best effort cleanup.
+                }
+                return null;
+            }
+        } catch (IOException | UnsupportedOperationException unavailable) {
+            return null;
+        }
+    }
+
+    private static boolean hasPendingRequestFiles(Path dir) {
+        if (!Files.isDirectory(dir)) {
+            return false;
+        }
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "req-*.json")) {
+            for (Path p : stream) {
+                if (Files.isRegularFile(p)) {
+                    return true;
+                }
+            }
+        } catch (IOException ignored) {
+            return false;
+        }
+        return false;
     }
 
     private static void safeInvoke(Runnable runnable) {

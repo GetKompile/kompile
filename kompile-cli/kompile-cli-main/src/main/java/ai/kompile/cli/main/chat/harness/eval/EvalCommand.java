@@ -60,7 +60,16 @@ import java.util.concurrent.Callable;
                 EvalCommand.InspectCommand.class,
                 EvalCommand.CreateCommand.class,
                 EvalCommand.DeleteCommand.class,
-                EvalCommand.CompareCommand.class
+                EvalCommand.CompareCommand.class,
+                BuiltinEvalCommand.class,
+                LongContextEvalCommand.class,
+                GuiGroundingEvalCommand.class,
+                ComputerUseSafetyEvalCommand.class,
+                EvalTrackerCommand.CategoriesCommand.class,
+                EvalTrackerCommand.TrackerCommand.class,
+                EvalTrackerCommand.LeaderboardCommand.class,
+                EvalTrackerCommand.PeerResourcesCommand.class,
+                EvalTrackerCommand.ScheduleCommand.class
         },
         mixinStandardHelpOptions = true
 )
@@ -68,16 +77,25 @@ public class EvalCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
-        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare]");
+        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|categories|tracker|leaderboard|peers-resources|schedule]");
         System.out.println();
-        System.out.println("  run <suite.yaml>    Run an evaluation suite against an agent");
-        System.out.println("  report              Show results from past evaluation runs");
-        System.out.println("  list                List known evaluation suites");
-        System.out.println("  show <run-id>       Show detailed results for a specific run");
-        System.out.println("  inspect <file>      Validate and summarize a suite file");
-        System.out.println("  create <file>       Scaffold a new eval suite file");
-        System.out.println("  delete <run-id>     Delete a stored run result");
-        System.out.println("  compare <a> <b>     Compare two runs side-by-side");
+        System.out.println("  run <suite.yaml>          Run an evaluation suite against an agent");
+        System.out.println("  report                    Show results from past evaluation runs");
+        System.out.println("  list                      List known evaluation suites");
+        System.out.println("  show <run-id>             Show detailed results for a specific run");
+        System.out.println("  inspect <file>            Validate and summarize a suite file");
+        System.out.println("  create <file>             Scaffold a new eval suite file");
+        System.out.println("  delete <run-id>           Delete a stored run result");
+        System.out.println("  compare <a> <b>           Compare two runs side-by-side");
+        System.out.println("  builtin <subcmd>          Run and inspect built-in pure-Java benchmark evals");
+        System.out.println("  long-context [opts]       Run native long-context quality, SLA goodput & $/valid-token eval");
+        System.out.println("  gui-grounding [opts]      Run native computer-use GUI grounding & coordinate-calibration eval");
+        System.out.println("  computer-use-safety [opt] Run native computer-use safety, prompt-injection & unintended-harm eval");
+        System.out.println("  categories [opts]         List eval categories and top-ranked models across local & paired peers");
+        System.out.println("  tracker [opts]            Browse or record tracked eval results across local & paired peers");
+        System.out.println("  leaderboard [opts]        Show per-category model leaderboard across peers");
+        System.out.println("  peers-resources [opts]    Inspect live CPU/RAM/GPU resource availability across peers");
+        System.out.println("  schedule [opts]           Schedule a task by type given peer resources and best model evals");
         return 0;
     }
 

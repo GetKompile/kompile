@@ -194,6 +194,11 @@ public class TaskTool implements CliTool {
                         + "Recursive delegation remains disabled.");
         props.putObject("purpose").put("type", "string").put("description",
                 "Workflow routing purpose (active workflow teams only): which participant should handle this task.");
+        props.putObject("task_type").put("type", "string").put("description",
+                "Optional eval category / task type (coding, reasoning, grounding, long-context, memory, computer-use, structured-data, multilingual, throughput, general). "
+                        + "When supplied without explicit model+provider (or with model='auto'), PeerTaskScheduler automatically selects the best peer and model given live resource availability.");
+        props.putObject("local_only").put("type", "boolean").put("default", false).put("description",
+                "When using peer-scheduled task_type / model='auto', restrict candidates to locally hosted models on local or paired peers.");
         props.putObject("background").put("type", "boolean").put("default", true).put("description",
                 "Background by default so the parent continues immediately; the final result "
                         + "arrives as a system message on completion. Set false to wait for the result. "
@@ -249,7 +254,7 @@ public class TaskTool implements CliTool {
         if (params.hasNonNull("agent")) {
             return ToolResult.error("Chat task uses agent_type/role for a Kompile-managed child, with provider/authentication_method for routing; CLI agent selection requires the MCP task tool.");
         }
-        for (String selector : List.of("model", "thinking", "provider", "authentication_method", "credential", "role", "purpose", "name")) {
+        for (String selector : List.of("model", "thinking", "provider", "authentication_method", "credential", "role", "purpose", "name", "task_type")) {
             if (params.hasNonNull(selector) && !params.get(selector).isTextual()) {
                 return ToolResult.error(selector + " must be a string");
             }
@@ -261,6 +266,8 @@ public class TaskTool implements CliTool {
         String credential = params.path("credential").asText("").trim();
         String roleName = params.path("role").asText("").trim();
         String name = params.path("name").asText("").trim();
+        String taskType = params.path("task_type").asText("").trim();
+        boolean localOnly = params.path("local_only").asBoolean(false);
         Long tokenBudget = params.hasNonNull("token_budget") && params.get("token_budget").isNumber()
                 ? params.get("token_budget").asLong() : null;
         var costNode = params.get("cost_budget_usd");
@@ -326,6 +333,22 @@ public class TaskTool implements CliTool {
                         .map(AgentConfig::getName)
                         .collect(Collectors.joining(", "));
                 return ToolResult.error("Unknown subagent type: " + agentType + ". Available: " + available);
+            }
+        }
+        ai.kompile.cli.main.sync.PeerTaskRouteResolver.ResolvedRoute scheduledRoute = null;
+        if (workflow == null) {
+            scheduledRoute = ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveForTask(
+                    context != null ? context.getWorkingDirectory() : null,
+                    taskType, model, provider, roleName.isEmpty() ? agentType : roleName,
+                    desc + " " + prompt, localOnly, null, null).orElse(null);
+            if (scheduledRoute != null) {
+                provider = scheduledRoute.provider();
+                model = scheduledRoute.model();
+                if (context != null) {
+                    context.emitOutput("  [PeerScheduler " + scheduledRoute.category().id()
+                            + " -> peer=" + scheduledRoute.peer()
+                            + " model=" + model + " provider=" + provider + "]");
+                }
             }
         }
         if (!model.isEmpty() && !subagentConfig.isModelAllowed(model)) {
@@ -400,6 +423,9 @@ public class TaskTool implements CliTool {
             if (participant != null) {
                 metadata.put("workflow", workflow.team().name());
                 metadata.put("workflowParticipant", participant.id());
+            }
+            if (scheduledRoute != null) {
+                metadata.putAll(scheduledRoute.toMetadataMap());
             }
             return ToolResult.success("subagent:" + agentType, result, metadata);
         } catch (Exception e) {

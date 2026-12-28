@@ -37,6 +37,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 /**
@@ -293,6 +298,21 @@ final class CorpusSchemaUnifier {
             UnifiedCrawlJob job,
             String corpusSnapshotId,
             CrawlLlmDispatcher dispatcher) {
+        return unifyWithTopicBindings(
+                passageTexts, inventory, configuredSchema, deterministicGraphSchema,
+                topicEvidence, job, corpusSnapshotId, dispatcher, 1);
+    }
+
+    UnificationResult unifyWithTopicBindings(
+            Map<String, String> passageTexts,
+            CorpusSchemaCandidates.Inventory inventory,
+            GraphSchema configuredSchema,
+            GraphSchema deterministicGraphSchema,
+            CorpusTopicEvidence topicEvidence,
+            UnifiedCrawlJob job,
+            String corpusSnapshotId,
+            CrawlLlmDispatcher dispatcher,
+            int batchParallelism) {
         GraphSchema configuredWithBaseline =
                 SchemaHierarchyVocabulary.withBaseline(configuredSchema);
         GraphSchema deterministicConceptSchema =
@@ -346,15 +366,15 @@ final class CorpusSchemaUnifier {
             runTypePass(
                     CorpusSchemaPromptBuilder.TypePass.NODE_TYPES,
                     batches, ontology, boundTopicEvidence, job, corpusSnapshotId,
-                    dispatcher, maxValidationRetries, observedEntityTypes);
+                    dispatcher, maxValidationRetries, observedEntityTypes, batchParallelism);
             relationshipDiscovery = discoverRelationshipWitnesses(
                     batches, ontology, job, corpusSnapshotId,
-                    dispatcher, maxValidationRetries);
+                    dispatcher, maxValidationRetries, batchParallelism);
         }
 
         addMissingRelationshipSignatures(
                 ontology, establishedSchema, signatureBatches, job,
-                corpusSnapshotId, dispatcher, maxValidationRetries, observedEntityTypes);
+                corpusSnapshotId, dispatcher, maxValidationRetries, observedEntityTypes, batchParallelism);
 
         // Preserve an explicit empty relationship vocabulary as closed. Null means unspecified/open;
         // an empty list means the prepass found no allowed predicates and later extraction must abstain.
@@ -379,7 +399,7 @@ final class CorpusSchemaUnifier {
             CrawlLlmDispatcher dispatcher,
             int maxValidationRetries) {
         runTypePass(pass, batches, ontology, topicEvidence, job, corpusSnapshotId,
-                dispatcher, maxValidationRetries, new LinkedHashMap<>());
+                dispatcher, maxValidationRetries, new LinkedHashMap<>(), 1);
     }
 
     private static void runTypePass(
@@ -391,11 +411,12 @@ final class CorpusSchemaUnifier {
             String corpusSnapshotId,
             CrawlLlmDispatcher dispatcher,
             int maxValidationRetries,
-            Map<String, String> observedEntityTypes) {
+            Map<String, String> observedEntityTypes,
+            int batchParallelism) {
         Map<TypeProposal, List<Map<String, String>>> sourceEvidence = new LinkedHashMap<>();
         Map<TypeProposal, Integer> proposalSupport = discoverTypeProposals(
                 pass, batches, ontology, topicEvidence, job, corpusSnapshotId,
-                dispatcher, maxValidationRetries, observedEntityTypes, sourceEvidence);
+                dispatcher, maxValidationRetries, observedEntityTypes, sourceEvidence, batchParallelism);
         if (pass == CorpusSchemaPromptBuilder.TypePass.NODE_TYPES) {
             // Node grounding is unchanged: validated source evidence is mandatory, and the
             // lexical gate remains the ranking/fallback signal for node consolidation.
@@ -543,6 +564,12 @@ final class CorpusSchemaUnifier {
         return Collections.unmodifiableMap(selected);
     }
 
+    private record SignatureBatchOutcome(
+            List<String> patterns,
+            String failure,
+            RuntimeException fatalError) {
+    }
+
     private static void addMissingRelationshipSignatures(
             CrawlOntology ontology,
             GraphSchema authoritativeSchema,
@@ -551,7 +578,8 @@ final class CorpusSchemaUnifier {
             String corpusSnapshotId,
             CrawlLlmDispatcher dispatcher,
             int maxValidationRetries,
-            Map<String, String> observedEntityTypes) {
+            Map<String, String> observedEntityTypes,
+            int batchParallelism) {
         GraphSchema frozen = ontology.snapshot();
         Set<String> authoritativeRelations = typeNames(
                 CorpusSchemaPromptBuilder.TypePass.RELATIONSHIP_TYPES, authoritativeSchema);
@@ -565,19 +593,22 @@ final class CorpusSchemaUnifier {
                 .toList();
         if (relationCandidates.isEmpty()) return;
 
-        // Prioritize endpoint options by classification-observed types. The signature pass's
-        // role framing makes the model draw unrelated types (observed: EVENT, CONCEPT) from a
-        // full-vocabulary table; evidence-anchored ordering keeps the types the corpus actually
-        // classified in the same options table, without removing any trusted type.
+        // Prioritize endpoint options by classification-observed types that belong to the frozen
+        // schema vocabulary. Filtering against validEndpointSet prevents unconsolidated raw
+        // category nouns from inflating pairCoveredEndpointPages into a quadratic batch blowup.
         List<String> endpointValues = typeLabels(
                 CorpusSchemaPromptBuilder.TypePass.NODE_TYPES, frozen).stream()
                 .map(CorpusSchemaUnifier::canonicalName)
                 .distinct()
                 .sorted()
                 .toList();
+        Set<String> validEndpointSet = new LinkedHashSet<>(endpointValues);
         Set<String> observedLabels = new LinkedHashSet<>();
         for (String label : observedEntityTypes.values()) {
-            if (hasText(label)) observedLabels.add(label);
+            String canonical = canonicalName(label);
+            if (hasText(canonical) && validEndpointSet.contains(canonical)) {
+                observedLabels.add(canonical);
+            }
         }
         List<String> orderedEndpoints = new ArrayList<>(observedLabels);
         endpointValues.stream().filter(v -> !observedLabels.contains(v)).forEach(orderedEndpoints::add);
@@ -588,12 +619,6 @@ final class CorpusSchemaUnifier {
             return;
         }
 
-        // Deterministic host-side derivation first: when the classification sample observed
-        // exactly two typed entities whose surface forms co-occur with the relation verb in one
-        // passage (name before verb = source, name after = target), the signature follows from
-        // the same evidence the model call would use — without exposing an option table the
-        // model can misread. Predicates this derivation cannot ground fall through to the
-        // bounded model fallback below.
         Set<String> acceptedPatterns = new LinkedHashSet<>();
         List<String> failures = new ArrayList<>();
         List<String> modelPredicates = new ArrayList<>();
@@ -615,12 +640,11 @@ final class CorpusSchemaUnifier {
                     + ", endpointTypes=" + endpointValues.size()
                     + ", evidence=" + evidenceValues.size() + ")");
         }
-        for (int batchIndex = 0; batchIndex < optionBatches.size(); batchIndex++) {
+        List<SignatureBatchOutcome> outcomes = runIndexedBatches(optionBatches.size(), batchParallelism, batchIndex -> {
             EndpointSignatureOptions options = optionBatches.get(batchIndex);
             String basePrompt = CorpusSchemaPromptBuilder.buildEndpointSignatureBinding(
                     options.promptView());
             String validationErrors = null;
-            boolean batchSucceeded = false;
             for (int attempt = 1; attempt <= maxValidationRetries + 1; attempt++) {
                 String prompt = attempt == 1 ? basePrompt : endpointSignatureRepairPrompt(
                         basePrompt, validationErrors, attempt, maxValidationRetries + 1);
@@ -633,15 +657,17 @@ final class CorpusSchemaUnifier {
                                     endpointSignatureRequest(prompt, options), TASK_TYPE, job, scope),
                             options, batches, frozen);
                 } catch (RuntimeException failure) {
-                    CrawlLlmDispatcher.rethrowServingFailure(failure);
+                    try {
+                        CrawlLlmDispatcher.rethrowServingFailure(failure);
+                    } catch (RuntimeException fatal) {
+                        return new SignatureBatchOutcome(List.of(), null, fatal);
+                    }
                     parsed = new EndpointSignatureParseResult(
                             List.of(), List.of("[SCHEMA_ENDPOINT_SIGNATURE] "
                                     + conciseMessage(failure)));
                 }
                 if (parsed.valid()) {
-                    acceptedPatterns.addAll(parsed.patterns());
-                    batchSucceeded = true;
-                    break;
+                    return new SignatureBatchOutcome(parsed.patterns(), null, null);
                 }
                 validationErrors = conciseValidationErrors(parsed.errors());
                 if (attempt <= maxValidationRetries) {
@@ -650,10 +676,19 @@ final class CorpusSchemaUnifier {
                             optionBatches.size(), attempt, maxValidationRetries + 1, validationErrors);
                 }
             }
-            if (!batchSucceeded) {
-                failures.add("batch " + (batchIndex + 1) + ": "
-                        + (validationErrors == null ? "unknown endpoint signature failure"
-                        : validationErrors));
+            return new SignatureBatchOutcome(
+                    List.of(),
+                    "batch " + (batchIndex + 1) + ": "
+                            + (validationErrors == null ? "unknown endpoint signature failure" : validationErrors),
+                    null);
+        });
+        for (SignatureBatchOutcome outcome : outcomes) {
+            if (outcome.fatalError() != null) {
+                throw outcome.fatalError();
+            }
+            acceptedPatterns.addAll(outcome.patterns());
+            if (outcome.failure() != null) {
+                failures.add(outcome.failure());
             }
         }
 
@@ -688,24 +723,44 @@ final class CorpusSchemaUnifier {
         List<List<String>> evidencePages = boundedPages(evidenceValues, MAX_ENDPOINT_EVIDENCE_OPTIONS);
         int pagesPerPredicate = Math.max(endpointPages.size(), evidencePages.size());
         long expectedBatches = (long) relationshipValues.size() * pagesPerPredicate;
-        if (expectedBatches > MAX_ENDPOINT_SIGNATURE_BATCHES) {
+        if (expectedBatches <= MAX_ENDPOINT_SIGNATURE_BATCHES) {
+            List<EndpointSignatureOptions> result = new ArrayList<>((int) expectedBatches);
+            for (String relationship : relationshipValues) {
+                for (int page = 0; page < pagesPerPredicate; page++) {
+                    List<String> endpoints = endpointPages.get(
+                            Math.min(page, endpointPages.size() - 1));
+                    List<String> evidence = evidencePages.get(
+                            Math.min(page, evidencePages.size() - 1));
+                    result.add(new EndpointSignatureOptions(
+                            indexedOptions(List.of(relationship)),
+                            indexedOptions(endpoints),
+                            indexedEvidenceOptions(evidence)));
+                }
+            }
+            return List.copyOf(result);
+        }
+        // Large-corpus fallback: keep every predicate within budget by selecting its most relevant
+        // evidence pages instead of failing the entire semantic extraction pass.
+        int maxPagesPerPredicate = Math.max(endpointPages.size(),
+                Math.max(1, MAX_ENDPOINT_SIGNATURE_BATCHES / Math.max(1, relationshipValues.size())));
+        long cappedBatches = (long) relationshipValues.size() * maxPagesPerPredicate;
+        if (cappedBatches > MAX_ENDPOINT_SIGNATURE_BATCHES) {
             throw new IllegalStateException("Endpoint signature batch budget exceeded: "
-                    + expectedBatches + " > " + MAX_ENDPOINT_SIGNATURE_BATCHES
+                    + cappedBatches + " > " + MAX_ENDPOINT_SIGNATURE_BATCHES
                     + " (predicates=" + relationshipValues.size()
                     + ", endpointTypes=" + endpointValues.size()
                     + ", evidence=" + evidenceValues.size() + ")");
         }
-        List<EndpointSignatureOptions> result = new ArrayList<>((int) expectedBatches);
+        int maxEvidencePerPredicate = maxPagesPerPredicate * MAX_ENDPOINT_EVIDENCE_OPTIONS;
+        List<EndpointSignatureOptions> result = new ArrayList<>((int) cappedBatches);
         for (String relationship : relationshipValues) {
-            for (int page = 0; page < pagesPerPredicate; page++) {
-                // A predicate gets one bounded table per page. When one dimension has fewer pages,
-                // repeat its complete selection instead of taking a predicate/type/evidence
-                // cross-product. Endpoint pages are pair-covered: every source/target combination
-                // occurs in at least one table without exposing an unbounded endpoint cross-product.
-                List<String> endpoints = endpointPages.get(
-                        Math.min(page, endpointPages.size() - 1));
-                List<String> evidence = evidencePages.get(
-                        Math.min(page, evidencePages.size() - 1));
+            List<String> relevantEvidence = selectEvidenceForPredicate(
+                    relationship, evidenceValues, maxEvidencePerPredicate);
+            List<List<String>> relEvidencePages = boundedPages(relevantEvidence, MAX_ENDPOINT_EVIDENCE_OPTIONS);
+            int relPages = Math.max(endpointPages.size(), relEvidencePages.size());
+            for (int page = 0; page < relPages; page++) {
+                List<String> endpoints = endpointPages.get(Math.min(page, endpointPages.size() - 1));
+                List<String> evidence = relEvidencePages.get(Math.min(page, relEvidencePages.size() - 1));
                 result.add(new EndpointSignatureOptions(
                         indexedOptions(List.of(relationship)),
                         indexedOptions(endpoints),
@@ -713,6 +768,53 @@ final class CorpusSchemaUnifier {
             }
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * Selects up to {@code maxOptions} evidence fragments for one predicate, preferring fragments
+     * that mention content tokens from the predicate name (e.g., {@code DIRECTED_BY} -> "directed")
+     * while preserving corpus order on ties. Avoids multiplying every predicate across hundreds of
+     * unrelated corpus chunks on large corpora.
+     */
+    private static List<String> selectEvidenceForPredicate(
+            String predicate, List<String> evidenceValues, int maxOptions) {
+        if (evidenceValues == null || evidenceValues.size() <= maxOptions) {
+            return evidenceValues == null ? List.of() : evidenceValues;
+        }
+        List<String> tokens = Arrays.stream(predicate.toLowerCase(Locale.ROOT).split("_"))
+                .filter(tok -> tok.length() >= 3 && !STOPWORD_SCHEMA_LABELS.contains(tok.toUpperCase(Locale.ROOT)))
+                .toList();
+        if (tokens.isEmpty()) {
+            return List.copyOf(evidenceValues.subList(0, maxOptions));
+        }
+        List<Integer> matched = new ArrayList<>();
+        List<Integer> unmatched = new ArrayList<>();
+        for (int i = 0; i < evidenceValues.size(); i++) {
+            String lower = evidenceValues.get(i).toLowerCase(Locale.ROOT);
+            boolean hit = false;
+            for (String tok : tokens) {
+                String stem = tok.length() > 5 ? tok.substring(0, tok.length() - 1) : tok;
+                if (lower.contains(tok) || lower.contains(stem)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                matched.add(i);
+            } else {
+                unmatched.add(i);
+            }
+        }
+        List<String> selected = new ArrayList<>(maxOptions);
+        for (int idx : matched) {
+            if (selected.size() >= maxOptions) break;
+            selected.add(evidenceValues.get(idx));
+        }
+        for (int idx : unmatched) {
+            if (selected.size() >= maxOptions) break;
+            selected.add(evidenceValues.get(idx));
+        }
+        return List.copyOf(selected);
     }
 
     /**
@@ -1585,6 +1687,67 @@ final class CorpusSchemaUnifier {
                 null, null, corpusSnapshotId, null, 0, 0);
     }
 
+    private record TypeBatchOutcome(
+            Set<TypeProposal> proposals,
+            Map<TypeProposal, List<Map<String, String>>> evidence,
+            Map<String, String> observedEntityTypes,
+            String failure,
+            RuntimeException fatalError) {
+    }
+
+    private record WitnessBatchOutcome(
+            boolean completed,
+            boolean exhausted,
+            List<RelationshipWitness> witnesses,
+            List<String> failures,
+            List<String> recoveredDiagnostics,
+            RuntimeException fatalError) {
+    }
+
+    private static <T> List<T> runIndexedBatches(int count, int parallelism, IntFunction<T> worker) {
+        if (count <= 0) {
+            return List.of();
+        }
+        int threads = Math.max(1, Math.min(parallelism, count));
+        if (threads == 1) {
+            List<T> results = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                results.add(worker.apply(i));
+            }
+            return results;
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, "kompile-schema-batch");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<Future<T>> futures = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                final int idx = i;
+                futures.add(pool.submit(() -> worker.apply(idx)));
+            }
+            List<T> results = new ArrayList<>(count);
+            for (Future<T> future : futures) {
+                try {
+                    results.add(future.get());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted during schema discovery batch", interrupted);
+                } catch (ExecutionException exec) {
+                    Throwable cause = exec.getCause();
+                    if (cause instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new IllegalStateException("Schema discovery batch failed", cause);
+                }
+            }
+            return results;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private static Map<TypeProposal, Integer> discoverTypeProposals(
             CorpusSchemaPromptBuilder.TypePass pass,
             List<Map<String, String>> batches,
@@ -1595,19 +1758,20 @@ final class CorpusSchemaUnifier {
             CrawlLlmDispatcher dispatcher,
             int maxValidationRetries,
             Map<String, String> observedEntityTypes,
-            Map<TypeProposal, List<Map<String, String>>> sourceEvidence) {
-        List<String> failures = new ArrayList<>();
-        Map<TypeProposal, Integer> proposalSupport = new LinkedHashMap<>();
-        for (int batchIndex = 0; batchIndex < batches.size(); batchIndex++) {
+            Map<TypeProposal, List<Map<String, String>>> sourceEvidence,
+            int batchParallelism) {
+        GraphSchema snapshot = ontology.snapshot();
+        List<TypeBatchOutcome> outcomes = runIndexedBatches(batches.size(), batchParallelism, batchIndex -> {
+            Map<String, String> localObserved = new LinkedHashMap<>();
             try {
                 String basePrompt = CorpusSchemaPromptBuilder.build(
-                        batches.get(batchIndex), ontology.snapshot(), pass, topicEvidence);
+                        batches.get(batchIndex), snapshot, pass, topicEvidence);
                 String validationErrors = null;
                 boolean batchSucceeded = false;
                 NodeProposalAccumulator nodeCandidates = pass == CorpusSchemaPromptBuilder.TypePass.NODE_TYPES
-                        ? new NodeProposalAccumulator(ontology.snapshot()) : null;
+                        ? new NodeProposalAccumulator(snapshot) : null;
                 RelationshipProposalAccumulator relationshipCandidates = nodeCandidates == null
-                        ? new RelationshipProposalAccumulator(ontology.snapshot()) : null;
+                        ? new RelationshipProposalAccumulator(snapshot) : null;
                 for (int attempt = 1; attempt <= maxValidationRetries + 1; attempt++) {
                     String prompt = attempt == 1
                             ? basePrompt
@@ -1622,16 +1786,10 @@ final class CorpusSchemaUnifier {
                     int bootstrapCandidates = 0;
                     if (pass == CorpusSchemaPromptBuilder.TypePass.NODE_TYPES && attempt == 1
                             && !windows.isEmpty()) {
-                        // Extraction-first bootstrap: one bounded classification sample per
-                        // discovery batch, before schema framing enters the conversation. Its
-                        // proposals flow into the same evidence/support structures, so
-                        // consolidation, support counting, and freeze treat both sources
-                        // identically. Only malformed sample content is non-fatal;
-                        // model execution failures must stop the prepass.
                         bootstrapCandidates = classificationSampleProposals(
-                                windows, ontology.snapshot(), batchEvidence, new LinkedHashMap<>(),
+                                windows, snapshot, batchEvidence, new LinkedHashMap<>(),
                                 job, corpusSnapshotId, batchIndex + 1, dispatcher,
-                                observedEntityTypes);
+                                localObserved);
                         for (var entry : batchEvidence.entrySet()) {
                             nodeCandidates.accept(Map.of("nodeTypes", List.of(Map.of(
                                     "label", entry.getKey().label(), "parentType", entry.getKey().classification(),
@@ -1643,7 +1801,7 @@ final class CorpusSchemaUnifier {
                     if (relationshipCandidates != null) relationshipCandidates.beginAttempt();
                     CorpusSchemaResponseParser.ParseResult parsed = parseStructured(
                             dispatcher.promptStructuredWithCapacityFallback(
-                                    structuredRequest(prompt, pass, false, ontology.snapshot(), windows.keySet()), TASK_TYPE, job, scope),
+                                    structuredRequest(prompt, pass, false, snapshot, windows.keySet()), TASK_TYPE, job, scope),
                             pass, arguments -> {
                                 if (pass != CorpusSchemaPromptBuilder.TypePass.NODE_TYPES) {
                                     return relationshipCandidates.accept(arguments);
@@ -1652,24 +1810,18 @@ final class CorpusSchemaUnifier {
                             });
                     {
                         GraphSchema returned = nodeCandidates != null ? nodeCandidates.returnedSchema() : relationshipCandidates.returnedSchema();
-                        logDiscoveryOutcome(pass, returned, withoutAuthoritativeTypes(pass, returned, ontology.snapshot()),
-                                ontology.snapshot(), parsed.errors(), job.getJobId(), corpusSnapshotId,
+                        logDiscoveryOutcome(pass, returned, withoutAuthoritativeTypes(pass, returned, snapshot),
+                                snapshot, parsed.errors(), job.getJobId(), corpusSnapshotId,
                                 batchIndex + 1, attempt, bootstrapCandidates);
                     }
                     if (!parsed.valid()) {
                         validationErrors = conciseValidationErrors(parsed.errors());
                     } else {
                         GraphSchema novelTypes = withoutAuthoritativeTypes(
-                                pass, parsed.schema(), ontology.snapshot());
+                                pass, parsed.schema(), snapshot);
                         List<String> errors = typeResponseErrors(
-                                pass, novelTypes, ontology.snapshot(), false, Set.of());
+                                pass, novelTypes, snapshot, false, Set.of());
                         if (errors.isEmpty()) {
-                            // Relationship design-discovery is superseded by the witness
-                            // pipeline (discoverRelationshipWitnesses); this path only serves
-                            // the node pass now, where lexical grounding stays a ranking/fallback
-                            // signal rather than an admission gate.
-                            // Evidence accompanies the proposal, never its support key. One batch
-                            // contributes at most once regardless of repeated rows or evidence spans.
                             batchSucceeded = true;
                             break;
                         }
@@ -1685,13 +1837,13 @@ final class CorpusSchemaUnifier {
                                 maxValidationRetries + 1, validationErrors);
                     }
                 }
+                Set<TypeProposal> localProposals = new LinkedHashSet<>();
+                Map<TypeProposal, List<Map<String, String>>> localEvidence = new LinkedHashMap<>();
                 if (nodeCandidates != null && !nodeCandidates.proposals().isEmpty()) {
-                    // Count a validated candidate once per source batch, not once per retry,
-                    // duplicate row, or bootstrap/discovery route.
-                    nodeCandidates.proposals().forEach(proposal -> proposalSupport.merge(proposal, 1, Integer::sum));
+                    localProposals.addAll(nodeCandidates.proposals());
                     String evidenceBatch = corpusSnapshotId + ":batch:" + (batchIndex + 1);
                     nodeCandidates.evidence().forEach((proposal, spans) -> {
-                        List<Map<String, String>> retained = sourceEvidence.computeIfAbsent(proposal, ignored -> new ArrayList<>());
+                        List<Map<String, String>> retained = localEvidence.computeIfAbsent(proposal, ignored -> new ArrayList<>());
                         for (var span : spans) {
                             Map<String, String> cited = Map.of("sourceId", evidenceBatch + ":" + span.sourceId(), "quote", span.quote());
                             if (!retained.contains(cited)) retained.add(cited);
@@ -1705,7 +1857,7 @@ final class CorpusSchemaUnifier {
                     batchSucceeded = true;
                 }
                 if (relationshipCandidates != null && !relationshipCandidates.proposals().isEmpty()) {
-                    relationshipCandidates.proposals().forEach(proposal -> proposalSupport.merge(proposal, 1, Integer::sum));
+                    localProposals.addAll(relationshipCandidates.proposals());
                     if (!relationshipCandidates.rejected().isEmpty()) {
                         log.warn("[SCHEMA_PARTIAL_RELATION_BATCH] job={} batch={} retained={} quarantined={} rejected={}",
                                 job.getJobId(), batchIndex + 1, relationshipCandidates.proposals(),
@@ -1718,25 +1870,50 @@ final class CorpusSchemaUnifier {
                             ? "Corpus type validation failed without diagnostics"
                             : validationErrors);
                 }
+                return new TypeBatchOutcome(localProposals, localEvidence, localObserved, null, null);
             } catch (ClassificationModelFailure modelFailure) {
-                throw modelFailure;
+                return new TypeBatchOutcome(Set.of(), Map.of(), localObserved, null, modelFailure);
             } catch (RuntimeException modelFailure) {
-                CrawlLlmDispatcher.rethrowServingFailure(modelFailure);
-                failures.add("batch " + (batchIndex + 1) + ": " + conciseMessage(modelFailure));
+                try {
+                    CrawlLlmDispatcher.rethrowServingFailure(modelFailure);
+                } catch (RuntimeException fatal) {
+                    return new TypeBatchOutcome(Set.of(), Map.of(), localObserved, null, fatal);
+                }
+                String failureMsg = "batch " + (batchIndex + 1) + ": " + conciseMessage(modelFailure);
                 log.warn(
                         "[Job {}] Corpus {} induction failed for snapshot {} batch {}/{}; "
                                 + "the type pre-pass will fail after remaining batch diagnostics: {}",
                         job.getJobId(), passLabel(pass), corpusSnapshotId,
                         batchIndex + 1, batches.size(), conciseMessage(modelFailure));
+                return new TypeBatchOutcome(Set.of(), Map.of(), localObserved, failureMsg, null);
             }
+        });
+
+        List<String> failures = new ArrayList<>();
+        Map<TypeProposal, Integer> proposalSupport = new LinkedHashMap<>();
+        for (TypeBatchOutcome outcome : outcomes) {
+            outcome.observedEntityTypes().forEach(observedEntityTypes::putIfAbsent);
+            if (outcome.fatalError() != null) {
+                throw outcome.fatalError();
+            }
+            if (outcome.failure() != null) {
+                failures.add(outcome.failure());
+                continue;
+            }
+            outcome.proposals().forEach(proposal -> proposalSupport.merge(proposal, 1, Integer::sum));
+            outcome.evidence().forEach((proposal, citedList) -> {
+                List<Map<String, String>> retained = sourceEvidence.computeIfAbsent(proposal, ignored -> new ArrayList<>());
+                for (Map<String, String> cited : citedList) {
+                    if (!retained.contains(cited)) retained.add(cited);
+                }
+            });
         }
         if (!failures.isEmpty()) {
             throw new IllegalStateException(
                     "Corpus " + passLabel(pass) + " induction failed for snapshot "
                             + corpusSnapshotId + ": " + String.join("; ", failures));
         }
-        return java.util.Collections.unmodifiableMap(
-                new LinkedHashMap<>(proposalSupport));
+        return Collections.unmodifiableMap(new LinkedHashMap<>(proposalSupport));
     }
 
     /**
@@ -1786,26 +1963,24 @@ final class CorpusSchemaUnifier {
             UnifiedCrawlJob job,
             String corpusSnapshotId,
             CrawlLlmDispatcher dispatcher,
-            int maxValidationRetries) {
+            int maxValidationRetries,
+            int batchParallelism) {
         String jobId = hasText(job.getJobId()) ? job.getJobId() : "crawl";
-        List<RelationshipWitness> witnesses = new ArrayList<>();
-        List<String> failures = new ArrayList<>();
-        List<String> recoveredDiagnostics = new ArrayList<>();
-        int exhaustedBatches = 0;
-        int completedBatches = 0;
-        for (int batchIndex = 0; batchIndex < batches.size(); batchIndex++) {
+        GraphSchema snapshot = ontology.snapshot();
+        List<WitnessBatchOutcome> outcomes = runIndexedBatches(batches.size(), batchParallelism, batchIndex -> {
             Map<String, String> windows = CorpusSchemaPromptBuilder.discoveryWindows(
                     batches.get(batchIndex));
             String scope = corpusSnapshotId + ":rel:" + (batchIndex + 1);
             RelationshipWitnessAccumulator accumulator =
                     new RelationshipWitnessAccumulator(windows, scope);
             String basePrompt = CorpusSchemaPromptBuilder.buildRelationshipWitnessDiscovery(
-                    windows, ontology.snapshot(),
+                    windows, snapshot,
                     List.copyOf(SchemaHierarchyVocabulary.CONNECTION_FAMILIES));
             String validationErrors = null;
-            // Explicit terminal outcome for this batch; the loop must set one of these.
             boolean batchCompleted = false;
             boolean batchExhausted = false;
+            List<String> localFailures = new ArrayList<>();
+            List<String> localRecovered = new ArrayList<>();
             for (int attempt = 1; attempt <= maxValidationRetries + 1; attempt++) {
                 String prompt = attempt == 1
                         ? basePrompt
@@ -1821,7 +1996,6 @@ final class CorpusSchemaUnifier {
                                     TASK_TYPE, job, callScope),
                             WITNESS_TOOL_NAME);
                     if (arguments == null) {
-                        // Missing/wrong tool call or empty envelope: repairable, not abstention.
                         parsed = new RelationshipWitnessAccumulator.BatchResult(
                                 List.of(), List.of(), List.of(
                                         "[WITNESS_MISSING_CALL] required " + WITNESS_TOOL_NAME
@@ -1831,26 +2005,23 @@ final class CorpusSchemaUnifier {
                         parsed = accumulator.accept(arguments);
                     }
                 } catch (RuntimeException failure) {
-                    CrawlLlmDispatcher.rethrowServingFailure(failure);
-                    // Unsupported backend / infrastructure / programming errors are not
-                    // discovery outcomes: record and let exhaustion report them.
-                    failures.add("batch " + (batchIndex + 1) + " attempt " + attempt + ": "
+                    try {
+                        CrawlLlmDispatcher.rethrowServingFailure(failure);
+                    } catch (RuntimeException fatal) {
+                        return new WitnessBatchOutcome(false, false, List.of(), localFailures, localRecovered, fatal);
+                    }
+                    localFailures.add("batch " + (batchIndex + 1) + " attempt " + attempt + ": "
                             + conciseMessage(failure));
                     continue;
                 }
                 switch (parsed.status()) {
-                    case VALID_EMPTY -> {
-                        batchCompleted = true;
-                    }
-                    case RETAINED_CLEAN -> {
-                        batchCompleted = true;
-                    }
+                    case VALID_EMPTY -> batchCompleted = true;
+                    case RETAINED_CLEAN -> batchCompleted = true;
                     case RETAINED_WITH_ERRORS -> {
-                        // Valid siblings survive; dropped rows get one bounded repair.
                         if (attempt <= maxValidationRetries
                                 && !isWitnessRepetition(parsed)) {
                             validationErrors = conciseValidationErrors(parsed.errors());
-                            recoveredDiagnostics.addAll(parsed.errors());
+                            localRecovered.addAll(parsed.errors());
                             continue;
                         }
                         if (isWitnessRepetition(parsed)
@@ -1864,7 +2035,7 @@ final class CorpusSchemaUnifier {
                                     attempt, maxValidationRetries + 1);
                             continue;
                         }
-                        recoveredDiagnostics.addAll(parsed.errors());
+                        localRecovered.addAll(parsed.errors());
                         batchCompleted = true;
                     }
                     case ALL_ROWS_DROPPED -> {
@@ -1883,7 +2054,7 @@ final class CorpusSchemaUnifier {
                             validationErrors = conciseValidationErrors(parsed.errors());
                             continue;
                         }
-                        failures.add("batch " + (batchIndex + 1) + " exhausted: "
+                        localFailures.add("batch " + (batchIndex + 1) + " exhausted: "
                                 + validationErrors);
                         batchExhausted = true;
                     }
@@ -1892,21 +2063,37 @@ final class CorpusSchemaUnifier {
                             validationErrors = conciseValidationErrors(parsed.errors());
                             continue;
                         }
-                        failures.add("batch " + (batchIndex + 1) + " exhausted: "
+                        localFailures.add("batch " + (batchIndex + 1) + " exhausted: "
                                 + validationErrors);
                         batchExhausted = true;
                     }
                 }
                 break;
             }
-            if (batchCompleted) {
+            return new WitnessBatchOutcome(
+                    batchCompleted,
+                    !batchCompleted,
+                    batchCompleted ? accumulator.witnesses() : List.of(),
+                    localFailures,
+                    localRecovered,
+                    null);
+        });
+
+        List<RelationshipWitness> witnesses = new ArrayList<>();
+        List<String> failures = new ArrayList<>();
+        List<String> recoveredDiagnostics = new ArrayList<>();
+        int exhaustedBatches = 0;
+        int completedBatches = 0;
+        for (WitnessBatchOutcome outcome : outcomes) {
+            if (outcome.fatalError() != null) {
+                throw outcome.fatalError();
+            }
+            failures.addAll(outcome.failures());
+            recoveredDiagnostics.addAll(outcome.recoveredDiagnostics());
+            if (outcome.completed()) {
                 completedBatches++;
-                witnesses.addAll(accumulator.witnesses());
-            } else if (batchExhausted) {
-                exhaustedBatches++;
-                // Partial evidence from earlier attempts is still retained above.
+                witnesses.addAll(outcome.witnesses());
             } else {
-                // Loop ended without a terminal outcome (e.g. runtime failures every attempt).
                 exhaustedBatches++;
             }
         }

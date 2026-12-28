@@ -77,9 +77,34 @@ struct HarnessContextBudget: Equatable, Codable {
     let sessionId: String
     let usedTokens: Int
     let maxTokens: Int
+    let modelMaxContextWindow: Int
+    let inputBudgetTokens: Int
+    let maxOutputTokens: Int
     let percentUsed: Double
     let autoCompactEnabled: Bool
     let messageCount: Int
+
+    init(
+        sessionId: String,
+        usedTokens: Int,
+        maxTokens: Int,
+        modelMaxContextWindow: Int = 0,
+        inputBudgetTokens: Int = 0,
+        maxOutputTokens: Int = 8_192,
+        percentUsed: Double,
+        autoCompactEnabled: Bool,
+        messageCount: Int
+    ) {
+        self.sessionId = sessionId
+        self.usedTokens = usedTokens
+        self.maxTokens = maxTokens
+        self.modelMaxContextWindow = modelMaxContextWindow
+        self.inputBudgetTokens = inputBudgetTokens
+        self.maxOutputTokens = maxOutputTokens
+        self.percentUsed = percentUsed
+        self.autoCompactEnabled = autoCompactEnabled
+        self.messageCount = messageCount
+    }
 }
 
 struct HarnessChatTurnMessage: Identifiable, Equatable {
@@ -197,6 +222,32 @@ struct HarnessPeerChatsResponse: Equatable, Codable {
     let peerErrors: [String]
 }
 
+struct HarnessPeerComputerResponse: Equatable, Codable {
+    let ok: Bool
+    let peer: String
+    let hostname: String
+    let action: String
+    let backend: String
+    let available: Bool
+    let sandboxed: Bool
+    let screenWidth: Int
+    let screenHeight: Int
+    let detail: String
+    let output: String
+    let error: String
+    let imageMimeType: String
+    let imageDataUrl: String
+    let imageWidth: Int
+    let imageHeight: Int
+
+    var imageBase64: String {
+        if let idx = imageDataUrl.firstIndex(of: ",") {
+            return String(imageDataUrl[imageDataUrl.index(after: idx)...])
+        }
+        return imageDataUrl
+    }
+}
+
 struct HarnessPeerChatToolUse: Identifiable, Equatable, Codable {
     let id: String
     let callId: String
@@ -287,6 +338,11 @@ struct HarnessSessionSettings: Equatable, Codable {
     var mode: String = "normal"
     var autoCompactEnabled: Bool = true
     var autoCompactThresholdPct: Int = 80
+    var contextWindowTokens: Int = 0
+    var maxOutputTokens: Int = 0
+    var effectiveContextWindow: Int = 0
+    var modelMaxContextWindow: Int = 0
+    var localMode: String = "tiered"
     var planMode: Bool = false
     var thinking: String = "off"
 }
@@ -502,6 +558,7 @@ protocol MobileHarnessGateway {
     func renameSession(sessionId: String, title: String) async -> Result<Void, Error>
     func clearSessionContext(sessionId: String) async -> Result<Void, Error>
     func deleteSession(sessionId: String) async -> Result<Void, Error>
+    func readSessionMessages(sessionId: String) async -> [HarnessChatTurnMessage]
     func fetchContextBudget(sessionId: String) async -> HarnessContextBudget
     func compactSession(sessionId: String) async -> Result<String, Error>
     func startChatTurn(
@@ -570,6 +627,7 @@ protocol MobileHarnessGateway {
     func fetchPeerInbox(peerName: String) async -> [HarnessPeerInboxItem]
     func fetchPeerChats(peerName: String, query: String, source: String, limit: Int) async -> Result<HarnessPeerChatsResponse, Error>
     func readPeerChat(peerName: String, sessionId: String, source: String, limit: Int, before: Int?) async -> Result<HarnessPeerChatTranscript, Error>
+    func peerComputerAction(peerName: String, subAction: String, extra: [String: Any]) async -> Result<HarnessPeerComputerResponse, Error>
 
     func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error>
     func controlHostProcess(peerName: String, action: String, processId: String?, command: String?) async -> Result<String, Error>
@@ -826,13 +884,54 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         return Self.voidResult(res)
     }
 
+    func readSessionMessages(sessionId: String) async -> [HarnessChatTurnMessage] {
+        let res = await callRaw(method: "sessions.read", params: ["sessionId": sessionId])
+        let data = Self.payload(res)
+        let turns = (data["turns"] as? [[String: Any]]) ?? []
+        return turns.map { item in
+            let role = Self.str(item, "role", fallback: "assistant")
+            let rawContent = Self.str(item, "content")
+            let displayContent: String
+            if role == "compaction" {
+                displayContent = Self.formatCompactionLabel(rawContent)
+            } else {
+                displayContent = rawContent
+            }
+            return HarnessChatTurnMessage(
+                role: role,
+                content: displayContent,
+                thinking: Self.str(item, "thinking")
+            )
+        }
+    }
+
+    private static func formatCompactionLabel(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return raw.isEmpty ? "Context compacted" : raw
+        }
+        let before = (obj["tokensBefore"] as? Int) ?? 0
+        let after = (obj["tokensAfter"] as? Int) ?? 0
+        let strategy = (obj["strategy"] as? String) ?? ""
+        if before > 0 || after > 0 {
+            let tag = strategy.isEmpty ? "" : " (\(strategy))"
+            return "Context compacted\(tag): ~\(before) -> ~\(after) tokens"
+        }
+        return "Context compacted"
+    }
+
     func fetchContextBudget(sessionId: String) async -> HarnessContextBudget {
         let res = await callRaw(method: "chat.context_budget", params: ["sessionId": sessionId])
         let data = Self.payload(res)
+        let used = Self.int(data, "estimatedTokens", fallback: Self.int(data, "usedTokens"))
+        let maxTok = Self.int(data, "contextWindowTokens", fallback: Self.int(data, "maxTokens", fallback: 128_000))
         return HarnessContextBudget(
             sessionId: sessionId,
-            usedTokens: Self.int(data, "usedTokens"),
-            maxTokens: Self.int(data, "maxTokens", fallback: 128_000),
+            usedTokens: used,
+            maxTokens: maxTok,
+            modelMaxContextWindow: Self.int(data, "modelMaxContextWindow", fallback: maxTok),
+            inputBudgetTokens: Self.int(data, "inputBudgetTokens", fallback: 0),
+            maxOutputTokens: Self.int(data, "maxOutputTokens", fallback: 8_192),
             percentUsed: (data["percentUsed"] as? Double) ?? 0.0,
             autoCompactEnabled: (data["autoCompactEnabled"] as? Bool) ?? true,
             messageCount: Self.int(data, "messageCount")
@@ -843,7 +942,8 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         let res = await callRaw(method: "chat.compact", params: ["sessionId": sessionId])
         if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
         let data = Self.payload(res)
-        return .success(Self.str(data, "summary", fallback: "Session compacted."))
+        let msg = Self.str(data, "message", fallback: Self.str(data, "summary", fallback: "Session compacted."))
+        return .success(msg)
     }
 
     func startChatTurn(
@@ -887,15 +987,20 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         let data = Self.payload(res)
         let items = (data["events"] as? [[String: Any]]) ?? (res["events"] as? [[String: Any]]) ?? []
         return items.map { item in
-            HarnessChatEvent(
+            let textVal = Self.str(
+                item,
+                "text",
+                fallback: Self.str(item, "delta", fallback: Self.str(item, "message"))
+            )
+            return HarnessChatEvent(
                 type: Self.str(item, "type"),
-                text: Self.str(item, "text", fallback: Self.str(item, "delta")),
+                text: textVal,
                 callId: Self.str(item, "callId"),
                 toolName: Self.str(item, "toolName", fallback: Self.str(item, "name")),
                 argsJson: Self.str(item, "argsJson", fallback: "{}"),
                 error: Self.str(item, "error"),
-                inputTokens: Self.int(item, "inputTokens"),
-                outputTokens: Self.int(item, "outputTokens")
+                inputTokens: Self.int(item, "inputTokens", fallback: Self.int(item, "promptTokens")),
+                outputTokens: Self.int(item, "outputTokens", fallback: Self.int(item, "completionTokens"))
             )
         }
     }
@@ -1023,26 +1128,44 @@ final class KompileHarnessGateway: MobileHarnessGateway {
     }
 
     func fetchSessionSettings(sessionId: String) async -> HarnessSessionSettings {
-        let data = Self.payload(await callRaw(method: "sessions.state_get", params: ["sessionId": sessionId]))
+        let stateData = Self.payload(await callRaw(method: "sessions.state_get", params: ["sessionId": sessionId]))
+        let acRes = Self.payload(await callRaw(method: "settings.autocompact_get"))
+        let ac = (acRes["autoCompact"] as? [String: Any]) ?? [:]
+        let thresholdFrac = (ac["threshold"] as? Double) ?? 0.80
+        let thresholdPct = max(50, min(95, Int((thresholdFrac * 100.0).rounded())))
         return HarnessSessionSettings(
-            mode: Self.str(data, "mode", fallback: "normal"),
-            autoCompactEnabled: (data["autoCompactEnabled"] as? Bool) ?? true,
-            autoCompactThresholdPct: Self.int(data, "autoCompactThresholdPct", fallback: 80),
-            planMode: (data["planMode"] as? Bool) ?? false,
-            thinking: Self.str(data, "thinking", fallback: "off")
+            mode: Self.str(stateData, "mode", fallback: "normal"),
+            autoCompactEnabled: (ac["enabled"] as? Bool) ?? true,
+            autoCompactThresholdPct: thresholdPct,
+            contextWindowTokens: Self.int(ac, "contextWindowTokens"),
+            maxOutputTokens: Self.int(ac, "maxOutputTokens"),
+            effectiveContextWindow: Self.int(ac, "effectiveContextWindow"),
+            modelMaxContextWindow: Self.int(ac, "modelMaxContextWindow"),
+            localMode: Self.str(ac, "localMode", fallback: "tiered"),
+            planMode: (stateData["planMode"] as? Bool) ?? false,
+            thinking: Self.str(stateData, "thinking", fallback: "off")
         )
     }
 
     func saveSessionSettings(sessionId: String, settings: HarnessSessionSettings) async -> Result<Void, Error> {
-        let res = await callRaw(method: "sessions.state_set", params: [
+        let stateRes = await callRaw(method: "sessions.state_set", params: [
             "sessionId": sessionId,
             "mode": settings.mode,
-            "autoCompactEnabled": settings.autoCompactEnabled,
-            "autoCompactThresholdPct": settings.autoCompactThresholdPct,
             "planMode": settings.planMode,
             "thinking": settings.thinking
         ])
-        return Self.voidResult(res)
+        if let err = Self.errorMessage(stateRes) {
+            return .failure(HarnessGatewayError.rpcFailed(err))
+        }
+        let acParams: [String: Any] = [
+            "enabled": settings.autoCompactEnabled,
+            "threshold": "\(max(50, min(95, settings.autoCompactThresholdPct)))%",
+            "contextWindowTokens": settings.contextWindowTokens > 0 ? "\(settings.contextWindowTokens)" : "auto",
+            "maxOutputTokens": settings.maxOutputTokens > 0 ? "\(settings.maxOutputTokens)" : "auto",
+            "localMode": settings.localMode.isEmpty ? "tiered" : settings.localMode
+        ]
+        let acRes = await callRaw(method: "settings.autocompact_set", params: acParams)
+        return Self.voidResult(acRes)
     }
 
     func fetchReminders() async -> [HarnessReminder] {
@@ -1330,6 +1453,28 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         let res = await callRaw(method: "peer.execute", params: params)
         if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
         return .success(Self.parsePeerChatTranscript(Self.payload(res), fallbackPeer: peerName, fallbackSessionId: sessionId, fallbackSource: source))
+    }
+
+    func peerComputerAction(peerName: String, subAction: String, extra: [String: Any] = [:]) async -> Result<HarnessPeerComputerResponse, Error> {
+        var params: [String: Any] = [
+            "action": "host_computer",
+            "subAction": subAction,
+            "peer": peerName,
+            "confirmed": true,
+            "withScreenshot": true
+        ]
+        for (k, v) in extra {
+            params[k] = v
+        }
+        let res = await callRaw(method: "peer.execute", params: params)
+        let parsed = Self.parsePeerComputerResponse(Self.payload(res), fallbackPeer: peerName)
+        if !parsed.ok, !parsed.error.isEmpty {
+            return .failure(HarnessGatewayError.rpcFailed(parsed.error))
+        }
+        if let err = Self.errorMessage(res) {
+            return .failure(HarnessGatewayError.rpcFailed(err))
+        }
+        return .success(parsed)
     }
 
     func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error> {
@@ -1823,6 +1968,30 @@ final class KompileHarnessGateway: MobileHarnessGateway {
             count: int(data, "count", fallback: chats.count),
             chats: chats,
             peerErrors: errors
+        )
+    }
+
+    static func parsePeerComputerResponse(_ data: [String: Any], fallbackPeer: String = "") -> HarnessPeerComputerResponse {
+        let ok = (data["ok"] as? Bool) ?? false
+        let img = (data["image"] as? [String: Any]) ?? [:]
+        let detail = str(data, "detail")
+        return HarnessPeerComputerResponse(
+            ok: ok,
+            peer: str(data, "peer", fallback: fallbackPeer),
+            hostname: str(data, "hostname"),
+            action: str(data, "action", fallback: "status"),
+            backend: str(data, "backend"),
+            available: (data["available"] as? Bool) ?? false,
+            sandboxed: (data["sandboxed"] as? Bool) ?? false,
+            screenWidth: int(data, "screenWidth", fallback: 0),
+            screenHeight: int(data, "screenHeight", fallback: 0),
+            detail: detail,
+            output: str(data, "output"),
+            error: str(data, "error", fallback: ok ? "" : detail),
+            imageMimeType: str(img, "mimeType"),
+            imageDataUrl: str(img, "dataUrl"),
+            imageWidth: int(img, "width", fallback: 0),
+            imageHeight: int(img, "height", fallback: 0)
         )
     }
 

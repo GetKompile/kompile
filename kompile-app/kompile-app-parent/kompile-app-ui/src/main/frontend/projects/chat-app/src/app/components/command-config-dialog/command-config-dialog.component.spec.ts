@@ -608,6 +608,47 @@ describe('Session configuration: the CLI setup wizard for this chat', () => {
     expect(element('[data-testid="queue-edit-error"]').textContent).toContain('Refused');
   });
 
+  it('edits and saves process enforcer and build enforcer regex bans and preserves refused drafts', async () => {
+    let savedProc = { menu: 'process-enforcer' as const, enabled: true, bannedPatterns: ['pkill\\s+-9'] };
+    const savedBuild = { menu: 'build-enforcer' as const, enabled: true, bannedPatterns: ['mvn.*deploy'], builtInBuildTools: ['gradle', 'mvn'] };
+    await open({ menu: 'model', provider: 'openai' }, standardCatalog, undefined, () => of({
+      menu: 'config', available: true,
+      processEnforcer: savedProc,
+      buildEnforcer: savedBuild
+    }));
+
+    expect(element('[data-testid="process-enforcer-persisted"]').textContent).toContain('pkill\\s+-9');
+    expect(element('[data-testid="build-enforcer-persisted"]').textContent).toContain('mvn.*deploy');
+
+    // Edit and save process enforcer
+    element('[data-testid="process-enforcer-edit"]').click(); await settle();
+    await input('[data-testid="process-enforcer-bans"]', 'pkill\\s+-9\ndocker\\s+system\\s+prune');
+    element('[data-testid="process-enforcer-save"]').click(); await settle();
+    expect(data.dispatch).toHaveBeenCalledWith('/process-enforcer save '
+      + JSON.stringify({ enabled: true, bannedPatterns: ['pkill\\s+-9', 'docker\\s+system\\s+prune'] }));
+    savedProc = { menu: 'process-enforcer', enabled: true, bannedPatterns: ['pkill\\s+-9', 'docker\\s+system\\s+prune'] };
+    outcomes.next({
+      command: '/process-enforcer', ok: true, status: 'COMPLETED', text: 'Saved', exit: 0,
+      data: savedProc
+    });
+    await settle();
+    expect(element('[data-testid="process-enforcer-persisted"]').textContent).toContain('docker\\s+system\\s+prune');
+
+    // Edit build enforcer with invalid regex refusal preserves draft + shows error
+    element('[data-testid="build-enforcer-edit"]').click(); await settle();
+    await input('[data-testid="build-enforcer-bans"]', '[unclosed');
+    element('[data-testid="build-enforcer-save"]').click(); await settle();
+    expect(data.dispatch).toHaveBeenCalledWith('/build-enforcer save '
+      + JSON.stringify({ enabled: true, bannedPatterns: ['[unclosed'] }));
+    outcomes.next({
+      command: '/build-enforcer', ok: false, status: 'INVALID',
+      text: "Invalid regex pattern '[unclosed': Unclosed character class", exit: 2
+    });
+    await settle();
+    expect(element('[data-testid="policy-error"]').textContent).toContain('Invalid regex pattern');
+    expect(element('[data-testid="build-enforcer-bans"]').value).toBe('[unclosed');
+  });
+
   it('reseeds from the chat when the selector above the chat changes the model', async () => {
     await open({ menu: 'model', provider: 'openai' }, standardCatalog);
     setupSession.calls.reset();

@@ -201,6 +201,8 @@ public class ToolRegistryFactory {
         registry.register(new WebFetchTool());
         registry.register(new WebSearchTool());
         registry.register(new BrowserTool());
+        registry.register(new ComputerTool());
+        registry.register(new PhoneTool());
         registry.register(new ChannelTool(baseUrl, objectMapper));
         registry.register(new IntegrationsTool(baseUrl));
 
@@ -330,8 +332,9 @@ public class ToolRegistryFactory {
                 () -> chatConfig != null ? chatConfig : ChatConfig.loadOrFromEnv(resolvedWorkingDirectory)));
         registry.setSubagentRunner(subagentRunner);
 
-        // Evaluation tool
+        // Evaluation tools
         registerGuarded(registry, highMemoryGuard, new EvalTool());
+        registerGuarded(registry, highMemoryGuard, new BuiltinEvalTool());
 
         // Role management tool (exposed as MCP tool for subagent coordination)
         if (roleManager != null) {

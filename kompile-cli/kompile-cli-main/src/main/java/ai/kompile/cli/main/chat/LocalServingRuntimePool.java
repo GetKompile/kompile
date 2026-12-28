@@ -61,6 +61,7 @@ public final class LocalServingRuntimePool {
     public static final String SPECULATIVE_DRAFTER_PROPERTY = "kompile.local.serving.speculativeDrafter";
     public static final String MAX_SPECULATIVE_TOKENS_PROPERTY = "kompile.local.serving.maxSpeculativeTokens";
     public static final String DRAFT_MODEL_PATH_PROPERTY = "kompile.local.serving.draftModelPath";
+    public static final String MTP_HEAD_PATH_PROPERTY = "kompile.local.serving.mtpHeadPath";
     public static final String DECODE_STRATEGY_PROPERTY = "kompile.local.serving.decodeStrategy";
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
@@ -398,6 +399,9 @@ public final class LocalServingRuntimePool {
         if (effective.draftModelPath() != null) {
             options.put("draftModelPath", effective.draftModelPath());
         }
+        if (effective.mtpHeadPath() != null) {
+            options.put("mtpHeadPath", effective.mtpHeadPath());
+        }
         if (effective.decodeStrategy() != null) {
             options.put("decodeStrategy", effective.decodeStrategy());
         }
@@ -469,6 +473,9 @@ public final class LocalServingRuntimePool {
         String draftModelPath = resolveNullableParsedString(
                 options, "draftModelPath", DRAFT_MODEL_PATH_PROPERTY,
                 persisted.draftModelPath(), LocalModelRuntimeConfig::parseDraftModelPathSetting);
+        String mtpHeadPath = resolveNullableParsedString(
+                options, "mtpHeadPath", MTP_HEAD_PATH_PROPERTY,
+                persisted.mtpHeadPath(), LocalModelRuntimeConfig::parseDraftModelPathSetting);
         String decodeStrategy = resolveNullableParsedString(
                 options, "decodeStrategy", DECODE_STRATEGY_PROPERTY,
                 persisted.decodeStrategy(), LocalModelRuntimeConfig::parseDecodeStrategySetting);
@@ -479,7 +486,7 @@ public final class LocalServingRuntimePool {
                 enablePersistentPrefixCache,
                 kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
                 null, null, maxNewTokens,
-                speculativeDrafter, maxSpeculativeTokens, draftModelPath, decodeStrategy);
+                speculativeDrafter, maxSpeculativeTokens, draftModelPath, decodeStrategy, mtpHeadPath);
     }
 
     /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */

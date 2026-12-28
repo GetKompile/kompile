@@ -157,6 +157,45 @@ class ResumeToolRecentAndBatchTest {
         assertEquals(0, output.path("failed").asInt());
     }
 
+    @Test
+    void recentDoesNotMutateLocalSearchScopeAndSearchSupportsScopeParameter() throws Exception {
+        Path currentDir = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
+        Path otherDir = tempDir.resolve("other-project").toAbsolutePath().normalize();
+        java.nio.file.Files.createDirectories(otherDir);
+
+        ChatHistory local = new ChatHistory("local-scope-session");
+        local.open("(local)", "coder", false, currentDir);
+        local.logUserMessage("local session prompt");
+        local.logAssistantMessage("local reply", 0, 0);
+        local.close();
+
+        ChatHistory remote = new ChatHistory("other-scope-session");
+        remote.open("(local)", "coder", false, otherDir);
+        remote.logUserMessage("other project prompt");
+        remote.logAssistantMessage("other reply", 0, 0);
+        remote.close();
+
+        ResumeTool tool = new ResumeTool(null, null, null, null, null, new ConversationReader());
+
+        // Calling 'recent' inspects all projects, but must NOT permanently turn off local scoping for 'search'.
+        ToolResult recentRes = tool.execute(MAPPER.readTree("{\"action\": \"recent\", \"limit\": 5}"), null);
+        assertFalse(recentRes.isError(), recentRes.getOutput());
+
+        ToolResult localSearch = tool.execute(MAPPER.readTree("{\"action\": \"search\"}"), null);
+        assertFalse(localSearch.isError(), localSearch.getOutput());
+        String localOut = localSearch.getOutput();
+        assertTrue(localOut.contains("local-scope-session"), localOut);
+        assertFalse(localOut.contains("other-scope-session"),
+                "Default search after recent must remain scoped to current directory: " + localOut);
+
+        ToolResult allSearch = tool.execute(MAPPER.readTree("{\"action\": \"search\", \"scope\": \"all\"}"), null);
+        assertFalse(allSearch.isError(), allSearch.getOutput());
+        String allOut = allSearch.getOutput();
+        assertTrue(allOut.contains("local-scope-session"), allOut);
+        assertTrue(allOut.contains("other-scope-session"),
+                "scope=all search must include sessions from other projects: " + allOut);
+    }
+
     /**
      * Plant a resumable kompile transcript under the isolated home using the
      * real ChatHistory writer so the format always matches what the tool reads.

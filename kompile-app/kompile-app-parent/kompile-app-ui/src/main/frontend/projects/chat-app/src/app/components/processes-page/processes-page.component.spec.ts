@@ -26,6 +26,9 @@ describe('ProcessesPageComponent', () => {
       'showDurableSubagent',
       'getSubagentBreakdown',
       'saveSubagentConfig',
+      'getEnforcers',
+      'saveProcessEnforcer',
+      'saveBuildEnforcer',
       'listLogs',
       'readLog'
     ]);
@@ -163,6 +166,32 @@ describe('ProcessesPageComponent', () => {
       ok: true,
       message: 'Subagent configuration saved.'
     }));
+    serviceSpy.getEnforcers.and.returnValue(of({
+      ok: true,
+      processEnforcer: {
+        menu: 'process-enforcer',
+        enabled: true,
+        bannedPatterns: ['pkill\\s+-9'],
+        path: '/home/user/.kompile/config/process-enforcer-config.json'
+      },
+      buildEnforcer: {
+        menu: 'build-enforcer',
+        enabled: true,
+        bannedPatterns: ['mvn.*deploy'],
+        builtInBuildTools: ['gradle', 'mvn'],
+        path: '/home/user/.kompile/config/build-enforcer-config.json'
+      }
+    }));
+    serviceSpy.saveProcessEnforcer.and.returnValue(of({
+      ok: true,
+      message: 'Process Enforcer configuration saved; applies immediately.',
+      config: { enabled: true, bannedPatterns: ['pkill\\s+-9', 'rm\\s+-rf'] }
+    }));
+    serviceSpy.saveBuildEnforcer.and.returnValue(of({
+      ok: true,
+      message: 'Build Enforcer configuration saved; applies immediately.',
+      config: { enabled: false, bannedPatterns: ['mvn.*deploy'], builtInBuildTools: ['gradle', 'mvn'] }
+    }));
     serviceSpy.listLogs.and.returnValue(of({
       ok: true,
       scope: 'all',
@@ -248,6 +277,23 @@ describe('ProcessesPageComponent', () => {
     comp.subMaxConcurrent = -1;
     comp.saveSubagentConfig();
     expect(serviceSpy.saveSubagentConfig).toHaveBeenCalledWith(jasmine.objectContaining({ maxConcurrent: -1 }));
+
+    expect(comp.processEnforcerBansText).toBe('pkill\\s+-9');
+    expect(comp.buildEnforcerBansText).toBe('mvn.*deploy');
+
+    comp.processEnforcerBansText = 'pkill\\s+-9\nrm\\s+-rf';
+    comp.saveProcessEnforcer();
+    expect(serviceSpy.saveProcessEnforcer).toHaveBeenCalledWith({
+      enabled: true,
+      bannedPatterns: ['pkill\\s+-9', 'rm\\s+-rf']
+    });
+
+    comp.buildEnforcerEnabled = false;
+    comp.saveBuildEnforcer();
+    expect(serviceSpy.saveBuildEnforcer).toHaveBeenCalledWith({
+      enabled: false,
+      bannedPatterns: ['mvn.*deploy']
+    });
   });
 
   it('browses managed process logs, switches read/search modes, and jumps from Tab 0', () => {
@@ -365,6 +411,6 @@ describe('ProcessesPageComponent', () => {
       '[data-testid="logs-configure-log-level-link"]'
     );
     expect(logLevelLink).toBeTruthy();
-    expect(logLevelLink?.getAttribute('href')).toBe('#/sources?tab=local-models&section=diagnostics');
+    expect(logLevelLink?.getAttribute('href')).toBe('#/models?section=diagnostics');
   });
 });

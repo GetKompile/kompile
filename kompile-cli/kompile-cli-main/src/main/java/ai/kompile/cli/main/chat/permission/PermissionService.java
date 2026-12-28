@@ -114,6 +114,10 @@ public class PermissionService {
         d.put("judge_control", PermissionLevel.ASK);
         // Hooks configure and execute automatic shell commands, even around read-only tools.
         d.put("hooks", PermissionLevel.ASK);
+        // Desktop computer use directly drives pointer/keyboard; require explicit approval by default.
+        d.put("computer", PermissionLevel.ASK);
+        // Mobile phone use directly drives device touch/UI automation; require explicit approval by default.
+        d.put("phone", PermissionLevel.ASK);
 
         // Subagent spawning is allowed
         d.put("task", PermissionLevel.ALLOW);

@@ -91,6 +91,13 @@
             <version>${nd4j.version}</version>
         </dependency>
 
+        <!-- SafeTensors sidecar MTP / EAGLE-1/2 / EAGLE-3 external predictor head provider SPI. -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>samediff-pipeline-safetensors</artifactId>
+            <version>${nd4j.version}</version>
+        </dependency>
+
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-pipelines-framework-api</artifactId>

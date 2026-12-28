@@ -154,4 +154,13 @@ class ScriptEnforcerPolicyTest {
         assertNull(ShellMandatePolicy.evaluateCommand("script_manager", "python3 whatever"));
         assertNull(ShellMandatePolicy.evaluateCommand("grep", "python3"));
     }
+
+    @Test
+    void compilerRejectionGuidesToScriptManagerNotBuildTool() {
+        String msg = ScriptEnforcerPolicy.headViolation("javac");
+        assertNotNull(msg);
+        assertTrue(msg.contains("script_manager"), msg);
+        assertTrue(msg.contains("`script` tool"), msg);
+        assertTrue(msg.contains("do not pass `javac` to `build`"), msg);
+    }
 }

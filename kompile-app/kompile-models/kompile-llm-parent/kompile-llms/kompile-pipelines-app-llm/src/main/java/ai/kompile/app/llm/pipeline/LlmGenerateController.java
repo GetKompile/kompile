@@ -82,7 +82,7 @@ public class LlmGenerateController {
 
     private static final Logger logger = LoggerFactory.getLogger(LlmGenerateController.class);
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
-    static final int MAX_REQUEST_MAX_TOKENS = 4096;
+    static final int MAX_REQUEST_MAX_TOKENS = 32768;
 
     private final SameDiffLanguageModelImpl languageModel;
 
@@ -118,7 +118,10 @@ public class LlmGenerateController {
         Integer maxTokens;
         SameDiffLanguageModelImpl.SamplingOverrides overrides;
         try {
-            maxTokens = requestedMaxTokens(request.get("maxTokens"), effectiveMaxTokensCeiling());
+            Object rawMax = request.get("maxTokens");
+            if (rawMax == null) rawMax = request.get("maxOutputTokens");
+            if (rawMax == null) rawMax = request.get("max_tokens");
+            maxTokens = requestedMaxTokens(rawMax, effectiveMaxTokensCeiling());
             overrides = parseSamplingOverrides(request);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.ok(errorResponse(e.getMessage()));
@@ -160,6 +163,12 @@ public class LlmGenerateController {
                     generatedText, totalTimeMs, languageModel.getLastGenerationMetrics()));
         } catch (ContinuousBatchScheduler.QueueFullException qfe) {
             return queueFullResponse(qfe);
+        } catch (StructuredChatLanguageModel.ContextLengthExceededException contextExceeded) {
+            Map<String, Object> body = errorResponse(contextExceeded.getMessage());
+            body.put("errorKind", "CONTEXT_LENGTH_EXCEEDED");
+            body.put("promptTokens", contextExceeded.promptTokens());
+            body.put("maxContextLength", contextExceeded.maxContextLength());
+            return ResponseEntity.ok(body);
         } catch (Exception e) {
             logger.error("POST /api/llm/generate: generation failed for model '{}'",
                     languageModel.getLoadedModelId(), e);
@@ -272,7 +281,10 @@ public class LlmGenerateController {
         Integer maxTokens;
         SameDiffLanguageModelImpl.SamplingOverrides overrides;
         try {
-            maxTokens = requestedMaxTokens(request.get("maxTokens"), effectiveMaxTokensCeiling());
+            Object rawMax = request.get("maxTokens");
+            if (rawMax == null) rawMax = request.get("maxOutputTokens");
+            if (rawMax == null) rawMax = request.get("max_tokens");
+            maxTokens = requestedMaxTokens(rawMax, effectiveMaxTokensCeiling());
             overrides = parseSamplingOverrides(request);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.ok(structuredErrorResponse(e.getMessage()));
@@ -346,6 +358,15 @@ public class LlmGenerateController {
             // here: any other UnsupportedOperationException is a backend failure.
             Map<String, Object> body = structuredErrorResponse(imageUnsupported.getMessage());
             body.put("errorKind", "IMAGE_INPUT_UNSUPPORTED");
+            if (request.get("correlation") != null) {
+                body.put("correlation", request.get("correlation"));
+            }
+            return ResponseEntity.ok(body);
+        } catch (StructuredChatLanguageModel.ContextLengthExceededException contextExceeded) {
+            Map<String, Object> body = structuredErrorResponse(contextExceeded.getMessage());
+            body.put("errorKind", "CONTEXT_LENGTH_EXCEEDED");
+            body.put("promptTokens", contextExceeded.promptTokens());
+            body.put("maxContextLength", contextExceeded.maxContextLength());
             if (request.get("correlation") != null) {
                 body.put("correlation", request.get("correlation"));
             }
@@ -444,8 +465,15 @@ public class LlmGenerateController {
         if (rawRespFmt instanceof Map<?, ?> fmtMap) {
             Object nestedSchema = fmtMap.get("json_schema") != null ? fmtMap.get("json_schema") : fmtMap.get("jsonSchema");
             if (nestedSchema instanceof Map<?, ?> schemaMap && !schemaMap.isEmpty()) {
+                // Unwrap OpenAI-style envelope: {"type":"json_schema","json_schema":{"name":"...","strict":true,"schema":{...}}}
+                Map<?, ?> effectiveSchema = schemaMap;
+                Object wrappedSchema = schemaMap.get("schema");
+                if (wrappedSchema instanceof Map<?, ?> innerSchema && !innerSchema.isEmpty()
+                        && !schemaMap.containsKey("properties") && !schemaMap.containsKey("type")) {
+                    effectiveSchema = innerSchema;
+                }
                 @SuppressWarnings("unchecked")
-                Map<String, Object> typed = (Map<String, Object>) schemaMap;
+                Map<String, Object> typed = (Map<String, Object>) effectiveSchema;
                 constraint = new JsonSchemaConstraint(typed);
             } else {
                 Object fmtType = fmtMap.get("type");

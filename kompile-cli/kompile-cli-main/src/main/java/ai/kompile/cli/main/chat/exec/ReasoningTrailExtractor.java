@@ -204,6 +204,12 @@ public final class ReasoningTrailExtractor {
         if (lower.startsWith("mcp__kompile__")) {
             return lower.substring("mcp__kompile__".length());
         }
+        if (lower.startsWith("mcp_kompile_")) {
+            return lower.substring("mcp_kompile_".length());
+        }
+        if (lower.startsWith("kompile_")) {
+            return lower.substring("kompile_".length());
+        }
         int lastDoubleUnderscore = lower.lastIndexOf("__");
         if (lastDoubleUnderscore >= 0 && lastDoubleUnderscore + 2 < lower.length()) {
             return lower.substring(lastDoubleUnderscore + 2);

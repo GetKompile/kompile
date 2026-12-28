@@ -771,6 +771,7 @@ public final class ChatModelPipelineRunner {
                                Consumer<String> chunkConsumer,
                                NativeChatModels.CallObserver callObserver) throws Exception {
         Object schema = firstObject(pipeline.processor().get("jsonSchema"), pipeline.chunkerOptions().get("jsonSchema"));
+        NativeChatModels.GenerationOptions generationOptions = generationOptions(pipeline);
         return NativeChatModels.call(root, selection, prompt,
                 stringOption(pipeline, "systemPrompt", DEFAULT_SYSTEM_PROMPT), attachments,
                 schema == null ? null : MAPPER.valueToTree(schema),
@@ -778,7 +779,30 @@ public final class ChatModelPipelineRunner {
                 intOption(pipeline, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS, 1_000, 20_000_000),
                 chunkConsumer,
                 stringOption(pipeline, "promptCacheKey", null),
-                callObserver);
+                callObserver,
+                generationOptions);
+    }
+
+    private static NativeChatModels.GenerationOptions generationOptions(
+            LocalCrawlCapabilities.ResolvedPipeline pipeline) {
+        int maxOut = optionalIntOption(pipeline, "maxOutputTokens", 1, 1_000_000);
+        if (maxOut <= 0) {
+            maxOut = optionalIntOption(pipeline, "max_tokens", 1, 1_000_000);
+        }
+        Double temperature = optionalDoubleOption(pipeline, "temperature", 0.0, 2.0);
+        Double topP = optionalDoubleOption(pipeline, "topP", 0.0, 1.0);
+        if (topP == null) {
+            topP = optionalDoubleOption(pipeline, "top_p", 0.0, 1.0);
+        }
+        Object rawRespFmt = firstObject(
+                firstObject(pipeline.processor().get("responseFormat"), pipeline.processor().get("response_format")),
+                firstObject(pipeline.chunkerOptions().get("responseFormat"), pipeline.chunkerOptions().get("response_format")));
+        com.fasterxml.jackson.databind.JsonNode responseFormat = rawRespFmt == null ? null : MAPPER.valueToTree(rawRespFmt);
+        if (maxOut <= 0 && temperature == null && topP == null && responseFormat == null) {
+            return NativeChatModels.GenerationOptions.EMPTY;
+        }
+        return new NativeChatModels.GenerationOptions(
+                maxOut > 0 ? maxOut : null, temperature, topP, responseFormat);
     }
 
     private static NativeChatModels.Selection resolveChatSelection(
@@ -788,7 +812,7 @@ public final class ChatModelPipelineRunner {
         // This runs before attachments, NativeChatModels.call, or any CLI-backed generation.
         if (product) {
             String protocol = String.valueOf(selection.preview().get("protocol"));
-            if (!Set.of("OPENAI_CHAT", "OPENAI_RESPONSES", "ANTHROPIC_MESSAGES", "PI_MESSAGES").contains(protocol))
+            if (!NativeChatModels.isInHostHttpProtocol(protocol))
                 throw new IOException("Product CHAT_MODEL requires an in-host HTTP route, not " + protocol);
         }
         return selection;
@@ -1107,6 +1131,25 @@ public final class ChatModelPipelineRunner {
         }
         if (value <= 0L) return 0;
         return (int) Math.max(min, Math.min(max, value));
+    }
+
+    static Double optionalDoubleOption(LocalCrawlCapabilities.ResolvedPipeline pipeline,
+                                       String key, double min, double max) {
+        Object configured = firstObject(
+                pipeline.processor().get(key), pipeline.chunkerOptions().get(key));
+        if (configured == null) return null;
+        double value;
+        if (configured instanceof Number number) {
+            value = number.doubleValue();
+        } else {
+            try {
+                value = Double.parseDouble(String.valueOf(configured).trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        if (!Double.isFinite(value)) return null;
+        return Math.max(min, Math.min(max, value));
     }
 
     static long longOption(LocalCrawlCapabilities.ResolvedPipeline pipeline,

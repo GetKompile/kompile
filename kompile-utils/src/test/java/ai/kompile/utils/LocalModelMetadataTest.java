@@ -147,4 +147,83 @@ class LocalModelMetadataTest {
         LocalModelMetadata.ModelInfo fromDir = LocalModelMetadata.inspectLocation(dir);
         assertEquals(32768, fromDir.contextLength());
     }
+
+    @Test
+    void parsesQwen4TriStateEnableThinkingAndEffortWithoutConflictingOffArgs() {
+        String template = """
+                {%- set enable_thinking = enable_thinking | default(none) -%}
+                {%- if enable_thinking is not none and enable_thinking is not boolean -%}
+                    {{- raise_exception('Unexpected enable_thinking') -}}
+                {%- endif -%}
+                {%- set reasoning_effort = reasoning_effort | default(none) -%}
+                {%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+                    {{- raise_exception('Unexpected reasoning effort') -}}
+                {%- endif -%}
+                {%- if enable_thinking is none -%}
+                    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+                {%- elif enable_thinking -%}
+                    {%- if reasoning_effort == 'off' -%}
+                        {{- raise_exception('Conflicting thinking settings') -}}
+                    {%- endif -%}
+                    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+                {%- else -%}
+                    {%- set effort = 'off' -%}
+                {%- endif -%}
+                """;
+        LocalModelMetadata.ThinkingControls controls = LocalModelMetadata.parseChatTemplate(template);
+        assertTrue(controls.supported());
+        assertEquals("enable_thinking", controls.toggleArgument());
+        assertEquals("reasoning_effort", controls.effortArgument());
+        assertEquals(List.of("xhigh", "high", "low", "off"), controls.values());
+        assertEquals("high", controls.defaultValue());
+        assertTrue(controls.defaultThinkingEnabled());
+        assertEquals(Map.of("enable_thinking", true, "reasoning_effort", "xhigh"), controls.templateArguments("xhigh"));
+        assertEquals(Map.of("enable_thinking", false, "reasoning_effort", "off"), controls.templateArguments("off"));
+    }
+
+    @Test
+    void parsesNemoChonkAliasedEffortListWithoutInjectingUnsupportedMedium() {
+        String template = """
+                {%- set effort = reasoning_effort | default('high', true) -%}
+                {%- if effort not in ['low', 'high', 'max'] -%}
+                    {{- raise_exception('reasoning_effort must be low, high or max') -}}
+                {%- endif -%}
+                """;
+        LocalModelMetadata.ThinkingControls controls = LocalModelMetadata.parseChatTemplate(template);
+        assertTrue(controls.supported());
+        assertNull(controls.toggleArgument());
+        assertEquals("reasoning_effort", controls.effortArgument());
+        assertEquals(List.of("low", "high", "max"), controls.values());
+        assertEquals("high", controls.defaultValue());
+        assertTrue(controls.defaultThinkingEnabled());
+        assertEquals(Map.of("reasoning_effort", "max"), controls.templateArguments("max"));
+        assertEquals(Map.of(), controls.templateArguments("medium"));
+    }
+
+    @Test
+    void parsesQwen38FlashNextAliasedReasoningEffortAndEnableThinking() {
+        String template = """
+                {%- if enable_thinking is undefined or enable_thinking is true %}
+                    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}
+                    {%- if resolved_reasoning_effort == 'high' %}
+                        {%- set resolved_reasoning_effort = 'xhigh' %}
+                    {%- endif %}
+                    {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}
+                        {{- raise_exception('Unexpected reasoning effort') }}
+                    {%- endif %}
+                {%- endif %}
+                {%- if enable_thinking is defined and enable_thinking is false %}
+                <think>\n\n</think>\n\n
+                {%- endif %}
+                """;
+        LocalModelMetadata.ThinkingControls controls = LocalModelMetadata.parseChatTemplate(template);
+        assertTrue(controls.supported());
+        assertEquals("enable_thinking", controls.toggleArgument());
+        assertEquals("reasoning_effort", controls.effortArgument());
+        assertEquals(List.of("disabled", "xhigh", "medium", "low"), controls.values());
+        assertEquals("xhigh", controls.defaultValue());
+        assertTrue(controls.defaultThinkingEnabled());
+        assertEquals(Map.of("enable_thinking", false), controls.templateArguments("disabled"));
+        assertEquals(Map.of("enable_thinking", true, "reasoning_effort", "low"), controls.templateArguments("low"));
+    }
 }

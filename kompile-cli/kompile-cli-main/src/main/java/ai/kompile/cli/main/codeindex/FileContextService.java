@@ -421,9 +421,11 @@ public final class FileContextService {
             Object parentFileKey = fileKey(parent);
             ObjectNode root;
             try (SecureDirectoryStream<Path> directory =
-                         openSecureDirectory(configuredParent, parent, parentFileKey)) {
+                         openSecureDirectoryIfSupported(configuredParent, parent, parentFileKey)) {
                 try {
-                    root = readStore(directory, notePath.getFileName());
+                    root = directory != null
+                            ? readStore(directory, notePath.getFileName())
+                            : readStoreDirect(parent.resolve(notePath.getFileName()));
                 } catch (NoSuchFileException missing) {
                     return List.of();
                 }
@@ -458,11 +460,16 @@ public final class FileContextService {
         processLock.lock();
         try {
             try (SecureDirectoryStream<Path> directory =
-                         openSecureDirectory(configuredParent, realParent, parentFileKey);
-                 SeekableByteChannel rawLock = directory.newByteChannel(
-                         Path.of("." + NOTE_FILE + ".lock"),
-                         Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-                                 LinkOption.NOFOLLOW_LINKS))) {
+                         openSecureDirectoryIfSupported(configuredParent, realParent, parentFileKey);
+                 SeekableByteChannel rawLock = directory != null
+                         ? directory.newByteChannel(
+                                 Path.of("." + NOTE_FILE + ".lock"),
+                                 Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                                         LinkOption.NOFOLLOW_LINKS))
+                         : Files.newByteChannel(
+                                 realParent.resolve("." + NOTE_FILE + ".lock"),
+                                 Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                                         LinkOption.NOFOLLOW_LINKS))) {
                 if (!(rawLock instanceof FileChannel lockChannel)) {
                     throw new IOException("Filesystem cannot provide a lockable secure file-note handle");
                 }
@@ -470,14 +477,20 @@ public final class FileContextService {
                     requireStableParent(configuredParent, realParent, parentFileKey);
                     ObjectNode root;
                     try {
-                        root = readStore(directory, notePath.getFileName());
+                        root = directory != null
+                                ? readStore(directory, notePath.getFileName())
+                                : readStoreDirect(effectiveNotePath);
                     } catch (NoSuchFileException missing) {
                         root = emptyStore();
                     }
                     mutation.apply(root);
                     root.put("updatedAt", Instant.now().toString());
                     requireStableParent(configuredParent, realParent, parentFileKey);
-                    writeAtomic(directory, notePath.getFileName(), root);
+                    if (directory != null) {
+                        writeAtomic(directory, notePath.getFileName(), root);
+                    } else {
+                        writeAtomicDirect(effectiveNotePath, root);
+                    }
                 }
             }
         } finally {
@@ -485,30 +498,44 @@ public final class FileContextService {
         }
     }
 
+    private ObjectNode readStoreDirect(Path noteFile) throws IOException {
+        if (Files.isSymbolicLink(noteFile)) {
+            throw new IOException("File note store must not be a symbolic link");
+        }
+        try (SeekableByteChannel channel = Files.newByteChannel(noteFile,
+                Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
+            return parseStoreChannel(channel);
+        }
+    }
+
     private ObjectNode readStore(SecureDirectoryStream<Path> directory, Path fileName)
             throws IOException {
         try (SeekableByteChannel channel = directory.newByteChannel(fileName,
                 Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS))) {
-            long size = channel.size();
-            if (size > MAX_NOTE_STORE_BYTES) {
-                throw new IOException("File note store is too large: " + size + " bytes");
-            }
-            JsonNode parsed;
-            try (InputStream input = Channels.newInputStream(channel)) {
-                parsed = MAPPER.readTree(input);
-            }
-            if (!(parsed instanceof ObjectNode root)) {
-                throw new IOException("File note store must be a JSON object");
-            }
-            if (!NOTE_SCHEMA.equals(root.path("schema").asText())) {
-                throw new IOException("Unsupported file note schema: "
-                        + root.path("schema").asText("missing"));
-            }
-            if (!root.path("files").isObject()) {
-                throw new IOException("File note store is missing files object");
-            }
-            return root;
+            return parseStoreChannel(channel);
         }
+    }
+
+    private ObjectNode parseStoreChannel(SeekableByteChannel channel) throws IOException {
+        long size = channel.size();
+        if (size > MAX_NOTE_STORE_BYTES) {
+            throw new IOException("File note store is too large: " + size + " bytes");
+        }
+        JsonNode parsed;
+        try (InputStream input = Channels.newInputStream(channel)) {
+            parsed = MAPPER.readTree(input);
+        }
+        if (!(parsed instanceof ObjectNode root)) {
+            throw new IOException("File note store must be a JSON object");
+        }
+        if (!NOTE_SCHEMA.equals(root.path("schema").asText())) {
+            throw new IOException("Unsupported file note schema: "
+                    + root.path("schema").asText("missing"));
+        }
+        if (!root.path("files").isObject()) {
+            throw new IOException("File note store is missing files object");
+        }
+        return root;
     }
 
     private static ObjectNode emptyStore() {
@@ -563,12 +590,39 @@ public final class FileContextService {
         }
     }
 
-    private static SecureDirectoryStream<Path> openSecureDirectory(
+    private static void writeAtomicDirect(Path target, JsonNode value) throws IOException {
+        byte[] serialized = (MAPPER.writerWithDefaultPrettyPrinter()
+                .writeValueAsString(value) + "\n").getBytes(StandardCharsets.UTF_8);
+        if (serialized.length > MAX_NOTE_STORE_BYTES) {
+            throw new IOException("File note store would exceed " + MAX_NOTE_STORE_BYTES + " bytes");
+        }
+        Path temporary = target.resolveSibling("." + NOTE_FILE + "." + UUID.randomUUID() + ".tmp");
+        try {
+            try (SeekableByteChannel output = Files.newByteChannel(temporary,
+                    Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
+                            LinkOption.NOFOLLOW_LINKS))) {
+                ByteBuffer bytes = ByteBuffer.wrap(serialized);
+                while (bytes.hasRemaining()) output.write(bytes);
+                if (output instanceof FileChannel fileChannel) fileChannel.force(true);
+            }
+            try {
+                Files.move(temporary, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+                Files.move(temporary, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
+    }
+
+    private static SecureDirectoryStream<Path> openSecureDirectoryIfSupported(
             Path configuredParent, Path realParent, Object expectedFileKey) throws IOException {
         DirectoryStream<Path> opened = Files.newDirectoryStream(configuredParent);
         if (!(opened instanceof SecureDirectoryStream<?> rawSecure)) {
             opened.close();
-            throw new IOException("Filesystem does not support secure file-note directory handles");
+            requireStableParent(configuredParent, realParent, expectedFileKey);
+            return null;
         }
         @SuppressWarnings("unchecked")
         SecureDirectoryStream<Path> secure = (SecureDirectoryStream<Path>) rawSecure;

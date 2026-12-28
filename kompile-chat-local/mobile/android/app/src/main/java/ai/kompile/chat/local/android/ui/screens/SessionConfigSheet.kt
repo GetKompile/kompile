@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -73,7 +75,8 @@ fun SessionConfigDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
@@ -145,8 +148,8 @@ fun SessionConfigDialog(
                                 }
                             }
                         }
-                        OutlinedTextField(value = providerIn, onValueChange = { providerIn = it }, label = { Text("Provider (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = modelIn, onValueChange = { modelIn = it }, label = { Text("Fallback Model ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = providerIn, onValueChange = { providerIn = it }, label = { Text("Provider (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                        OutlinedTextField(value = modelIn, onValueChange = { modelIn = it }, label = { Text("Fallback Model ID") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
                                 if (modelIn.isNotBlank()) {
@@ -161,8 +164,8 @@ fun SessionConfigDialog(
                     2 -> {
                         var maxConc by remember(subagentPolicy) { mutableStateOf(subagentPolicy.maxConcurrent.toString()) }
                         var bannedText by remember(subagentPolicy) { mutableStateOf(subagentPolicy.bannedModels.joinToString(", ")) }
-                        OutlinedTextField(value = maxConc, onValueChange = { maxConc = it }, label = { Text("Max concurrent subagents") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = bannedText, onValueChange = { bannedText = it }, label = { Text("Banned models (comma-separated)") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = maxConc, onValueChange = { maxConc = it }, label = { Text("Max concurrent subagents") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                        OutlinedTextField(value = bannedText, onValueChange = { bannedText = it }, label = { Text("Banned models (comma-separated)") }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         Button(onClick = {
                             val parsedConc = maxConc.toIntOrNull()?.coerceIn(1, 32) ?: 4
                             val banned = bannedText.split(",").map { it.trim() }.filter { it.isNotBlank() }
@@ -202,8 +205,8 @@ fun SessionConfigDialog(
                         Text(hooksSummary.ifBlank { "No hooks configured." }, style = MaterialTheme.typography.bodySmall)
                         var hookEvent by remember { mutableStateOf("pre_tool") }
                         var hookCmd by remember { mutableStateOf("") }
-                        OutlinedTextField(value = hookEvent, onValueChange = { hookEvent = it }, label = { Text("Hook event (pre_tool, post_tool, stop)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = hookCmd, onValueChange = { hookCmd = it }, label = { Text("Hook command") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = hookEvent, onValueChange = { hookEvent = it }, label = { Text("Hook event (pre_tool, post_tool, stop)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                        OutlinedTextField(value = hookCmd, onValueChange = { hookCmd = it }, label = { Text("Hook command") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         OutlinedButton(onClick = {
                             if (hookCmd.isNotBlank()) {
                                 harnessVm.mutateHook(
@@ -230,7 +233,7 @@ fun SessionConfigDialog(
                             Text("Process Enforcer")
                             Switch(checked = procEnabled, onCheckedChange = { procEnabled = it })
                         }
-                        OutlinedTextField(value = procPatterns, onValueChange = { procPatterns = it }, label = { Text("Process banned regexes (1/line)") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = procPatterns, onValueChange = { procPatterns = it }, label = { Text("Process banned regexes (1/line)") }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         OutlinedButton(onClick = {
                             harnessVm.saveEnforcer("process", procEnabled, procPatterns.lines().map { it.trim() }.filter { it.isNotBlank() })
                         }) { Text("Save Process Enforcer") }
@@ -239,7 +242,7 @@ fun SessionConfigDialog(
                             Text("Build Enforcer")
                             Switch(checked = buildEnabled, onCheckedChange = { buildEnabled = it })
                         }
-                        OutlinedTextField(value = buildPatterns, onValueChange = { buildPatterns = it }, label = { Text("Build banned regexes (1/line)") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = buildPatterns, onValueChange = { buildPatterns = it }, label = { Text("Build banned regexes (1/line)") }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         Button(onClick = {
                             harnessVm.saveEnforcer("build", buildEnabled, buildPatterns.lines().map { it.trim() }.filter { it.isNotBlank() })
                         }) { Text("Save Build Enforcer") }
@@ -248,19 +251,48 @@ fun SessionConfigDialog(
                     5 -> {
                         var acEnabled by remember(autoCompact) { mutableStateOf(autoCompact.enabled) }
                         var threshold by remember(autoCompact) { mutableStateOf((autoCompact.threshold * 100).toInt().toString()) }
+                        var ctxWindowText by remember(autoCompact) { mutableStateOf(if (autoCompact.contextWindowTokens > 0) autoCompact.contextWindowTokens.toString() else "") }
+                        var maxOutText by remember(autoCompact) { mutableStateOf(if (autoCompact.maxOutputTokens > 0) autoCompact.maxOutputTokens.toString() else "") }
                         var localMode by remember(autoCompact) { mutableStateOf(autoCompact.localMode) }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("Auto-Compact Enabled")
                             Switch(checked = acEnabled, onCheckedChange = { acEnabled = it })
                         }
-                        OutlinedTextField(value = threshold, onValueChange = { threshold = it }, label = { Text("Threshold % (50-95)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = threshold, onValueChange = { threshold = it }, label = { Text("Threshold % (50-95)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                        OutlinedTextField(
+                            value = ctxWindowText,
+                            onValueChange = { ctxWindowText = it },
+                            label = { Text("Context Window (blank/0 = auto)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                        )
+                        OutlinedTextField(
+                            value = maxOutText,
+                            onValueChange = { maxOutText = it },
+                            label = { Text("Max Output Tokens (blank/0 = auto)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                        )
+                        if (autoCompact.modelMaxContextWindow > 0) {
+                            Text(
+                                "Active: ${autoCompact.effectiveContextWindow} · Model max: ${autoCompact.modelMaxContextWindow} tokens",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(selected = localMode == "tiered", onClick = { localMode = "tiered" }, label = { Text("tiered") })
                             FilterChip(selected = localMode == "fast", onClick = { localMode = "fast" }, label = { Text("fast") })
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = {
-                                harnessVm.saveAutoCompact(acEnabled, threshold.toIntOrNull()?.coerceIn(50, 95) ?: 80, localMode)
+                                harnessVm.saveAutoCompact(
+                                    enabled = acEnabled,
+                                    thresholdPercent = threshold.toIntOrNull()?.coerceIn(50, 95) ?: 80,
+                                    localMode = localMode,
+                                    contextWindowTokens = ctxWindowText.trim().toIntOrNull() ?: 0,
+                                    maxOutputTokens = maxOutText.trim().toIntOrNull() ?: 0,
+                                )
                             }) { Text("Save Auto-Compact") }
                             OutlinedButton(onClick = { harnessVm.compactSession() }) { Text("Compact Now") }
                         }
@@ -274,7 +306,7 @@ fun SessionConfigDialog(
                             FilterChip(selected = remScope == "session", onClick = { remScope = "session" }, label = { Text("Session") })
                             FilterChip(selected = remScope == "project", onClick = { remScope = "project" }, label = { Text("Project") })
                         }
-                        OutlinedTextField(value = remText, onValueChange = { remText = it }, label = { Text("Add reminder") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = remText, onValueChange = { remText = it }, label = { Text("Add reminder") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         OutlinedButton(onClick = {
                             if (remText.isNotBlank()) { harnessVm.addReminder(remScope, remText); remText = "" }
                         }) { Text("Add Reminder") }
@@ -289,8 +321,8 @@ fun SessionConfigDialog(
                         Text("Scheduled Loops (${loops.size})", style = MaterialTheme.typography.titleSmall)
                         var loopSched by remember { mutableStateOf("15m") }
                         var loopPrompt by remember { mutableStateOf("") }
-                        OutlinedTextField(value = loopSched, onValueChange = { loopSched = it }, label = { Text("Schedule (5m or cron)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = loopPrompt, onValueChange = { loopPrompt = it }, label = { Text("Prompt or /command") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = loopSched, onValueChange = { loopSched = it }, label = { Text("Schedule (5m or cron)") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
+                        OutlinedTextField(value = loopPrompt, onValueChange = { loopPrompt = it }, label = { Text("Prompt or /command") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         OutlinedButton(onClick = {
                             if (loopPrompt.isNotBlank()) { harnessVm.addLoop(loopSched, loopPrompt); loopPrompt = "" }
                         }) { Text("Add Loop") }
@@ -307,7 +339,7 @@ fun SessionConfigDialog(
                         Spacer(Modifier.height(6.dp))
                         Text("Message Queue (${queueItems.size})", style = MaterialTheme.typography.titleSmall)
                         var qText by remember { mutableStateOf("") }
-                        OutlinedTextField(value = qText, onValueChange = { qText = it }, label = { Text("Queue follow-up message") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = qText, onValueChange = { qText = it }, label = { Text("Queue follow-up message") }, singleLine = true, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { if (qText.isNotBlank()) { harnessVm.addQueueItem(qText); qText = "" } }) { Text("Enqueue") }
                             if (queueItems.isNotEmpty()) {

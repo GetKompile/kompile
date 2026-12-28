@@ -466,13 +466,24 @@ public class AgentChatController {
      * reservation, and the resulting input budget. The chat window uses this to
      * show context usage and decide when to compact.
      */
+    public ResponseEntity<Map<String, Object>> contextBudget(
+            String agentName,
+            String workingDirectory,
+            HttpServletRequest servletRequest) {
+        return contextBudget(agentName, workingDirectory, null, false, servletRequest);
+    }
+
     @GetMapping("/context-budget")
     public ResponseEntity<Map<String, Object>> contextBudget(
             @RequestParam String agentName,
             @RequestParam(required = false) String workingDirectory,
+            @RequestParam(required = false) String sessionId,
+            @RequestParam(required = false, defaultValue = "false") boolean refresh,
             HttpServletRequest servletRequest) {
         if (harnessClient != null) {
-            return ResponseEntity.ok(harnessClient.contextBudget(agentName, workingDirectory));
+            return ResponseEntity.ok(sessionId == null || sessionId.isBlank()
+                    ? harnessClient.contextBudget(agentName, workingDirectory, null, refresh)
+                    : harnessClient.contextBudget(agentName, workingDirectory, sessionId, refresh));
         }
         Optional<AgentProvider> agent = agentRegistryService.getAgent(agentName);
         if (agent.isEmpty()) {
@@ -495,6 +506,26 @@ public class AgentChatController {
         }
     }
 
+    @PostMapping("/context-settings")
+    public ResponseEntity<Map<String, Object>> updateContextSettings(
+            @RequestBody(required = false) com.fasterxml.jackson.databind.JsonNode body) {
+        if (harnessClient == null) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "Context settings require Kompile CLI harness"));
+        }
+        if (body == null || !body.isObject()) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "Settings payload is required"));
+        }
+        String sessionId = body.path("sessionId").isTextual() ? body.path("sessionId").asText(null) : null;
+        String workingDirectory = body.path("workingDirectory").isTextual() ? body.path("workingDirectory").asText(null) : null;
+        try {
+            return ResponseEntity.ok(harnessClient.updateContextSettings(sessionId, workingDirectory, body));
+        } catch (IllegalArgumentException invalid) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "ok", false,
+                    "error", invalid.getMessage() == null ? "Invalid context settings" : invalid.getMessage()));
+        }
+    }
+
     /**
      * Manually compact a chat window's history: older messages are summarized through
      * the same lane the agent chats on, recent messages are preserved verbatim, and the
@@ -503,10 +534,10 @@ public class AgentChatController {
     @PostMapping("/compact")
     public ResponseEntity<Map<String, Object>> compact(@RequestBody AgentChatCompactRequest request) {
         if (harnessClient != null) {
-            return ResponseEntity.ok(Map.of(
-                    "compacted", false,
-                    "managedBy", "kompile-cli-main",
-                    "reason", "The CLI harness owns transcript compaction automatically"));
+            return ResponseEntity.ok(harnessClient.compact(
+                    request == null ? null : request.getSessionId(),
+                    request == null ? null : request.getWorkingDirectory(),
+                    request == null ? null : request.getFocusInstruction()));
         }
         Optional<AgentProvider> agent = agentRegistryService.getAgent(request.getAgentName());
         if (agent.isEmpty()) {
@@ -529,6 +560,9 @@ public class AgentChatController {
             body.put("model", budget.model());
             body.put("summary", result.summary());
             body.put("usedFallback", result.usedFallback());
+            if (result.vccFullLines() > 0) {
+                body.put("vccFullLines", result.vccFullLines());
+            }
             body.put("compactedHistory", result.history());
             return ResponseEntity.ok(body);
         } catch (Exception e) {

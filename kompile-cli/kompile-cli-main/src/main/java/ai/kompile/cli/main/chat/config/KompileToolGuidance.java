@@ -6,12 +6,13 @@ public final class KompileToolGuidance {
 
     public static final String PROMPT = """
             # Kompile tools and workflows
-            Use Kompile tools to investigate and act. Before starting, use tool search or activate_tools \
-            (list/describe, then activate the needed group) to discover available capabilities; \
-            use code-index tools before text search for code navigation, and activate graph_query/graph_analysis \
-            when a project knowledge graph is present. Load relevant skills and follow \
-            the active workflow, role and permission limits. When delegating, include required \
-            skills/workflow, constraints and validation; each child must discover its own tools. \
-            Report missing capabilities instead of silently bypassing the workflow.
+            Use Kompile tools to investigate and act. Use activate_tools (group=code|build|web|\
+            knowledge|delegation|workflow|graph, or a tool name) to load extra tools; prefer \
+            code-index tools for code navigation and `graph` when a knowledge graph exists. \
+            Run builds via `build` and compilers/interpreters via `script_manager` + `script` \
+            (activate `build`, never raw bash). Follow active workflow, role, and permission \
+            limits. When delegating, include required skills/workflow, constraints and \
+            validation; each child discovers its own tools. Report missing capabilities \
+            instead of bypassing the workflow.
             """.strip();
 }

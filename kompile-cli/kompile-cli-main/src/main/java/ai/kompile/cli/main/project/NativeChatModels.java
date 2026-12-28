@@ -5,6 +5,7 @@
 package ai.kompile.cli.main.project;
 
 import ai.kompile.cli.main.chat.config.AttachmentInput;
+import ai.kompile.cli.main.chat.config.ClaudeCliClient;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
 import ai.kompile.cli.main.chat.config.FailureKind;
 import ai.kompile.cli.main.chat.config.ProviderActivityListener;
@@ -50,6 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 import java.util.zip.DeflaterOutputStream;
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
@@ -58,6 +60,8 @@ import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ChatProfiles;
 import ai.kompile.cli.main.chat.config.ChatProvider;
 import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
+import ai.kompile.cli.main.sync.PeerModelClient;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /** Native chat boundary shared by MCP pipelines and graph extraction. No CLI or artifact fallback. */
 public final class NativeChatModels {
@@ -244,13 +248,16 @@ public final class NativeChatModels {
         String canonical = selected.routeProvider();
         selected.setChatMode("standard");
         ChatProvider descriptor = ChatProviderRegistry.find(canonical);
-        // The configurable OpenAI-compatible endpoint is a ChatConfig built-in, not an SPI provider.
-        if (descriptor == null && !"custom".equals(canonical)) throw new IOException("Unknown native chat provider: " + canonical);
+        // The configurable OpenAI-compatible endpoint and mTLS peer route are ChatConfig built-ins, not SPI providers.
+        if (descriptor == null && !"custom".equals(canonical) && !"kompile-peer".equals(canonical)) {
+            throw new IOException("Unknown native chat provider: " + canonical);
+        }
         if (selected.isKompileLocalServing()) throw new IOException(
                 "CHAT_MODEL cannot run local artifacts. Use UNIFIED_PIPELINE for local serving models");
         if (selected.isKompileServer() || selected.isOpenCodeNative()) throw new IOException(
                 "CHAT_MODEL requires a direct native chat provider, not a managed server or CLI runtime");
-        if ((selected.getBaseUrl() == null || selected.getBaseUrl().isBlank())
+        if (!selected.isKompilePeerServing()
+                && (selected.getBaseUrl() == null || selected.getBaseUrl().isBlank())
                 && (ChatConfig.getDefaultBaseUrl(canonical) == null || ChatConfig.getDefaultBaseUrl(canonical).isBlank())) {
             throw new IOException("CHAT_MODEL provider requires an endpoint in its matching chat configuration");
         }
@@ -279,7 +286,8 @@ public final class NativeChatModels {
         if (normalized == null || Set.of("kompile", "kompile-local", "opencode").contains(normalized)) {
             return false;
         }
-        if ("custom".equals(normalized) || ChatConfig.GEMINI_CODE_ASSIST.equals(normalized)
+        if ("custom".equals(normalized) || "kompile-peer".equals(normalized)
+                || ChatConfig.GEMINI_CODE_ASSIST.equals(normalized)
                 || ChatConfig.OPENAI_SUBSCRIPTION_ROUTE.equals(normalized)) {
             return true;
         }
@@ -366,7 +374,7 @@ public final class NativeChatModels {
             return;
         }
         String provider = selected.getProvider();
-        if (provider == null || provider.isBlank()) {
+        if (provider == null || provider.isBlank() || selected.isKompilePeerServing()) {
             return;
         }
         if (ChatConfig.GEMINI_CODE_ASSIST.equals(provider)) {
@@ -434,6 +442,9 @@ public final class NativeChatModels {
                 requireInHostHttp(client.resolveRoute(selected.getModel()).protocol());
             }
         }
+        if (selected.isKompilePeerServing()) {
+            return listPeerModels(selected);
+        }
         ModelDiscovery.Result catalog;
         try {
             catalog = selected.isClaudeCliNative()
@@ -470,10 +481,77 @@ public final class NativeChatModels {
         return Map.copyOf(result);
     }
 
+    private static Map<String, Object> listPeerModels(ChatConfig selected) {
+        List<Map<String, Object>> models = new ArrayList<>();
+        String status = ModelDiscovery.Status.SUCCESS_EMPTY.name();
+        try {
+            Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+            ObjectNode discovered = PeerModelClient.discoverAllPeerModels(home);
+            for (JsonNode m : discovered.path("models")) {
+                String qid = m.path("qualifiedId").asText("").trim();
+                if (qid.isEmpty()) continue;
+                List<String> variants = new ArrayList<>();
+                if (m.path("thinkingVariants").isArray()) {
+                    for (JsonNode v : m.path("thinkingVariants")) {
+                        String val = v.asText("").trim();
+                        if (!val.isEmpty()) variants.add(val);
+                    }
+                }
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("id", qid);
+                String peerName = m.path("peer").asText("").trim();
+                if (!peerName.isEmpty()) entry.put("peer", peerName);
+                String remoteId = m.path("remoteModelId").asText("").trim();
+                if (!remoteId.isEmpty()) entry.put("remoteModelId", remoteId);
+                entry.put("thinkingVariants", List.copyOf(variants));
+                String defaultThinking = m.path("defaultThinking").asText("").trim();
+                if (!defaultThinking.isEmpty()) entry.put("defaultThinkingVariant", defaultThinking);
+                entry.put("reasoningMandatory", false);
+                entry.put("modelSupport", "UNKNOWN");
+                models.add(Map.copyOf(entry));
+            }
+            if (!models.isEmpty()) {
+                status = ModelDiscovery.Status.SUCCESS.name();
+            }
+        } catch (RuntimeException unavailable) {
+            status = ModelDiscovery.Status.UNAVAILABLE.name();
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("provider", selected.getProvider());
+        result.put("catalogStatus", status);
+        result.put("catalogSource", "kompile-peer-discovery");
+        result.put("models", List.copyOf(models));
+        if (selected.getModel() != null && !selected.getModel().isBlank()) result.put("configuredModel", selected.getModel());
+        result.put("manualModelSelectionAllowed", true);
+        result.put("readiness", "UNKNOWN");
+        result.put("note", "Discovers models exposed by paired mTLS peers over pinned TLS without API-key or OAuth credentials. "
+                + "Select any exact '<peer>/<modelId>' id, including unlisted ids.");
+        return Map.copyOf(result);
+    }
+
+    private static final Set<DirectLlmClient.WireProtocol> IN_HOST_HTTP_PROTOCOLS = Set.of(
+            DirectLlmClient.WireProtocol.OPENAI_CHAT,
+            DirectLlmClient.WireProtocol.OPENAI_RESPONSES,
+            DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES,
+            DirectLlmClient.WireProtocol.PI_MESSAGES,
+            DirectLlmClient.WireProtocol.CODE_ASSIST,
+            DirectLlmClient.WireProtocol.KOMPILE_PEER);
+
+    public static boolean isInHostHttpProtocol(DirectLlmClient.WireProtocol protocol) {
+        return protocol != null && IN_HOST_HTTP_PROTOCOLS.contains(protocol);
+    }
+
+    public static boolean isInHostHttpProtocol(String protocolName) {
+        if (protocolName == null || protocolName.isBlank()) return false;
+        try {
+            return isInHostHttpProtocol(DirectLlmClient.WireProtocol.valueOf(protocolName.trim()));
+        } catch (IllegalArgumentException unknown) {
+            return false;
+        }
+    }
+
     private static void requireInHostHttp(DirectLlmClient.WireProtocol protocol) throws IOException {
-        if (!Set.of(DirectLlmClient.WireProtocol.OPENAI_CHAT, DirectLlmClient.WireProtocol.OPENAI_RESPONSES,
-                DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES, DirectLlmClient.WireProtocol.PI_MESSAGES,
-                DirectLlmClient.WireProtocol.CODE_ASSIST).contains(protocol))
+        if (!isInHostHttpProtocol(protocol))
             throw new IOException("Product CHAT_MODEL requires an in-host HTTP route, not " + protocol);
     }
 
@@ -500,7 +578,8 @@ public final class NativeChatModels {
                 case "image", "pdf" -> protocol == DirectLlmClient.WireProtocol.OPENAI_CHAT
                         || protocol == DirectLlmClient.WireProtocol.OPENAI_RESPONSES
                         || protocol == DirectLlmClient.WireProtocol.ANTHROPIC_MESSAGES
-                        || protocol == DirectLlmClient.WireProtocol.CODE_ASSIST;
+                        || protocol == DirectLlmClient.WireProtocol.CODE_ASSIST
+                        || protocol == DirectLlmClient.WireProtocol.KOMPILE_PEER;
                 // Structured output is a transport capability declared by the
                 // provider descriptor (see ProviderStructuredOutputCapabilities);
                 // DirectLlmClient emits response_format json_schema, or documented
@@ -508,6 +587,8 @@ public final class NativeChatModels {
                 // that declares support. Anthropic/custom chat routes without
                 // a declared contract still fall back to validated text.
                 case "json_schema" -> protocol == DirectLlmClient.WireProtocol.OPENAI_RESPONSES
+                        || protocol == DirectLlmClient.WireProtocol.CLAUDE_CLI
+                        || protocol == DirectLlmClient.WireProtocol.KOMPILE_PEER
                         || (protocol == DirectLlmClient.WireProtocol.OPENAI_CHAT
                                 && ProviderStructuredOutputCapabilities.forProvider(provider())
                                         .supportsJsonSchema());
@@ -559,6 +640,10 @@ public final class NativeChatModels {
         }
         if (!descriptors.containsKey("custom")) {
             result.add(Map.of("provider", "custom", "displayName", "OpenAI-compatible endpoint",
+                    "nativeChatAdapter", "AVAILABLE", "readiness", "UNKNOWN", "modelCapabilities", "NOT_PROBED"));
+        }
+        if (!descriptors.containsKey("kompile-peer")) {
+            result.add(Map.of("provider", "kompile-peer", "displayName", "Kompile peer model",
                     "nativeChatAdapter", "AVAILABLE", "readiness", "UNKNOWN", "modelCapabilities", "NOT_PROBED"));
         }
         return List.copyOf(result);
@@ -618,6 +703,15 @@ public final class NativeChatModels {
                 chunkConsumer, promptCacheKey, null);
     }
 
+    /** Optional per-call generation controls forwarded to the underlying chat transport. */
+    public record GenerationOptions(
+            Integer maxOutputTokens,
+            Double temperature,
+            Double topP,
+            JsonNode responseFormat) {
+        public static final GenerationOptions EMPTY = new GenerationOptions(null, null, null, null);
+    }
+
     /**
      * Bounded isolated call with optional streamed-chunk observer, explicit prompt-cache
      * session affinity key, and observational usage/performance callback.
@@ -628,6 +722,22 @@ public final class NativeChatModels {
                               Consumer<String> chunkConsumer,
                               String promptCacheKey,
                               CallObserver observer) throws Exception {
+        return call(root, selection, prompt, systemPrompt, attachments, schema, timeout, maxResponseChars,
+                chunkConsumer, promptCacheKey, observer, GenerationOptions.EMPTY);
+    }
+
+    /**
+     * Bounded isolated call with optional streamed-chunk observer, explicit prompt-cache
+     * session affinity key, observational usage/performance callback, and per-call generation controls.
+     */
+    public static String call(Path root, Selection selection, String prompt, String systemPrompt,
+                              List<AttachmentInput> attachments, JsonNode schema,
+                              Duration timeout, int maxResponseChars,
+                              Consumer<String> chunkConsumer,
+                              String promptCacheKey,
+                              CallObserver observer,
+                              GenerationOptions generationOptions) throws Exception {
+        GenerationOptions options = generationOptions == null ? GenerationOptions.EMPTY : generationOptions;
         if (timeout == null || timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Positive chat timeout required");
         if (maxResponseChars < 1) throw new IllegalArgumentException("Positive response limit required");
         selection.requireSupported(schema != null ? "json_schema" : attachments.isEmpty() ? "text" : "image");
@@ -667,6 +777,18 @@ public final class NativeChatModels {
                 if (normalizedCacheKey != null) {
                     client.setPromptCacheSessionId(normalizedCacheKey);
                 }
+                if (options.maxOutputTokens() != null && options.maxOutputTokens() > 0) {
+                    client.setWireMaxOutputTokens(options.maxOutputTokens());
+                }
+                if (options.temperature() != null) {
+                    client.setWireTemperature(options.temperature());
+                }
+                if (options.topP() != null) {
+                    client.setWireTopP(options.topP());
+                }
+                if (options.responseFormat() != null && !options.responseFormat().isNull()) {
+                    client.setWireResponseFormat(options.responseFormat());
+                }
                 Thread worker = Thread.currentThread();
                 client.setCancellationCheck(() -> cancelled.get() || owner.isInterrupted() || worker.isInterrupted()
                         || streamedChars.get() > maxResponseChars);
@@ -684,12 +806,22 @@ public final class NativeChatModels {
                 });
                 if (!selection.config.isValid()) throw new IOException(
                         "Native chat provider authentication/configuration is unavailable; configure this provider with kompile chat --setup");
-                DirectLlmClient.StreamResult response = schema == null
-                        ? client.streamChat(prompt, systemPrompt, null, null, selection.model(), attachments)
-                        : client.streamOneShotJson(prompt, systemPrompt, selection.model(), "pipeline_output",
-                                schema, true,
-                                ProviderStructuredOutputCapabilities.forProvider(selection.provider()).isJsonObjectOnly()
-                                        ? attachments : List.of());
+                DirectLlmClient.StreamResult response;
+                if (schema == null) {
+                    response = client.streamChat(prompt, systemPrompt, null, null, selection.model(), attachments);
+                } else {
+                    List<AttachmentInput> schemaAttachments = ProviderStructuredOutputCapabilities
+                            .forProvider(selection.provider()).isJsonObjectOnly()
+                            ? attachments : List.of();
+                    if (selection.protocol == DirectLlmClient.WireProtocol.CLAUDE_CLI) {
+                        response = ClaudeCliClient.withJsonSchema(schema.toString(),
+                                () -> client.streamOneShotJson(prompt, systemPrompt, selection.model(),
+                                        "pipeline_output", schema, true, schemaAttachments));
+                    } else {
+                        response = client.streamOneShotJson(prompt, systemPrompt, selection.model(),
+                                "pipeline_output", schema, true, schemaAttachments);
+                    }
+                }
                 capturedResponse = response;
                 if (streamedChars.get() > maxResponseChars) throw new IOException("CHAT_MODEL response exceeds maxResponseChars=" + maxResponseChars);
                 if (cancelled.get() || worker.isInterrupted() || owner.isInterrupted() || (response != null && response.cancelled)) {
@@ -720,7 +852,8 @@ public final class NativeChatModels {
                         throw new IOException("Native chat provider refused strict schema output"
                                 + strictSchemaFailureDetail(response, null, text));
                     }
-                    if (!response.isTerminalEventSeen()) {
+                    if (!response.isTerminalEventSeen()
+                            && selection.protocol != DirectLlmClient.WireProtocol.CLAUDE_CLI) {
                         throw new IOException("Native chat provider ended strict schema stream without a terminal event"
                                 + strictSchemaFailureDetail(response, null, text));
                     }

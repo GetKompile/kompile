@@ -204,6 +204,11 @@ public class StdioMultiTaskTool {
         subPreload.putObject("items").put("type", "string");
         subPreload.put("description", "For THIS subtask (precedence: subtask, top-level, configured default). "
                 + SubagentToolPreload.ARGUMENT_DESCRIPTION);
+        itemProps.putObject("task_type").put("type", "string").put("description",
+                "Optional eval category / task type for THIS subtask (e.g. coding, reasoning, grounding, structured-data, long-context). "
+                        + "Automatically routes this subtask to the best available peer and model via PeerTaskScheduler.");
+        itemProps.putObject("local_only").put("type", "boolean").put("default", false).put("description",
+                "When peer-scheduling this subtask, restrict candidates to locally hosted models.");
 
         items.putArray("required").add("name").add("prompt");
 
@@ -255,6 +260,10 @@ public class StdioMultiTaskTool {
         topBudgetComponents.put("description", "E1 default usage accounting for subtasks that do not set their own.");
         props.putObject("fresh_session").put("type", "boolean").put("default", false).put("description",
                 "E3 default override for subtasks that do not set their own.");
+        props.putObject("task_type").put("type", "string").put("description",
+                "Optional default eval category / task type for subtasks that do not specify their own; routes via PeerTaskScheduler across peers.");
+        props.putObject("local_only").put("type", "boolean").put("default", false).put("description",
+                "Default local_only constraint for peer-scheduled subtasks.");
         schema.putArray("required").add("description").add("subtasks");
         return schema;
     }
@@ -375,17 +384,42 @@ public class StdioMultiTaskTool {
                     ? st.get("fresh_session") : arguments.get("fresh_session"));
             List<String> preloadTools = SubagentToolPreload.fromArgument(st.containsKey("preload_tools")
                     ? st.get("preload_tools") : arguments.get("preload_tools"));
-            plans.add(launch != null
-                    ? new SubtaskLaunch(List.of(launch.agent()), count, launch.role(), launch.model(),
-                            launch.thinking(), null, null, (String) st.getOrDefault("credential", arguments.get("credential")),
-                            launch.participant(),
-                            tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools)
-                    : new SubtaskLaunch(resolveAgentTypes(st), count, (String) st.getOrDefault("role", defaultRole),
-                            resolveModel(st, defaultModel), resolveThinking(st, defaultThinking),
-                            resolveProvider(st, defaultProvider),
-                            (String) st.getOrDefault("authentication_method", arguments.get("authentication_method")),
-                            (String) st.getOrDefault("credential", arguments.get("credential")), null,
-                            tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
+            if (launch != null) {
+                plans.add(new SubtaskLaunch(List.of(launch.agent()), count, launch.role(), launch.model(),
+                        launch.thinking(), null, null, (String) st.getOrDefault("credential", arguments.get("credential")),
+                        launch.participant(),
+                        tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
+            } else {
+                List<String> resolvedAgents = resolveAgentTypes(st);
+                String stRole = (String) st.getOrDefault("role", defaultRole);
+                String stModel = resolveModel(st, defaultModel);
+                String stProvider = resolveProvider(st, defaultProvider);
+                String stTaskType = stringArgument(st, arguments, "task_type");
+                boolean stLocalOnly = Boolean.TRUE.equals(st.containsKey("local_only")
+                        ? st.get("local_only") : arguments.get("local_only"));
+                boolean explicitVendorCli = (st.containsKey("agent") || st.containsKey("agents"))
+                        && resolvedAgents.stream().noneMatch(KompileNativeTaskRunner::supports);
+                if (!explicitVendorCli) {
+                    String stText = st.getOrDefault("name", "") + " " + st.getOrDefault("prompt", "");
+                    var scheduled = ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveForTask(
+                            workDir, stTaskType, stModel, stProvider, stRole, stText, stLocalOnly, null, null);
+                    if (scheduled.isPresent()) {
+                        var route = scheduled.get();
+                        resolvedAgents = List.of("kompile");
+                        stProvider = route.provider();
+                        stModel = route.model();
+                        System.err.println("\u001B[36m  ⇄ PeerScheduler [" + st.getOrDefault("name", "subtask-" + i)
+                                + " / " + route.category().id() + "] → peer=" + route.peer()
+                                + " model=" + route.model() + " provider=" + route.provider() + "\u001B[0m");
+                    }
+                }
+                plans.add(new SubtaskLaunch(resolvedAgents, count, stRole,
+                        stModel, resolveThinking(st, defaultThinking),
+                        stProvider,
+                        (String) st.getOrDefault("authentication_method", arguments.get("authentication_method")),
+                        (String) st.getOrDefault("credential", arguments.get("credential")), null,
+                        tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
+            }
         }
 
         System.err.println("\u001B[32m  ⟳ Multi-task: " + desc + " (" + subtasks.size() + " subtasks)\u001B[0m");

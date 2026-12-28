@@ -305,6 +305,9 @@
         <mat-checkbox [(ngModel)]="config.enableMonitoring" name="enableMonitoring">
           Enable monitoring (DSP, throughput, grad norms)
         </mat-checkbox>
+        <mat-checkbox [(ngModel)]="config.dspEnabled" name="dspEnabled">
+          Enable DSP training plans
+        </mat-checkbox>
       </div>
     </div>
 
@@ -316,11 +319,52 @@
           Advanced Settings
         </mat-panel-title>
         <mat-panel-description>
-          Gradient clipping, step limits, logging, checkpointing
+          DSP plans, max tokens, sequence bucketing, gradient clipping, checkpointing
         </mat-panel-description>
       </mat-expansion-panel-header>
 
       <div class="form-grid three-col advanced-grid">
+
+        <mat-form-field appearance="outline">
+          <mat-label>Max Sequence Length</mat-label>
+          <input matInput type="number" [(ngModel)]="config.maxSeqLength"
+                 name="maxSeqLength" min="16" max="8192">
+          <mat-hint>Max tokens per sequence</mat-hint>
+        </mat-form-field>
+
+        <mat-form-field appearance="outline">
+          <mat-label>Max Tokens / Batch</mat-label>
+          <input matInput type="number" [(ngModel)]="config.maxTokensPerBatch"
+                 name="maxTokensPerBatch" min="0" step="128">
+          <mat-hint>0 = auto (batchSize * maxSeqLength)</mat-hint>
+        </mat-form-field>
+
+        <mat-form-field appearance="outline">
+          <mat-label>DSP Execution Mode</mat-label>
+          <mat-select [(ngModel)]="config.dspExecutionMode" name="dspExecutionMode" [disabled]="!config.dspEnabled">
+            <mat-option *ngFor="let m of dspExecutionModes" [value]="m">{{ m }}</mat-option>
+          </mat-select>
+        </mat-form-field>
+
+        <mat-form-field appearance="outline">
+          <mat-label>Sequence Bucketing</mat-label>
+          <mat-select [(ngModel)]="config.bucketStrategy" name="bucketStrategy">
+            <mat-option *ngFor="let b of bucketStrategies" [value]="b">{{ b }}</mat-option>
+          </mat-select>
+        </mat-form-field>
+
+        <mat-form-field appearance="outline">
+          <mat-label>Bucket Stride (tokens)</mat-label>
+          <input matInput type="number" [(ngModel)]="config.seqBucketSize"
+                 name="seqBucketSize" min="8" max="2048" step="8">
+        </mat-form-field>
+
+        <mat-form-field appearance="outline">
+          <mat-label>Plan Management Policy</mat-label>
+          <mat-select [(ngModel)]="config.dspPlanManagement" name="dspPlanManagement" [disabled]="!config.dspEnabled">
+            <mat-option *ngFor="let p of planManagementModes" [value]="p">{{ p }}</mat-option>
+          </mat-select>
+        </mat-form-field>
 
         <mat-form-field appearance="outline">
           <mat-label>Gradient Accumulation Steps</mat-label>

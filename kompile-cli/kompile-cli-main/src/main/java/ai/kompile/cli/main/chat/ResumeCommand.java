@@ -104,6 +104,9 @@ public class ResumeCommand implements Callable<Integer> {
     @CommandLine.Option(names = {"--list", "-l"}, description = "List conversations for the current directory and exit", defaultValue = "false")
     private boolean listOnly;
 
+    @CommandLine.Option(names = {"--all", "-A"}, description = "Include conversations from all projects when listing", defaultValue = "false")
+    private boolean allProjects;
+
     @CommandLine.Option(names = {"--inject-tools"}, description = "Inject kompile tools (RAG, Graph RAG, etc.) into the agent via MCP", defaultValue = "true")
     private boolean injectTools;
 
@@ -169,16 +172,28 @@ public class ResumeCommand implements Callable<Integer> {
     }
 
     /**
-     * List all conversations to stdout with optional --filter-agent / --filter-source.
+     * List all conversations to stdout with optional --filter-agent / --filter-source / --all.
      */
     private int listConversations() {
         try {
-            List<ChatHistory.ConversationSummary> conversations =
-                    ChatHistory.listResumableConversations(
-                            Path.of(System.getProperty("user.dir")));
-            List<ChatSessionSummary> piConversations = listExternalAdapterConversations("pi");
-            List<ChatSessionSummary> agyConversations = listExternalAdapterConversations("agy");
-            if (conversations.isEmpty() && piConversations.isEmpty() && agyConversations.isEmpty()) {
+            Path currentDirectory = Path.of(System.getProperty("user.dir"))
+                    .toAbsolutePath().normalize();
+            List<ChatHistory.ConversationSummary> conversations = allProjects
+                    ? ChatHistory.listResumableConversations()
+                    : ChatHistory.listResumableConversations(currentDirectory);
+
+            List<String> externalAdapterIds = collectExternalAdapterIds();
+            java.util.Map<String, List<ChatSessionSummary>> externalByAdapter = new java.util.LinkedHashMap<>();
+            boolean hasAnyExternal = false;
+            for (String adapterId : externalAdapterIds) {
+                List<ChatSessionSummary> listed = listExternalAdapterConversations(adapterId, currentDirectory);
+                if (!listed.isEmpty()) {
+                    externalByAdapter.put(adapterId, listed);
+                    hasAnyExternal = true;
+                }
+            }
+
+            if (conversations.isEmpty() && !hasAnyExternal) {
                 System.out.println("No saved conversations found.");
                 return 0;
             }
@@ -188,7 +203,13 @@ public class ResumeCommand implements Callable<Integer> {
             int printed = 0;
             Set<String> harvestedNativeIds = new java.util.HashSet<>();
             for (ChatHistory.ConversationSummary c : conversations) {
-                harvestedNativeIds.addAll(c.harvestedSourceIds());
+                for (String harvestedId : c.harvestedSourceIds()) {
+                    harvestedNativeIds.add(harvestedId);
+                    String canonicalId = ChatHistory.normalizeNativeSessionId(harvestedId, c.agent());
+                    if (canonicalId != null && !canonicalId.isBlank()) {
+                        harvestedNativeIds.add(canonicalId);
+                    }
+                }
                 String displayAgent = displayAgentForKompileConversation(c);
                 if (filterAgent != null && !filterAgent.isBlank()
                         && !filterAgent.equalsIgnoreCase(displayAgent)) {
@@ -203,33 +224,28 @@ public class ResumeCommand implements Callable<Integer> {
                         c.title().isEmpty() ? "(empty)" : c.title());
                 printed++;
             }
-            for (ChatSessionSummary c : piConversations) {
-                if (harvestedNativeIds.contains(c.sessionId())) {
-                    continue;
+            for (var entry : externalByAdapter.entrySet()) {
+                String adapterId = entry.getKey();
+                String agentLabel = canonicalAgentForAdapter(adapterId);
+                for (ChatSessionSummary c : entry.getValue()) {
+                    if (harvestedNativeIds.contains(c.sessionId())) {
+                        continue;
+                    }
+                    if (!matchesAgentFilter(filterAgent, adapterId, agentLabel)) {
+                        continue;
+                    }
+                    String title = c.title() == null || c.title().isBlank() ? "(untitled)" : c.title();
+                    String unit = "agy".equals(adapterId) ? "steps" : "messages";
+                    if (c.messageCount() >= 0) {
+                        System.out.printf("  %-36s  %-20s  agent=%-8s  %s (%d %s)%n",
+                                c.sessionId(), String.valueOf(c.lastModifiedMillis()), agentLabel,
+                                title, c.messageCount(), unit);
+                    } else {
+                        System.out.printf("  %-36s  %-20s  agent=%-8s  %s%n",
+                                c.sessionId(), String.valueOf(c.lastModifiedMillis()), agentLabel, title);
+                    }
+                    printed++;
                 }
-                if (filterAgent != null && !filterAgent.isBlank()
-                        && !"pi".equalsIgnoreCase(filterAgent)
-                        && !"pi-cli".equalsIgnoreCase(filterAgent)) {
-                    continue;
-                }
-                String title = c.title() == null || c.title().isBlank() ? "(untitled)" : c.title();
-                System.out.printf("  %-36s  %-20s  agent=%-8s  %s (%d messages)%n",
-                        c.sessionId(), String.valueOf(c.lastModifiedMillis()), "pi", title, c.messageCount());
-                printed++;
-            }
-            for (ChatSessionSummary c : agyConversations) {
-                if (harvestedNativeIds.contains(c.sessionId())) {
-                    continue;
-                }
-                if (filterAgent != null && !filterAgent.isBlank()
-                        && !"agy".equalsIgnoreCase(filterAgent)
-                        && !"antigravity".equalsIgnoreCase(filterAgent)) {
-                    continue;
-                }
-                String title = c.title() == null || c.title().isBlank() ? "(untitled)" : c.title();
-                System.out.printf("  %-36s  %-20s  agent=%-8s  %s (%d steps)%n",
-                        c.sessionId(), String.valueOf(c.lastModifiedMillis()), "agy", title, c.messageCount());
-                printed++;
             }
             if (printed == 0) {
                 System.out.println("No conversations matched the requested filters.");
@@ -243,25 +259,65 @@ public class ResumeCommand implements Callable<Integer> {
         }
     }
 
-    private List<ChatSessionSummary> listExternalAdapterConversations(String adapterId) {
+    private static List<String> collectExternalAdapterIds() {
+        java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>(
+                List.of("claude-code", "codex", "opencode", "gemini", "qwen", "pi", "agy"));
+        for (ChatSourceAdapter adapter : ChatSourceRegistry.getInstance().all()) {
+            if (adapter != null && adapter.id() != null && !"kompile".equalsIgnoreCase(adapter.id())) {
+                ids.add(adapter.id());
+            }
+        }
+        return new ArrayList<>(ids);
+    }
+
+    private static String canonicalAgentForAdapter(String adapterId) {
+        if (adapterId == null) {
+            return "";
+        }
+        return switch (adapterId.toLowerCase(Locale.ROOT)) {
+            case "claude-code", "claude" -> "claude";
+            case "pi-cli", "pi" -> "pi";
+            case "antigravity", "agy" -> "agy";
+            default -> adapterId.toLowerCase(Locale.ROOT);
+        };
+    }
+
+    private static boolean matchesAgentFilter(String filter, String adapterId, String agentLabel) {
+        if (filter == null || filter.isBlank()) {
+            return true;
+        }
+        return filter.equalsIgnoreCase(agentLabel)
+                || filter.equalsIgnoreCase(adapterId)
+                || ("pi".equals(adapterId) && "pi-cli".equalsIgnoreCase(filter))
+                || ("agy".equals(adapterId) && "antigravity".equalsIgnoreCase(filter));
+    }
+
+    private List<ChatSessionSummary> listExternalAdapterConversations(String adapterId, Path currentDirectory) {
+        String agentLabel = canonicalAgentForAdapter(adapterId);
         if (filterSource != null && !filterSource.isBlank()) {
             boolean matches = adapterId.equalsIgnoreCase(filterSource)
+                    || agentLabel.equalsIgnoreCase(filterSource)
                     || ("pi".equals(adapterId) && "pi-cli".equalsIgnoreCase(filterSource))
                     || ("agy".equals(adapterId) && "antigravity".equalsIgnoreCase(filterSource));
             if (!matches) {
                 return List.of();
             }
         }
+        if (!matchesAgentFilter(filterAgent, adapterId, agentLabel)) {
+            return List.of();
+        }
         try {
             ChatSourceAdapter adapter = ChatSourceRegistry.getInstance().find(adapterId).orElse(null);
             if (adapter == null) {
                 return List.of();
             }
-            Path currentDirectory = Path.of(System.getProperty("user.dir"))
-                    .toAbsolutePath().normalize();
+            if (allProjects) {
+                return adapter.list();
+            }
+            boolean authoritative = adapter.isWorkingDirectoryScopeAuthoritative();
             return adapter.list(currentDirectory).stream()
-                    .filter(summary -> workingDirectoryMatches(
-                            summary.workingDirectory(), currentDirectory))
+                    .filter(summary -> authoritative
+                            || workingDirectoryMatches(summary.workingDirectory(), currentDirectory))
                     .toList();
         } catch (IOException e) {
             System.err.println("Warning: Could not list " + adapterId + " sessions: " + e.getMessage());

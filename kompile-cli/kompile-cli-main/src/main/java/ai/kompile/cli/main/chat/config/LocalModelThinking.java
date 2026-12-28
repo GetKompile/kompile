@@ -107,19 +107,91 @@ final class LocalModelThinking {
          */
         Map<String, Object> templateArguments(String choice) {
             String value = choice == null ? "" : choice.trim();
-            if (value.isEmpty() || !values().contains(value)) return Map.of();
+            if (value.isEmpty()) return Map.of();
+            String matched = resolveAllowedChoice(values(), value);
+            if (matched == null) return Map.of();
             Map<String, Object> arguments = new LinkedHashMap<>();
-            if (ENABLED.equals(value) || DISABLED.equals(value)) {
-                arguments.put(toggleArgument, ENABLED.equals(value));
+            if (ENABLED.equals(matched) || DISABLED.equals(matched)) {
+                arguments.put(toggleArgument, ENABLED.equals(matched));
+            } else if (isOffAlias(matched)) {
+                if (toggleArgument != null) arguments.put(toggleArgument, false);
+                arguments.put(effortArgument, matched);
             } else {
                 if (toggleArgument != null) arguments.put(toggleArgument, true);
-                arguments.put(effortArgument, value);
+                arguments.put(effortArgument, matched);
             }
             return Map.copyOf(arguments);
         }
+
+        private static String resolveAllowedChoice(List<String> allowedValues, String value) {
+            for (String allowed : allowedValues) {
+                if (allowed.equalsIgnoreCase(value)) {
+                    return allowed;
+                }
+            }
+            if (isOffAlias(value)) {
+                for (String allowed : allowedValues) {
+                    if (DISABLED.equalsIgnoreCase(allowed) || isOffAlias(allowed)) {
+                        return allowed;
+                    }
+                }
+            } else if (isOnAlias(value)) {
+                for (String allowed : allowedValues) {
+                    if (ENABLED.equalsIgnoreCase(allowed)) {
+                        return allowed;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static boolean isOffAlias(String value) {
+            String lower = value.trim().toLowerCase(Locale.ROOT);
+            return "off".equals(lower) || "none".equals(lower)
+                    || "disabled".equals(lower) || "false".equals(lower);
+        }
+
+        private static boolean isOnAlias(String value) {
+            String lower = value.trim().toLowerCase(Locale.ROOT);
+            return "on".equals(lower) || "enabled".equals(lower) || "true".equals(lower);
+        }
     }
 
-    private record CachedControls(long modified, long size, Controls controls) {
+    private record CachedControls(long modified, long size, Controls controls, boolean supportsTools) {
+    }
+
+    /**
+     * Whether {@code modelId}'s chat template declares tool-calling support.
+     * Returns {@code true} when no local template is found (fail-open so remote/unknown models
+     * are unaffected), and {@code false} only when a local chat template exists and does not
+     * reference any tool-calling variable ({@code tools}, {@code tool_calls},
+     * {@code available_tools}, or {@code functions}).
+     */
+    static boolean supportsToolCalling(String modelId, KompileModelManager manager) {
+        Path location;
+        try {
+            location = modelLocation(modelId, manager);
+        } catch (RuntimeException unavailable) {
+            return true;
+        }
+        return location == null || supportsToolCallingLocation(location);
+    }
+
+    static boolean supportsToolCallingLocation(Path location) {
+        CachedControls cached = cachedForLocation(location);
+        return cached == null || cached.supportsTools();
+    }
+
+    static boolean templateDeclaresTools(String template) {
+        if (template == null || template.isBlank()) return true;
+        StringBuilder code = new StringBuilder();
+        Matcher tags = TAG.matcher(template);
+        while (tags.find()) {
+            code.append(tags.group(1) != null ? tags.group(1) : tags.group(2)).append('\n');
+        }
+        String jinja = code.toString();
+        return Pattern.compile("(?<![A-Za-z0-9_])(tools|tool_calls|available_tools|functions)(?![A-Za-z0-9_])")
+                .matcher(jinja).find();
     }
 
     /** The discovery entry for {@code modelId}, carrying its template's thinking levels. */
@@ -156,8 +228,13 @@ final class LocalModelThinking {
 
     /** Controls declared by the template kept with a model directory or file, cached per file. */
     static Controls forLocation(Path location) {
+        CachedControls cached = cachedForLocation(location);
+        return cached == null ? Controls.NONE : cached.controls();
+    }
+
+    private static CachedControls cachedForLocation(Path location) {
         Path source = templateSource(location);
-        if (source == null) return Controls.NONE;
+        if (source == null) return null;
         String key = source.toAbsolutePath().normalize().toString();
         long modified;
         long size;
@@ -165,15 +242,18 @@ final class LocalModelThinking {
             modified = Files.getLastModifiedTime(source).toMillis();
             size = Files.size(source);
         } catch (IOException unreadable) {
-            return Controls.NONE;
+            return null;
         }
         CachedControls cached = CACHE.get(key);
         if (cached != null && cached.modified() == modified && cached.size() == size) {
-            return cached.controls();
+            return cached;
         }
-        Controls controls = parse(readTemplate(source));
-        CACHE.put(key, new CachedControls(modified, size, controls));
-        return controls;
+        String template = readTemplate(source);
+        Controls controls = parse(template);
+        boolean supportsTools = templateDeclaresTools(template);
+        CachedControls fresh = new CachedControls(modified, size, controls, supportsTools);
+        CACHE.put(key, fresh);
+        return fresh;
     }
 
     /**

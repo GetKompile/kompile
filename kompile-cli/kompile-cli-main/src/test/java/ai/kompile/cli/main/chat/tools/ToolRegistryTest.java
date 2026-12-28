@@ -296,6 +296,47 @@ class ToolRegistryTest {
                 .containsAll(List.of("crawl", "all")));
         assertTrue(activation.description().contains("group=crawl"));
         assertTrue(activation.description().contains("next step"));
+        assertNotNull(activation.compactHint());
+        assertTrue(activation.compactHint().contains("crawl"));
+    }
+
+    @Test
+    void buildAndScriptToolsLiveInBuildGroupAndOtherIsNeverDuplicated() {
+        for (String id : List.of("read", "build", "build_provenance", "script_manager", "script",
+                "gc", "future_uncategorized_tool")) {
+            registry.register(namedTool(id));
+        }
+        DynamicToolManager dtm = registry.getDynamicToolManager();
+
+        List<String> groupNames = dtm.availableGroupNames();
+        assertTrue(groupNames.contains("build"));
+        assertTrue(groupNames.contains("workflow"));
+        assertEquals(1, groupNames.stream().filter("other"::equals).count(),
+                "other must appear at most once in availableGroupNames: " + groupNames);
+
+        List<String> buildTools = dtm.activateGroup("build");
+        assertTrue(buildTools.containsAll(List.of("build", "build_provenance", "script_manager", "script")),
+                "build group must expose enforced build/script tools: " + buildTools);
+        assertFalse(dtm.activateGroup("other").contains("build"));
+    }
+
+    @Test
+    void memoryToolFrontLoadsRecallAndSaveInSchemaDescriptionAndCompactHint() {
+        MemoryTool memory = new MemoryTool();
+        String desc = memory.description();
+        String first200 = desc.substring(0, Math.min(200, desc.length()));
+        assertTrue(first200.contains("recall"), "MODERATE 200-char prefix must include recall: " + first200);
+        assertTrue(first200.contains("save"), "MODERATE 200-char prefix must include save: " + first200);
+
+        String hint = memory.compactHint();
+        assertNotNull(hint);
+        assertTrue(hint.length() <= 200, "compactHint must stay within 200 chars: " + hint.length());
+        assertTrue(hint.contains("recall") && hint.contains("save"), hint);
+
+        var actionEnum = values(memory.parameterSchema().path("properties").path("action").path("enum"));
+        assertFalse(actionEnum.isEmpty(), "memory.action must expose an explicit enum");
+        assertEquals("recall", actionEnum.get(0));
+        assertEquals("save", actionEnum.get(1));
     }
 
     @Test

@@ -107,6 +107,8 @@ public class McpSocketSession implements Runnable {
     private volatile CoordinationStateManager coordinator;
     private volatile HighMemoryToolCallGuard highMemoryToolCallGuard;
     private volatile EnforcerToolCallGuard enforcerGuard;
+    private final ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker failedEditTracker =
+            new ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker();
     private ai.kompile.cli.main.chat.enforcer.JudgeControl mcpJudgeControl;
 
     private synchronized ai.kompile.cli.main.chat.enforcer.JudgeControl mcpJudgeControl() {
@@ -418,6 +420,7 @@ public class McpSocketSession implements Runnable {
                                         ? ToolCallUsage.ExecutionOutcome.EXECUTED
                                         : ToolCallUsage.ExecutionOutcome.REWRITTEN);
                             }
+                            failedEditTracker.observeToolResult(toolName, argMap, tr, workDir);
                             long callDuration = System.currentTimeMillis() - callStart;
                             if (auditLogger != null) {
                                 auditLogger.recordDecision(toolName, originalArgMap, argMap,
@@ -834,7 +837,8 @@ public class McpSocketSession implements Runnable {
 
     private EnforcerToolCallDecision evaluateEnforcerToolCall(
             String toolName, Map<String, Object> argMap) {
-        return EnforcerToolCallGuard.evaluateSession(enforcerGuard, coordinator, toolName, argMap,
+        return EnforcerToolCallGuard.evaluateSession(enforcerGuard, coordinator,
+                failedEditTracker, workDir, toolName, argMap,
                 mcpJudgeControl(), pool.objectMapper());
     }
 
@@ -853,7 +857,11 @@ public class McpSocketSession implements Runnable {
         var content = callResult.putArray("content");
         var textObj = content.addObject();
         textObj.put("type", "text");
-        textObj.put("text", "Blocked by enforcer before MCP execution: " + decision.blockMessage());
+        String blockMsg = "Blocked by enforcer before MCP execution: " + decision.blockMessage();
+        if (!decision.getCorrectionPrompt().isEmpty()) {
+            blockMsg += "\n\n" + decision.getCorrectionPrompt();
+        }
+        textObj.put("text", blockMsg);
         callResult.put("isError", true);
         return callResult;
     }

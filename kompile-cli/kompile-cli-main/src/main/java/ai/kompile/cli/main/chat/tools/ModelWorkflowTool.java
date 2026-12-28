@@ -11,6 +11,7 @@ package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.models.ModelWorkflowService;
+import ai.kompile.cli.main.models.PostTrainDatasetService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -32,8 +33,12 @@ import java.util.Set;
 public final class ModelWorkflowTool implements CliTool {
 
     private static final Set<String> ACTIONS = Set.of(
-            "catalog", "run", "list_jobs", "status", "logs", "cancel", "register_model");
-    private static final Set<String> MUTATING_ACTIONS = Set.of("run", "cancel", "register_model");
+            "catalog", "run", "run_pipeline", "list_jobs", "status", "logs", "cancel",
+            "register_model", "list_datasets", "inspect_dataset", "curate_dataset", "compare_jobs",
+            "list_environments", "save_environment", "delete_environment", "test_environment", "get_trajectories");
+    private static final Set<String> MUTATING_ACTIONS = Set.of(
+            "run", "run_pipeline", "cancel", "register_model", "curate_dataset",
+            "save_environment", "delete_environment");
 
     private final ObjectMapper mapper;
 
@@ -97,6 +102,20 @@ public final class ModelWorkflowTool implements CliTool {
                 .put("description", "run (finetune/align/distill/pretrain): adam | sgd | nadam | rmsprop.");
         props.putObject("maxSeqLength").put("type", "integer")
                 .put("description", "run: maximum token sequence length for training/abliteration/evaluation.");
+        props.putObject("maxTokensPerBatch").put("type", "integer")
+                .put("description", "run (finetune/align/distill/pretrain): token budget cap per batch across bucketed sequences (0 = auto batchSize * maxSeqLength).");
+        props.putObject("dspEnabled").put("type", "boolean").put("default", true)
+                .put("description", "run: enable DynamicShapePlan (DSP) native execution during training (default: true).");
+        props.putObject("dspExecutionMode").put("type", "string")
+                .put("description", "run: DSP GraphExecutionMode (AUTO | SLOT_BY_SLOT | CUDA_GRAPHS | TRITON | VULKAN | METAL | ONEDNN | PORTABLE_REPLAY).");
+        props.putObject("bucketStrategy").put("type", "string")
+                .put("description", "run: sequence bucketing strategy for DSP plan reuse across batches (BUCKETED | FIXED | DYNAMIC).");
+        props.putObject("seqBucketSize").put("type", "integer")
+                .put("description", "run: token stride for BUCKETED sequence bucketing (default: 64).");
+        props.putObject("dspPlanManagement").put("type", "string")
+                .put("description", "run: DSP plan lifecycle policy across batch shapes (BUCKET_GROUPED | STRICT_SINGLE_PLAN | AUTO).");
+        props.putObject("maxCachedPlans").put("type", "integer")
+                .put("description", "run: max cached DSP shape plans before resetting on shape switch (default: 3).");
         props.putObject("abliterationMethod").put("type", "string")
                 .put("description", "run (abliterate): PROJECTED | DIFF_IN_MEANS | PCA.");
         props.putObject("layerSelection").put("type", "string")
@@ -148,6 +167,21 @@ public final class ModelWorkflowTool implements CliTool {
                 .put("description", "status/logs/cancel: workflow job id.");
         props.putObject("status").put("type", "string")
                 .put("description", "list_jobs: all | running | completed | failed | cancelled.");
+        props.putObject("postTrainOptions").put("type", "object")
+                .put("description", "run: post-training config (chatTemplate, maskPromptTokens, lrSchedule, warmupRatio, gradientAccumulationSteps, maxGradNorm, weightDecay, valSplitRatio, alignmentVariant, simpoGamma, orpoLambda, klPenalty, clipEpsilon, clipEpsilonHigh, groupSize, maxNewTokens, temperature, verifierType, verifierPattern, verifierCommand, compareBaseModelId).");
+        props.putObject("pipeline").put("type", "object")
+                .put("description", "run_pipeline: multi-stage recipe spec ({name, baseModelId, stages:[...]}).");
+        props.putObject("chatTemplate").put("type", "string")
+                .put("description", "inspect_dataset/curate_dataset: AUTO | CHATML | QWEN | LLAMA3 | MISTRAL | ALPACA | RAW.");
+        props.putObject("datasetName").put("type", "string")
+                .put("description", "curate_dataset: target curated dataset name.");
+        ObjectNode cmpIds = props.putObject("jobIds").put("type", "array")
+                .put("description", "compare_jobs: list of job IDs to compare side-by-side.");
+        cmpIds.putObject("items").put("type", "string");
+        props.putObject("envId").put("type", "string")
+                .put("description", "delete_environment/test_environment/run: managed RL environment id or preset id.");
+        props.putObject("envSpec").put("type", "object")
+                .put("description", "save_environment/test_environment: RL environment JSON spec ({id, name, envType, maxTurns, httpUrl, mcpUrl, mcpCommand, verifyCommand, rubric:[...]}).");
         props.putObject("tail").put("type", "integer").put("default", 100);
         schema.putArray("required").add("action");
         return schema;
@@ -194,6 +228,28 @@ public final class ModelWorkflowTool implements CliTool {
                         params.path("adapterOnly").asBoolean(false),
                         readStringList(params.path("tags")));
                 case "run" -> ModelWorkflowService.startWorkflow(home, installRoot, toRequest(params), null);
+                case "run_pipeline" -> ModelWorkflowService.startPipeline(home, installRoot,
+                        params.has("pipeline") ? params.get("pipeline") : params);
+                case "list_datasets" -> PostTrainDatasetService.listDatasets(home);
+                case "inspect_dataset" -> PostTrainDatasetService.inspectDataset(
+                        home, requiredText(params, "datasetPath"), optionalText(params, "chatTemplate"),
+                        params.path("evalLimit").asInt(5));
+                case "curate_dataset" -> PostTrainDatasetService.curateDataset(home, new PostTrainDatasetService.CurateRequest(
+                        requiredText(params, "datasetName"),
+                        optionalText(params, "datasetPath"),
+                        optionalText(params, "fromSessions"),
+                        optionalText(params, "chatTemplate"),
+                        params.has("deduplicate") ? params.get("deduplicate").asBoolean() : Boolean.TRUE,
+                        Boolean.TRUE, Boolean.TRUE, Boolean.TRUE, null, null,
+                        optionalDouble(params, "valSplitRatio"), 42L, readStringList(params.path("tags"))));
+                case "compare_jobs" -> ModelWorkflowService.compareJobs(home, readStringList(params.path("jobIds")));
+                case "list_environments" -> ModelWorkflowService.listEnvironments(home);
+                case "save_environment" -> ModelWorkflowService.saveEnvironment(home,
+                        params.has("envSpec") ? params.get("envSpec") : params);
+                case "delete_environment" -> ModelWorkflowService.deleteEnvironment(home, requiredText(params, "envId"));
+                case "test_environment" -> ModelWorkflowService.testEnvironment(home,
+                        params.has("envSpec") ? params.get("envSpec") : params);
+                case "get_trajectories" -> ModelWorkflowService.getJobTrajectories(home, requiredText(params, "jobId"));
                 default -> throw new IllegalStateException("Unhandled action: " + action);
             };
             return ToolResult.success("model_workflow " + action,
@@ -207,6 +263,22 @@ public final class ModelWorkflowTool implements CliTool {
     private static ModelWorkflowService.WorkflowRequest toRequest(JsonNode p) {
         boolean adapterOnly = p.path("adapterOnly").asBoolean(false);
         boolean merge = !adapterOnly && p.path("mergeAdapter").asBoolean(true);
+        Map<String, Object> ptOpts = readObjectMap(p.path("postTrainOptions"));
+        Map<String, Object> mergedPtOpts = ptOpts != null ? new java.util.LinkedHashMap<>(ptOpts) : new java.util.LinkedHashMap<>();
+        Integer maxTok = optionalInt(p, "maxTokensPerBatch");
+        if (maxTok == null) maxTok = optionalInt(p, "maxTokens");
+        if (maxTok != null) mergedPtOpts.putIfAbsent("maxTokensPerBatch", maxTok);
+        if (p.has("dspEnabled") && !p.path("dspEnabled").isNull()) mergedPtOpts.putIfAbsent("dspEnabled", p.path("dspEnabled").asBoolean());
+        String dspMode = optionalText(p, "dspExecutionMode");
+        if (dspMode != null) mergedPtOpts.putIfAbsent("dspExecutionMode", dspMode);
+        String bucketStrat = optionalText(p, "bucketStrategy");
+        if (bucketStrat != null) mergedPtOpts.putIfAbsent("bucketStrategy", bucketStrat);
+        Integer bucketSize = optionalInt(p, "seqBucketSize");
+        if (bucketSize != null) mergedPtOpts.putIfAbsent("seqBucketSize", bucketSize);
+        String planMgmt = optionalText(p, "dspPlanManagement");
+        if (planMgmt != null) mergedPtOpts.putIfAbsent("dspPlanManagement", planMgmt);
+        Integer maxCached = optionalInt(p, "maxCachedPlans");
+        if (maxCached != null) mergedPtOpts.putIfAbsent("maxCachedPlans", maxCached);
         return new ModelWorkflowService.WorkflowRequest(
                 requiredText(p, "workflowType"),
                 requiredText(p, "baseModelId"),
@@ -251,8 +323,15 @@ public final class ModelWorkflowTool implements CliTool {
                 optionalText(p, "heapSize"),
                 optionalText(p, "javaExecutable"),
                 optionalText(p, "placement"),
-                readStringMap(p.path("environment"))
+                readStringMap(p.path("environment")),
+                mergedPtOpts.isEmpty() ? null : mergedPtOpts
         );
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> readObjectMap(JsonNode node) {
+        if (node == null || !node.isObject() || node.isEmpty()) return null;
+        return ai.kompile.cli.common.util.JsonUtils.standardMapper().convertValue(node, java.util.LinkedHashMap.class);
     }
 
     private static Map<String, String> readStringMap(JsonNode node) {

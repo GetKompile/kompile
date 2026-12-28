@@ -2704,6 +2704,8 @@ public class ProjectCrawlCommand implements Callable<Integer> {
         private long pendingStart;
         private long lastEmittedEnd;
         private int index;
+        private String activeHeading;
+        private String activeTableHeader;
 
         private StreamingLocalChunker(LocalCrawlDocument document,
                                       LocalCrawlCapabilities.ResolvedPipeline pipeline,
@@ -2767,7 +2769,9 @@ public class ProjectCrawlCommand implements Callable<Integer> {
             while (start < end && Character.isWhitespace(pending.charAt(start))) start++;
             while (end > start && Character.isWhitespace(pending.charAt(end - 1))) end--;
             if (end > start) {
-                String text = pending.substring(start, end);
+                String rawText = pending.substring(start, end);
+                String text = applyMarkdownContinuationContext(rawText);
+                updateMarkdownContext(rawText);
                 long absoluteStart = pendingStart + start;
                 long absoluteEnd = pendingStart + end;
                 output.write("{\"chunkId\":");
@@ -2806,8 +2810,75 @@ public class ProjectCrawlCommand implements Callable<Integer> {
             }
             int discard = finalChunk ? boundary : Math.max(1, boundary - Math.min(overlap, boundary - 1));
             discard = Math.min(discard, pending.length());
+            if (!finalChunk && !"no-op".equals(pipeline.chunkerName()) && discard > 0 && discard < boundary
+                    && pending.charAt(discard - 1) != '\n') {
+                int nextNl = pending.indexOf("\n", discard);
+                if (nextNl >= 0 && nextNl + 1 < boundary) {
+                    discard = nextNl + 1;
+                }
+            }
             pending.delete(0, discard);
             pendingStart += discard;
+        }
+
+        private String applyMarkdownContinuationContext(String rawText) {
+            if (index == 0 || "no-op".equals(pipeline.chunkerName())) {
+                return rawText;
+            }
+            StringBuilder prefix = new StringBuilder();
+            if (activeHeading != null && !rawText.startsWith("#") && !rawText.contains(activeHeading)) {
+                prefix.append(activeHeading).append("\n\n");
+            }
+            if (activeTableHeader != null && rawText.startsWith("|") && !rawText.contains(activeTableHeader)) {
+                prefix.append(activeTableHeader).append("\n");
+            }
+            return prefix.isEmpty() ? rawText : prefix.append(rawText).toString();
+        }
+
+        private void updateMarkdownContext(String rawText) {
+            if ("no-op".equals(pipeline.chunkerName()) || rawText.isEmpty()) {
+                return;
+            }
+            String[] lines = rawText.split("\r?\n");
+            String previousTrimmed = null;
+            for (String line : lines) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    previousTrimmed = null;
+                    continue;
+                }
+                if (isMarkdownHeading(trimmed)) {
+                    activeHeading = trimmed;
+                    activeTableHeader = null;
+                } else if (isMarkdownTableSeparator(trimmed) && previousTrimmed != null
+                        && previousTrimmed.startsWith("|") && previousTrimmed.endsWith("|")) {
+                    activeTableHeader = previousTrimmed + "\n" + trimmed;
+                } else if (!trimmed.startsWith("|")) {
+                    activeTableHeader = null;
+                }
+                previousTrimmed = trimmed;
+            }
+        }
+
+        private static boolean isMarkdownHeading(String trimmed) {
+            int hashes = 0;
+            while (hashes < trimmed.length() && hashes < 6 && trimmed.charAt(hashes) == '#') {
+                hashes++;
+            }
+            return hashes > 0 && hashes < trimmed.length() && Character.isWhitespace(trimmed.charAt(hashes));
+        }
+
+        private static boolean isMarkdownTableSeparator(String trimmed) {
+            if (!trimmed.startsWith("|") || !trimmed.contains("-")) {
+                return false;
+            }
+            for (int i = 0; i < trimmed.length(); i++) {
+                char c = trimmed.charAt(i);
+                if (c != '|' && c != '-' && c != ':' && !Character.isWhitespace(c)) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 

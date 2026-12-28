@@ -481,6 +481,42 @@ public class HarnessProcessesWebService {
         return out;
     }
 
+    public ObjectNode getEnforcers() throws IOException {
+        return runCachedReadJson(List.of("processes", "enforcers", "--json"));
+    }
+
+    public ObjectNode saveProcessEnforcer(JsonNode draft) throws IOException {
+        return saveEnforcer("process", draft);
+    }
+
+    public ObjectNode saveBuildEnforcer(JsonNode draft) throws IOException {
+        return saveEnforcer("build", draft);
+    }
+
+    private ObjectNode saveEnforcer(String kind, JsonNode draft) throws IOException {
+        if (draft == null || !draft.isObject()) {
+            throw new IllegalArgumentException("Enforcer config payload must be a JSON object");
+        }
+        Path tmp = Files.createTempFile("kompile-web-enforcer-", ".json");
+        try {
+            try {
+                Files.setPosixFilePermissions(tmp, PosixFilePermissions.fromString("rw-------"));
+            } catch (UnsupportedOperationException ignored) {
+                // Non-POSIX filesystem fallback
+            }
+            Files.writeString(tmp, MAPPER.writeValueAsString(draft), StandardCharsets.UTF_8);
+            ObjectNode out = runJson(List.of(
+                    "processes", "enforcer-save",
+                    "--kind", kind,
+                    "--file", tmp.toString(),
+                    "--json"));
+            readCache.clear();
+            return out;
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
     private ObjectNode runJsonWithTempPayload(String cmd, String subcmd, JsonNode payload) throws IOException {
         Path tmp = Files.createTempFile("kompile-web-proc-", ".json");
         try {

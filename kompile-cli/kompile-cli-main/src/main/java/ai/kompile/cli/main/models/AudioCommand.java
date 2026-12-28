@@ -550,9 +550,11 @@ public final class AudioCommand implements Callable<Integer> {
     }
 
     private static String detectSttBinaryOnPath(CommandRunner runner) {
+        String finder = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")
+                ? "where" : "which";
         for (String candidate : List.of("whisper-cli", "whisper")) {
             try {
-                CommandOutcome check = runner.run(List.of("which", candidate), 5);
+                CommandOutcome check = runner.run(List.of(finder, candidate), 5);
                 if (check.exitCode() == 0 && !check.stdout().isBlank()) {
                     return candidate;
                 }

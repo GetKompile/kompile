@@ -75,18 +75,24 @@ public final class SystemPressureMonitor implements AutoCloseable {
      * serving the last known settings rather than dropping the watchdog, and the next tick retries.
      */
     private static final class ReloadOnFileChange implements Supplier<SystemPressureConfig.Settings> {
-        private final Path root;
+        private final Path userFile;
+        private final Path projectFile;
         private final AtomicBoolean gpu;
         private SystemPressureConfig.Settings cached;
         private List<Long> stamps = List.of(-1L, -1L, -1L, -1L);
 
-        ReloadOnFileChange(Path root, AtomicBoolean gpu) { this.root = root; this.gpu = gpu; }
+        ReloadOnFileChange(Path root, AtomicBoolean gpu) {
+            this.userFile = SystemPressureConfig.userFile();
+            this.projectFile = SystemPressureConfig.projectFile(root);
+            this.gpu = gpu;
+        }
 
         @Override public SystemPressureConfig.Settings get() {
             List<Long> current = stamps();
             if (cached == null || !current.equals(stamps)) {
                 try {
-                    SystemPressureConfig.Settings settings = settings(root);
+                    SystemPressureConfig.Settings settings = SystemPressureConfig.settings(
+                            SystemPressureConfig.load(userFile, projectFile));
                     gpu.set(settings.gpuThresholds());
                     cached = settings;
                     stamps = current;
@@ -98,7 +104,7 @@ public final class SystemPressureMonitor implements AutoCloseable {
         }
 
         private List<Long> stamps() {
-            return List.of(stamp(SystemPressureConfig.userFile()), stamp(SystemPressureConfig.projectFile(root)));
+            return List.of(stamp(userFile), stamp(projectFile));
         }
 
         private long stamp(Path file) {

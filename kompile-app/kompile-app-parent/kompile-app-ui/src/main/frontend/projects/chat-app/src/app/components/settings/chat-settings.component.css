@@ -185,3 +185,34 @@ mat-card-actions button {
   font-weight: 400;
   font-size: 0.9rem;
 }
+
+@media (max-width: 768px) {
+  .settings-page {
+    padding: 12px 10px;
+  }
+
+  mat-form-field {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .voice-field-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .voice-field select,
+  .voice-field input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .settings-page input,
+  .settings-page select,
+  .settings-page textarea {
+    font-size: 16px;
+  }
+}

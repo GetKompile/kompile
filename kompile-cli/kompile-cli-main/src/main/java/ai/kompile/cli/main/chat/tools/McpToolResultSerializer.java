@@ -139,6 +139,16 @@ public final class McpToolResultSerializer {
                 ? result.getTitle() + "\n" : "";
         String output = result.getOutput() != null ? result.getOutput() : "";
         text.put("text", title + output);
+        if (result.hasImages()) {
+            for (ToolResult.ImageContent image : result.getImages()) {
+                if (image == null || image.base64Data() == null || image.base64Data().isBlank()) continue;
+                var imgNode = content.addObject();
+                imgNode.put("type", "image");
+                imgNode.put("mimeType", image.mimeType() != null && !image.mimeType().isBlank()
+                        ? image.mimeType() : "image/png");
+                imgNode.put("data", image.base64Data());
+            }
+        }
         if (result.getMetadata() != null && !result.getMetadata().isEmpty()) {
             if (toolName != null && TEXT_TOOLS.contains(toolName)) {
                 callResult.putObject("_meta").set("ai.kompile/toolResult", mapper.valueToTree(result.getMetadata()));

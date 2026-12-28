@@ -19,6 +19,8 @@ final class ChatEngine {
         self.maxToolRounds = maxToolRounds
     }
 
+    private static let defaultLocalContextTokens = 8_192
+
     func chat(
         history: [ChatMessage],
         userInput: String,
@@ -29,11 +31,13 @@ final class ChatEngine {
             working.insert(ChatMessage.system(buildSystemPrompt()), at: 0)
         }
         working.append(ChatMessage.user(userInput))
+        working = trimWorkingHistory(working, options: options)
 
         var rounds: [ToolRound] = []
         let toolsJson = graphService.catalogJson()
 
         for _ in 0..<maxToolRounds {
+            working = trimWorkingHistory(working, options: options)
             let response = try await generateWithProtocolRetry(
                 messages: working,
                 toolsJson: toolsJson,
@@ -131,6 +135,33 @@ final class ChatEngine {
             throw InferenceError.localFailed("Could not encode tool arguments.")
         }
         return value
+    }
+
+    private func trimWorkingHistory(_ messages: [ChatMessage], options: GenOptions) -> [ChatMessage] {
+        guard messages.count > 2 else { return messages }
+        let contextWindow = options.maxContextTokens > 0 ? options.maxContextTokens : Self.defaultLocalContextTokens
+        let reserve = min(max(256, options.maxTokens), max(256, contextWindow / 2))
+        let inputBudget = max(512, contextWindow - reserve - 128)
+
+        let estimate: (ChatMessage) -> Int = { msg in
+            max(8, (msg.content.count + (msg.toolCallsJson?.count ?? 0)) / 4 + 12)
+        }
+        var total = messages.reduce(0) { $0 + estimate($1) }
+        guard total > inputBudget else { return messages }
+
+        var result = messages
+        let startIdx = result.first?.role == .system ? 1 : 0
+        // Drop oldest non-system turns while preserving the latest user/tool turn.
+        while total > inputBudget && result.count - startIdx > 2 {
+            let removed = result.remove(at: startIdx)
+            total -= estimate(removed)
+            // Keep tool-result messages paired with the assistant call that produced them.
+            while result.count - startIdx > 2 && result[startIdx].role == .tool {
+                let orphan = result.remove(at: startIdx)
+                total -= estimate(orphan)
+            }
+        }
+        return result
     }
 
     private func requireAnswer(_ answer: String) throws -> String {

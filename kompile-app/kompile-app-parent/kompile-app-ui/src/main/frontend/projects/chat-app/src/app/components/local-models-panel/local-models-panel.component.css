@@ -344,3 +344,59 @@
   width: 15px;
   height: 15px;
 }
+
+@media (max-width: 768px) {
+  .section-card {
+    padding: 12px;
+  }
+
+  .card-head,
+  .row-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .row-main {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .toolbar-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .toolbar-row mat-form-field,
+  .grow-field,
+  .section-card mat-form-field {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100%;
+    flex: 1 1 auto;
+  }
+
+  .row-actions,
+  .hf-download-actions,
+  .model-start-actions {
+    width: 100%;
+  }
+
+  .local-models-panel button[mat-flat-button],
+  .local-models-panel button[mat-stroked-button] {
+    min-height: 40px;
+  }
+}
+
+@media (max-width: 480px) {
+  .section-card {
+    padding: 10px;
+  }
+
+  .local-models-panel input,
+  .local-models-panel select,
+  .local-models-panel textarea {
+    font-size: 16px;
+  }
+}

@@ -119,7 +119,29 @@
 }
 
 @media (max-width: 768px) {
-  .storage-page { padding: 12px 10px; }
+  .storage-page { padding: 12px 10px; overflow-x: hidden; }
   .workdir-field { width: 100%; margin-bottom: 0; }
   .kpi-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .toolbar-row,
+  .params-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .param-field,
+  .param-field-wide,
+  .toolbar-row mat-form-field,
+  .params-row mat-form-field,
+  .form-grid mat-form-field,
+  .section-card mat-form-field {
+    width: 100%;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .form-grid { grid-template-columns: 1fr; gap: 8px; }
+  .storage-page input,
+  .storage-page select,
+  .storage-page textarea {
+    font-size: 16px;
+  }
 }

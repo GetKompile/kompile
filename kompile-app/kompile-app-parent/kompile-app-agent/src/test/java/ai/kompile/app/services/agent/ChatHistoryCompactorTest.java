@@ -143,4 +143,40 @@ class ChatHistoryCompactorTest {
                 history, budget(4_096, 2_048), null, true, (t, f) -> "unused");
         assertFalse(result.compacted(), "a history that fits in the tail entirely stays as-is");
     }
+
+    @Test
+    void compactionFeedsVccUiViewWithFullViewLineCountAndFallbackUsesVcc() {
+        List<ChatHistoryEntry> history = List.of(
+                new ChatHistoryEntry("user", "Investigate login timeout " + "word ".repeat(300)),
+                new ChatHistoryEntry("assistant", "Checking token expiry configuration."),
+                new ChatHistoryEntry("assistant", "Found timeout set to 5s in AuthConfig.java."),
+                new ChatHistoryEntry("user", "Increase timeout to 30s."),
+                new ChatHistoryEntry("assistant", "Updated timeout to 30s.")
+        );
+
+        StringBuilder capturedTranscript = new StringBuilder();
+        ChatHistoryCompactor.Result llmResult = compactor.compact(
+                history, budget(32_000, 24_000), null, true,
+                (transcript, focus) -> {
+                    capturedTranscript.append(transcript);
+                    return "Compacted AuthConfig summary";
+                });
+
+        assertTrue(llmResult.compacted());
+        assertTrue(llmResult.vccFullLines() > 0, "Expected compiled VCC full-view line count");
+        String sent = capturedTranscript.toString();
+        assertTrue(sent.contains("[VCC UI View — full_lines="), sent);
+        assertTrue(sent.contains("...(truncated from vcc:"), sent);
+        assertTrue(sent.contains("[user]"), sent);
+        assertTrue(sent.contains("[assistant]"), sent);
+
+        // Deterministic fallback uses VCC UI view as well
+        ChatHistoryCompactor.Result fallback = compactor.compact(
+                history, budget(32_000, 24_000), null, true, null);
+        assertTrue(fallback.compacted());
+        assertTrue(fallback.usedFallback());
+        assertTrue(fallback.vccFullLines() > 0);
+        assertTrue(fallback.summary().contains("[user]"), fallback.summary());
+        assertTrue(fallback.summary().contains("...(truncated from vcc:"), fallback.summary());
+    }
 }

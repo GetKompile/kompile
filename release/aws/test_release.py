@@ -4829,6 +4829,30 @@ class CliHarnessDistributionTest(unittest.TestCase):
             )
             self.assertEqual(0, verify.returncode, verify.stdout + verify.stderr)
 
+    def test_release_workflow_allows_parallel_distributions_and_serializes_publish(self):
+        rel_wf = (REPOSITORY / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        # Top-level concurrency is scoped per (version, distribution) so mobile-apps AOT
+        # builds do not queue independent distributions like cli-harness or local-runtime.
+        header = rel_wf.split("\njobs:\n", 1)[0]
+        self.assertIn(
+            "group: release-${{ github.event_name == 'push' && format('{0}-tag', github.ref_name) || format('v{0}-{1}', inputs.version, inputs.distribution) }}",
+            header,
+        )
+        # The release publish job itself still holds the canonical tag lock shared with
+        # publish-release.yml and publish-external-aws-release.yml, and refuses to rewind
+        # an existing prerelease tag backwards to an ancestor commit.
+        release_job = rel_wf.split("\n  release:\n", 1)[1].split("\n  mirror-r2:\n", 1)[0]
+        self.assertIn(
+            "group: release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}",
+            release_job,
+        )
+        self.assertIn("cancel-in-progress: false", release_job)
+        self.assertIn(
+            'COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${EXISTING_SHA}" --jq .status 2>/dev/null || true)"',
+            release_job,
+        )
+        self.assertIn('if [ "${COMPARE_STATUS}" = "ahead" ]; then', release_job)
+
 
 if __name__ == "__main__":
     unittest.main()

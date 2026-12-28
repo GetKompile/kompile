@@ -139,6 +139,10 @@ public final class HarnessInstaller {
                     installLocation, binaryPath, managedDir, sizeBytes, version, installCommand,
                     updateCommand, loginHint, canInstall, canUpdate, canUninstall, null);
         }
+
+        public boolean desktopInstalled() {
+            return desktopAppPath != null && !desktopAppPath.isBlank();
+        }
     }
 
     /** Structured outcome of an install, update, or uninstall operation. */
@@ -895,20 +899,26 @@ public final class HarnessInstaller {
         // 3. Antigravity app / IDE install locations on Windows/macOS/Linux.
         if ("agy".equals(cmd)) {
             if (windows) {
-                if (localAppData != null && !localAppData.isBlank()) {
-                    addAntigravityBinCandidates(Path.of(localAppData, "Programs", "Antigravity"), out);
-                    addAntigravityBinCandidates(Path.of(localAppData, "Programs", "Google", "Antigravity"), out);
-                    addAntigravityBinCandidates(Path.of(localAppData, "Antigravity"), out);
-                    addVersionedSubdirs(Path.of(localAppData, "Antigravity"), "resources/app/bin", out);
-                    addVersionedSubdirs(Path.of(localAppData, "Antigravity"), "bin", out);
+                Path effectiveLocalAppData = resolveWindowsLocalAppData(env, homePath);
+                if (effectiveLocalAppData != null) {
+                    addAntigravityBinCandidates(effectiveLocalAppData.resolve("Programs").resolve("Antigravity"), out);
+                    addAntigravityBinCandidates(effectiveLocalAppData.resolve("Programs").resolve("Google").resolve("Antigravity"), out);
+                    addAntigravityBinCandidates(effectiveLocalAppData.resolve("Antigravity"), out);
+                    addVersionedSubdirs(effectiveLocalAppData.resolve("Antigravity"), "resources/app/bin", out);
+                    addVersionedSubdirs(effectiveLocalAppData.resolve("Antigravity"), "bin", out);
+                    out.add(effectiveLocalAppData.resolve("Microsoft").resolve("WinGet").resolve("Links"));
+                    addMatchingSubdirs(effectiveLocalAppData.resolve("Microsoft").resolve("WinGet").resolve("Packages"),
+                            "antigravity", out, true);
                 }
-                for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)")) {
-                    String pf = env == null ? null : env.get(pfKey);
+                for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramW6432", "ProgramFiles(x86)")) {
+                    String pf = envIgnoreCase(env, pfKey);
                     if (pf != null && !pf.isBlank()) {
                         addAntigravityBinCandidates(Path.of(pf, "Antigravity"), out);
                         addAntigravityBinCandidates(Path.of(pf, "Google", "Antigravity"), out);
                     }
                 }
+                addAntigravityBinCandidates(homePath.resolve("scoop").resolve("apps").resolve("antigravity").resolve("current"), out);
+                out.add(homePath.resolve("scoop").resolve("shims"));
             } else {
                 out.add(homePath.resolve("Applications").resolve("Antigravity.app")
                         .resolve("Contents").resolve("Resources").resolve("app").resolve("bin"));
@@ -926,6 +936,7 @@ public final class HarnessInstaller {
             }
             out.add(homePath.resolve(".antigravity").resolve("bin"));
             out.add(homePath.resolve(".gemini").resolve("antigravity-cli").resolve("bin"));
+            out.add(homePath.resolve(".gemini").resolve("antigravity").resolve("bin"));
         }
         return new ArrayList<>(out);
     }
@@ -1115,11 +1126,11 @@ public final class HarnessInstaller {
         Path homePath = (home == null || home.isBlank()) ? null : Path.of(home);
         List<Path> candidateRoots = new ArrayList<>();
         if (windows) {
-            String localAppData = env == null ? null : env.get("LOCALAPPDATA");
-            if (localAppData != null && !localAppData.isBlank()) {
-                candidateRoots.add(Path.of(localAppData, "Programs", "Antigravity"));
-                candidateRoots.add(Path.of(localAppData, "Programs", "Google", "Antigravity"));
-                Path squirrelRoot = Path.of(localAppData, "Antigravity");
+            Path effectiveLocalAppData = resolveWindowsLocalAppData(env, homePath);
+            if (effectiveLocalAppData != null) {
+                candidateRoots.add(effectiveLocalAppData.resolve("Programs").resolve("Antigravity"));
+                candidateRoots.add(effectiveLocalAppData.resolve("Programs").resolve("Google").resolve("Antigravity"));
+                Path squirrelRoot = effectiveLocalAppData.resolve("Antigravity");
                 if (Files.isDirectory(squirrelRoot)) {
                     try (Stream<Path> entries = Files.list(squirrelRoot)) {
                         entries.filter(Files::isDirectory)
@@ -1132,12 +1143,50 @@ public final class HarnessInstaller {
                     }
                     candidateRoots.add(squirrelRoot);
                 }
+                candidateRoots.add(effectiveLocalAppData.resolve("Microsoft").resolve("WinGet").resolve("Links"));
+                Set<Path> wingetPackages = new LinkedHashSet<>();
+                addMatchingSubdirs(effectiveLocalAppData.resolve("Microsoft").resolve("WinGet").resolve("Packages"),
+                        "antigravity", wingetPackages, false);
+                candidateRoots.addAll(wingetPackages);
             }
-            for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)")) {
-                String pf = env == null ? null : env.get(pfKey);
+            for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramW6432", "ProgramFiles(x86)")) {
+                String pf = envIgnoreCase(env, pfKey);
                 if (pf != null && !pf.isBlank()) {
                     candidateRoots.add(Path.of(pf, "Antigravity"));
                     candidateRoots.add(Path.of(pf, "Google", "Antigravity"));
+                }
+            }
+            if (homePath != null) {
+                candidateRoots.add(homePath.resolve("scoop").resolve("apps").resolve("antigravity").resolve("current"));
+                candidateRoots.add(homePath.resolve("scoop").resolve("shims"));
+            }
+            // Also inspect Windows PATH entries (Antigravity's installer adds ...\Antigravity\bin with antigravity.cmd).
+            String pathEnv = envIgnoreCase(env, "PATH");
+            if (pathEnv != null && !pathEnv.isBlank()) {
+                for (String rawEntry : pathEnv.split(";")) {
+                    String trimmed = rawEntry.trim();
+                    if (trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                        trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+                    }
+                    if (trimmed.isEmpty()) continue;
+                    try {
+                        Path dir = Path.of(trimmed);
+                        if (!Files.isDirectory(dir)) continue;
+                        String lowerDir = dir.toString().toLowerCase(Locale.ROOT);
+                        if (lowerDir.contains("antigravity")) {
+                            Path parent = dir.getParent();
+                            if (parent != null) {
+                                candidateRoots.add(parent);
+                            }
+                            candidateRoots.add(dir);
+                        } else if (Files.isRegularFile(dir.resolve("Antigravity.exe"))
+                                || Files.isRegularFile(dir.resolve("antigravity.exe"))
+                                || Files.isRegularFile(dir.resolve("antigravity.cmd"))) {
+                            candidateRoots.add(dir);
+                        }
+                    } catch (RuntimeException ignored) {
+                        // Malformed PATH entry
+                    }
                 }
             }
         } else {
@@ -1202,6 +1251,8 @@ public final class HarnessInstaller {
                         candidate.resolve("antigravity.exe"),
                         candidate.resolve("bin").resolve("antigravity.cmd"),
                         candidate.resolve("bin").resolve("antigravity.exe"),
+                        candidate.resolve("antigravity.cmd"),
+                        candidate.resolve("resources").resolve("app").resolve("bin").resolve("antigravity.exe"),
                         candidate.resolve("resources").resolve("app").resolve("bin").resolve("antigravity.cmd"))
                 : List.of(
                         candidate.resolve("Antigravity"),
@@ -1247,6 +1298,55 @@ public final class HarnessInstaller {
             }
         }
         return "";
+    }
+
+    private static Path resolveWindowsLocalAppData(Map<String, String> env, Path homePath) {
+        String localAppData = envIgnoreCase(env, "LOCALAPPDATA");
+        if (localAppData != null && !localAppData.isBlank()) {
+            try {
+                return Path.of(localAppData);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return homePath == null ? null : homePath.resolve("AppData").resolve("Local");
+    }
+
+    private static String envIgnoreCase(Map<String, String> env, String key) {
+        if (env == null || key == null) {
+            return null;
+        }
+        String direct = env.get(key);
+        if (direct != null) {
+            return direct;
+        }
+        for (Map.Entry<String, String> entry : env.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static void addMatchingSubdirs(Path parent, String nameSubstringLower, Set<Path> out, boolean includeBinSubdirs) {
+        if (parent == null || !Files.isDirectory(parent)) {
+            return;
+        }
+        try (Stream<Path> entries = Files.list(parent)) {
+            entries.filter(Files::isDirectory)
+                    .filter(d -> d.getFileName() != null
+                            && d.getFileName().toString().toLowerCase(Locale.ROOT).contains(nameSubstringLower))
+                    .sorted(Comparator.reverseOrder())
+                    .limit(4)
+                    .forEach(dir -> {
+                        if (includeBinSubdirs) {
+                            addAntigravityBinCandidates(dir, out);
+                        } else {
+                            out.add(dir);
+                        }
+                    });
+        } catch (IOException ignored) {
+            // Best effort
+        }
     }
 
     private static void addVersionedSubdirs(Path parent, String childRelative, Set<Path> out) {

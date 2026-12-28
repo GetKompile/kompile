@@ -13,11 +13,14 @@ struct GenOptions {
     var topK: Int
     /// -1 means "random seed" (omit from JSON).
     var seed: Int64
+    /// Optional model context window ceiling (tokens) used to trim older local turns before overflow.
+    /// 0 uses ChatEngine's conservative default budget.
+    var maxContextTokens: Int = 0
 
     // MARK: - Defaults
 
     static var defaults: GenOptions {
-        GenOptions(temperature: 0.7, maxTokens: 1024, topP: 0.9, topK: 40, seed: -1)
+        GenOptions(temperature: 0.7, maxTokens: 1024, topP: 0.9, topK: 40, seed: -1, maxContextTokens: 0)
     }
 
     // MARK: - From AppSettings
@@ -28,7 +31,8 @@ struct GenOptions {
             maxTokens: settings.maxTokens,
             topP: settings.topP,
             topK: settings.topK,
-            seed: -1
+            seed: -1,
+            maxContextTokens: 0
         )
     }
 

@@ -1,10 +1,45 @@
 <div class="insights-page">
   <header class="insights-header">
-    <h1>Dashboard, Insights &amp; Cost</h1>
-    <p class="insights-intro">
-      Run CLI <code>/cost</code>, <code>/usage</code>, <code>/dashboard</code>, and <code>insights</code> queries across this project's
-      chat sessions with interactive charts, quota meters, and drill-down tables.
-    </p>
+    <div class="insights-header-top">
+      <div>
+        <h1>Dashboard, Insights &amp; Cost</h1>
+        <p class="insights-intro">
+          Run CLI <code>/cost</code>, <code>/usage</code>, <code>/dashboard</code>, and <code>insights</code> queries across this project's
+          chat sessions with interactive charts, quota meters, and drill-down tables.
+        </p>
+      </div>
+      <div class="eval-shortcut-actions">
+        <button mat-stroked-button color="primary" type="button" data-testid="open-long-context-eval"
+                (click)="openLongContextEval('long-context-economics')">
+          <mat-icon>science</mat-icon>
+          Long-Context Quality &amp; $/Valid Token Eval
+        </button>
+        <button mat-stroked-button type="button" data-testid="open-kv-drift-eval"
+                (click)="openLongContextEval('kv-quant-drift')">
+          <mat-icon>memory</mat-icon>
+          KV Quant Drift Eval
+        </button>
+      </div>
+    </div>
+    <div *ngIf="latestLongContextReport as lc" class="eval-kpi-banner" data-testid="long-context-kpi-banner">
+      <span class="eval-kpi-title">
+        <mat-icon>insights</mat-icon>
+        Latest Long-Context Eval: <strong>{{ lc.targetModel || lc.reportId }}</strong>
+      </span>
+      <span class="eval-kpi-metric" *ngIf="lc.qualityAtMaxContext != null">
+        Quality&#64;Max: <strong>{{ (lc.qualityAtMaxContext * 100).toFixed(1) }}%</strong>
+      </span>
+      <span class="eval-kpi-metric" *ngIf="lc.costPer1MValidSlaTokensUsd != null">
+        $/1M Valid SLA Tok: <strong>${{ lc.costPer1MValidSlaTokensUsd.toFixed(4) }}</strong>
+      </span>
+      <span class="eval-kpi-metric" *ngIf="lc.grossMarginPct != null">
+        Margin: <strong>{{ lc.grossMarginPct.toFixed(1) }}%</strong>
+      </span>
+      <button mat-button color="primary" type="button"
+              (click)="openLongContextEval('long-context-economics', lc.reportId)">
+        Open Report →
+      </button>
+    </div>
   </header>
 
   <nav mat-tab-nav-bar class="tab-navigation" [tabPanel]="insightsPanel" aria-label="Insights topics">

@@ -164,6 +164,19 @@ public class EnforcerToolCallGuard implements AutoCloseable {
     public static EnforcerToolCallDecision evaluateSession(EnforcerToolCallGuard guard,
             CoordinationStateManager coordinator,
             String toolName, Map<String, Object> args, JudgeControl control, ObjectMapper mapper) {
+        return evaluateSession(guard, coordinator, null, null, toolName, args, control, mapper);
+    }
+
+    /**
+     * {@link #evaluateSession(EnforcerToolCallGuard, CoordinationStateManager, String, Map, JudgeControl, ObjectMapper)}
+     * with this session's {@link FailedEditMandate.Tracker}: while any failed edit remains
+     * unapplied, unrelated tool calls are blocked even when no judge policy is active.
+     */
+    public static EnforcerToolCallDecision evaluateSession(EnforcerToolCallGuard guard,
+            CoordinationStateManager coordinator,
+            FailedEditMandate.Tracker failedEditTracker,
+            Path workingDirectory,
+            String toolName, Map<String, Object> args, JudgeControl control, ObjectMapper mapper) {
         if ("judge_control".equals(JudgeToolPolicy.canonicalToolName(toolName))) {
             return EnforcerToolCallDecision.allow("Operator control; confirmation and permission are checked by the tool");
         }
@@ -175,6 +188,12 @@ public class EnforcerToolCallGuard implements AutoCloseable {
                 toolName, serialized, coordinator != null ? coordinator
                         : guard != null ? guard.coordinationManager : null);
         if (messageMandate != null) return messageMandate;
+        if (failedEditTracker != null) {
+            Path effectiveDir = workingDirectory != null ? workingDirectory
+                    : guard != null ? guard.workingDirectory : null;
+            EnforcerToolCallDecision failedEdit = failedEditTracker.evaluate(toolName, serialized, effectiveDir);
+            if (failedEdit != null) return failedEdit;
+        }
         if (!snapshot.enabled()) return EnforcerToolCallDecision.allow("Session judge disabled");
         if (snapshot.approvesCommand(toolName, serialized)) {
             control.recordApprovalUsed(snapshot, toolName, serialized);

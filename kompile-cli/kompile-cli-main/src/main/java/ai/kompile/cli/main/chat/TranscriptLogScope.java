@@ -28,7 +28,10 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Stderr scope for one canonical Kompile transcript UUID/ID.
@@ -56,6 +59,101 @@ public final class TranscriptLogScope implements AutoCloseable {
 
     public static final String TRANSCRIPT_ID_PROPERTY = "kompile.transcript.uuid";
     public static final String TRANSCRIPT_ID_ENV = "KOMPILE_TRANSCRIPT_UUID";
+
+    private static final Pattern BOUNDARY_PID_PATTERN = Pattern.compile("\\bevent=(?:start|resume)\\s+pid=([0-9]+)\\b");
+
+    /**
+     * Live process ownership details for an active transcript {@code writer.lock}.
+     */
+    public record LockOwner(long pid, String tty, boolean ownedByCurrentProcess) {
+        public String describe() {
+            if (ownedByCurrentProcess) {
+                return "this terminal";
+            }
+            if (pid > 0 && tty != null && !tty.isBlank()) {
+                return "PID " + pid + ", " + tty;
+            }
+            if (pid > 0) {
+                return "PID " + pid;
+            }
+            return "";
+        }
+
+        public String badge() {
+            String detail = describe();
+            return detail.isEmpty() ? "[running]" : "[running: " + detail + "]";
+        }
+
+        public String conflictMessage(String transcriptId) {
+            if (ownedByCurrentProcess) {
+                return "Chat session " + transcriptId + " is already open in this terminal.";
+            }
+            String detail = describe();
+            if (!detail.isEmpty()) {
+                return "Chat session " + transcriptId
+                        + " is already running in another harness (" + detail
+                        + "). Close it before resuming.";
+            }
+            return "Chat session " + transcriptId
+                    + " is already running in another harness. Close it before resuming.";
+        }
+    }
+
+    /**
+     * Non-mutating check for whether a live harness currently holds {@code writer.lock}
+     * for {@code transcriptId}. Safe on POSIX: checks the in-JVM {@code WRITERS} table
+     * under {@code LOCK} before touching {@code writer.lock} so it never closes a file
+     * descriptor for a lock owned by this JVM.
+     */
+    public static Optional<LockOwner> findActiveOwner(String transcriptId) {
+        if (transcriptId == null || transcriptId.isBlank()) {
+            return Optional.empty();
+        }
+        String trimmed = transcriptId.trim();
+        Path directory;
+        try {
+            directory = LogPaths.transcriptDirectory(trimmed).toPath();
+        } catch (IllegalArgumentException invalid) {
+            return Optional.empty();
+        }
+        if (!Files.isDirectory(directory)) {
+            return Optional.empty();
+        }
+        Path realDir;
+        try {
+            realDir = directory.toRealPath();
+        } catch (IOException e) {
+            return Optional.empty();
+        }
+        synchronized (LOCK) {
+            if (WRITERS.containsKey(realDir)) {
+                long ownPid = ProcessHandle.current().pid();
+                return Optional.of(new LockOwner(ownPid, resolveTty(ownPid), true));
+            }
+            Path lockFile = realDir.resolve("writer.lock");
+            if (!Files.isRegularFile(lockFile)) {
+                return Optional.empty();
+            }
+            try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.WRITE)) {
+                FileLock lock;
+                try {
+                    lock = channel.tryLock();
+                } catch (OverlappingFileLockException busy) {
+                    lock = null;
+                }
+                if (lock != null) {
+                    try {
+                        lock.release();
+                    } catch (IOException ignored) {
+                    }
+                    return Optional.empty();
+                }
+                return Optional.of(resolveExternalOwner(realDir, trimmed));
+            } catch (IOException ignored) {
+                return Optional.empty();
+            }
+        }
+    }
 
     private static final Object LOCK = new Object();
     private static final Deque<State> STACK = new ArrayDeque<>();
@@ -519,8 +617,8 @@ public final class TranscriptLogScope implements AutoCloseable {
                     lock = null;
                 }
                 if (lock == null) {
-                    throw new IOException("Chat session " + id
-                            + " is already running in another harness. Close it before resuming.");
+                    LockOwner owner = resolveExternalOwner(directory, id);
+                    throw new IOException(owner.conflictMessage(id));
                 }
                 WriterLease lease = new WriterLease(directory, channel, lock);
                 WRITERS.put(directory, lease);
@@ -537,6 +635,87 @@ public final class TranscriptLogScope implements AutoCloseable {
             try { fileLock.release(); } catch (IOException ignored) { }
             try { channel.close(); } catch (IOException ignored) { }
         }
+    }
+
+    static LockOwner resolveExternalOwner(Path directory, String id) {
+        long ownPid = ProcessHandle.current().pid();
+        long pid = findRegistryOwnerPid(id, ownPid);
+        if (pid <= 0) {
+            pid = findCliLogOwnerPid(directory, ownPid);
+        }
+        String tty = pid > 0 ? resolveTty(pid) : null;
+        return new LockOwner(pid, tty, false);
+    }
+
+    private static long findRegistryOwnerPid(String id, long ownPid) {
+        if (id == null || id.isBlank()) {
+            return -1L;
+        }
+        try {
+            var entryOpt = SessionRegistry.load().get(id);
+            if (entryOpt.isEmpty()) {
+                return -1L;
+            }
+            var entry = entryOpt.get();
+            long pid = entry.getPid();
+            if (pid > 0 && pid != ownPid && entry.isProcessAlive()) {
+                return pid;
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort lookup; lock enforcement never depends on registry health.
+        }
+        return -1L;
+    }
+
+    private static long findCliLogOwnerPid(Path directory, long ownPid) {
+        if (directory == null) {
+            return -1L;
+        }
+        Path cliLog = directory.resolve("cli.log");
+        if (!Files.isRegularFile(cliLog)) {
+            return -1L;
+        }
+        long candidate = -1L;
+        try (var reader = Files.newBufferedReader(cliLog, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                Matcher matcher = BOUNDARY_PID_PATTERN.matcher(line);
+                if (matcher.find()) {
+                    try {
+                        candidate = Long.parseLong(matcher.group(1));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+            return -1L;
+        }
+        if (candidate > 0 && candidate != ownPid
+                && ProcessHandle.of(candidate).map(ProcessHandle::isAlive).orElse(false)) {
+            return candidate;
+        }
+        return -1L;
+    }
+
+    private static String resolveTty(long pid) {
+        if (pid <= 0) {
+            return null;
+        }
+        for (String fd : new String[]{"0", "1"}) {
+            try {
+                Path link = Path.of("/proc", Long.toString(pid), "fd", fd);
+                if (!Files.isSymbolicLink(link)) {
+                    continue;
+                }
+                String target = Files.readSymbolicLink(link).toString();
+                if (target.startsWith("/dev/pts/") || target.startsWith("/dev/tty")) {
+                    return target.substring("/dev/".length());
+                }
+            } catch (IOException | UnsupportedOperationException | SecurityException ignored) {
+                // Non-Linux or unreadable /proc entry.
+            }
+        }
+        return null;
     }
 
     private static void appendBoundary(

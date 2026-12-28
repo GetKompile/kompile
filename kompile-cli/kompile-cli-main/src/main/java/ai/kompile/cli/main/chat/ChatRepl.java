@@ -613,6 +613,7 @@ public class ChatRepl implements AutoCloseable {
         this.localAgentName = "coder";
         this.forceAgentic = false;
         this.chatHistory = new ChatHistory(sessionId);
+        this.chatHistory.setOnChatMessageAdded(this::touchSessionActivity);
         this.workingDirectory = workingDirectory == null
                 ? Paths.get(System.getProperty("user.dir")).toAbsolutePath().normalize()
                 : workingDirectory.toAbsolutePath().normalize();
@@ -3088,6 +3089,7 @@ public class ChatRepl implements AutoCloseable {
             } else {
                 chatHistory.logSystem(
                         "Session interrupted unexpectedly; the transcript was preserved for resume.");
+                lifecycleManager.markSessionExited();
             }
             cancelTitleGeneration();
             syncPendingSessionTitle();
@@ -3890,6 +3892,13 @@ public class ChatRepl implements AutoCloseable {
     void syncPendingSessionTitle() {
         if (sessionTitleSyncPending.compareAndSet(true, false)) {
             lifecycleManager.syncSessionTitle(sessionTitle.get());
+        }
+    }
+
+    /** Called by the turn owner after conversational activity to refresh lastActiveAt. */
+    void touchSessionActivity() {
+        if (lifecycleManager != null) {
+            lifecycleManager.touchSessionActivity();
         }
     }
 

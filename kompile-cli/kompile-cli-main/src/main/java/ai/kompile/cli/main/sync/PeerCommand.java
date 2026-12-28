@@ -14,7 +14,7 @@ import java.util.concurrent.Callable;
 @Command(name = "peer", mixinStandardHelpOptions = true,
         description = "Pair encrypted CLI peers, sync selected state, exchange agent messages and request advisory judgements.")
 public final class PeerCommand implements Callable<Integer> {
-    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|logs|log|chats|chat-read|chat-resume|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
+    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|logs|log|chats|chat-read|chat-resume|evals|eval-categories|eval-leaderboard|eval-report|resources|schedule|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
     @Parameters(index = "1", arity = "0..1", description = "Registered peer name (or search query for 'search' when --query is omitted)") String peer;
     @Parameters(index = "2", arity = "0..1", description = "Optional logId for 'log' or sessionId for 'chat-read'/'chat-resume'") String logTarget;
     @Option(names = "--address", description = "tls://host:port (optional when peer is discoverable by name on LAN)") String address;
@@ -30,6 +30,19 @@ public final class PeerCommand implements Callable<Integer> {
     @Option(names = "--search-only", split = ",", description = "For listen: additional read-only searchable families (e.g. transcripts,memories) without sync write access") List<String> searchComponents;
     @Option(names = "--no-search", description = "For listen: disable remote server-side search/read") boolean noSearch;
     @Option(names = "--no-logs", description = "For listen: disable remote read-only log browsing") boolean noLogs;
+    @Option(names = "--no-evals", description = "For listen: disable remote peer eval tracker & resource snapshot access") boolean noEvals;
+    @Option(names = {"--category", "--task-type"}, description = "For evals/eval-leaderboard/schedule: canonical eval category or task type") String evalCategory;
+    @Option(names = "--model", description = "For evals/schedule: filter or prefer model substring") String evalModel;
+    @Option(names = "--provider", description = "For evals/schedule: filter or require provider") String evalProvider;
+    @Option(names = "--family", description = "For evals: filter by eval family") String evalFamily;
+    @Option(names = "--suite", description = "For evals: filter by suite ID") String evalSuite;
+    @Option(names = "--report-id", description = "For eval-report: saved eval report ID") String evalReportId;
+    @Option(names = "--sort", description = "For evals: sort order (recent|score|latency|throughput)") String evalSort;
+    @Option(names = "--local-only", description = "For schedule: restrict to locally hosted models") boolean localOnly;
+    @Option(names = "--min-score", description = "For evals/schedule: minimum quality score [0.0..1.0]") Double minScore;
+    @Option(names = "--min-vram-mb", description = "For schedule: minimum free GPU VRAM in MB") Long minVramMb;
+    @Option(names = "--min-ram-mb", description = "For schedule: minimum free host RAM in MB") Long minRamMb;
+    @Option(names = "--max-cpu-load", description = "For schedule: maximum peer CPU load [0.0..1.0]") Double maxCpuLoad;
     @Option(names = "--log-id", description = "For log: remote log ID (e.g. subprocess:model-serving/run-1.log)") String logId;
     @Option(names = "--mode", description = "For log: tail|read|search|grep") String logMode;
     @Option(names = "--tail", description = "For log: trailing lines for tail mode") Integer tailLines;
@@ -105,13 +118,17 @@ public final class PeerCommand implements Callable<Integer> {
                 System.out.println("Kompile bootstrap HTTP server listening on " + server.bindHost() + ":" + server.port());
                 System.out.println("Allowlisted files:");
                 System.out.println("  /install.sh -> " + server.installScript());
+                server.windowsInstallScript().ifPresent(ps1 ->
+                        System.out.println("  /install.ps1 -> " + ps1));
                 for (PeerBootstrapHttpServer.ServedArchive a : server.archives()) {
                     System.out.printf("  /dist/%s (%d bytes, sha256=%s…) + .sha256%n",
                             a.filename(), a.size(), a.sha256().substring(0, 12));
                 }
                 System.out.println();
                 System.out.println("Run on the target box (requires Java 17+ on PATH; no SSH needed):");
-                System.out.println("  " + server.bootstrapCommand());
+                System.out.println("  Linux/macOS: " + server.bootstrapCommand());
+                server.windowsBootstrapCommand().ifPresent(winCmd ->
+                        System.out.println("  Windows (PowerShell): " + winCmd));
                 System.out.println();
                 server.pairingInstructions(profile, peerPort).ifPresentOrElse(
                         System.out::println,
@@ -143,10 +160,25 @@ public final class PeerCommand implements Callable<Integer> {
                 .put("allowDelete", allowDelete).put("allowJudge", allowJudge).put("allowArtifacts", allowArtifacts)
                 .put("allowModels", allowModels)
                 .put("allowHostControl", allowHostControl)
-                .put("allowSearch", !noSearch).put("allowLogs", !noLogs).put("includeLocal", !noLocal)
+                .put("allowSearch", !noSearch).put("allowLogs", !noLogs).put("allowEvals", !noEvals).put("includeLocal", !noLocal)
                 .put("broadcast", !noBroadcast)
                 .put("artifactsOnly", artifactsOnly).put("backend", backend)
+                .put("localOnly", localOnly)
                 .put("scope", scope).put("offset", offset).put("regex", regex).put("caseSensitive", caseSensitive);
+        if (evalCategory != null && !evalCategory.isBlank()) {
+            args.put("category", evalCategory);
+            args.put("taskType", evalCategory);
+        }
+        if (evalModel != null && !evalModel.isBlank()) args.put("model", evalModel);
+        if (evalProvider != null && !evalProvider.isBlank()) args.put("provider", evalProvider);
+        if (evalFamily != null && !evalFamily.isBlank()) args.put("family", evalFamily);
+        if (evalSuite != null && !evalSuite.isBlank()) args.put("suite", evalSuite);
+        if (evalReportId != null && !evalReportId.isBlank()) args.put("reportId", evalReportId);
+        if (evalSort != null && !evalSort.isBlank()) args.put("sortBy", evalSort);
+        if (minScore != null) args.put("minScore", minScore);
+        if (minVramMb != null) args.put("minFreeVramMb", minVramMb);
+        if (minRamMb != null) args.put("minFreeRamMb", minRamMb);
+        if (maxCpuLoad != null) args.put("maxCpuLoad", maxCpuLoad);
         String effectiveLogId = (logId != null && !logId.isBlank()) ? logId : logTarget;
         if (effectiveLogId != null && !effectiveLogId.isBlank()) args.put("logId", effectiveLogId);
         if (List.of("chat-read", "chat_read", "chat-resume", "chat_resume").contains(action)) {

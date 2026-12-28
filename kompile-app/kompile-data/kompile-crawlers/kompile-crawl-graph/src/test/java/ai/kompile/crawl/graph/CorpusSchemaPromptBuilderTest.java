@@ -493,6 +493,29 @@ class CorpusSchemaPromptBuilderTest {
         assertFalse(prompt.contains("BEGIN CORPUS PASSAGE"));
     }
 
+    @Test
+    void consolidationWithManyLongSourceExamplesStaysWithinPromptBudget() {
+        Map<CorpusSchemaUnifier.TypeProposal, Integer> support = new LinkedHashMap<>();
+        Map<CorpusSchemaUnifier.TypeProposal, List<Map<String, String>>> evidence = new LinkedHashMap<>();
+        String longQuote = "Quarterly revenue increased across regulated utility segments. ".repeat(14);
+        for (int i = 1; i <= 40; i++) {
+            var proposal = new CorpusSchemaUnifier.TypeProposal("FINANCIAL_METRIC_" + i, "CONCEPT");
+            support.put(proposal, 41 - i);
+            evidence.put(proposal, List.of(
+                    Map.of("sourceId", "s" + i + "a", "quote", longQuote),
+                    Map.of("sourceId", "s" + i + "b", "quote", longQuote)));
+        }
+        String prompt = CorpusSchemaPromptBuilder.buildConsolidation(
+                null,
+                CorpusSchemaPromptBuilder.TypePass.NODE_TYPES,
+                support,
+                CorpusTopicEvidence.empty(),
+                evidence,
+                java.util.Set.of());
+        assertTrue(prompt.length() <= 32_000, () -> "prompt length=" + prompt.length());
+        assertTrue(prompt.contains("FINANCIAL_METRIC_1"), "highest-support proposal must be retained");
+    }
+
     private static int countOccurrences(String value, String needle) {
         int count = 0;
         int offset = 0;

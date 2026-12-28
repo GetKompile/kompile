@@ -980,6 +980,112 @@ describe('LocalAgentChatService harness transport', () => {
     expect(session.messages[1].content).toBe('<thinking>Checking the build.</thinking>\n\nIt passes.');
   });
 
+  it('closes thinking block on turn_complete even when answer arrives only in turn_complete or is empty', async () => {
+    const session = service.createSession('thinking-turn-complete');
+    const { emit, finish } = openRun(session, 'explain');
+    emit('start', { processId: 'harness-thinking-tc' });
+    emit('turn_started', { turnId: 1, source: 'initial', text: 'explain' });
+    emit('thinking', 'Working through the local model plan.');
+    await settle();
+    emit('turn_complete', { turnId: 1, text: 'Final local answer.' });
+    await settle();
+    expect(session.messages[1].content).toBe('<thinking>Working through the local model plan.</thinking>\n\nFinal local answer.');
+    await finish('Final local answer.');
+    expect(session.messages[1].content).toBe('<thinking>Working through the local model plan.</thinking>\n\nFinal local answer.');
+  });
+
+  it('closes thinking block on complete when a turn ends with reasoning only', async () => {
+    const session = service.createSession('thinking-only');
+    const { emit, finish } = openRun(session, 'reason');
+    emit('start', { processId: 'harness-thinking-only' });
+    emit('thinking', 'Partial local reasoning.');
+    await settle();
+    await finish('');
+    expect(session.messages[1].content).toBe('<thinking>Partial local reasoning.</thinking>');
+  });
+
+  it('separates multi-phase thinking around tool calls, escapes literal closing tags, and strips thinking from chatHistory', async () => {
+    const session = service.createSession('thinking-phases');
+    const { emit, finish } = openRun(session, 'inspect');
+    emit('start', { processId: 'harness-thinking-phases' });
+    emit('thinking', 'First phase mentioning </thinking> tag.');
+    emit('tool_use', { callId: 'c1', toolName: 'read', status: 'started', input: '{}' });
+    emit('thinking', 'Second phase after tool.');
+    emit('chunk', 'Final answer.');
+    await settle();
+    await finish('Final answer.');
+    expect(session.messages[1].content).toBe(
+      '<thinking>First phase mentioning &lt;/thinking&gt; tag.\n\nSecond phase after tool.</thinking>\n\nFinal answer.'
+    );
+
+    const history = (service as any).buildChatHistory({
+      ...session,
+      messages: [...session.messages, { id: 'u2', sessionId: session.id, role: 'USER', content: 'next', timestamp: '' },
+        { id: 'a2', sessionId: session.id, role: 'ASSISTANT', content: '', timestamp: '' }]
+    }, 20);
+    expect(history[1].content).toBe('Final answer.');
+    expect(session.messages[1].content).toContain('<thinking>');
+  });
+
+  it('preserves streamed thinking above the error when a stream fails mid-reasoning', async () => {
+    const session = service.createSession('thinking-error');
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    spyOn(window, 'fetch').and.resolveTo(new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }), { status: 200 }));
+    const run = service.sendMessage(session, 'fail', { name: 'coder', displayName: 'Coder' } as AgentProvider);
+    stream.enqueue(new TextEncoder().encode(
+      'event: start\ndata: {"processId":"harness-thinking-err"}\n\n'
+      + 'event: thinking\ndata: "Reasoning before failure."\n\n'
+      + 'event: error\ndata: {"message":"Model timed out"}\n\n'));
+    stream.close();
+    await run;
+    expect(session.messages[1].content).toBe('<thinking>Reasoning before failure.</thinking>\n\nError: Model timed out');
+  });
+
+  it('preserves streamed thinking above [Stopped] when cancelStreaming is called during reasoning', async () => {
+    const session = service.createSession('thinking-stop');
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    spyOn(window, 'fetch').and.callFake((_url, init) => init?.method === 'POST' && init.body
+      ? Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }), { status: 200 }))
+      : Promise.resolve(new Response('{}')));
+    const run = service.sendMessage(session, 'stop', { name: 'coder', displayName: 'Coder' } as AgentProvider);
+    stream.enqueue(new TextEncoder().encode(
+      'event: start\ndata: {"processId":"harness-thinking-stop"}\n\n'
+      + 'event: thinking\ndata: "Reasoning before stop."\n\n'));
+    await settle();
+    service.cancelStreaming();
+    await run;
+    expect(session.messages[1].content).toBe('<thinking>Reasoning before stop.</thinking>\n\n[Stopped]');
+  });
+
+  it('preserves streamed thinking across detach and reconnect bookmark resume', async () => {
+    let firstStream!: ReadableStreamDefaultController<Uint8Array>;
+    let secondStream!: ReadableStreamDefaultController<Uint8Array>;
+    spyOn(window, 'fetch').and.returnValues(
+      Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(c) { firstStream = c; } }))),
+      Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(c) { secondStream = c; } }))));
+    const session = service.createSession('thinking-reconnect');
+    const first = service.sendMessage(session, 'reason across reload', { name: 'coder' } as AgentProvider,
+      { sessionId: 'browser-thinking-reconnect' });
+    firstStream.enqueue(new TextEncoder().encode(
+      'id: 1\nevent: queued\ndata: {"processId":"harness-think-rec","reconnectable":true}\n\n'
+      + 'id: 2\nevent: thinking\ndata: "Part one. "\n\n'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    service.detachStreaming();
+    await first;
+    expect(service.getReconnectBookmark('browser-thinking-reconnect')?.thinkingBuffer).toBe('Part one. ');
+
+    const completed: string[] = [];
+    service.getStreamingComplete().subscribe(m => completed.push(m.content));
+    const resumed = service.resumeRun('browser-thinking-reconnect');
+    secondStream.enqueue(new TextEncoder().encode(
+      'id: 3\nevent: thinking\ndata: "Part two."\n\n'
+      + 'id: 4\nevent: chunk\ndata: "Short final."\n\n'
+      + 'id: 5\nevent: complete\ndata: {"content":"Short final."}\n\n'));
+    secondStream.close();
+    await resumed;
+    expect(completed).toEqual(['<thinking>Part one. Part two.</thinking>\n\nShort final.']);
+  });
+
   describe('workflow teams', () => {
     const team = { name: 'review', version: 2, lead: 'lead',
       participants: [
@@ -1115,6 +1221,28 @@ describe('LocalAgentChatService harness transport', () => {
       expect(observed).toContain('generating:Generating response...');
       await finish('Hello!');
       sub.unsubscribe();
+    });
+
+    it('propagates hasMoreOutput and merged content when turn_complete precedes complete', async () => {
+      const session = service.createSession('continue-harness');
+      const completions: any[] = [];
+      const sub = service.getStreamingComplete().subscribe(msg => completions.push(msg));
+      spyOn(window, 'fetch').and.resolveTo(new Response(new TextEncoder().encode(
+        sse('start', { processId: 'harness-cont-1' })
+        + sse('turn_started', { turnId: 1, source: 'initial', text: 'translate 60 paragraphs' })
+        + sse('thinking', 'Planning translation...')
+        + sse('chunk', 'Part 1')
+        + sse('turn_complete', { turnId: 1, text: 'Part 1' })
+        + sse('complete', { content: 'Part 1 and Part 2 merged', hasMoreOutput: true })
+      ), { status: 200 }));
+      await service.sendMessage(session, 'translate 60 paragraphs', { name: 'coder', displayName: 'Coder' } as AgentProvider);
+      sub.unsubscribe();
+
+      expect(completions.length).toBe(1);
+      const last = completions[0];
+      expect(last.hasMoreOutput).toBeTrue();
+      expect(last.content).toContain('<thinking>Planning translation...</thinking>');
+      expect(last.content).toContain('Part 1 and Part 2 merged');
     });
 
     it('restores only a well-formed team from the tab storage', () => {

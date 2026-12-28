@@ -52,6 +52,7 @@ public final class ToolCallJson {
         putText(detail, "preview", row.preview());
         putText(detail, "error", row.errorPreview());
         putChart(mapper, detail, result);
+        putImages(detail, result);
         ArrayNode sections = detail.putArray("sections");
         for (TerminalRenderer.DetailSection section
                 : TerminalRenderer.toolResultDetailSections(toolName, rawInput, result)) {
@@ -97,6 +98,25 @@ public final class ToolCallJson {
         if (chart == null || result.isError()) return;
         JsonNode node = mapper.valueToTree(chart);
         if (node.isObject()) detail.set("chart", node);
+    }
+
+    /** Bounded inline screenshots for web chat tool cards (data URLs + encoded dimensions). */
+    private static void putImages(ObjectNode detail, ToolResult result) {
+        if (!result.hasImages() || result.isError()) return;
+        ArrayNode images = null;
+        for (ToolResult.ImageContent img : result.getImages()) {
+            if (img == null || img.base64Data() == null || img.base64Data().isBlank()) continue;
+            if (img.base64Data().length() > 3_000_000) continue;
+            String mime = (img.mimeType() != null && img.mimeType().toLowerCase(Locale.ROOT).startsWith("image/"))
+                    ? img.mimeType() : "image/png";
+            if (images == null) images = detail.putArray("images");
+            ObjectNode node = images.addObject();
+            node.put("mimeType", mime);
+            node.put("dataUrl", "data:" + mime + ";base64," + img.base64Data());
+            if (img.path() != null && !img.path().isBlank()) node.put("path", img.path());
+            if (img.width() > 0) node.put("width", img.width());
+            if (img.height() > 0) node.put("height", img.height());
+        }
     }
 
     private static void addRun(ArrayNode runs, String text, String file) {

@@ -46,7 +46,7 @@ public final class ChatCommandCatalog {
      * title, memory, saved auto-compaction settings, gc, the configured MCP servers, the run's agent,
      * planning mode, and the judge grammar under its /enforce and /enforcer names.
      */
-    private static final Set<String> MAINTENANCE = Set.of("title", "memory", "auto-compact", "local-runtime", "gc", "blob-store",
+    private static final Set<String> MAINTENANCE = Set.of("title", "memory", "compact", "auto-compact", "local-runtime", "gc", "blob-store",
             "sources", "source", "integrations", "integration", "extension", "extensions", "plugin", "plugins", "mcp",
             "model-workflows",
             "agent", "local-agent", "mode", "enforce", "enforcer");
@@ -94,7 +94,7 @@ public final class ChatCommandCatalog {
             DashboardCommands.TOPICS.stream().map(topic -> "dashboard-" + topic))
             .collect(Collectors.toUnmodifiableSet());
     private static final Set<String> LIVE = Arrays.stream((
-            "clear recover compact rag role fast ultracode permissions plan queue queues queue-send queue-send-all queue-remove "
+            "clear recover rag role fast ultracode permissions plan queue queues queue-send queue-send-all queue-remove "
             + "queue-edit queue-move queue-clear queue-status loop loop-global jobs jobs-remove jobs-clear auto-dequeue "
             + "judge judge-global direction deflection "
             + "activity processes process-kill process-output process-status process-monitors process-config")

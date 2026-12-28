@@ -17,12 +17,16 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
+import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -217,12 +221,16 @@ public class SessionRegistry {
             existing.setProjectDirectory(projectDirectory);
             existing.setLaunchMode(launchMode);
             existing.setStartedAt(now);
+            // Preserve lastActiveAt across restores so reopening a conversation
+            // never wipes its previous chat-message activity or fabricates new activity.
             existing.setEndedAt(null);
             existing.setStatus("running");
             existing.setPid(pid);
             if (existing.getExtra() == null) {
                 existing.setExtra(new LinkedHashMap<>());
             }
+            existing.getExtra().put(SessionEntry.RESUMED_AT_KEY, now);
+            recordProcessStartInstant(existing, pid);
             clearResumeClaim(existing);
             return existing;
         }
@@ -237,8 +245,29 @@ public class SessionRegistry {
                 .pid(pid)
                 .extra(new LinkedHashMap<>())
                 .build();
+        recordProcessStartInstant(entry, pid);
         entries.add(entry);
         return entry;
+    }
+
+    private static void recordProcessStartInstant(SessionEntry entry, long pid) {
+        if (entry.getExtra() == null) {
+            entry.setExtra(new LinkedHashMap<>());
+        }
+        if (pid <= 0) {
+            entry.getExtra().remove(SessionEntry.PROCESS_STARTED_AT_KEY);
+            return;
+        }
+        try {
+            Optional<Instant> start = ProcessHandle.of(pid).flatMap(p -> p.info().startInstant());
+            if (start.isPresent()) {
+                entry.getExtra().put(SessionEntry.PROCESS_STARTED_AT_KEY, start.get().toString());
+            } else {
+                entry.getExtra().remove(SessionEntry.PROCESS_STARTED_AT_KEY);
+            }
+        } catch (Exception ignored) {
+            entry.getExtra().remove(SessionEntry.PROCESS_STARTED_AT_KEY);
+        }
     }
 
     private void closeOtherRunningSessions(long pid, String keepSessionId, String endedAt) {
@@ -415,6 +444,199 @@ public class SessionRegistry {
     }
 
     /**
+     * Record recent chat-message activity for a live session so long-running
+     * chats that later crash or lose power still reflect when a chat message
+     * was last added instead of falling back to start or exit times.
+     */
+    public boolean touchActivity(String kompileSessionId, long expectedPid) {
+        return touchActivity(kompileSessionId, expectedPid, Instant.now());
+    }
+
+    /**
+     * Record chat-message activity at an explicit timestamp (monotonic — never
+     * moves an already newer {@code lastActiveAt} backward).
+     */
+    public boolean touchActivity(String kompileSessionId, long expectedPid, Instant messageTimestamp) {
+        if (kompileSessionId == null || kompileSessionId.isBlank()) {
+            return false;
+        }
+        Instant timestamp = messageTimestamp != null ? messageTimestamp : Instant.now();
+        return updateLocked(registry -> {
+            for (SessionEntry entry : registry.entries) {
+                if (kompileSessionId.equals(entry.getKompileSessionId())) {
+                    if (expectedPid > 0 && entry.getPid() != expectedPid) {
+                        return false;
+                    }
+                    Instant current = parseInstantOrNull(entry.getLastActiveAt());
+                    if (current == null || timestamp.isAfter(current)) {
+                        entry.setLastActiveAt(timestamp.toString());
+                    }
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    /**
+     * Resolve the latest chat-message activity timestamp for a session entry.
+     * <p>
+     * Activity is measured strictly by chat messages being added — never by
+     * session launch/restore ({@code startedAt}, {@code [resumed ...]}),
+     * session close ({@code endedAt}, {@code [system] Session ended}), or
+     * non-message sidecar writes:
+     * <ol>
+     *   <li>Persisted {@code lastActiveAt} (updated only when a chat message is added).</li>
+     *   <li>Actual chat message turns in {@code ~/.kompile/conversations/<id>.txt}
+     *       (using explicit {@code [time:...]} turn timestamps, or file mtime only for
+     *       legacy untimestamped transcripts that contain chat messages and have no
+     *       trailing {@code [resumed]}/{@code [system]} writes).</li>
+     *   <li>In-progress or crashed chat turn events in
+     *       {@code ~/.kompile/conversations/<id>/live-events.jsonl}.</li>
+     * </ol>
+     * Returns {@code null} when no chat message activity exists (for example, a
+     * restored or freshly opened conversation where no chat messages were added).
+     */
+    public static Instant resolveLastActive(SessionEntry entry) {
+        if (entry == null) {
+            return null;
+        }
+        Instant latest = parseInstantOrNull(entry.getLastActiveAt());
+        latest = maxInstant(latest, resolveTranscriptMessageTimestamp(entry.getKompileSessionId()));
+        latest = maxInstant(latest, resolveLiveTurnTimestamp(entry.getKompileSessionId()));
+        return latest;
+    }
+
+    /**
+     * Resolve lifecycle timestamp ({@code endedAt} or {@code startedAt}) for
+     * housekeeping paths such as pruning empty sessions or ordering explicit
+     * {@code --recent}/{@code --all} lists when no chat messages exist.
+     */
+    static Instant resolveLifecycleTimestamp(SessionEntry entry) {
+        if (entry == null) {
+            return null;
+        }
+        Instant latest = parseInstantOrNull(entry.getEndedAt());
+        latest = maxInstant(latest, parseInstantOrNull(entry.getStartedAt()));
+        return latest;
+    }
+
+    private static Instant resolveTranscriptMessageTimestamp(String sessionId) {
+        if (!isSafeSessionId(sessionId)) {
+            return null;
+        }
+        Path transcript = KompileHome.homeDirectory().toPath()
+                .resolve("conversations")
+                .resolve(sessionId + ".txt");
+        if (!Files.isRegularFile(transcript)) {
+            return null;
+        }
+        try {
+            KompileTranscriptFormat.ChatMessageActivity activity =
+                    KompileTranscriptFormat.readChatMessageActivity(transcript);
+            if (activity.messageCount() <= 0) {
+                return null;
+            }
+            Instant latest = activity.latestMessageTimestamp();
+            if (activity.hasUntimestampedTrailingMessage() && !activity.hasTrailingNonMessageActivity()) {
+                long mtime = lastModifiedMillis(transcript);
+                if (mtime > 0L) {
+                    latest = maxInstant(latest, Instant.ofEpochMilli(mtime));
+                }
+            }
+            return latest;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static Instant resolveLiveTurnTimestamp(String sessionId) {
+        if (!isSafeSessionId(sessionId)) {
+            return null;
+        }
+        Path liveLog = KompileHome.homeDirectory().toPath()
+                .resolve("conversations")
+                .resolve(sessionId)
+                .resolve(CliLiveEventLog.FILE_NAME);
+        if (!Files.isRegularFile(liveLog)) {
+            return null;
+        }
+        try {
+            if (Files.size(liveLog) == 0L) {
+                return null;
+            }
+            long latestTs = 0L;
+            boolean hasEvent = false;
+            try (BufferedReader reader = Files.newBufferedReader(liveLog, StandardCharsets.UTF_8)) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) continue;
+                    try {
+                        JsonNode node = MAPPER.readTree(trimmed);
+                        if (node != null && node.isObject() && node.hasNonNull("type")) {
+                            hasEvent = true;
+                            long ts = node.path("ts").asLong(0L);
+                            if (ts > latestTs) {
+                                latestTs = ts;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Ignore a partially flushed trailing JSON line from a crash.
+                    }
+                }
+            }
+            if (!hasEvent) {
+                return null;
+            }
+            if (latestTs > 0L) {
+                return Instant.ofEpochMilli(latestTs);
+            }
+            long mtime = lastModifiedMillis(liveLog);
+            return mtime > 0L ? Instant.ofEpochMilli(mtime) : null;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static long lastModifiedMillis(Path path) {
+        try {
+            return path.toFile().lastModified();
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
+
+    private static boolean isSafeSessionId(String sessionId) {
+        return sessionId != null
+                && !sessionId.isBlank()
+                && !sessionId.contains("/")
+                && !sessionId.contains("\\")
+                && !sessionId.contains("..");
+    }
+
+    private static Instant parseInstantOrNull(String value) {
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        try {
+            return Instant.parse(value);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static Instant maxInstant(Instant current, Instant candidate) {
+        if (candidate == null) {
+            return current;
+        }
+        if (current == null || candidate.isAfter(current)) {
+            return candidate;
+        }
+        return current;
+    }
+
+    /**
      * Update the title for a session.
      */
     public void setTitle(String kompileSessionId, String title) {
@@ -502,15 +724,14 @@ public class SessionRegistry {
      */
     public int pruneOlderThan(int days) {
         return updateLocked(registry -> {
-            Instant cutoff = Instant.now().minus(java.time.Duration.ofDays(days));
+            Instant cutoff = Instant.now().minus(Duration.ofDays(days));
             int before = registry.entries.size();
             registry.entries.removeIf(e -> {
-                try {
-                    Instant started = Instant.parse(e.getStartedAt());
-                    return started.isBefore(cutoff);
-                } catch (Exception ex) {
-                    return false;
+                Instant lastActive = resolveLastActive(e);
+                if (lastActive == null) {
+                    lastActive = resolveLifecycleTimestamp(e);
                 }
+                return lastActive != null && lastActive.isBefore(cutoff);
             });
             return before - registry.entries.size();
         });

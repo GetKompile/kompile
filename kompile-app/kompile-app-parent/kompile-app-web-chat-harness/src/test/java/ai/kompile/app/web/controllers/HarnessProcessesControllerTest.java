@@ -195,6 +195,46 @@ class HarnessProcessesControllerTest {
         }
     }
 
+    @Test
+    void getAndSaveCommandEnforcersRouteThroughCliBridge() {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessProcessesWebService service = new HarnessProcessesWebService((args, timeout) -> {
+            captured.add(List.copyOf(args));
+            if (args.contains("enforcers")) {
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"processEnforcer\":{\"menu\":\"process-enforcer\",\"enabled\":true,\"bannedPatterns\":[\"pkill\"]},"
+                                + "\"buildEnforcer\":{\"menu\":\"build-enforcer\",\"enabled\":true,\"bannedPatterns\":[\"mvn.*deploy\"]}}",
+                        "");
+            }
+            return new HarnessProcessesWebService.CommandOutcome(0,
+                    "{\"ok\":true,\"message\":\"Saved\",\"config\":{\"enabled\":true,\"bannedPatterns\":[\"mvn.*deploy\"]}}",
+                    "");
+        });
+        HarnessProcessesController controller = new HarnessProcessesController(service);
+
+        ObjectNode fetched = controller.getEnforcers();
+        assertTrue(fetched.path("ok").asBoolean());
+        assertEquals("pkill", fetched.path("processEnforcer").path("bannedPatterns").get(0).asText());
+        assertEquals(List.of("processes", "enforcers", "--json"), captured.get(0));
+
+        ObjectNode draft = JsonUtils.standardMapper().createObjectNode();
+        draft.put("enabled", true);
+        draft.putArray("bannedPatterns").add("mvn.*deploy");
+        ObjectNode savedBuild = controller.saveBuildEnforcer(draft);
+        assertTrue(savedBuild.path("ok").asBoolean());
+        assertTrue(captured.get(1).contains("enforcer-save"));
+        assertTrue(captured.get(1).contains("build"));
+
+        ObjectNode savedProc = controller.saveProcessEnforcer(draft);
+        assertTrue(savedProc.path("ok").asBoolean());
+        assertTrue(captured.get(2).contains("enforcer-save"));
+        assertTrue(captured.get(2).contains("process"));
+
+        // Non-object payload returns 400
+        assertThrows(ResponseStatusException.class,
+                () -> controller.saveProcessEnforcer(JsonUtils.standardMapper().createArrayNode()));
+    }
+
     private static String readBody(StreamingResponseBody body) throws IOException {
         assertNotNull(body);
         ByteArrayOutputStream out = new ByteArrayOutputStream();

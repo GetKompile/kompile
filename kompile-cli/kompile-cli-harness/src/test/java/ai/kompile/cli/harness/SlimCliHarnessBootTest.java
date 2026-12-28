@@ -93,6 +93,8 @@ class SlimCliHarnessBootTest {
         assertEquals(0, cmd.execute("--version"), "kompile --version must succeed on slim classpath");
         assertFalse(out.toString().isBlank(), "kompile --version must emit version text");
         assertNotNull(cmd.getSubcommands().get("auth"), "auth subcommand must register cleanly");
+        assertNotNull(cmd.getSubcommands().get("computer"), "computer subcommand must register on slim cli-harness");
+        assertNotNull(cmd.getSubcommands().get("phone"), "phone subcommand must register on slim cli-harness");
     }
 
     @Test
@@ -118,6 +120,20 @@ class SlimCliHarnessBootTest {
         assertNotNull(registry.get("hooks"));
         assertNotNull(registry.get("code_search"));
         assertNotNull(registry.get("code_graph"));
+
+        // Computer Use tools (desktop, browser, phone, paired remote PC) must ship in slim cli-harness-any
+        assertNotNull(registry.get("computer"), "computer tool must be registered on slim classpath");
+        assertNotNull(registry.get("phone"), "phone tool must be registered on slim classpath");
+        assertNotNull(registry.get("browser"), "browser tool must be registered on slim classpath");
+        assertNotNull(registry.get("peer"), "peer tool must be registered on slim classpath");
+        assertTrue(registry.get("peer").parameterSchema().toString().contains("host_computer"),
+                "peer tool on slim classpath must expose host_computer for remote PC control");
+        assertTrue(registry.getDynamicToolManager().activateGroup("computer")
+                        .containsAll(List.of("computer", "phone", "browser")),
+                "computer tool group must activate computer, phone, and browser on slim classpath");
+        assertEquals(PermissionService.PermissionLevel.ASK,
+                new PermissionService().defaultLevels().get("computer"),
+                "computer permission must default to ASK");
 
         // Hooks tool executes cleanly on slim classpath (list project+global hooks)
         ObjectNode listHooks = mapper.createObjectNode();

@@ -354,11 +354,19 @@ public final class LocalOwnerIdentityStore {
         try (FileChannel channel = FileChannel.open(
                 directory, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             channel.force(true);
+        } catch (java.nio.file.AccessDeniedException | UnsupportedOperationException unsupported) {
+            if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
+                throw unsupported;
+            }
         }
     }
 
     private static void atomicMove(Path source, Path target) throws IOException {
-        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+            Files.move(source, target);
+        }
     }
 
     private static ReentrantLock[] createLockStripes() {

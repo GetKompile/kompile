@@ -95,9 +95,11 @@ valid internal `manifest.sha256`; mutable state under `config/`, `data/`, `model
 `fact-sheets/`, `archives/`, and `anserini/` is preserved. Implicit updates never downgrade; use
 `--force` only to replace a locally modified managed payload or reinstall the current version.
 
-Windows currently supports `kompile update --check` only. Close Kompile and run the installer with
-the reported version/variant to apply an update; the command fails rather than passing native Windows
-paths through an unsafe MSYS replacement flow.
+On Windows, `kompile update` downloads, checksum-verifies, and validates the staged update in Java,
+then hands off final file replacement to a detached post-exit PowerShell promoter (with backup and
+automatic rollback) once the running CLI releases its file locks. Promotion logs are written to
+`%USERPROFILE%\.kompile\.last-windows-update.log`. Companion overlays (`local-runtime`,
+`pipeline-serving`, etc.) apply directly in Java before the base CLI swap.
 
 The command updates complete distributions installed by this script or manually extracted from a
 release archive. Other loading mechanisms retain their own lifecycle:

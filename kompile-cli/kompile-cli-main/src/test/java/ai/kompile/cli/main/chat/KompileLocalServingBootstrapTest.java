@@ -174,7 +174,7 @@ class KompileLocalServingBootstrapTest {
                     json.path("modelPath").asText());
             assertEquals(tokenizer.toAbsolutePath().toString(),
                     json.path("tokenizerPath").asText());
-            assertEquals(1024, json.path("maxNewTokens").asInt());
+            assertEquals(8192, json.path("maxNewTokens").asInt());
             assertTrue(json.path("temperature").isNull(),
                     "absent temperature must preserve model-family sampling");
             assertTrue(json.path("topK").isNull(),

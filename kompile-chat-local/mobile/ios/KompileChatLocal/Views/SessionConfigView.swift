@@ -59,6 +59,7 @@ struct SessionConfigView: View {
                     default: sessionSection
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle("Harness Config & Safety")
             .navigationBarTitleDisplayMode(.inline)
@@ -95,9 +96,46 @@ struct SessionConfigView: View {
             }
             Toggle("Auto-Compact", isOn: $harnessVm.sessionSettings.autoCompactEnabled)
             Stepper("Compact Threshold: \(harnessVm.sessionSettings.autoCompactThresholdPct)%",
-                    value: $harnessVm.sessionSettings.autoCompactThresholdPct, in: 40...95, step: 5)
-            Button("Save Session Settings") {
-                Task { await harnessVm.saveSessionSettings(harnessVm.sessionSettings) }
+                    value: $harnessVm.sessionSettings.autoCompactThresholdPct, in: 50...95, step: 5)
+            Picker("Local Compaction", selection: $harnessVm.sessionSettings.localMode) {
+                Text("Tiered").tag("tiered")
+                Text("Fast").tag("fast")
+            }
+            HStack {
+                Text("Context Window")
+                Spacer()
+                TextField("auto (0)", value: $harnessVm.sessionSettings.contextWindowTokens, format: .number)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 110)
+            }
+            HStack {
+                Text("Max Output")
+                Spacer()
+                TextField("auto (0)", value: $harnessVm.sessionSettings.maxOutputTokens, format: .number)
+                    .keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 110)
+            }
+            if harnessVm.sessionSettings.modelMaxContextWindow > 0 {
+                Text("Active: \(harnessVm.sessionSettings.effectiveContextWindow) · Model max: \(harnessVm.sessionSettings.modelMaxContextWindow) tokens (0 = auto)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if let err = harnessVm.errorBanner, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Button("Save Session Settings") {
+                    Task { await harnessVm.saveSessionSettings(harnessVm.sessionSettings) }
+                }
+                Spacer()
+                Button("Compact Now") {
+                    Task { await harnessVm.compactActiveSession() }
+                }
+                .buttonStyle(.bordered)
             }
         }
     }
@@ -108,8 +146,11 @@ struct SessionConfigView: View {
             Stepper("Max Concurrent: \(harnessVm.subagentSettings.maxConcurrent)",
                     value: $harnessVm.subagentSettings.maxConcurrent, in: 1...16)
             TextField("Default Model", text: $harnessVm.subagentSettings.defaultModel)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             TextField("Child Provider", text: $harnessVm.subagentSettings.childProvider)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             TextField("Child Model", text: $harnessVm.subagentSettings.childModel)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             Toggle("Allow Nested Subagents", isOn: $harnessVm.subagentSettings.allowNested)
             Button("Save Subagent Policy") {
                 Task { await harnessVm.saveSubagentSettings(harnessVm.subagentSettings) }
@@ -128,6 +169,9 @@ struct SessionConfigView: View {
             }
             HStack {
                 TextField("provider/model", text: $newLeadEntry)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                 Button("Add") {
                     guard !newLeadEntry.isEmpty else { return }
                     harnessVm.failoverLadders.leadLadder.append(newLeadEntry)
@@ -144,6 +188,9 @@ struct SessionConfigView: View {
             }
             HStack {
                 TextField("provider/model", text: $newChildEntry)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                 Button("Add") {
                     guard !newChildEntry.isEmpty else { return }
                     harnessVm.failoverLadders.childLadder.append(newChildEntry)
@@ -171,12 +218,14 @@ struct SessionConfigView: View {
                     .font(.caption)
             }
             TextField("Tool name", text: $newPermTool)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             Picker("Decision", selection: $newPermDecision) {
                 Text("Allow").tag("allow")
                 Text("Ask").tag("ask")
                 Text("Deny").tag("deny")
             }
             TextField("Pattern", text: $newPermPattern)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             Button("Add & Save Permissions") {
                 if !newPermTool.isEmpty {
                     harnessVm.permissionsState.rules.append(
@@ -206,7 +255,9 @@ struct SessionConfigView: View {
                 }
             }
             TextField("Event (e.g. pre_tool, post_turn)", text: $newHookEvent)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             TextField("Command", text: $newHookCmd)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             Button("Add Hook") {
                 guard !newHookCmd.isEmpty else { return }
                 let ev = newHookEvent
@@ -246,6 +297,7 @@ struct SessionConfigView: View {
                 }
             }
             TextField("New reminder", text: $newReminder)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             Button("Add Reminder") {
                 guard !newReminder.isEmpty else { return }
                 let text = newReminder
@@ -275,8 +327,11 @@ struct SessionConfigView: View {
                 }
             }
             TextField("Loop name", text: $newLoopName)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             TextField("Cron expression", text: $newLoopSchedule)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             TextField("Prompt", text: $newLoopPrompt)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             Button("Create Loop") {
                 guard !newLoopName.isEmpty, !newLoopPrompt.isEmpty else { return }
                 let n = newLoopName; let s = newLoopSchedule; let p = newLoopPrompt
@@ -293,6 +348,7 @@ struct SessionConfigView: View {
                 Text(msg.text).font(.caption)
             }
             TextField("Queue prompt for next turn", text: $newQueueText)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             HStack {
                 Button("Enqueue") {
                     guard !newQueueText.isEmpty else { return }
@@ -341,7 +397,9 @@ struct SessionConfigView: View {
                 }
             }
             TextField("Role name", text: $newRoleName)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             TextField("System prompt", text: $newRolePrompt)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             Button("Save Role") {
                 guard !newRoleName.isEmpty else { return }
                 let role = HarnessRole(name: newRoleName, description: "", systemPrompt: newRolePrompt, model: "")

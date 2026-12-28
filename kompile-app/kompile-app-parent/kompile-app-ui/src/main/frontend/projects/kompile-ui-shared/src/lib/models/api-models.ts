@@ -3028,7 +3028,7 @@ export interface SubagentRoutesData {
  * {@code menu:"auth"} (from /auth) opens the Provider Accounts & Sign-In dialog.
  */
 export interface CommandEventData {
-  menu?: 'model' | 'thinking' | 'role' | 'fast' | 'ultracode' | 'reminders' | 'loops' | 'queue' | 'clear' | 'continue' | 'continue-trigger' | 'judge' | 'subagent-config' | 'failover' | 'session-config' | 'auth' | 'dashboard' | 'timeline';
+  menu?: 'model' | 'thinking' | 'role' | 'fast' | 'ultracode' | 'reminders' | 'loops' | 'queue' | 'clear' | 'continue' | 'continue-trigger' | 'judge' | 'subagent-config' | 'build-enforcer' | 'process-enforcer' | 'failover' | 'session-config' | 'auth' | 'dashboard' | 'timeline';
   /** The dashboard topic for {@code menu:"dashboard"} or {@code menu:"timeline"} outcomes. */
   topic?: string;
   /** The Session configuration section a {@code menu:"session-config"} answer points at. */
@@ -3039,6 +3039,11 @@ export interface CommandEventData {
   /** Persisted subagent policy and ordered main/child failover menus. */
   maxConcurrent?: number;
   bannedModels?: string[];
+  /** Persisted /build-enforcer and /process-enforcer regex ban patterns and built-in tool heads. */
+  bannedPatterns?: string[];
+  builtInBuildTools?: string[];
+  path?: string;
+  error?: string;
   activeCount?: number | null;
   activeCountScope?: string;
   failover?: ModelFailoverPolicy;
@@ -3131,13 +3136,18 @@ export interface CommandMessageMetadata {
   commandOutcome?: CommandOutcome;
 }
 
-/** Measured token usage. Omitted performance fields are unknown, not zero. */
+/** Measured token usage and latency breakdown. Omitted performance fields are unknown, not zero. */
 export interface TokenMetrics {
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
   totalGenerationMs?: number;
+  prefillMs?: number;
+  decodeMs?: number;
+  thinkingMs?: number;
+  toolsDurationMs?: number;
+  prefillTokensPerSecond?: number;
   tokensPerSecond?: number;
   model?: string;
 }
@@ -3206,6 +3216,9 @@ export interface LocalAgentMessage extends CommandMessageMetadata {
 
   /** Whether this message is currently streaming */
   streaming?: boolean;
+
+  /** True when the model hit its per-turn output limit and has more output available. */
+  hasMoreOutput?: boolean;
 
   /** Error flag */
   error?: boolean;
@@ -3311,8 +3324,19 @@ export interface ToolCallDetail {
   sections?: ToolCallSection[];
   /** The same answer as a chart, drawn under the row (kompile-cli-insights Charts). */
   chart?: ToolCallChart;
+  /** Bounded inline screenshots captured by computer/browser/MCP tools (kompile-cli ToolCallJson). */
+  images?: ToolCallImage[];
   /** Inert, structured completion metadata. Never parsed from model prose or tool output. */
   presentation?: ToolPresentation;
+}
+
+/** Inline screenshot payload attached to a completed tool call for web chat previews. */
+export interface ToolCallImage {
+  mimeType: string;
+  dataUrl: string;
+  path?: string;
+  width?: number;
+  height?: number;
 }
 
 /** Host-rendered tool metadata; this grants no URL, HTML, script or command capability. */

@@ -39,9 +39,12 @@ public final class WebChatSetup {
         String action = text(request, "action", "catalog");
         JsonNode selection = request.path("selection");
         if (selection.isMissingNode() || selection.isNull()) selection = JsonUtils.standardMapper().createObjectNode();
+        String sessionId = text(request, "sessionId", null);
+        if ("context-settings".equals(action)) {
+            return updateContextSettings(directory, sessionId, selection);
+        }
         validateFields(selection);
         // An existing chat's wizard starts from the route its next turn runs, not the folder defaults.
-        String sessionId = text(request, "sessionId", null);
         if ("catalog".equals(action))
             return catalog(directory, selection, sessionId == null ? null : sessionRoute(directory, sessionId));
         if ("judge".equals(action)) {
@@ -87,6 +90,122 @@ public final class WebChatSetup {
         ObjectNode saved = applySaves(directory, input, config);
         WebCommandResolver.publishRoute(sessionId, directory);
         return saved;
+    }
+
+    /**
+     * Updates session-scoped context window and auto-compaction settings directly from the chat
+     * window without altering the chat's active provider/model route.
+     */
+    private static ObjectNode updateContextSettings(Path directory, String sessionId, JsonNode input) throws IOException {
+        if (input == null || !input.isObject()) {
+            throw new IllegalArgumentException("Context settings must be an object");
+        }
+        ChatConfig current = sessionId != null && !sessionId.isBlank()
+                ? WebCommandResolver.effectiveSessionConfig(sessionId, directory)
+                : ChatConfig.loadEffective(directory);
+        if (current == null) {
+            current = ChatConfig.loadGlobalOrFromEnv();
+        }
+        if (current == null) {
+            throw new IllegalArgumentException("This chat has no configuration; run kompile chat --setup");
+        }
+        ChatConfig config = current.copy();
+        ModelContextResolver resolver = new ModelContextResolver();
+        int nativeMaxContext = resolver.resolveNativeMaxContextWindow(current, null);
+        boolean contextWindowProvided = false;
+        int requestedContextWindow = config.getContextWindowTokens();
+        if (input.has("contextWindowTokens") && !input.get("contextWindowTokens").isNull()) {
+            int val = parseNonNegativeTokens(input.get("contextWindowTokens"), "contextWindowTokens");
+            if (val > 0 && val < 512) {
+                throw new IllegalArgumentException("contextWindowTokens must be at least 512 tokens (or 0 for Auto)");
+            }
+            if (val > 0 && nativeMaxContext > 0 && val > nativeMaxContext) {
+                throw new IllegalArgumentException("contextWindowTokens (" + val
+                        + ") exceeds model maximum context window (" + nativeMaxContext
+                        + " tokens" + (current.getModel() != null && !current.getModel().isBlank()
+                        ? " for " + current.getModel() : "") + ")");
+            }
+            config.setContextWindowTokens(val);
+            contextWindowProvided = true;
+            requestedContextWindow = val;
+        }
+        if (input.has("maxOutputTokens") && !input.get("maxOutputTokens").isNull()) {
+            int val = parseNonNegativeTokens(input.get("maxOutputTokens"), "maxOutputTokens");
+            int effectiveWindow = requestedContextWindow > 0
+                    ? requestedContextWindow
+                    : (nativeMaxContext > 0 ? nativeMaxContext : resolver.resolveContextWindow(current, null));
+            if (val > 0 && effectiveWindow > 0 && val >= effectiveWindow) {
+                throw new IllegalArgumentException("maxOutputTokens (" + val
+                        + ") must be smaller than the effective context window (" + effectiveWindow + " tokens)");
+            }
+            config.setMaxOutputTokens(val);
+        }
+        if (input.has("autoCompactEnabled") && !input.get("autoCompactEnabled").isNull()) {
+            if (!input.get("autoCompactEnabled").isBoolean()) {
+                throw new IllegalArgumentException("autoCompactEnabled must be a boolean");
+            }
+            config.setAutoCompactEnabled(input.get("autoCompactEnabled").asBoolean());
+        }
+        if (input.has("autoCompactThreshold") && !input.get("autoCompactThreshold").isNull()) {
+            JsonNode node = input.get("autoCompactThreshold");
+            double ratio = node.isNumber()
+                    ? (node.asDouble() > 1.0d ? node.asDouble() / 100.0d : node.asDouble())
+                    : AutoCompactSettings.parseThreshold(node.asText());
+            if (!Double.isFinite(ratio) || ratio < 0.50d || ratio > 0.95d) {
+                throw new IllegalArgumentException("autoCompactThreshold must be between 50% and 95%");
+            }
+            config.setAutoCompactThreshold(ratio);
+        }
+        if (input.has("localCompactionMode") && !input.get("localCompactionMode").isNull()) {
+            config.setLocalCompactionMode(AutoCompactSettings.parseLocalMode(input.get("localCompactionMode").asText()));
+        }
+
+        if (sessionId != null && !sessionId.isBlank()) {
+            config.bindSession(sessionId);
+        } else {
+            config.saveLoadedOrGlobal();
+        }
+
+        boolean applyToLocalRuntime = !input.has("applyToLocalRuntime")
+                || input.get("applyToLocalRuntime").isNull()
+                || input.get("applyToLocalRuntime").asBoolean(true);
+        if (contextWindowProvided && applyToLocalRuntime
+                && "kompile-local".equalsIgnoreCase(config.routeProvider())
+                && config.getModel() != null && !config.getModel().isBlank()) {
+            try {
+                Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+                Integer kvOverride = requestedContextWindow > 0 ? requestedContextWindow : null;
+                ai.kompile.cli.main.models.LocalModelRuntimeConfig.updateModel(
+                        kompileHome, config.getModel(),
+                        null, false, kvOverride, true, null, false);
+            } catch (IOException | RuntimeException ignored) {
+                // Best-effort runtime KV cache sync; session ChatConfig override still applies.
+            }
+        }
+
+        ObjectNode out = success();
+        out.put("contextWindowTokens", config.getContextWindowTokens());
+        out.put("maxOutputTokens", config.getMaxOutputTokens());
+        out.put("autoCompactEnabled", config.isAutoCompactEnabled());
+        out.put("autoCompactThreshold", config.getAutoCompactThreshold());
+        out.put("localCompactionMode", config.getLocalCompactionMode());
+        return out;
+    }
+
+    private static int parseNonNegativeTokens(JsonNode node, String field) {
+        if (node.isNumber()) {
+            long value = node.asLong(-1L);
+            if (value < 0L || value > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(field + " must be 0 (auto) or a positive integer");
+            }
+            return (int) value;
+        }
+        if (node.isTextual()) {
+            String raw = node.asText("").trim();
+            if (raw.isEmpty() || "auto".equalsIgnoreCase(raw) || "0".equals(raw)) return 0;
+            return AutoCompactSettings.parseTokens(raw);
+        }
+        throw new IllegalArgumentException(field + " must be a number or 'auto'");
     }
 
     private static ChatConfig sessionRoute(Path directory, String sessionId) {

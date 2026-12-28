@@ -1995,10 +1995,13 @@ class ClaudeCliClientTest {
             assertFalse(verdict.awaitControl("initialize").has("hooks"), "tool-free requests register no output hooks");
         }
         String args = Files.readString(verdict.path("args"), StandardCharsets.UTF_8);
-        // No built-in tool, no MCP server (the project's .mcp.json included), no skills.
+        // No built-in tool, no MCP server (the project's .mcp.json included), no skills, no CLAUDE.md leakage.
         assertTrue(args.contains("[--tools][][--strict-mcp-config]"), args);
         assertFalse(args.contains("[--mcp-config"), args);
         assertTrue(args.contains("[--disable-slash-commands]"), args);
+        assertTrue(args.contains("[--setting-sources][]"), args);
+        assertTrue(args.contains("[--system-prompt-file]"), args);
+        assertFalse(args.contains("[--append-system-prompt-file]"), args);
         assertTrue(args.contains("[--no-session-persistence]"), args);
         // One request: no later message carries changed instructions.
         assertEquals("[Kompile Chat system instructions]\njudge the turn\n[End Kompile Chat system instructions]\n",

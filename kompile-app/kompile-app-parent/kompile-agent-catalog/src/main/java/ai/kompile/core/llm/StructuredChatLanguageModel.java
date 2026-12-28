@@ -15,6 +15,9 @@
  */
 package ai.kompile.core.llm;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -175,6 +178,31 @@ public interface StructuredChatLanguageModel {
             images = images == null ? List.of() : List.copyOf(images);
         }
 
+        /**
+         * JSON factory so callers omitting {@code addGenerationPrompt} default to {@code true}
+         * (matching {@link #Request(List, List)}) rather than Jackson's primitive {@code false}.
+         */
+        @JsonCreator
+        static Request fromJson(
+                @JsonProperty("messages") List<Message> messages,
+                @JsonProperty("tools") List<Tool> tools,
+                @JsonProperty("addGenerationPrompt") Boolean addGenerationPrompt,
+                @JsonProperty("toolDefinitionFormat") ToolDefinitionFormat toolDefinitionFormat,
+                @JsonProperty("toolCallFormat") ToolCallFormat toolCallFormat,
+                @JsonProperty("toolChoice") ToolChoice toolChoice,
+                @JsonProperty("templateArguments") Map<String, Object> templateArguments,
+                @JsonProperty("images") List<InlineImage> images) {
+            return new Request(
+                    messages,
+                    tools,
+                    addGenerationPrompt == null || addGenerationPrompt,
+                    toolDefinitionFormat,
+                    toolCallFormat,
+                    toolChoice,
+                    templateArguments,
+                    images);
+        }
+
         public Request(
                 List<Message> messages,
                 List<Tool> tools,
@@ -285,6 +313,44 @@ public interface StructuredChatLanguageModel {
     final class ImageInputUnsupportedException extends UnsupportedOperationException {
         public ImageInputUnsupportedException(String message) {
             super(message);
+        }
+    }
+
+    /**
+     * Thrown when a prompt or chat history exceeds the loaded local model's active context window
+     * ({@code maxContextLength} / {@code maxPrefillLength}). The serving endpoint maps this type
+     * to {@code errorKind=CONTEXT_LENGTH_EXCEEDED} with exact token counts so CLI and web chat
+     * clients can trigger overflow compaction or surface clear user-facing validation guidance.
+     */
+    final class ContextLengthExceededException extends IllegalArgumentException {
+        private final String modelId;
+        private final int promptTokens;
+        private final int maxContextLength;
+
+        public ContextLengthExceededException(String modelId, int promptTokens, int maxContextLength) {
+            super(formatMessage(modelId, promptTokens, maxContextLength));
+            this.modelId = modelId == null ? "" : modelId;
+            this.promptTokens = Math.max(0, promptTokens);
+            this.maxContextLength = Math.max(0, maxContextLength);
+        }
+
+        public String modelId() {
+            return modelId;
+        }
+
+        public int promptTokens() {
+            return promptTokens;
+        }
+
+        public int maxContextLength() {
+            return maxContextLength;
+        }
+
+        private static String formatMessage(String modelId, int promptTokens, int maxContextLength) {
+            String target = (modelId == null || modelId.isBlank()) ? "local model" : "local model '" + modelId + "'";
+            return "context_length_exceeded: input prompt (" + promptTokens + " tokens) exceeds "
+                    + target + " active context length (" + maxContextLength
+                    + " tokens). Compact the conversation, shorten your message, or raise the local context limit.";
         }
     }
 

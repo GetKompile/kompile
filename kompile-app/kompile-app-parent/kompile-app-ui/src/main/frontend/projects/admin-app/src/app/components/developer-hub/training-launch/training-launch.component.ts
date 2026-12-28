@@ -56,6 +56,14 @@ export interface TrainingConfigRequest {
   saveSteps: number;
   evalSteps: number;
   seed: number;
+  maxSeqLength?: number;
+  maxTokensPerBatch?: number;
+  dspEnabled?: boolean;
+  dspExecutionMode?: string;
+  bucketStrategy?: string;
+  seqBucketSize?: number;
+  dspPlanManagement?: string;
+  maxCachedPlans?: number;
   autoRegister: boolean;
   evaluateAfterTraining: boolean;
   enableMonitoring: boolean;
@@ -108,6 +116,9 @@ export class TrainingLaunchComponent implements OnInit {
 
   // Training type options
   trainingTypes = ['FINETUNE', 'LORA', 'DISTILLATION', 'ALIGNMENT'];
+  dspExecutionModes = ['AUTO', 'SLOT_BY_SLOT', 'CUDA_GRAPHS', 'TRITON', 'VULKAN', 'METAL', 'ONEDNN', 'PORTABLE_REPLAY'];
+  bucketStrategies = ['BUCKETED', 'FIXED', 'DYNAMIC'];
+  planManagementModes = ['BUCKET_GROUPED', 'STRICT_SINGLE_PLAN', 'AUTO'];
 
   // HuggingFace download state
   downloading = false;
@@ -144,6 +155,14 @@ export class TrainingLaunchComponent implements OnInit {
     saveSteps: 500,
     evalSteps: 500,
     seed: 42,
+    maxSeqLength: 512,
+    maxTokensPerBatch: 0,
+    dspEnabled: true,
+    dspExecutionMode: 'AUTO',
+    bucketStrategy: 'BUCKETED',
+    seqBucketSize: 64,
+    dspPlanManagement: 'BUCKET_GROUPED',
+    maxCachedPlans: 3,
     autoRegister: true,
     evaluateAfterTraining: false,
     enableMonitoring: true

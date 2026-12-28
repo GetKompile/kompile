@@ -76,8 +76,8 @@ public record RemoteInstallProbe(
     public static RemoteInstallProbe probeLocal(Path kompileHome) {
         Path resolvedHome = ai.kompile.cli.common.SafePaths.resolveTrustedPrefix(kompileHome);
         Path userHome = ai.kompile.cli.common.KompileHome.userHomeDirectory();
-        Path launcher = resolvedHome.resolve("bin").resolve("kompile");
-        boolean installed = Files.isRegularFile(launcher) && Files.isExecutable(launcher);
+        Path launcher = ai.kompile.cli.common.util.KompileCliLauncher.resolveInstalledLauncher(resolvedHome);
+        boolean installed = launcher != null;
         String binary = installed ? launcher.toString() : null;
 
         String installedBackend = "";

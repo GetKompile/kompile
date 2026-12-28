@@ -314,4 +314,35 @@ class WebChatSetupTest {
         assertThrows(IllegalArgumentException.class, () -> WebChatSetup.handle(directory, request));
         assertFalse(Files.exists(ChatConfig.sessionConfigPath(id)));
     }
+    @Test void contextSettingsRejectsUnsupportedContextWindowAndInvalidOutputLimits() throws Exception {
+        liveModels("gpt-4o");
+        String id = UUID.randomUUID().toString();
+        var create = JsonUtils.standardMapper().createObjectNode().put("action", "create").put("sessionId", id);
+        create.set("selection", apiSelection().put("model", "gpt-4o"));
+        assertTrue(WebChatSetup.handle(directory, create).path("ok").asBoolean());
+
+        // Below minimum (< 512)
+        var tooSmall = JsonUtils.standardMapper().createObjectNode().put("action", "context-settings").put("sessionId", id);
+        tooSmall.putObject("selection").put("contextWindowTokens", 256);
+        assertThrows(IllegalArgumentException.class, () -> WebChatSetup.handle(directory, tooSmall));
+
+        // Exceeds model's known native max (gpt-4o = 128K)
+        var tooLarge = JsonUtils.standardMapper().createObjectNode().put("action", "context-settings").put("sessionId", id);
+        tooLarge.putObject("selection").put("contextWindowTokens", 262_144);
+        var ex = assertThrows(IllegalArgumentException.class, () -> WebChatSetup.handle(directory, tooLarge));
+        assertTrue(ex.getMessage().contains("exceeds model maximum context window"), ex.getMessage());
+
+        // maxOutputTokens >= effective contextWindowTokens
+        var badOutput = JsonUtils.standardMapper().createObjectNode().put("action", "context-settings").put("sessionId", id);
+        badOutput.putObject("selection").put("contextWindowTokens", 16_384).put("maxOutputTokens", 16_384);
+        assertThrows(IllegalArgumentException.class, () -> WebChatSetup.handle(directory, badOutput));
+
+        // Valid bounded override succeeds
+        var valid = JsonUtils.standardMapper().createObjectNode().put("action", "context-settings").put("sessionId", id);
+        valid.putObject("selection").put("contextWindowTokens", 32_768).put("maxOutputTokens", 4_096);
+        var saved = WebChatSetup.handle(directory, valid);
+        assertTrue(saved.path("ok").asBoolean(), saved.toString());
+        assertEquals(32_768, saved.path("contextWindowTokens").asInt());
+        assertEquals(4_096, saved.path("maxOutputTokens").asInt());
+    }
 }

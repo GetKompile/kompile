@@ -149,6 +149,11 @@ public final class CliProcessLauncher {
         if (remoteOnly != null) {
             return null;
         }
+        // Full kompile-cli.jar already embeds the local runtime; appending a duplicate
+        // ~2.8 GB kompile-local-runtime.jar doubles classpath scan and native-extraction work.
+        if (hasEmbeddedLocalRuntime(cliJar)) {
+            return null;
+        }
         if (currentClasspath != null && !currentClasspath.isBlank()) {
             for (String entry : currentClasspath.split(Pattern.quote(File.pathSeparator))) {
                 if (entry == null || entry.isBlank()) continue;
@@ -170,6 +175,18 @@ public final class CliProcessLauncher {
             }
         }
         return null;
+    }
+
+    private static final String EMBEDDED_LOCAL_RUNTIME_MARKER =
+            "ai/kompile/graph/reasoning/unified/UnifiedGraph.class";
+
+    static boolean hasEmbeddedLocalRuntime(Path cliJar) {
+        if (cliJar == null || !Files.isRegularFile(cliJar)) return false;
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(cliJar.toFile())) {
+            return zip.getEntry(EMBEDDED_LOCAL_RUNTIME_MARKER) != null;
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     /** The default heap cap: min(2 GiB, 25% of RAM), as in kompile.sh. */

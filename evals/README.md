@@ -48,6 +48,22 @@ evals/run.sh locomo --arms memory-timeline --limit 1986 --top-k 20 --concurrency
 evals/run.sh beam-10m --arms memory-observer --limit 20 --top-k 20 --observer-model haiku --observer-concurrency 4 \
   --concurrency 2 --resume --reuse-project evals/memory/projects/cache \
   --provider anthropic --auth oauth --credential default --model opus --effort low --judge-model opus
+
+# 8. Chat Tokens-Per-Second (tok/s) & Serving-Latency Evals (Kompile chat vs direct SSE):
+#    Always preview the token & worst-case USD ceiling first with --plan-only (0 requests sent):
+evals/run.sh chat-speed --plan-only --arms kompile-chat,direct-api \
+  --provider openrouter --model openai/gpt-4o-mini --max-tokens 256 \
+  --input-price-per-1m 0.15 --output-price-per-1m 0.60
+
+#    Run interactive decode tok/s + TTFT/TTFAT/TPOT/ITL p95 with a hard --max-cost-usd circuit breaker:
+evals/run.sh chat-speed --arms kompile-chat,direct-api --limit 5 --max-tokens 256 \
+  --max-cost-usd 0.25 --input-price-per-1m 0.15 --output-price-per-1m 0.60 \
+  --provider openrouter --credential default --model openai/gpt-4o-mini
+
+#    Prefill scaling (512/2048/8192 tok), prompt-cache speedup, or parallel concurrency goodput:
+evals/run.sh chat-prefill --plan-only --prompt-tokens 512,2048,8192 --provider anthropic --model sonnet
+evals/run.sh chat-cache --plan-only --cache-warm-turns 3 --provider anthropic --model sonnet
+evals/run.sh chat-concurrency --plan-only --concurrency 1,2,4 --slo-ttft-ms 2000 --slo-tpot-ms 50 --provider vllm --model Qwen/Qwen2.5-7B-Instruct
 ```
 
 ---
@@ -94,6 +110,7 @@ evals/run.sh popqa --limit 12 --arms no-kb,rag,oracle-docs \
 | Family | Subcommands (`evals/run.sh <subcommand>`) | Runner Class |
 |---|---|---|
 | **Core & Grounding** | `qa` (`halueval`), `graph`, `retrieval`, `coding` | `QaHallucinationBenchmarkRunner`, `GraphBenchmarkRunner`, `RetrievalBenchmarkRunner`, `CodingHarnessBenchmarkRunner` |
+| **Chat Throughput & Serving (`tok/s`)** | `chat-speed` (`tok-s`, `tps`, `chat-tps`), `chat-prefill`, `chat-cache`, `chat-concurrency` | `ChatThroughputBenchmarkRunner` (`kompile-chat`, `kompile-chat-tools`, `direct-api` OpenAI/Anthropic SSE, `claude-code`; `--plan-only` + `--max-cost-usd`) |
 | **Agentic Ecosystem (Security, Policy & SWE)** | `agentdojo` (`agentdojo-banking`), `tau2-retail` (`tau2`), `swebench-verified` (`swebench`) | `AgentDojoBenchmarkRunner` + `AgentDojoMcpServer`, `Tau2BenchmarkRunner` + `Tau2RetailMcpServer`, `SweBenchBenchmarkRunner` |
 | **Binary Formats (`.xlsx`/`.pdf`) & Dense SameDiff Hybrid** | `binary-dense` (`binary-formats`, `dense-hybrid`) | `BinaryAndDenseEvalRunner` (`ExcelLoaderImpl` + `PdfExtendedLoaderImpl` + `bge-base-en-v1.5` hybrid vs BM25) |
 | **AI Agent Long-Term Memory (6 Results)** | `longmemeval`, `locomo`, `beam`, `beam-100k`, `beam-500k`, `beam-1m`, `beam-10m` | `MemoryBenchmarkRunner` + `MemoryBenchmarkScorer` |

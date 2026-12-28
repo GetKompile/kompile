@@ -15,6 +15,11 @@ import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.tools.ComputerBackend;
+import ai.kompile.cli.main.chat.tools.ComputerReplayStore;
+import ai.kompile.cli.main.chat.tools.ComputerTool;
+import ai.kompile.cli.main.chat.tools.ComputerUseEvent;
+import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.coordination.AgentEntry;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.coordination.ProcessCoordEntry;
@@ -62,6 +67,14 @@ public final class PeerHostControlHandler {
     public static final String OP_HOST_ENFORCERS = "peer_host_enforcers";
     public static final String OP_HOST_TERMINAL = "peer_host_terminal";
     public static final String OP_HOST_COMPANIONS = "peer_host_companions";
+    public static final String OP_HOST_COMPUTER = "peer_host_computer";
+
+    /** Optional test hook for injecting a deterministic ComputerBackend in headless unit tests. */
+    private static volatile ComputerBackend testComputerBackendOverride;
+
+    static void setTestComputerBackendOverride(ComputerBackend backend) {
+        testComputerBackendOverride = backend;
+    }
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final int MAX_TERMINAL_SESSIONS = 8;
@@ -91,7 +104,8 @@ public final class PeerHostControlHandler {
         return OP_HOST_PROCESSES.equals(op)
                 || OP_HOST_ENFORCERS.equals(op)
                 || OP_HOST_TERMINAL.equals(op)
-                || OP_HOST_COMPANIONS.equals(op);
+                || OP_HOST_COMPANIONS.equals(op)
+                || OP_HOST_COMPUTER.equals(op);
     }
 
     public ObjectNode handle(JsonNode request) throws IOException {
@@ -107,6 +121,7 @@ public final class PeerHostControlHandler {
             case OP_HOST_ENFORCERS -> handleEnforcers(id, request);
             case OP_HOST_TERMINAL -> handleTerminal(id, request);
             case OP_HOST_COMPANIONS -> handleCompanions(id, request);
+            case OP_HOST_COMPUTER -> handleComputer(id, request);
             default -> SyncProtocol.error(id, "Unsupported host-control operation: " + op);
         };
     }
@@ -542,6 +557,85 @@ public final class PeerHostControlHandler {
         response.put("localRuntimeInstalled", status.localRuntimeInstalled());
         response.set("installedModules", MAPPER.valueToTree(status.installedModules()));
         return response;
+    }
+
+    // ── Computer (Remote Desktop / Sandbox) ───────────────────────────────────
+
+    private ObjectNode handleComputer(int id, JsonNode request) throws IOException {
+        String subAction = request.path("subAction").asText("status").trim().toLowerCase(Locale.ROOT);
+        ComputerBackend backend = testComputerBackendOverride != null
+                ? testComputerBackendOverride
+                : ComputerBackend.createDefault();
+        ComputerBackend.BackendStatus st = backend.status();
+        ObjectNode response = SyncProtocol.ok(id);
+        response.put("hostname", KompileHomeIdentity.localHostname());
+        response.put("action", subAction);
+        response.put("backend", safe(st.backendName()));
+        response.put("available", st.available());
+        response.put("sandboxed", st.backendName() != null && st.backendName().startsWith("docker"));
+        if (st.screenWidth() > 0) response.put("screenWidth", st.screenWidth());
+        if (st.screenHeight() > 0) response.put("screenHeight", st.screenHeight());
+        response.put("detail", safe(st.detail()));
+
+        if ("status".equals(subAction)) {
+            response.put("output", safe(st.detail()));
+            return response;
+        }
+
+        ComputerTool tool = new ComputerTool(backend);
+        ObjectNode params = MAPPER.createObjectNode();
+        params.put("action", subAction);
+        var fields = request.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> e = fields.next();
+            String k = e.getKey();
+            if (!List.of("id", "op", "subAction", "withScreenshot").contains(k)) {
+                params.set(k, e.getValue().deepCopy());
+            }
+        }
+        try {
+            long startMs = System.currentTimeMillis();
+            ToolResult result = tool.execute(params, null);
+            long latencyMs = System.currentTimeMillis() - startMs;
+            response.put("ok", !result.isError());
+            response.put("output", safe(result.getOutput()));
+            if (result.isError()) {
+                response.put("error", safe(result.getOutput() != null && !result.getOutput().isBlank()
+                        ? result.getOutput() : result.getTitle()));
+                ComputerReplayStore.recordToolInvocation(
+                        null, ComputerUseEvent.Surface.DESKTOP, KompileHomeIdentity.localHostname(),
+                        safe(st.backendName()), "peer", subAction, params, result, latencyMs);
+                return response;
+            }
+            ToolResult recordedResult = result;
+            if (result.hasImages()) {
+                attachImage(response, result.getImages().get(0));
+            } else if (request.path("withScreenshot").asBoolean(false)) {
+                ToolResult shot = tool.execute(MAPPER.createObjectNode().put("action", "screenshot"), null);
+                if (!shot.isError() && shot.hasImages()) {
+                    attachImage(response, shot.getImages().get(0));
+                    recordedResult = result.withImages(shot.getImages());
+                }
+            }
+            ComputerReplayStore.recordToolInvocation(
+                    null, ComputerUseEvent.Surface.DESKTOP, KompileHomeIdentity.localHostname(),
+                    safe(st.backendName()), "peer", subAction, params, recordedResult, latencyMs);
+            return response;
+        } catch (Exception e) {
+            throw new IOException("Remote computer action '" + subAction + "' failed: " + e.getMessage(), e);
+        }
+    }
+
+    private static void attachImage(ObjectNode target, ToolResult.ImageContent img) {
+        if (img == null || img.base64Data() == null || img.base64Data().isBlank()) return;
+        String mime = (img.mimeType() != null && img.mimeType().toLowerCase(Locale.ROOT).startsWith("image/"))
+                ? img.mimeType() : "image/png";
+        ObjectNode imgNode = target.putObject("image");
+        imgNode.put("mimeType", mime);
+        imgNode.put("dataUrl", "data:" + mime + ";base64," + img.base64Data());
+        if (img.width() > 0) imgNode.put("width", img.width());
+        if (img.height() > 0) imgNode.put("height", img.height());
+        if (img.path() != null && !img.path().isBlank()) imgNode.put("path", img.path());
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

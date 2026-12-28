@@ -161,6 +161,26 @@ class CliProcessLauncherTest {
     }
 
     @Test
+    void jvmLauncherSkipsDuplicateLocalRuntimeWhenCliJarEmbedsIt() throws Exception {
+        Path lib = Files.createDirectories(tempDir.resolve("full/lib"));
+        Path fullCliJar = lib.resolve("kompile-cli.jar");
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(fullCliJar))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("ai/kompile/graph/reasoning/unified/UnifiedGraph.class"));
+            zos.write(new byte[]{1, 2, 3});
+            zos.closeEntry();
+        }
+        Path runtimeJar = Files.writeString(lib.resolve("kompile-local-runtime.jar"), "rt");
+        String parentCp = fullCliJar + File.pathSeparator + runtimeJar;
+
+        assertTrue(CliProcessLauncher.hasEmbeddedLocalRuntime(fullCliJar));
+        CliProcessLauncher.Launcher fullLauncher =
+                CliProcessLauncher.jvmLauncher(fullCliJar, parentCp, Map.of());
+        List<String> cmd = fullLauncher.withArgs(List.of("--version"));
+        assertTrue(cmd.contains("-jar"), cmd.toString());
+        assertFalse(cmd.contains("-cp"), cmd.toString());
+    }
+
+    @Test
     void distributionLauncherSupervisesChatRestartsInShell() throws Exception {
         Path repository = Path.of("").toAbsolutePath();
         while (repository != null && !Files.isRegularFile(repository.resolve("kompile-dist/src/main/scripts/kompile.sh"))) {

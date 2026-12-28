@@ -314,6 +314,32 @@ class ToolSchemaOptimizerTest {
             assertTrue(resultProp.has("enum"),
                     "COMPACT preserves enums with <=5 entries");
         }
+
+        @Test
+        void compactLevel_preservesLargeGroupEnum() {
+            ObjectNode params = MAPPER.createObjectNode();
+            params.put("type", "object");
+            ObjectNode properties = MAPPER.createObjectNode();
+            ObjectNode prop = MAPPER.createObjectNode();
+            prop.put("type", "string");
+            ArrayNode enumValues = MAPPER.createArrayNode();
+            for (String g : new String[]{"code", "build", "web", "knowledge", "delegation", "workflow", "graph", "all"}) {
+                enumValues.add(g);
+            }
+            prop.set("enum", enumValues);
+            properties.set("group", prop);
+            params.set("properties", properties);
+
+            ArrayNode tools = createOpenAiToolArray("activate_tools", "Load extra tools.", params);
+            ArrayNode result = ToolSchemaOptimizer.optimize(tools,
+                    ToolSchemaOptimizer.OptimizationLevel.COMPACT);
+
+            JsonNode resultProp = result.get(0).get("function").get("parameters")
+                    .get("properties").get("group");
+            assertTrue(resultProp.has("enum"),
+                    "COMPACT must preserve large group selector enum for activate_tools");
+            assertEquals(8, resultProp.get("enum").size());
+        }
     }
 
     // ===================================================================

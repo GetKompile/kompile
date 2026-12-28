@@ -17,10 +17,13 @@ data class HarnessContextBudgetUi(
     val sessionId: String = "",
     val estimatedTokens: Long = 0L,
     val contextWindowTokens: Int = 128_000,
+    val modelMaxContextWindow: Int = 0,
     val maxOutputTokens: Int = 8_192,
+    val inputBudgetTokens: Int = 0,
     val percentUsed: Double = 0.0,
     val autoCompactEnabled: Boolean = true,
     val autoCompactThreshold: Double = 0.80,
+    val messageCount: Int = 0,
 )
 
 data class HarnessSessionStateUi(
@@ -93,6 +96,9 @@ data class HarnessAutoCompactUi(
     val reserveTokens: Int = 0,
     val contextWindowTokens: Int = 0,
     val maxOutputTokens: Int = 0,
+    val effectiveContextWindow: Int = 0,
+    val effectiveMaxOutputTokens: Int = 0,
+    val modelMaxContextWindow: Int = 0,
     val localMode: String = "tiered",
 )
 
@@ -260,14 +266,18 @@ object HarnessParityJsonParser {
     fun parseContextBudget(rawJson: String): HarnessContextBudgetUi {
         val root = HarnessJsonParser.parseObject(rawJson)
         if (!HarnessJsonParser.bool(root, "ok")) return HarnessContextBudgetUi()
+        val ctxWin = HarnessJsonParser.longVal(root, "contextWindowTokens", 128_000L).toInt()
         return HarnessContextBudgetUi(
             sessionId = HarnessJsonParser.str(root, "sessionId"),
             estimatedTokens = HarnessJsonParser.longVal(root, "estimatedTokens"),
-            contextWindowTokens = HarnessJsonParser.longVal(root, "contextWindowTokens", 128_000L).toInt(),
+            contextWindowTokens = ctxWin,
+            modelMaxContextWindow = HarnessJsonParser.longVal(root, "modelMaxContextWindow", ctxWin.toLong()).toInt(),
             maxOutputTokens = HarnessJsonParser.longVal(root, "maxOutputTokens", 8_192L).toInt(),
+            inputBudgetTokens = HarnessJsonParser.longVal(root, "inputBudgetTokens").toInt(),
             percentUsed = (root["percentUsed"] as? Number)?.toDouble() ?: 0.0,
             autoCompactEnabled = HarnessJsonParser.bool(root, "autoCompactEnabled", true),
             autoCompactThreshold = (root["autoCompactThreshold"] as? Number)?.toDouble() ?: 0.80,
+            messageCount = HarnessJsonParser.longVal(root, "messageCount").toInt(),
         )
     }
 
@@ -363,6 +373,9 @@ object HarnessParityJsonParser {
             reserveTokens = HarnessJsonParser.longVal(ac, "reserveTokens").toInt(),
             contextWindowTokens = HarnessJsonParser.longVal(ac, "contextWindowTokens").toInt(),
             maxOutputTokens = HarnessJsonParser.longVal(ac, "maxOutputTokens").toInt(),
+            effectiveContextWindow = HarnessJsonParser.longVal(ac, "effectiveContextWindow").toInt(),
+            effectiveMaxOutputTokens = HarnessJsonParser.longVal(ac, "effectiveMaxOutputTokens").toInt(),
+            modelMaxContextWindow = HarnessJsonParser.longVal(ac, "modelMaxContextWindow").toInt(),
             localMode = HarnessJsonParser.str(ac, "localMode", "tiered"),
         )
     }

@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.common.gc;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -24,6 +25,15 @@ public record GcReport(boolean dryRun, List<GcResult> results) {
 
     public GcReport {
         results = List.copyOf(results);
+    }
+
+    /** Returns a copy of this report with extra target results included before the total line. */
+    public GcReport withAdditionalResults(List<GcResult> extra) {
+        if (extra == null || extra.isEmpty()) return this;
+        List<GcResult> combined = new ArrayList<>(results.size() + extra.size());
+        combined.addAll(results);
+        combined.addAll(extra);
+        return new GcReport(dryRun, combined);
     }
 
     public long totalScannedBytes() {
@@ -41,15 +51,20 @@ public record GcReport(boolean dryRun, List<GcResult> results) {
     /** Plain text, one block per target. No colour codes, so any surface can show it. */
     public String render() {
         String reclaimLabel = dryRun ? "would reclaim" : "reclaimed";
+        int nameWidth = Math.max(15, results.stream()
+                .mapToInt(r -> r.targetId() == null ? 0 : r.targetId().length())
+                .max().orElse(15));
+        String rowFmt = "%-" + nameWidth + "s scanned %10s   %s %10s   items %d%n";
+        String totalFmt = "%-" + nameWidth + "s scanned %10s   %s %10s%n";
         StringBuilder text = new StringBuilder();
         for (GcResult result : results) {
-            text.append(String.format(Locale.ROOT, "%-14s scanned %10s   %s %10s   items %d%n",
+            text.append(String.format(Locale.ROOT, rowFmt,
                     result.targetId(), formatBytes(result.scannedBytes()),
                     reclaimLabel, formatBytes(result.reclaimedBytes()), result.items()));
             for (String note : result.notes()) text.append("    ").append(note).append('\n');
             for (String failure : result.failures()) text.append("    FAILED: ").append(failure).append('\n');
         }
-        text.append(String.format(Locale.ROOT, "%-14s scanned %10s   %s %10s%n", "total",
+        text.append(String.format(Locale.ROOT, totalFmt, "total",
                 formatBytes(totalScannedBytes()), reclaimLabel, formatBytes(totalReclaimedBytes())));
         if (dryRun) text.append("Dry run: nothing was changed.\n");
         return text.toString();

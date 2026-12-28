@@ -860,6 +860,9 @@ class GraphExtractionOrchestrator {
 
             GraphSchema deterministicGraphSchema =
                     DeterministicGraphSchemaInferencer.infer(deterministicGraph);
+            int schemaBatchParallelism = llmDispatcher.supportsConcurrentStructuredCalls()
+                    ? resolveGraphExtractionParallelism(job, Math.max(1, (passageTexts.size() + 3) / 4))
+                    : 1;
             CorpusSchemaUnifier.UnificationResult unification =
                     corpusSchemaUnifier.unifyWithTopicBindings(
                     passageTexts,
@@ -869,7 +872,8 @@ class GraphExtractionOrchestrator {
                     topicEvidence,
                     job,
                     corpus.snapshotId(),
-                    llmDispatcher);
+                    llmDispatcher,
+                    schemaBatchParallelism);
             if (job != null) {
                 job.setCorpusTopicEvidence(unification.topicEvidence().persistenceView());
             }

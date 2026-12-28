@@ -80,7 +80,9 @@ import java.util.regex.Pattern;
                 ProcessesCommand.SubagentsCmd.class,
                 ProcessesCommand.SubagentShowCmd.class,
                 ProcessesCommand.SubagentBreakdownCmd.class,
-                ProcessesCommand.SubagentConfigSaveCmd.class
+                ProcessesCommand.SubagentConfigSaveCmd.class,
+                ProcessesCommand.EnforcersCmd.class,
+                ProcessesCommand.EnforcerSaveCmd.class
         }
 )
 public class ProcessesCommand implements Callable<Integer> {
@@ -951,6 +953,104 @@ public class ProcessesCommand implements Callable<Integer> {
             try {
                 String payload = readPayload(file, jsonBody);
                 WebCommandResolver.Resolution res = WebHarnessSettings.subagents("save " + payload);
+                boolean ok = res.status() == WebCommandResolver.Status.COMPLETED;
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("ok", ok);
+                out.put("message", safe(res.text()));
+                if (!ok) {
+                    out.put("error", safe(res.text()));
+                }
+                if (res.data() != null) {
+                    out.set("config", res.data());
+                }
+                if (json) {
+                    printJson(out);
+                } else {
+                    System.out.println(res.text());
+                }
+                return ok ? 0 : 1;
+            } catch (Exception e) {
+                return failJson(json, e.getMessage());
+            }
+        }
+    }
+
+    // ── Subcommand: enforcers ───────────────────────────────────────────────
+
+    @CommandLine.Command(name = "enforcers", description = "Show process enforcer and build enforcer configuration")
+    static class EnforcersCmd implements Callable<Integer> {
+
+        @CommandLine.Option(names = "--home", description = "Kompile home override")
+        String home;
+
+        @CommandLine.Option(names = "--json", description = "Emit machine-readable JSON")
+        boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            Path kompileHome = resolveKompileHome(home);
+            try {
+                Path procPath = ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig.processPath(kompileHome);
+                Path buildPath = ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig.buildPath(kompileHome);
+                ObjectNode proc = WebHarnessSettings.commandEnforcerSnapshot(CommandEnforcerCommands.Kind.PROCESS, procPath);
+                ObjectNode build = WebHarnessSettings.commandEnforcerSnapshot(CommandEnforcerCommands.Kind.BUILD, buildPath);
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("ok", true);
+                out.set("processEnforcer", proc);
+                out.set("buildEnforcer", build);
+                if (json) {
+                    printJson(out);
+                } else {
+                    System.out.println(CommandEnforcerCommands.command(CommandEnforcerCommands.Kind.PROCESS, procPath, "status"));
+                    System.out.println();
+                    System.out.println(CommandEnforcerCommands.command(CommandEnforcerCommands.Kind.BUILD, buildPath, "status"));
+                }
+                return 0;
+            } catch (Exception e) {
+                return failJson(json, e.getMessage());
+            }
+        }
+    }
+
+    // ── Subcommand: enforcer-save ───────────────────────────────────────────
+
+    @CommandLine.Command(name = "enforcer-save", description = "Validate and save process or build enforcer configuration")
+    static class EnforcerSaveCmd implements Callable<Integer> {
+
+        @CommandLine.Option(names = "--kind", required = true, description = "Enforcer kind: process or build")
+        String kind;
+
+        @CommandLine.Option(names = "--home", description = "Kompile home override")
+        String home;
+
+        @CommandLine.Option(names = "--file", description = "Path to JSON file with {enabled, bannedPatterns}")
+        Path file;
+
+        @CommandLine.Option(names = "--json-body", description = "Inline JSON object with {enabled, bannedPatterns}")
+        String jsonBody;
+
+        @CommandLine.Option(names = "--json", description = "Emit machine-readable JSON")
+        boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            try {
+                CommandEnforcerCommands.Kind resolvedKind;
+                String normalized = kind == null ? "" : kind.trim().toLowerCase(Locale.ROOT);
+                if ("process".equals(normalized)) {
+                    resolvedKind = CommandEnforcerCommands.Kind.PROCESS;
+                } else if ("build".equals(normalized)) {
+                    resolvedKind = CommandEnforcerCommands.Kind.BUILD;
+                } else {
+                    throw new IllegalArgumentException("Unsupported enforcer kind: " + kind + " (expected process or build)");
+                }
+                Path kompileHome = resolveKompileHome(home);
+                Path targetPath = resolvedKind == CommandEnforcerCommands.Kind.BUILD
+                        ? ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig.buildPath(kompileHome)
+                        : ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig.processPath(kompileHome);
+                String payload = readPayload(file, jsonBody);
+                WebCommandResolver.Resolution res = WebHarnessSettings.commandEnforcer(
+                        resolvedKind, targetPath, "save " + payload);
                 boolean ok = res.status() == WebCommandResolver.Status.COMPLETED;
                 ObjectNode out = MAPPER.createObjectNode();
                 out.put("ok", ok);

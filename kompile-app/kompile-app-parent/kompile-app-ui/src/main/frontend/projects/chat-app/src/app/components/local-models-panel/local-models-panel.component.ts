@@ -115,6 +115,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   localRuntimeSpecDrafterInput = 'default';
   localRuntimeSpecTokensInput = 'auto';
   localRuntimeDraftModelInput = 'none';
+  localRuntimeMtpHeadInput = 'none';
   localRuntimeDecodeStrategyInput = 'default';
   localRuntimeKvPreemptInput = 'auto';
   localRuntimeKvHostSwapInput = 'auto';
@@ -361,6 +362,10 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     if (srv.configuredSpeculativeDrafter) parts.push(`Configured drafter: ${srv.configuredSpeculativeDrafter}`);
     if (srv.configuredDecodeStrategy) parts.push(`Decode strategy: ${srv.configuredDecodeStrategy}`);
     if (srv.draftModelPath) parts.push(`Draft model: ${srv.draftModelPath}`);
+    if (srv.mtpHeadSource === 'EXTERNAL') {
+      const fmt = srv.mtpHeadFormat ? ` (${srv.mtpHeadFormat})` : '';
+      parts.push(`External MTP head${fmt}: ${srv.mtpHeadPath || 'attached'}`);
+    }
     if (srv.speculativeProposedTokens && srv.speculativeProposedTokens > 0) {
       const pct = Math.round((srv.speculativeAcceptanceRate || 0) * 100);
       const mean = (srv.meanTokensPerStep || 1).toFixed(2);
@@ -891,6 +896,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     this.localRuntimeSpecDrafterInput = overrides?.speculativeDrafter || 'default';
     this.localRuntimeSpecTokensInput = overrides?.maxSpeculativeTokens == null ? 'auto' : String(overrides.maxSpeculativeTokens);
     this.localRuntimeDraftModelInput = overrides?.draftModelPath || 'none';
+    this.localRuntimeMtpHeadInput = overrides?.mtpHeadPath || 'none';
     this.localRuntimeDecodeStrategyInput = overrides?.decodeStrategy || 'default';
     this.localRuntimeKvPreemptInput = overrides?.enableKvPreemption == null ? 'auto' : (overrides.enableKvPreemption ? 'on' : 'off');
     this.localRuntimeKvHostSwapInput = overrides?.enableKvHostSwap == null ? 'auto' : (overrides.enableKvHostSwap ? 'on' : 'off');
@@ -925,6 +931,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           speculativeDrafter: this.localRuntimeSpecDrafterInput || 'default',
           maxSpeculativeTokens: this.localRuntimeSpecTokensInput.trim() || 'auto',
           draftModelPath: this.localRuntimeDraftModelInput.trim() || 'none',
+          mtpHeadPath: this.localRuntimeMtpHeadInput.trim() || 'none',
           decodeStrategy: this.localRuntimeDecodeStrategyInput || 'default',
           enableKvPreemption: this.localRuntimeKvPreemptInput || 'auto',
           enableKvHostSwap: this.localRuntimeKvHostSwapInput || 'auto',

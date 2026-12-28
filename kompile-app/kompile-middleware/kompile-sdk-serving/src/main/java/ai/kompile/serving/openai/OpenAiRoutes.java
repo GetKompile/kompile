@@ -46,6 +46,7 @@ public class OpenAiRoutes {
 
         router.get("/health").handler(this::handleHealth);
         router.get("/metrics").handler(this::handleMetrics);
+        router.get("/v1/serving/stats").handler(this::handleServingStats);
         router.get("/v1/models").handler(this::handleListModels);
         router.get("/v1/adapters").handler(this::handleListAdapters);
         router.post("/v1/adapters").handler(this::handleLoadAdapter);
@@ -70,6 +71,16 @@ public class OpenAiRoutes {
             ctx.response()
                     .putHeader("Content-Type", "application/json")
                     .end("{\"status\":\"ok\"}");
+        }
+    }
+
+    private void handleServingStats(RoutingContext ctx) {
+        try {
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end(objectMapper.writeValueAsString(modelBridge.getServingStats()));
+        } catch (Exception e) {
+            sendError(ctx, 500, "Failed to collect serving stats: " + e.getMessage());
         }
     }
 

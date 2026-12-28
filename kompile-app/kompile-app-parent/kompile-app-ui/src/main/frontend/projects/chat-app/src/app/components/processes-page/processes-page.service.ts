@@ -307,6 +307,29 @@ export interface SubagentConfigSaveResponse {
   config?: SubagentPolicyConfigDto;
 }
 
+export interface CommandEnforcerConfigDto {
+  menu?: 'process-enforcer' | 'build-enforcer' | string;
+  enabled: boolean;
+  bannedPatterns: string[];
+  path?: string;
+  builtInBuildTools?: string[];
+  error?: string;
+}
+
+export interface CommandEnforcersResponse {
+  ok: boolean;
+  processEnforcer?: CommandEnforcerConfigDto;
+  buildEnforcer?: CommandEnforcerConfigDto;
+  error?: string;
+}
+
+export interface CommandEnforcerSaveResponse {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  config?: CommandEnforcerConfigDto;
+}
+
 @Injectable({ providedIn: 'root' })
 export class HarnessProcessesService {
   private readonly baseUrl = '/api/agents/chat/processes';
@@ -365,6 +388,18 @@ export class HarnessProcessesService {
 
   saveSubagentConfig(draft: Record<string, unknown>): Observable<SubagentConfigSaveResponse> {
     return this.http.put<SubagentConfigSaveResponse>(`${this.baseUrl}/subagents/config`, draft);
+  }
+
+  getEnforcers(): Observable<CommandEnforcersResponse> {
+    return this.http.get<CommandEnforcersResponse>(`${this.baseUrl}/enforcers`);
+  }
+
+  saveProcessEnforcer(draft: { enabled: boolean; bannedPatterns: string[] }): Observable<CommandEnforcerSaveResponse> {
+    return this.http.put<CommandEnforcerSaveResponse>(`${this.baseUrl}/enforcers/process`, draft);
+  }
+
+  saveBuildEnforcer(draft: { enabled: boolean; bannedPatterns: string[] }): Observable<CommandEnforcerSaveResponse> {
+    return this.http.put<CommandEnforcerSaveResponse>(`${this.baseUrl}/enforcers/build`, draft);
   }
 
   listLogs(options?: {
