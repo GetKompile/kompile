@@ -1321,6 +1321,37 @@
   flex-shrink: 0;
 }
 
+.local-model-dot.compiling {
+  background: #f59e0b;
+  animation: localModelPulse 1.2s ease-in-out infinite;
+}
+
+.local-model-dot.error {
+  background: #ef4444;
+}
+
+.local-model-progress {
+  display: inline-block;
+  width: 64px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.25);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.local-model-progress-fill {
+  display: block;
+  height: 100%;
+  background: #f59e0b;
+  transition: width 0.2s ease;
+}
+
+@keyframes localModelPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
 .local-model-name {
   font-weight: 600;
   max-width: 180px;

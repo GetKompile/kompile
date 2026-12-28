@@ -85,6 +85,14 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For web-serve: open the self-contained browser WebGPU runner URL automatically.")
     private boolean openBrowser;
 
+    @CommandLine.Option(names = "--allow-f16",
+            description = "For web-compile: allow WebGPU shader-f16 extension in exported SPIR-V kernels.")
+    private boolean webAllowF16;
+
+    @CommandLine.Option(names = "--allow-subgroups",
+            description = "For web-compile: allow WebGPU subgroups extension in exported SPIR-V kernels.")
+    private boolean webAllowSubgroups;
+
     @CommandLine.Option(names = "--max-prefill",
             description = "For start/config: maxPrefillLength token limit (e.g. 16384, 16k, 0, or 'auto').")
     private String maxPrefill;
@@ -779,6 +787,30 @@ public final class LocalModelsCommand implements Callable<Integer> {
                         : PeerModelClient.discoverAllPeerModels(home);
                 case "audio", "speak", "tts" -> handleAudioAction(home, installRoot);
                 case "web-status" -> LocalWebModelService.webStatus(home);
+                case "web-compile" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException(
+                                "Usage: kompile local-models web-compile <model-id|path.sdz> [--output <out.sdz>] [--allow-f16] [--allow-subgroups] [--force] [--progress-jsonl]");
+                    }
+                    Path outPath = (outputModelId != null && !outputModelId.isBlank())
+                            ? Path.of(outputModelId.trim())
+                            : null;
+                    yield LocalWebModelService.compileWebModel(
+                            home,
+                            installRoot,
+                            target.trim(),
+                            outPath,
+                            webAllowF16,
+                            webAllowSubgroups,
+                            force,
+                            progressJsonl ? event -> {
+                                try {
+                                    System.out.println(JsonUtils.standardMapper().writeValueAsString(event));
+                                    System.out.flush();
+                                } catch (Exception ignored) {
+                                }
+                            } : null);
+                }
                 case "web-package" -> {
                     if (webExportDir == null || webExportDir.isBlank()) {
                         throw new IllegalArgumentException(
@@ -827,13 +859,14 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 }
                 default -> throw new IllegalArgumentException(
                         "Unknown local-models action: " + action
-                                + " (expected: status, list, search, inspect, download, bootstrap, presets, select, register, workflows, finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate, jobs, job, cancel-job, start, stop, restart, remove, config, diagnostics, adapters, peers, audio, web-status, web-package, web-serve)");
+                                + " (expected: status, list, search, inspect, download, bootstrap, presets, select, register, workflows, finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate, jobs, job, cancel-job, start, stop, restart, remove, config, diagnostics, adapters, peers, audio, web-status, web-compile, web-package, web-serve)");
             };
 
             if (audioStreamNdjson && ("audio".equals(act) || "speak".equals(act) || "tts".equals(act))) {
                 // Already emitted NDJSON audio chunk frames + done line in handleAudioAction.
             } else if (progressJsonl && ("download".equals(act) || "pull".equals(act)
-                    || "start".equals(act) || "serve".equals(act) || "restart".equals(act))) {
+                    || "start".equals(act) || "serve".equals(act) || "restart".equals(act)
+                    || "web-compile".equals(act))) {
                 // Already emitted NDJSON progress + final complete line above.
             } else if (progressJsonl && isWorkflowRunAction(act)) {
                 // Already emitted NDJSON events + final complete line.

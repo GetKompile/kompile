@@ -16,6 +16,8 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -45,5 +47,16 @@ class LocalWebModelServiceTest {
         String id = status.path("models").get(0).path("id").asText();
         Path resolved = LocalWebModelService.resolveSdzPath(tempHome, id);
         assertEquals(Path.of(pkg.path("outputPath").asText()), resolved);
+
+        // compileWebModel fast-paths already web-ready archives without spawning a subprocess
+        List<ObjectNode> events = new ArrayList<>();
+        ObjectNode compiled = LocalWebModelService.compileWebModel(
+                tempHome, tempHome, id, null, false, false, false, events::add);
+        assertTrue(compiled.path("ok").asBoolean());
+        assertTrue(compiled.path("alreadyReady").asBoolean());
+        assertEquals("ready", compiled.path("stage").asText());
+        assertEquals(1, events.size());
+        assertEquals("web/chat-qwen-0.5b/model",
+                LocalWebModelService.defaultWebModelId("chat/qwen-0.5b.sdz", null));
     }
 }

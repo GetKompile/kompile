@@ -229,7 +229,8 @@ public final class SdxWebModelRunner implements AutoCloseable {
                             continue;
                         }
                         String name = srcEntry.getName();
-                        if (name.endsWith(".sdnb") && writtenEntries.add(name)) {
+                        if ((name.endsWith(".sdnb") || isCompanionAssetEntry(name))
+                                && writtenEntries.add(name)) {
                             writeStoredFromZip(zos, zf, srcEntry, name);
                         }
                     }
@@ -493,6 +494,21 @@ public final class SdxWebModelRunner implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    private static boolean isCompanionAssetEntry(String entryName) {
+        if (entryName == null || entryName.isBlank()) {
+            return false;
+        }
+        String clean = entryName.replace('\\', '/');
+        int slash = clean.lastIndexOf('/');
+        String base = slash >= 0 ? clean.substring(slash + 1) : clean;
+        return "tokenizer.json".equals(base)
+                || "tokenizer_config.json".equals(base)
+                || "config.json".equals(base)
+                || "generation_config.json".equals(base)
+                || "special_tokens_map.json".equals(base)
+                || "chat_template.jinja".equals(base);
     }
 
     private static void writeStoredFile(ZipOutputStream zos, Path file, String entryName)

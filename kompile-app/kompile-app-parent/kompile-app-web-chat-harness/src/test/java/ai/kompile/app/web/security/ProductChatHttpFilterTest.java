@@ -500,6 +500,10 @@ class ProductChatHttpFilterTest {
                 "/api/agents/chat/sources/local-models/config",
                 "/api/agents/chat/sources/local-models/adapters",
                 "/api/agents/chat/sources/local-models/diagnostics",
+                "/api/agents/chat/sources/local-models/web-runner/status",
+                "/api/agents/chat/sources/local-models/web-runner/prepare",
+                "/api/agents/chat/sources/local-models/web-runner/prepare/webprep-1",
+                "/api/agents/chat/sources/local-models/web-runner/prepare/webprep-1/stream",
                 "/api/agents/chat/sources/peers/models")) {
             MockHttpServletRequest req = local("GET", getPath);
             if (getPath.endsWith("/search")) {
@@ -522,7 +526,9 @@ class ProductChatHttpFilterTest {
                 "/api/agents/chat/sources/local-models/stop",
                 "/api/agents/chat/sources/local-models/stop-all",
                 "/api/agents/chat/sources/local-models/config",
-                "/api/agents/chat/sources/local-models/diagnostics")) {
+                "/api/agents/chat/sources/local-models/diagnostics",
+                "/api/agents/chat/sources/local-models/web-runner/prepare",
+                "/api/agents/chat/sources/local-models/web-runner/prepare/webprep-1/cancel")) {
             MockHttpServletRequest req = local("POST", postPath);
             req.setContentType("application/json");
             req.setContent("{\"modelId\":\"Qwen/Qwen2.5-7B-Instruct-GGUF\"}".getBytes(StandardCharsets.UTF_8));

@@ -85,4 +85,113 @@ describe('BrowserWebGpuChatService', () => {
     expect(svc.snapshot.status).toBe('ready');
     expect(svc.snapshot.hasTokenizer).toBeTrue();
   });
+
+  it('auto-compiles a raw .sdz via /web-runner/prepare SSE stream and hands off to WebGPU load', async () => {
+    const svc = new BrowserWebGpuChatService();
+    const fetchedUrls: string[] = [];
+    const seenStatuses: string[] = [];
+    const seenDetails: string[] = [];
+    const sub = svc.state$.subscribe(s => {
+      seenStatuses.push(s.status);
+      if (s.detail) seenDetails.push(s.detail);
+    });
+
+    const fakeRunner: SdxWasmRunnerHandle = {
+      plan_summary_json: () => JSON.stringify({
+        version: 1,
+        flags: 0,
+        numBuffers: 2,
+        numWeights: 1,
+        numShaders: 3,
+        numSteps: 3,
+        inputs: [{ id: 0, name: 'x', dtype: 'F32', byteSize: 32, shape: [8] }],
+        outputs: [{ id: 1, name: 'y', dtype: 'F32', byteSize: 32, shape: [8] }]
+      }),
+      list_entries_json: () => JSON.stringify(['plan.bin']),
+      read_entry_text: () => '',
+      write_input_bytes: () => undefined,
+      write_input_f32: () => undefined,
+      write_input_i32: () => undefined,
+      write_input_i64_from_i32: () => undefined,
+      write_input_by_index_bytes: () => undefined,
+      write_input_by_index_f32: () => undefined,
+      write_input_by_index_i32: () => undefined,
+      write_input_by_index_i64_from_i32: () => undefined,
+      run: async () => '{}',
+      read_output_bytes: async () => new Uint8Array(32),
+      read_output_f32: async () => new Float32Array(8),
+      read_output_by_index_bytes: async () => new Uint8Array(32),
+      read_output_by_index_f32: async () => new Float32Array(8),
+      sample_logits_by_index_f32: async () => 0
+    };
+
+    svc.wasmModuleLoader = async () => ({
+      default: async () => undefined,
+      SdxWebRunner: { from_sdz_bytes: async () => fakeRunner }
+    });
+
+    svc.fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.endsWith('/web-runner/prepare')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          status: 'compiling',
+          jobId: 'webprep-42',
+          modelId: 'chat/raw-qwen',
+          readyModelId: 'web/chat-raw-qwen/model',
+          stage: 'queued',
+          progress: 5,
+          message: 'Queued WebGPU/WASM compilation'
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(new Uint8Array([0x50, 0x4b, 0x05, 0x06]), { status: 200 });
+    }) as typeof fetch;
+
+    const listeners: Record<string, Array<(ev: Event) => void>> = {};
+    let closed = false;
+    let openedStreamUrl = '';
+    svc.eventSourceFactory = (url: string) => {
+      openedStreamUrl = url;
+      const es = {
+        addEventListener: (type: string, fn: (ev: Event) => void) => {
+          listeners[type] = listeners[type] || [];
+          listeners[type].push(fn);
+        },
+        close: () => { closed = true; }
+      } as unknown as EventSource;
+      setTimeout(() => {
+        (listeners['progress'] || []).forEach(fn => fn(new MessageEvent('progress', {
+          data: JSON.stringify({
+            status: 'compiling',
+            stage: 'lowering_spirv',
+            progress: 70,
+            message: 'Lowering MLIR KernelSpec to SPIR-V'
+          })
+        })));
+        (listeners['done'] || []).forEach(fn => fn(new MessageEvent('done', {
+          data: JSON.stringify({
+            status: 'ready',
+            stage: 'ready',
+            progress: 100,
+            readyModelId: 'web/chat-raw-qwen/model',
+            message: 'Compiled 3 SPIR-V shaders'
+          })
+        })));
+      }, 0);
+      return es;
+    };
+
+    const summary = await svc.loadModel('chat/raw-qwen');
+    sub.unsubscribe();
+
+    expect(openedStreamUrl).toContain('/web-runner/prepare/webprep-42/stream');
+    expect(closed).toBeTrue();
+    expect(seenStatuses).toContain('compiling');
+    expect(seenDetails.some(d => d.includes('Lowering MLIR KernelSpec to SPIR-V'))).toBeTrue();
+    expect(fetchedUrls.some(u => u.includes('/web-runner/model?modelId=web%2Fchat-raw-qwen%2Fmodel'))).toBeTrue();
+    expect(summary.numShaders).toBe(3);
+    expect(svc.snapshot.status).toBe('ready');
+    expect(svc.snapshot.resolvedModelId).toBe('web/chat-raw-qwen/model');
+  });
 });

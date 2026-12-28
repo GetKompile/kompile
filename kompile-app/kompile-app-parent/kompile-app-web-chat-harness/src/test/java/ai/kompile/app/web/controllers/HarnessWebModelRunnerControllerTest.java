@@ -16,14 +16,26 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -109,5 +121,185 @@ class HarnessWebModelRunnerControllerTest {
 
         // 7. Path traversal rejected
         assertThrows(ResponseStatusException.class, () -> controller.serveModel("../secret.sdz", null, HttpMethod.GET));
+    }
+
+    @Test
+    void prepareFastPathsReadyModelAndStreamsAsyncCompileWithCancel(@TempDir Path tempHome) throws Exception {
+        // 1. Already web-ready .sdz returns immediately without spawning a compiler subprocess
+        Path exportDir = tempHome.resolve("ready-export");
+        Files.createDirectories(exportDir.resolve("artifacts/webgpu"));
+        Files.write(exportDir.resolve("plan.bin"), "SDWP_READY".getBytes(StandardCharsets.UTF_8));
+        Files.write(exportDir.resolve("artifacts/webgpu/k0.spv"), new byte[]{3, 2, 0x23, 7, 0, 0, 0, 0});
+
+        AtomicInteger launchCount = new AtomicInteger();
+        HarnessWebModelRunnerController readyCtrl = new HarnessWebModelRunnerController(tempHome, args -> {
+            launchCount.incrementAndGet();
+            throw new AssertionError("Should not launch compiler for already web-ready model");
+        });
+        readyCtrl.packageModel(new HarnessWebModelRunnerController.PackageWebModelRequest(
+                exportDir.toString(), null, "already-web"));
+        ObjectNode fast = readyCtrl.prepareModel(
+                new HarnessWebModelRunnerController.PrepareWebModelRequest("web/already-web", false, false, false));
+        assertTrue(fast.path("ok").asBoolean());
+        assertEquals("ready", fast.path("status").asText());
+        assertTrue(fast.path("alreadyReady").asBoolean());
+        assertEquals("web/already-web", fast.path("readyModelId").asText());
+        assertEquals(0, launchCount.get());
+
+        // 2. Raw .sdz (no plan.bin) launches async compile subprocess, deduplicates, and finishes ready
+        Path rawSdz = tempHome.resolve("models/chat/raw-qwen.sdz");
+        Files.createDirectories(rawSdz.getParent());
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(rawSdz))) {
+            zos.putNextEntry(new ZipEntry("graph.fb"));
+            zos.write("RAW_GRAPH".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        String ndjson = String.join("\n",
+                "{\"type\":\"progress\",\"stage\":\"loading_graph\",\"progress\":20,\"message\":\"Reading graph\"}",
+                "{\"type\":\"progress\",\"stage\":\"lowering_spirv\",\"progress\":70,\"message\":\"Lowering SPIR-V\"}",
+                "{\"type\":\"done\",\"ok\":true,\"stage\":\"ready\",\"progress\":100,"
+                        + "\"readyModelId\":\"web/chat-raw-qwen/model\",\"spirvShaderCount\":4,"
+                        + "\"archiveBytes\":4096,\"message\":\"Compiled 4 shaders\"}"
+        ) + "\n";
+
+        CountDownLatch releaseCompile = new CountDownLatch(1);
+        AtomicInteger rawLaunches = new AtomicInteger();
+        HarnessWebModelRunnerController compileCtrl = new HarnessWebModelRunnerController(tempHome, args -> {
+            rawLaunches.incrementAndGet();
+            assertTrue(args.contains("web-compile"));
+            assertTrue(args.contains("--progress-jsonl"));
+            return new FakeSubprocess(ndjson, "", 0, releaseCompile);
+        });
+
+        ObjectNode started = compileCtrl.prepareModel(
+                new HarnessWebModelRunnerController.PrepareWebModelRequest("chat/raw-qwen", false, false, false));
+        assertTrue(started.path("ok").asBoolean());
+        assertEquals("compiling", started.path("status").asText());
+        String jobId = started.path("jobId").asText();
+        assertTrue(jobId.startsWith("webprep-"));
+
+        // Deduplicates concurrent prepare request for the same model
+        ObjectNode dedup = compileCtrl.prepareModel(
+                new HarnessWebModelRunnerController.PrepareWebModelRequest("chat/raw-qwen", false, false, false));
+        assertEquals(jobId, dedup.path("jobId").asText());
+        assertEquals(1, rawLaunches.get());
+
+        SseEmitter emitter = compileCtrl.streamPrepareJob(jobId);
+        assertNotNull(emitter);
+
+        releaseCompile.countDown();
+        long deadline = System.currentTimeMillis() + 5000L;
+        ObjectNode snap = compileCtrl.getPrepareJob(jobId);
+        while ("compiling".equals(snap.path("status").asText()) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+            snap = compileCtrl.getPrepareJob(jobId);
+        }
+        assertEquals("ready", snap.path("status").asText());
+        assertEquals(100, snap.path("progress").asInt());
+        assertEquals("web/chat-raw-qwen/model", snap.path("readyModelId").asText());
+        assertEquals(4, snap.path("spirvShaderCount").asInt());
+        assertFalse(snap.path("active").asBoolean());
+
+        // 3. Cancelling an in-flight compile job terminates subprocess and sets status=cancelled
+        CountDownLatch neverFinish = new CountDownLatch(1);
+        AtomicBoolean destroyed = new AtomicBoolean();
+        HarnessWebModelRunnerController cancelCtrl = new HarnessWebModelRunnerController(tempHome,
+                args -> new FakeSubprocess("", "", 0, neverFinish, destroyed));
+        ObjectNode cStart = cancelCtrl.prepareModel(
+                new HarnessWebModelRunnerController.PrepareWebModelRequest("chat/raw-qwen", false, false, true));
+        String cJobId = cStart.path("jobId").asText();
+        ObjectNode cancelled = cancelCtrl.cancelPrepareJob(cJobId);
+        assertEquals("cancelled", cancelled.path("status").asText());
+        assertFalse(cancelled.path("active").asBoolean());
+        neverFinish.countDown();
+    }
+
+    private static final class FakeSubprocess extends Process {
+        private final byte[] stdoutBytes;
+        private final byte[] stderrBytes;
+        private final int exitCode;
+        private final CountDownLatch gate;
+        private final AtomicBoolean destroyed;
+
+        FakeSubprocess(String stdout, String stderr, int exitCode, CountDownLatch gate) {
+            this(stdout, stderr, exitCode, gate, new AtomicBoolean());
+        }
+
+        FakeSubprocess(String stdout, String stderr, int exitCode, CountDownLatch gate, AtomicBoolean destroyed) {
+            this.stdoutBytes = stdout.getBytes(StandardCharsets.UTF_8);
+            this.stderrBytes = stderr.getBytes(StandardCharsets.UTF_8);
+            this.exitCode = exitCode;
+            this.gate = gate;
+            this.destroyed = destroyed;
+        }
+
+        @Override
+        public OutputStream getOutputStream() {
+            return OutputStream.nullOutputStream();
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return new InputStream() {
+                private final ByteArrayInputStream delegate = new ByteArrayInputStream(stdoutBytes);
+                private boolean awaited = false;
+
+                @Override
+                public int read() {
+                    awaitGate();
+                    return delegate.read();
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) {
+                    awaitGate();
+                    return delegate.read(b, off, len);
+                }
+
+                private void awaitGate() {
+                    if (!awaited && gate != null) {
+                        awaited = true;
+                        try {
+                            gate.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+        }
+
+        @Override
+        public InputStream getErrorStream() {
+            return new ByteArrayInputStream(stderrBytes);
+        }
+
+        @Override
+        public int waitFor() throws InterruptedException {
+            if (gate != null) {
+                gate.await(5, TimeUnit.SECONDS);
+            }
+            return destroyed.get() ? 143 : exitCode;
+        }
+
+        @Override
+        public int exitValue() {
+            return destroyed.get() ? 143 : exitCode;
+        }
+
+        @Override
+        public void destroy() {
+            destroyed.set(true);
+            if (gate != null) {
+                gate.countDown();
+            }
+        }
+
+        @Override
+        public Process destroyForcibly() {
+            destroy();
+            return this;
+        }
     }
 }

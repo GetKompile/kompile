@@ -540,7 +540,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const target = (modelId || '').trim();
     if (!target) return;
     const alreadyActive = this.browserWebGpuModelId === target
-      && (this.browserWebGpuState?.status === 'loading'
+      && (this.browserWebGpuState?.status === 'compiling'
+        || this.browserWebGpuState?.status === 'loading'
         || this.browserWebGpuState?.status === 'ready'
         || this.browserWebGpuState?.status === 'generating');
     this.browserWebGpuModelId = target;

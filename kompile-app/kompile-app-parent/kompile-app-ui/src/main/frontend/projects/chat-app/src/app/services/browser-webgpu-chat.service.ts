@@ -52,14 +52,30 @@ export interface BrowserWebGpuGenerateStats {
 
 export interface BrowserWebGpuState {
   supported: boolean;
-  status: 'idle' | 'loading' | 'ready' | 'generating' | 'error';
+  status: 'idle' | 'compiling' | 'loading' | 'ready' | 'generating' | 'error';
   modelId: string | null;
+  resolvedModelId?: string | null;
+  compileStage?: string | null;
+  compileJobId?: string | null;
   progress: number;
   detail: string;
   hasTokenizer: boolean;
   tokensPerSec: number;
   summary: BrowserWebGpuPlanSummary | null;
   error: string | null;
+}
+
+export interface BrowserWebGpuPrepareSnapshot {
+  ok?: boolean;
+  jobId?: string;
+  modelId?: string;
+  readyModelId?: string;
+  status?: string;
+  alreadyReady?: boolean;
+  stage?: string;
+  progress?: number;
+  message?: string;
+  error?: string;
 }
 
 export interface SdxWasmRunnerHandle {
@@ -127,16 +143,24 @@ export class BrowserWebGpuChatService {
   private runner: SdxWasmRunnerHandle | null = null;
   private tokenizer: SdxWasmTokenizerHandle | null = null;
   private activeAbortController: AbortController | null = null;
+  private activePrepareSource: EventSource | null = null;
+  private activePrepareJobId: string | null = null;
+  private activePrepareReject: ((err: Error) => void) | null = null;
 
   /** Injectable loader hook for unit testing without hitting real WASM/WebGPU. */
   wasmModuleLoader?: () => Promise<SdxWasmModule>;
   /** Injectable fetch hook for unit testing. */
   fetchImpl: typeof fetch = (input, init) => fetch(input, init);
+  /** Injectable EventSource factory for unit testing SSE compile progress. */
+  eventSourceFactory: (url: string) => EventSource = url => new EventSource(url);
 
   private readonly stateSubject = new BehaviorSubject<BrowserWebGpuState>({
     supported: this.detectWebGpuSupport(),
     status: 'idle',
     modelId: null,
+    resolvedModelId: null,
+    compileStage: null,
+    compileJobId: null,
     progress: 0,
     detail: '',
     hasTokenizer: false,
@@ -203,18 +227,33 @@ export class BrowserWebGpuChatService {
     this.patchState({
       status: 'loading',
       modelId: cleanId,
+      resolvedModelId: null,
+      compileStage: null,
+      compileJobId: null,
       progress: 5,
-      detail: 'Initializing WebGPU + WASM runtime…',
+      detail: 'Checking WebGPU/WASM plan readiness…',
       error: null
     });
 
     try {
+      const readyModelId = await this.ensureModelPrepared(cleanId);
+      this.patchState({
+        status: 'loading',
+        modelId: cleanId,
+        resolvedModelId: readyModelId,
+        compileStage: null,
+        compileJobId: null,
+        progress: 10,
+        detail: 'Initializing WebGPU + WASM runtime…',
+        error: null
+      });
+
       const mod = await this.ensureWasmModule();
-      const modelUrl = `${WEB_RUNNER_BASE}/model?modelId=${encodeURIComponent(cleanId)}`;
-      this.patchState({ progress: 15, detail: `Fetching ${cleanId} (.sdz)…` });
+      const modelUrl = `${WEB_RUNNER_BASE}/model?modelId=${encodeURIComponent(readyModelId)}`;
+      this.patchState({ progress: 15, detail: `Fetching ${readyModelId} (.sdz)…` });
       const sdzBytes = await this.fetchBytesWithProgress(modelUrl, pct => {
         const mapped = 15 + Math.round(pct * 0.65);
-        this.patchState({ progress: mapped, detail: `Downloading ${cleanId} (${pct}%)…` });
+        this.patchState({ progress: mapped, detail: `Downloading ${readyModelId} (${pct}%)…` });
       });
 
       this.patchState({ progress: 85, detail: 'Compiling WebGPU shaders & uploading weights…' });
@@ -223,11 +262,14 @@ export class BrowserWebGpuChatService {
       this.runner = runner;
 
       this.patchState({ progress: 94, detail: 'Loading tokenizer & chat template…' });
-      this.tokenizer = await this.loadTokenizerForModel(mod, runner, cleanId);
+      this.tokenizer = await this.loadTokenizerForModel(mod, runner, readyModelId, cleanId);
 
       this.patchState({
         status: 'ready',
         modelId: cleanId,
+        resolvedModelId: readyModelId,
+        compileStage: null,
+        compileJobId: null,
         progress: 100,
         detail: this.tokenizer
           ? `Ready on WebGPU (${summary.numShaders} shaders, vocab ${this.tokenizer.vocab_size().toLocaleString()})`
@@ -239,7 +281,16 @@ export class BrowserWebGpuChatService {
       return summary;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.patchState({ status: 'error', modelId: cleanId, error: message, detail: message });
+      if (this.snapshot.status !== 'idle') {
+        this.patchState({
+          status: 'error',
+          modelId: cleanId,
+          compileStage: null,
+          compileJobId: null,
+          error: message,
+          detail: message
+        });
+      }
       throw err;
     }
   }
@@ -289,8 +340,31 @@ export class BrowserWebGpuChatService {
     }
   }
 
+  cancelCompilation(): void {
+    const jobId = this.activePrepareJobId;
+    this.activePrepareJobId = null;
+    if (this.activePrepareSource) {
+      try {
+        this.activePrepareSource.close();
+      } catch {
+        // Ignore close error
+      }
+      this.activePrepareSource = null;
+    }
+    if (this.activePrepareReject) {
+      const reject = this.activePrepareReject;
+      this.activePrepareReject = null;
+      reject(new Error('WebGPU/WASM compilation cancelled'));
+    }
+    if (jobId) {
+      const cancelUrl = `${WEB_RUNNER_BASE}/prepare/${encodeURIComponent(jobId)}/cancel`;
+      void Promise.resolve(this.fetchImpl(cancelUrl, { method: 'POST' })).catch(() => undefined);
+    }
+  }
+
   unloadModel(): void {
     this.cancelGeneration();
+    this.cancelCompilation();
     try {
       this.tokenizer?.free?.();
     } catch {
@@ -306,6 +380,9 @@ export class BrowserWebGpuChatService {
     this.patchState({
       status: 'idle',
       modelId: null,
+      resolvedModelId: null,
+      compileStage: null,
+      compileJobId: null,
       progress: 0,
       detail: '',
       hasTokenizer: false,
@@ -497,10 +574,202 @@ export class BrowserWebGpuChatService {
     }
   }
 
+  private async ensureModelPrepared(modelId: string): Promise<string> {
+    const prepareUrl = `${WEB_RUNNER_BASE}/prepare`;
+    let res: Response;
+    try {
+      res = await this.fetchImpl(prepareUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId })
+      });
+    } catch {
+      return modelId;
+    }
+
+    const rawText = await res.text();
+    let payload: BrowserWebGpuPrepareSnapshot | null = null;
+    if (rawText && rawText.trim().startsWith('{')) {
+      try {
+        payload = JSON.parse(rawText) as BrowserWebGpuPrepareSnapshot;
+      } catch {
+        payload = null;
+      }
+    }
+
+    if (!res.ok) {
+      if (payload?.error || payload?.message) {
+        throw new Error(payload.error || payload.message || `HTTP ${res.status} preparing ${modelId}`);
+      }
+      if (res.status === 404 || res.status === 405) {
+        return modelId;
+      }
+      throw new Error(`HTTP ${res.status} preparing ${modelId}`);
+    }
+
+    if (!payload) {
+      return modelId;
+    }
+    const status = (payload.status || '').toLowerCase();
+    if (status === 'ready' || payload.alreadyReady) {
+      return (payload.readyModelId || modelId).trim();
+    }
+    if (status === 'error') {
+      throw new Error(payload.error || payload.message || `Failed to compile ${modelId} to WebGPU/WASM`);
+    }
+    if (!payload.jobId) {
+      return (payload.readyModelId || modelId).trim();
+    }
+
+    return this.awaitPrepareStream(modelId, payload);
+  }
+
+  private awaitPrepareStream(modelId: string, initial: BrowserWebGpuPrepareSnapshot): Promise<string> {
+    const jobId = initial.jobId || '';
+    const defaultReadyId = (initial.readyModelId || modelId).trim();
+    this.activePrepareJobId = jobId;
+    this.patchState({
+      status: 'compiling',
+      modelId,
+      resolvedModelId: defaultReadyId,
+      compileJobId: jobId,
+      compileStage: initial.stage || 'queued',
+      progress: initial.progress ?? 4,
+      detail: this.formatCompileDetail(initial),
+      error: null
+    });
+
+    const streamUrl = `${WEB_RUNNER_BASE}/prepare/${encodeURIComponent(jobId)}/stream`;
+    return new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        if (this.activePrepareSource) {
+          try {
+            this.activePrepareSource.close();
+          } catch {
+            // Ignore close error
+          }
+          this.activePrepareSource = null;
+        }
+        this.activePrepareJobId = null;
+        this.activePrepareReject = null;
+      };
+      const finishResolve = (readyId: string) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(readyId);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      this.activePrepareReject = finishReject;
+
+      let source: EventSource;
+      try {
+        source = this.eventSourceFactory(streamUrl);
+      } catch (err) {
+        finishReject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      this.activePrepareSource = source;
+
+      const parseEvent = (ev: Event): BrowserWebGpuPrepareSnapshot | null => {
+        const msgEvent = ev as MessageEvent;
+        if (!msgEvent || typeof msgEvent.data !== 'string') {
+          return null;
+        }
+        try {
+          return JSON.parse(msgEvent.data) as BrowserWebGpuPrepareSnapshot;
+        } catch {
+          return null;
+        }
+      };
+
+      source.addEventListener('progress', (ev: Event) => {
+        const snap = parseEvent(ev);
+        if (!snap || settled) return;
+        this.patchState({
+          status: 'compiling',
+          modelId,
+          resolvedModelId: (snap.readyModelId || defaultReadyId).trim(),
+          compileJobId: jobId,
+          compileStage: snap.stage || this.snapshot.compileStage || 'compiling',
+          progress: snap.progress ?? this.snapshot.progress,
+          detail: this.formatCompileDetail(snap),
+          error: null
+        });
+      });
+
+      source.addEventListener('done', (ev: Event) => {
+        const snap = parseEvent(ev);
+        const readyId = (snap?.readyModelId || defaultReadyId).trim();
+        this.patchState({
+          status: 'compiling',
+          modelId,
+          resolvedModelId: readyId,
+          compileStage: 'ready',
+          progress: 100,
+          detail: snap?.message || 'WebGPU/WASM compilation complete — loading into browser…',
+          error: null
+        });
+        finishResolve(readyId);
+      });
+
+      source.addEventListener('cancelled', () => {
+        finishReject(new Error('WebGPU/WASM compilation cancelled'));
+      });
+
+      source.addEventListener('error', (ev: Event) => {
+        const snap = parseEvent(ev);
+        if (snap && (snap.error || snap.message)) {
+          finishReject(new Error(snap.error || snap.message || 'WebGPU/WASM compilation failed'));
+          return;
+        }
+        // Transport-level EventSource error: poll job snapshot once to distinguish real failure from transient close.
+        if (settled) return;
+        const pollUrl = `${WEB_RUNNER_BASE}/prepare/${encodeURIComponent(jobId)}`;
+        void Promise.resolve(this.fetchImpl(pollUrl))
+          .then(async r => (r.ok ? ((await r.json()) as BrowserWebGpuPrepareSnapshot) : null))
+          .then(snap2 => {
+            if (settled) return;
+            const st = (snap2?.status || '').toLowerCase();
+            if (st === 'ready') {
+              finishResolve((snap2?.readyModelId || defaultReadyId).trim());
+            } else if (st === 'cancelled') {
+              finishReject(new Error('WebGPU/WASM compilation cancelled'));
+            } else if (st === 'error') {
+              finishReject(new Error(snap2?.error || snap2?.message || 'WebGPU/WASM compilation failed'));
+            } else {
+              finishReject(new Error('Lost connection to WebGPU/WASM compiler stream'));
+            }
+          })
+          .catch(() => {
+            finishReject(new Error('Lost connection to WebGPU/WASM compiler stream'));
+          });
+      });
+    });
+  }
+
+  private formatCompileDetail(snap: BrowserWebGpuPrepareSnapshot): string {
+    const pct = typeof snap.progress === 'number' ? Math.max(0, Math.min(100, Math.round(snap.progress))) : 0;
+    const msg = (snap.message || '').trim();
+    if (msg) {
+      return `Compiling to WebGPU/WASM (${pct}%) · ${msg}`;
+    }
+    const stage = (snap.stage || 'compiling').replace(/_/g, ' ');
+    return `Compiling to WebGPU/WASM (${pct}%) · ${stage}…`;
+  }
+
   private async loadTokenizerForModel(
     mod: SdxWasmModule,
     runner: SdxWasmRunnerHandle,
-    modelId: string | null
+    modelId: string | null,
+    fallbackModelId: string | null = null
   ): Promise<SdxWasmTokenizerHandle | null> {
     if (!mod.SdxWebTokenizer) {
       return null;
@@ -512,6 +781,10 @@ export class BrowserWebGpuChatService {
       entries = [];
     }
 
+    const candidateModelIds: string[] = [];
+    if (modelId) candidateModelIds.push(modelId);
+    if (fallbackModelId && fallbackModelId !== modelId) candidateModelIds.push(fallbackModelId);
+
     const readText = async (fileName: string): Promise<string | null> => {
       const exact = entries.find(e => e === fileName || e.endsWith(`/${fileName}`));
       if (exact) {
@@ -521,15 +794,15 @@ export class BrowserWebGpuChatService {
           // Fall through to companion HTTP fetch
         }
       }
-      if (modelId) {
+      for (const cid of candidateModelIds) {
         try {
-          const url = `${WEB_RUNNER_BASE}/companion?modelId=${encodeURIComponent(modelId)}&file=${encodeURIComponent(fileName)}`;
+          const url = `${WEB_RUNNER_BASE}/companion?modelId=${encodeURIComponent(cid)}&file=${encodeURIComponent(fileName)}`;
           const res = await this.fetchImpl(url);
           if (res.ok) {
             return await res.text();
           }
         } catch {
-          return null;
+          // Try next candidate
         }
       }
       return null;
