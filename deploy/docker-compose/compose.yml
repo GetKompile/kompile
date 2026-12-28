@@ -1,0 +1,82 @@
+# Base Docker Compose for Kompile (ghcr.io/getkompile/kompile)
+#
+# Supports linux/amd64 and linux/arm64 out of the box.
+#
+# Usage:
+#   # Start the browser Web Harness on http://localhost:8081 (cloud APIs or remote peers)
+#   docker compose up -d
+#
+#   # One-time: install CPU local-runtime into the persistent volume (embeddings, .kgraph, local GGUF)
+#   docker compose --profile bootstrap run --rm local-runtime-init
+#
+#   # Run an interactive CLI session in your mounted project directory
+#   docker compose --profile cli run --rm kompile-cli chat
+#
+# Combine with a GPU overlay for hardware-accelerated local-runtime:
+#   NVIDIA CUDA:  docker compose -f compose.yml -f compose.cuda.yml up -d
+#   AMD ZLUDA:    docker compose -f compose.yml -f compose.amd-zluda.yml up -d
+#   Vulkan GPU:   docker compose -f compose.yml -f compose.vulkan.yml up -d
+#   Companions:   docker compose -f compose.yml -f compose.companions.yml up -d
+
+services:
+  kompile:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-web
+    restart: unless-stopped
+    command: ["chat", "--web", "--web-port", "8081"]
+    ports:
+      - "${KOMPILE_WEB_PORT:-8081}:8081"
+    environment:
+      # Pass optional API keys or HuggingFace token from your host shell / .env file
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - HF_TOKEN=${HF_TOKEN:-}
+      # Set KOMPILE_CLI_REMOTE_ONLY=true to force slim/remote-only mode without uninstalling local-runtime
+      - KOMPILE_CLI_REMOTE_ONLY=${KOMPILE_CLI_REMOTE_ONLY:-}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+
+  # One-time bootstrap to install CPU local-runtime into the persistent kompile-home volume.
+  # Kompile's launcher automatically picks up /home/kompile/.kompile/lib/kompile-local-runtime.jar
+  # and /home/kompile/.kompile/lib/backends/* across restarts and image upgrades.
+  local-runtime-init:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    profiles: ["bootstrap"]
+    command:
+      - install
+      - local-runtime
+      - --dir
+      - /home/kompile/.kompile
+      - --backend
+      - ${KOMPILE_LOCAL_BACKEND:-cpu}
+      - --force
+    volumes:
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+
+  # Interactive terminal CLI / MCP utility service
+  kompile-cli:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    profiles: ["cli"]
+    stdin_open: true
+    tty: true
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+
+volumes:
+  kompile-home:
+  kompile-cache:

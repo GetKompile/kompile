@@ -1,0 +1,103 @@
+# NVIDIA CUDA GPU overlay for Kompile local-runtime
+#
+# Prerequisites:
+#   - NVIDIA driver + NVIDIA Container Toolkit installed on the host
+#
+# Supported local-runtime CUDA backends (set KOMPILE_LOCAL_BACKEND):
+#   - cuda-12.9  (default — Linux x86_64 CUDA 12.9)
+#   - cuda-13.1  (Linux x86_64 CUDA 13.1, or Linux ARM64 / Grace Blackwell / DGX Spark)
+#
+# Quick start:
+#   # 1. One-time install of the CUDA local-runtime overlay into the persistent volume
+#   KOMPILE_LOCAL_BACKEND=cuda-12.9 \
+#     docker compose -f compose.yml -f compose.cuda.yml --profile bootstrap run --rm local-runtime-init
+#
+#   # 2. Launch Kompile Web Harness (:8081) with NVIDIA GPU access
+#   docker compose -f compose.yml -f compose.cuda.yml up -d
+#
+#   # 3. Verify GPU detection & local-runtime status inside the container
+#   docker compose -f compose.yml -f compose.cuda.yml exec kompile kompile install local-runtime --status
+#
+#   # Optional: expose this GPU box as a pinned-TLS Kompile peer (:7337) for laptops & phones
+#   docker compose -f compose.yml -f compose.cuda.yml --profile peer-gpu up -d kompile-peer-gpu
+
+services:
+  kompile:
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    shm_size: ${KOMPILE_SHM_SIZE:-4g}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${NVIDIA_GPU_COUNT:-all}
+              capabilities: [gpu]
+
+  local-runtime-init:
+    command:
+      - install
+      - local-runtime
+      - --dir
+      - /home/kompile/.kompile
+      - --backend
+      - ${KOMPILE_LOCAL_BACKEND:-cuda-12.9}
+      - --force
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${NVIDIA_GPU_COUNT:-all}
+              capabilities: [gpu]
+
+  kompile-cli:
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    shm_size: ${KOMPILE_SHM_SIZE:-4g}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${NVIDIA_GPU_COUNT:-all}
+              capabilities: [gpu]
+
+  # Optional: share this NVIDIA GPU with paired laptops or mobile Kompile apps over pinned mutual TLS
+  kompile-peer-gpu:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    profiles: ["peer-gpu"]
+    restart: unless-stopped
+    command:
+      - peer
+      - listen
+      - --bind
+      - "0.0.0.0"
+      - --port
+      - "7337"
+      - --allow-models
+      - --yes
+    ports:
+      - "${KOMPILE_PEER_PORT:-7337}:7337"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - HF_TOKEN=${HF_TOKEN:-}
+    shm_size: ${KOMPILE_SHM_SIZE:-4g}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${NVIDIA_GPU_COUNT:-all}
+              capabilities: [gpu]

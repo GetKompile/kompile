@@ -1,0 +1,75 @@
+# Cross-vendor Vulkan GPU overlay for Kompile local-runtime (AMD, Intel, NVIDIA)
+#
+# Supports linux/amd64 and linux/arm64 hosts with a Vulkan-capable GPU exposed via /dev/dri.
+#
+# Supported local-runtime Vulkan backends (set KOMPILE_LOCAL_BACKEND):
+#   - vulkan          (default — standard Vulkan runtime)
+#   - vulkan-compile  (Vulkan with compiled graph kernels)
+#
+# Note on Vulkan ICD drivers inside containers:
+#   The base ghcr.io/getkompile/kompile image is a slim Ubuntu Jammy JRE image without
+#   desktop Mesa/Vulkan loader libraries. For AMD/Intel Mesa Vulkan inside Docker, build a
+#   tiny 4-line derived image (see README.md or compose build block below) that installs
+#   libvulkan1 + mesa-vulkan-drivers, OR mount your host Vulkan ICDs.
+#
+# Quick start:
+#   # 1. One-time install of the Vulkan local-runtime overlay into the persistent volume
+#   KOMPILE_LOCAL_BACKEND=vulkan \
+#     docker compose -f compose.yml -f compose.vulkan.yml --profile bootstrap run --rm local-runtime-init
+#
+#   # 2. Build (adds libvulkan1 + mesa-vulkan-drivers) and launch Kompile Web Harness (:8081)
+#   docker compose -f compose.yml -f compose.vulkan.yml up -d --build
+
+services:
+  kompile:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+        USER root
+        RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            && rm -rf /var/lib/apt/lists/*
+        USER kompile
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    shm_size: ${KOMPILE_SHM_SIZE:-4g}
+    volumes:
+      - /usr/share/vulkan/icd.d:/usr/share/vulkan/icd.d:ro
+
+  local-runtime-init:
+    command:
+      - install
+      - local-runtime
+      - --dir
+      - /home/kompile/.kompile
+      - --backend
+      - ${KOMPILE_LOCAL_BACKEND:-vulkan}
+      - --force
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+
+  kompile-cli:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+        USER root
+        RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            && rm -rf /var/lib/apt/lists/*
+        USER kompile
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    shm_size: ${KOMPILE_SHM_SIZE:-4g}
+    volumes:
+      - /usr/share/vulkan/icd.d:/usr/share/vulkan/icd.d:ro

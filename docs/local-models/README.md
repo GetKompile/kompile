@@ -13,7 +13,8 @@ By default, Kompile installs as a lightweight CLI and browser harness. When you 
 | **2** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile runs local embeddings, semantic memory, local chat serving, OCR/vision pipelines, and worker isolation |
 | **3** | **[Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** | Inline `model_runtime` MCP workflows, model optimization, quantization, PEFT fine-tuning, distillation, alignment, and abliteration |
 | **4** | **[Model Staging](/model-staging/)** | Dedicated companion app (`:8090`) with browser UI, portable `.karch` archives, and `staging_*` MCP tools |
-| **5** | **[Kompile Companion Apps](/server/)** · **[Web UI](/server/web-ui)** | Full multi-persona workspace for teams and persistent search |
+| **5** | **[Docker, GPU Compose & Mobile Harnesses](/getting-started/docker)** | Official `ghcr.io/getkompile/kompile` container images, Docker Compose GPU overlays (NVIDIA CUDA, AMD ZLUDA, Vulkan, CPU), and Android/iOS mobile phone harnesses |
+| **6** | **[Kompile Companion Apps](/server/)** · **[Web UI](/server/web-ui)** | Full multi-persona workspace for teams and persistent search |
 
 ---
 

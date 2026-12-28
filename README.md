@@ -20,6 +20,7 @@
   <a href="https://github.com/GetKompile/kompile/actions/workflows/pages.yml"><img src="https://github.com/GetKompile/kompile/actions/workflows/pages.yml/badge.svg" alt="Docs" /></a>
   <a href="https://github.com/GetKompile/kompile/actions/workflows/release-contracts.yml"><img src="https://github.com/GetKompile/kompile/actions/workflows/release-contracts.yml/badge.svg" alt="Release Contracts" /></a>
   <a href="https://github.com/GetKompile/kompile/releases"><img src="https://img.shields.io/github/v/release/GetKompile/kompile?include_prereleases&label=release" alt="Latest Release" /></a>
+  <a href="https://github.com/GetKompile/kompile/pkgs/container/kompile"><img src="https://img.shields.io/badge/ghcr.io-getkompile%2Fkompile-2563EB?logo=docker&logoColor=white" alt="GHCR Container Image" /></a>
   <a href="https://discord.gg/wjbxqVZFdF"><img src="https://img.shields.io/badge/Discord-Join%20Kompile-5865F2?logo=discord&logoColor=white" alt="Join Kompile Discord" /></a>
   <a href="https://www.apache.org/licenses/LICENSE-2.0"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="Apache-2.0 License" /></a>
 </p>
@@ -66,6 +67,15 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 ```powershell
 irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex
 ```
+
+**Docker & Docker Compose (GHCR — `linux/amd64` & `linux/arm64`)**
+```bash
+docker pull ghcr.io/getkompile/kompile:latest
+docker run --rm -it -p 8081:8081 -v "$(pwd)":/workspace -v kompile-home:/home/kompile/.kompile \
+  ghcr.io/getkompile/kompile:latest chat --web --web-port 8081
+```
+
+*Need GPU passthrough (**NVIDIA CUDA**, **AMD ROCm/ZLUDA**, **Vulkan**), CPU `local-runtime`, or **Mobile Phone Harnesses** (Android Vulkan/Tensor G3 APKs, iOS Metal archive, and embeddable AOT libraries)?* See **[Docker, GPU Compose & Mobile Harnesses](https://docs.getkompile.com/getting-started/docker)**, [`deploy/docker-compose/`](deploy/docker-compose/), and **[Embeddable AOT Mobile Harness](https://docs.getkompile.com/concepts/mobile-embeddable-harness)**.
 
 *Prefer not to run a remote install script?* Follow the **[Step-by-Step Manual Install (No Script)](https://getkompile.github.io/kompile/getting-started/manual-install)** to download a release archive, verify its SHA-256 checksum, and install by hand.
 

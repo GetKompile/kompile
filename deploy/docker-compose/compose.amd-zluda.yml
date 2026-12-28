@@ -1,0 +1,77 @@
+# AMD GPU (ROCm + ZLUDA) overlay for Kompile local-runtime (Linux x86_64)
+#
+# Prerequisites:
+#   - AMD ROCm kernel driver (/dev/kfd, /dev/dri) + ROCm runtime installed on host (/opt/rocm)
+#   - Host user/container member of video and render groups
+#
+# Supported local-runtime AMD ZLUDA backends (set KOMPILE_LOCAL_BACKEND):
+#   - zluda-rocm-7.2.4   (default — qualified ROCm 7.2.4 ZLUDA lane)
+#   - zluda-rocm-10.0.0  (ROCm 10 / TheRock ZLUDA lane)
+#
+# Quick start:
+#   # 1. One-time install of the AMD ZLUDA local-runtime overlay into the persistent volume
+#   KOMPILE_LOCAL_BACKEND=zluda-rocm-7.2.4 \
+#     docker compose -f compose.yml -f compose.amd-zluda.yml --profile bootstrap run --rm local-runtime-init
+#
+#   # 2. Launch Kompile Web Harness (:8081) with AMD GPU passthrough
+#   docker compose -f compose.yml -f compose.amd-zluda.yml up -d
+#
+#   # Tip: On consumer Radeon GPUs (e.g. RDNA 3 / RX 7900), set HSA_OVERRIDE_GFX_VERSION
+#   #      as required by your host ROCm release (for example: HSA_OVERRIDE_GFX_VERSION=11.0.0).
+
+services:
+  kompile:
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp:unconfined
+    ipc: host
+    shm_size: ${KOMPILE_SHM_SIZE:-4g}
+    environment:
+      - ROCM_PATH=/opt/rocm
+      - LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib64
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+      - HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
+    volumes:
+      - ${ROCM_HOST_PATH:-/opt/rocm}:/opt/rocm:ro
+
+  local-runtime-init:
+    command:
+      - install
+      - local-runtime
+      - --dir
+      - /home/kompile/.kompile
+      - --backend
+      - ${KOMPILE_LOCAL_BACKEND:-zluda-rocm-7.2.4}
+      - --force
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    volumes:
+      - ${ROCM_HOST_PATH:-/opt/rocm}:/opt/rocm:ro
+
+  kompile-cli:
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp:unconfined
+    ipc: host
+    shm_size: ${KOMPILE_SHM_SIZE:-4g}
+    environment:
+      - ROCM_PATH=/opt/rocm
+      - LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib64
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+      - HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
+    volumes:
+      - ${ROCM_HOST_PATH:-/opt/rocm}:/opt/rocm:ro
