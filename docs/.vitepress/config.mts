@@ -116,7 +116,11 @@ export default defineConfig({
             name: 'Kompile',
             alternateName: 'GetKompile',
             url: siteUrl,
-            sameAs: ['https://github.com/GetKompile/kompile']
+            sameAs: [
+              'https://github.com/GetKompile/kompile',
+              'https://getkompile.substack.com/',
+              'https://medium.com/kompile'
+            ]
           },
           {
             '@type': 'SoftwareApplication',
@@ -184,6 +188,10 @@ export default defineConfig({
           { text: 'Underneath the Hood: How the Engine Works', link: '/under-the-hood/' },
           { text: 'Changelog', link: '/changelog' }
         ]
+      },
+      {
+        text: 'Blog',
+        link: 'https://getkompile.substack.com/'
       },
       {
         text: 'Releases',
