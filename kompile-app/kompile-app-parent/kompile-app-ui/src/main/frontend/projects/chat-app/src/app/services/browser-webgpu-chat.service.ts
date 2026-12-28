@@ -620,6 +620,12 @@ export class BrowserWebGpuChatService {
           this.writeStepInputs(runner, binding, [promptIds[p]], p);
           await runner.run();
           await this.loopbackKvCache(runner, binding);
+          if (p === 0 || (p + 1) % 4 === 0 || p + 1 === promptIds.length - 1) {
+            this.patchState({
+              detail: `Prefilling prompt (${p + 1}/${promptIds.length} tokens)…`
+            });
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
         }
       }
 
@@ -1031,23 +1037,31 @@ export class BrowserWebGpuChatService {
     tokenInputIdx: number;
     tokenInputIsI64: boolean;
     fixedSeqLen: number;
-    posInputIdx: number;
-    posInputIsI64: boolean;
+    posInputs: Array<{ idx: number; isI64: boolean; elemCount: number }>;
+    seqLenInputs: Array<{ idx: number; isI64: boolean }>;
     maskInputIdx: number;
     maskInputIsI64: boolean;
     logitsOutputIdx: number;
     kvPairs: Array<{ inIdx: number; outIdx: number }>;
   } {
     let tokenInputIdx = -1;
-    let posInputIdx = -1;
     let maskInputIdx = -1;
+    const posInputIndices: number[] = [];
+    const seqLenInputIndices: number[] = [];
 
     summary.inputs.forEach((inp, idx) => {
       const n = (inp.name || '').toLowerCase();
       if (n.includes('input_ids') || n.includes('token_ids') || n === 'tokens' || n === 'ids') {
         tokenInputIdx = idx;
+      } else if (
+        n.includes('actual_sequence_length') ||
+        n.includes('actual_seq_len') ||
+        n === 'seq_len' ||
+        n === 'sequence_length'
+      ) {
+        seqLenInputIndices.push(idx);
       } else if (n.includes('position') || n === 'pos' || n === 'step') {
-        posInputIdx = idx;
+        posInputIndices.push(idx);
       } else if (n.includes('attention_mask') || n === 'mask') {
         maskInputIdx = idx;
       }
@@ -1063,7 +1077,12 @@ export class BrowserWebGpuChatService {
       tokenInputIdx = 0;
     }
 
-    let logitsOutputIdx = summary.outputs.findIndex(out => (out.name || '').toLowerCase().includes('logit'));
+    let logitsOutputIdx = summary.outputs.findIndex(out =>
+      (out.name || '').toLowerCase().includes('logits_last')
+    );
+    if (logitsOutputIdx < 0) {
+      logitsOutputIdx = summary.outputs.findIndex(out => (out.name || '').toLowerCase().includes('logit'));
+    }
     if (logitsOutputIdx < 0 && summary.outputs.length > 0) {
       logitsOutputIdx = 0;
     }
@@ -1074,12 +1093,28 @@ export class BrowserWebGpuChatService {
       if (!n.includes('past') && !n.includes('kv_in') && !n.includes('cache_in')) {
         return;
       }
-      const expectedOut = n
-        .replace('past_key_values', 'present')
-        .replace('past', 'present')
-        .replace('kv_in', 'kv_out')
-        .replace('cache_in', 'cache_out');
-      const outIdx = summary.outputs.findIndex(o => (o.name || '').toLowerCase() === expectedOut);
+      const candidates: string[] = [
+        n
+          .replace('past_key_values', 'present')
+          .replace('past', 'present')
+          .replace('kv_in', 'kv_out')
+          .replace('cache_in', 'cache_out')
+      ];
+      // LFM2 / hybrid recurrent conv & GDN state conventions:
+      //   past_conv_state.<N> -> conv_state_out_<N>
+      //   past_gdn_state.<N>  -> gdn_state_out_<N>
+      const convMatch = n.match(/^past_conv_state[._](\d+)$/);
+      if (convMatch) {
+        candidates.push(`conv_state_out_${convMatch[1]}`, `conv_state_out.${convMatch[1]}`);
+      }
+      const gdnMatch = n.match(/^past_gdn_state[._](\d+)$/);
+      if (gdnMatch) {
+        candidates.push(`gdn_state_out_${gdnMatch[1]}`, `gdn_state_out.${gdnMatch[1]}`);
+      }
+      const outIdx = summary.outputs.findIndex(o => {
+        const on = (o.name || '').toLowerCase();
+        return candidates.includes(on) && o.byteSize === inp.byteSize && o.byteSize > 0;
+      });
       if (outIdx >= 0) {
         kvPairs.push({ inIdx, outIdx });
       }
@@ -1091,22 +1126,31 @@ export class BrowserWebGpuChatService {
       return dt.includes('INT64') || dt.includes('I64') || dt.includes('LONG');
     };
 
-    let fixedSeqLen = 1;
-    if (tokenInputIdx >= 0) {
-      const inp = summary.inputs[tokenInputIdx];
-      const elemBytes = isI64(tokenInputIdx) ? 8 : 4;
-      const elems = inp.shape?.length
-        ? inp.shape.reduce((a, b) => a * Math.max(1, b), 1)
-        : Math.max(1, Math.floor(inp.byteSize / elemBytes));
-      fixedSeqLen = Math.max(1, elems);
-    }
+    const elemCountOf = (idx: number): number => {
+      const inp = summary.inputs[idx];
+      if (!inp) return 1;
+      const elemBytes = isI64(idx) ? 8 : 4;
+      if (inp.shape && inp.shape.length > 0) {
+        return Math.max(1, inp.shape.reduce((a, b) => a * Math.max(1, b), 1));
+      }
+      return Math.max(1, Math.floor(inp.byteSize / elemBytes));
+    };
+
+    const fixedSeqLen = tokenInputIdx >= 0 ? elemCountOf(tokenInputIdx) : 1;
 
     return {
       tokenInputIdx,
       tokenInputIsI64: isI64(tokenInputIdx),
       fixedSeqLen,
-      posInputIdx,
-      posInputIsI64: isI64(posInputIdx),
+      posInputs: posInputIndices.map(idx => ({
+        idx,
+        isI64: isI64(idx),
+        elemCount: elemCountOf(idx)
+      })),
+      seqLenInputs: seqLenInputIndices.map(idx => ({
+        idx,
+        isI64: isI64(idx)
+      })),
       maskInputIdx,
       maskInputIsI64: isI64(maskInputIdx),
       logitsOutputIdx,
@@ -1137,15 +1181,24 @@ export class BrowserWebGpuChatService {
     } else {
       runner.write_input_by_index_i32(binding.tokenInputIdx, tokenArr);
     }
-    if (binding.posInputIdx >= 0) {
-      const posArr = new Int32Array(tokens.length);
-      for (let i = 0; i < tokens.length; i++) {
+    for (const seqLen of binding.seqLenInputs) {
+      const seqArr = new Int32Array([tokens.length]);
+      if (seqLen.isI64) {
+        runner.write_input_by_index_i64_from_i32(seqLen.idx, seqArr);
+      } else {
+        runner.write_input_by_index_i32(seqLen.idx, seqArr);
+      }
+    }
+    for (const pos of binding.posInputs) {
+      const count = Math.min(tokens.length, pos.elemCount);
+      const posArr = new Int32Array(count);
+      for (let i = 0; i < count; i++) {
         posArr[i] = basePos + i;
       }
-      if (binding.posInputIsI64) {
-        runner.write_input_by_index_i64_from_i32(binding.posInputIdx, posArr);
+      if (pos.isI64) {
+        runner.write_input_by_index_i64_from_i32(pos.idx, posArr);
       } else {
-        runner.write_input_by_index_i32(binding.posInputIdx, posArr);
+        runner.write_input_by_index_i32(pos.idx, posArr);
       }
     }
     if (binding.maskInputIdx >= 0) {
