@@ -55,6 +55,7 @@ public final class SdxSubprocessChatModel implements ChatModel, Closeable {
     private final String sdxLibDir;          // optional: dir for LD_LIBRARY_PATH
     private final String modelPath;
     private final String tokenizerPath;      // may be null
+    private final String targetProfile;      // optional compiled SDZ target profile
     private final SdxChatModel.ChatTemplate template;
     private final long timeoutSeconds;
 
@@ -74,10 +75,18 @@ public final class SdxSubprocessChatModel implements ChatModel, Closeable {
     public SdxSubprocessChatModel(String sdxBinPath, String sdxLibDir,
                                    String modelPath, String tokenizerPath,
                                    long timeoutSeconds) {
+        this(sdxBinPath, sdxLibDir, modelPath, tokenizerPath, null, timeoutSeconds);
+    }
+
+    /** Create a subprocess model targeting a compiled SDX profile (e.g. {@code vulkan}, {@code cpu}). */
+    public SdxSubprocessChatModel(String sdxBinPath, String sdxLibDir,
+                                   String modelPath, String tokenizerPath,
+                                   String targetProfile, long timeoutSeconds) {
         this.sdxBinPath = sdxBinPath;
         this.sdxLibDir = sdxLibDir;
         this.modelPath = modelPath;
         this.tokenizerPath = tokenizerPath;
+        this.targetProfile = (targetProfile != null && !targetProfile.isBlank()) ? targetProfile.trim() : null;
         this.template = SdxChatModel.ChatTemplate.MODEL_OWNED;
         this.timeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : 120;
     }
@@ -207,6 +216,10 @@ public final class SdxSubprocessChatModel implements ChatModel, Closeable {
         cmd.add("chat");
         cmd.add("--model");
         cmd.add(modelPath);
+        if (targetProfile != null) {
+            cmd.add("--target");
+            cmd.add(targetProfile);
+        }
         if (tokenizerPath != null) {
             cmd.add("--tokenizer");
             cmd.add(tokenizerPath);

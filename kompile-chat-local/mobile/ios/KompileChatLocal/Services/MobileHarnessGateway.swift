@@ -498,6 +498,30 @@ struct HarnessChannelMessage: Identifiable, Equatable, Codable {
     let timestamp: String
 }
 
+// MARK: - Self-Contained WebGPU + WebAssembly Model Runner
+
+struct HarnessWebModelItem: Identifiable, Equatable, Codable {
+    let id: String
+    let path: String
+    let hasWebPlan: Bool
+    let shaderFormat: String
+    let sdnbShardCount: Int
+    let archiveBytes: Int64
+}
+
+struct HarnessWebModelRunnerStatus: Equatable, Codable {
+    let bundledWasmAvailable: Bool
+    let bundledWasmBytes: Int64
+    let spirvInBrowserCompiler: Bool
+    let running: Bool
+    let url: String
+    let port: Int
+    let modelPath: String
+    let totalSdzModels: Int
+    let webReadyModels: Int
+    let models: [HarnessWebModelItem]
+}
+
 struct HarnessStorageDiskItem: Identifiable, Equatable, Codable {
     var id: String { label }
     let label: String
@@ -1968,6 +1992,32 @@ final class KompileHarnessGateway: MobileHarnessGateway {
             count: int(data, "count", fallback: chats.count),
             chats: chats,
             peerErrors: errors
+        )
+    }
+
+    static func parseWebModelRunnerStatus(_ data: [String: Any]) -> HarnessWebModelRunnerStatus {
+        let rawModels = (data["models"] as? [[String: Any]]) ?? []
+        let models = rawModels.map { item in
+            HarnessWebModelItem(
+                id: str(item, "id"),
+                path: str(item, "path"),
+                hasWebPlan: (item["hasWebPlan"] as? Bool) ?? false,
+                shaderFormat: str(item, "shaderFormat", fallback: "none"),
+                sdnbShardCount: int(item, "sdnbShardCount", fallback: 0),
+                archiveBytes: int64(item, "archiveBytes", fallback: 0)
+            )
+        }
+        return HarnessWebModelRunnerStatus(
+            bundledWasmAvailable: (data["bundledWasmAvailable"] as? Bool) ?? false,
+            bundledWasmBytes: int64(data, "bundledWasmBytes", fallback: 0),
+            spirvInBrowserCompiler: (data["spirvInBrowserCompiler"] as? Bool) ?? true,
+            running: (data["running"] as? Bool) ?? false,
+            url: str(data, "url"),
+            port: int(data, "port", fallback: 0),
+            modelPath: str(data, "modelPath"),
+            totalSdzModels: int(data, "totalSdzModels", fallback: models.count),
+            webReadyModels: int(data, "webReadyModels", fallback: 0),
+            models: models
         )
     }
 

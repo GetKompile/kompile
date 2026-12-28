@@ -8,6 +8,7 @@ import ai.kompile.chat.local.android.harness.HarnessAutoCompactUi
 import ai.kompile.chat.local.android.harness.HarnessBlobStoreUi
 import ai.kompile.chat.local.android.harness.HarnessChannelConnectionUi
 import ai.kompile.chat.local.android.harness.HarnessChannelProviderUi
+import ai.kompile.chat.local.android.harness.HarnessWebModelRunnerStatusUi
 import ai.kompile.chat.local.android.harness.HarnessCompanionStatusUi
 import ai.kompile.chat.local.android.harness.HarnessConfigUi
 import ai.kompile.chat.local.android.harness.HarnessContextBudgetUi
@@ -98,6 +99,9 @@ class HarnessViewModel @JvmOverloads constructor(
 
     private val _speakingMessageId = MutableStateFlow<String?>(null)
     val speakingMessageId: StateFlow<String?> = _speakingMessageId.asStateFlow()
+
+    private val _webModelRunnerStatus = MutableStateFlow(HarnessWebModelRunnerStatusUi())
+    val webModelRunnerStatus: StateFlow<HarnessWebModelRunnerStatusUi> = _webModelRunnerStatus.asStateFlow()
 
     private val _oauthSession = MutableStateFlow<HarnessOAuthSessionUi?>(null)
     val oauthSession: StateFlow<HarnessOAuthSessionUi?> = _oauthSession.asStateFlow()
@@ -1479,6 +1483,44 @@ class HarnessViewModel @JvmOverloads constructor(
 
     fun clearAttachments() {
         _pendingAttachments.value = emptyList()
+    }
+
+    fun refreshWebModelRunnerStatus() {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("models.web_runner_status", "{}")
+                _webModelRunnerStatus.value = HarnessJsonParser.parseWebModelRunnerStatus(raw)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun startWebModelRunner(modelPath: String, port: Int = 0, onStarted: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson(
+                    "models.web_runner_serve",
+                    json("modelPath" to modelPath, "port" to port),
+                )
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (!HarnessJsonParser.bool(obj, "ok")) {
+                    throw IllegalStateException(HarnessJsonParser.str(obj, "error", "Failed to start WebGPU runner"))
+                }
+                val url = HarnessJsonParser.str(obj, "url")
+                _statusBanner.value = "WebGPU model runner serving at $url"
+                refreshWebModelRunnerStatus()
+                onStarted?.invoke(url)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun stopWebModelRunner() {
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("models.web_runner_stop", "{}")
+                _statusBanner.value = "Stopped WebGPU model runner"
+                refreshWebModelRunnerStatus()
+            }.onFailure { _errorBanner.value = it.message }
+        }
     }
 
     // ── Session Config, Failover, Safety, Enforcers, Reminders, Loops, Queue ──

@@ -27,6 +27,12 @@
           <mat-icon>eject</mat-icon>
           {{ unloadingAll ? 'Unloading…' : 'Unload All' }}
         </button>
+        <a mat-stroked-button
+           [href]="webRunnerAppUrl()"
+           target="_blank" rel="noopener"
+           data-testid="local-models-webgpu-runner-btn">
+          <mat-icon>memory</mat-icon> WebGPU Runner
+        </a>
         <button mat-stroked-button type="button" (click)="refreshLocalModels(false)" [disabled]="localModelsLoading"
                 data-testid="local-models-refresh-btn">
           <mat-icon>refresh</mat-icon> Refresh
@@ -403,6 +409,12 @@
                   data-testid="local-model-adapt-btn">
             <mat-icon>tune</mat-icon> Adapt
           </button>
+          <a *ngIf="m.artifactKind !== 'PEFT_ADAPTER' && isSdzModel(m)"
+             mat-stroked-button [href]="webRunnerLaunchUrl(m.id)"
+             target="_blank" rel="noopener"
+             data-testid="local-model-webgpu-btn">
+            <mat-icon>memory</mat-icon> Run in Browser
+          </a>
           <button *ngIf="m.removable" mat-icon-button color="warn" type="button"
                   (click)="removeLocalModel(m.id)" [disabled]="isModelStarting(m.id) || localModelBusyId === m.id"
                   aria-label="Remove cached model">

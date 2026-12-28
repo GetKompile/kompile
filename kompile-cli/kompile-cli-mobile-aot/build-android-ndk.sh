@@ -257,6 +257,7 @@ QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}" \
     -H:TempDirectory="$IMAGE_TMP" \
     -H:IncludeResources='META-INF/services/.*' \
     -H:IncludeResources='META-INF/native-image/.*' \
+    -H:IncludeResources='ai/kompile/sdx/web/.*' \
     -H:IncludeResources='ai/kompile/.*\.json' \
     -H:IncludeResources='cli-agents\.json' \
     -H:IncludeResources='version\.properties' \

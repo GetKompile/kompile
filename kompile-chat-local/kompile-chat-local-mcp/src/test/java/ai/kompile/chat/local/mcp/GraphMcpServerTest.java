@@ -129,10 +129,11 @@ class GraphMcpServerTest {
                     list(capabilitiesCall.get("content")).get(0)).get("text"));
             assertEquals("CAPABILITIES", capabilities.get("intent"));
             List<?> supported = list(capabilities.get("capabilities"));
-            assertEquals(21, supported.size());
+            assertEquals(23, supported.size());
             Set<String> operations = supported.stream().map(GraphMcpServerTest::object)
                     .map(capability -> (String) capability.get("intent")).collect(Collectors.toSet());
-            assertTrue(operations.containsAll(Set.of("MODELS", "CALCULATE", "SCENARIO", "SOLVE_TARGET")));
+            assertTrue(operations.containsAll(Set.of(
+                    "SUBGRAPH", "COMMUNITIES", "MODELS", "CALCULATE", "SCENARIO", "SOLVE_TARGET")));
 
             Map<String, Object> questionCall = result(response(server, request(
                     5, "tools/call", Map.of(

@@ -132,6 +132,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
     private final MobileIntegrationsAndChannelsBridge integrationsAndChannelsBridge;
     private final MobileStorageBridge storageBridge;
     private final MobileAudioBridge audioBridge = new MobileAudioBridge();
+    private final MobileWebModelRunnerBridge webModelRunnerBridge;
     private final MobileOAuthSessionManager oauthSessions = new MobileOAuthSessionManager();
     private final Map<String, ChatTurnSession> activeTurns = new ConcurrentHashMap<>();
     private final Map<String, DirectLlmClient> sessionClients = new ConcurrentHashMap<>();
@@ -155,6 +156,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
         this.tasksAndLogsBridge = new MobileTasksAndLogsBridge(this.kompileHome, this.workDir, this.coordination);
         this.integrationsAndChannelsBridge = new MobileIntegrationsAndChannelsBridge(this.kompileHome);
         this.storageBridge = new MobileStorageBridge(this.kompileHome, this.workDir);
+        this.webModelRunnerBridge = new MobileWebModelRunnerBridge(this.kompileHome);
     }
 
     public Path kompileHome() {
@@ -333,6 +335,11 @@ public final class MobileHarnessEngine implements AutoCloseable {
             case "audio.stream_start" -> audioBridge.startStream(params);
             case "audio.stream_poll" -> audioBridge.pollStream(params);
             case "audio.stream_cancel" -> audioBridge.cancelStream(params);
+            // Self-contained WebGPU + WebAssembly SDX model runner
+            case "models.web_runner_status" -> webModelRunnerBridge.status();
+            case "models.web_runner_serve" -> webModelRunnerBridge.serve(params);
+            case "models.web_runner_stop" -> webModelRunnerBridge.stop();
+            case "models.web_runner_package" -> webModelRunnerBridge.packageModel(params);
             default -> errorNode("Unknown mobile harness method: " + method);
         };
     }
@@ -2286,6 +2293,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
         activeTurns.clear();
         oauthSessions.closeAll();
         audioBridge.close();
+        webModelRunnerBridge.close();
         settingsBridge.close();
         closeSessionClients();
         sessionHistories.clear();

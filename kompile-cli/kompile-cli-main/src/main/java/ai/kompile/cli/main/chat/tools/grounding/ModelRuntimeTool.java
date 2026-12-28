@@ -4,6 +4,7 @@
  */
 package ai.kompile.cli.main.chat.tools.grounding;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.CliProcessLauncher;
 import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
@@ -11,6 +12,7 @@ import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.models.LocalModelBootstrapService;
+import ai.kompile.cli.main.models.LocalWebModelService;
 import ai.kompile.cli.main.project.LocalProjectModelAcquisition;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -29,7 +31,8 @@ import java.util.Set;
  * Folder-local model lifecycle surface for stdio MCP agents.
  */
 public final class ModelRuntimeTool implements CliTool {
-    private static final Set<String> ACTIONS = Set.of("status", "configure", "bootstrap", "import", "convert", "optimize");
+    private static final Set<String> ACTIONS = Set.of(
+            "status", "configure", "bootstrap", "import", "convert", "optimize", "web_status", "web_package");
     private static final String[] OPTION_FIELDS = {
             "forceBootstrap", "localPath", "source", "repository",
             "revision", "format", "type",
@@ -105,7 +108,11 @@ public final class ModelRuntimeTool implements CliTool {
         properties.putObject("revision").put("type", "string");
         properties.putObject("format").put("type", "string");
         properties.putObject("outputPath").put("type", "string")
-                .put("description", "Destination artifact path for action=convert or optimize; optimize may omit it to update in place.");
+                .put("description", "Destination artifact path for action=convert, optimize, or web_package; optimize may omit it to update in place.");
+        properties.putObject("exportDir").put("type", "string")
+                .put("description", "For action=web_package: raw sdxExportWebPlan directory containing plan.bin.");
+        properties.putObject("sourceSdz").put("type", "string")
+                .put("description", "For action=web_package: optional source .sdz carrying .sdnb weight shards.");
         properties.putObject("profile").put("type", "string").put("default", "BASIC")
                 .put("description", "Optimizer profile used when selectedPasses is omitted: FULL, BASIC, TRANSFORMER, GPU, or NONE.");
         ObjectNode selectedPasses = properties.putObject("selectedPasses");
@@ -220,6 +227,28 @@ public final class ModelRuntimeTool implements CliTool {
                 }
                 return ToolResult.success("model_runtime status", response.toPrettyString(),
                         Map.of("action", action, "projectRoot", projectRoot.toString()));
+            }
+            if ("web_status".equals(action)) {
+                Path kompileHome = KompileHome.homeDirectory().toPath();
+                ObjectNode webStatus = LocalWebModelService.webStatus(kompileHome);
+                return ToolResult.success("model_runtime web_status", webStatus.toPrettyString(),
+                        Map.of("action", action, "projectRoot", projectRoot.toString()));
+            }
+            if ("web_package".equals(action)) {
+                Path kompileHome = KompileHome.homeDirectory().toPath();
+                String exportDirStr = text(params, "exportDir");
+                if (exportDirStr == null || exportDirStr.isBlank()) {
+                    throw new ToolExecutionException("model_runtime web_package requires exportDir");
+                }
+                String srcStr = text(params, "sourceSdz");
+                Path srcPath = (srcStr != null && !srcStr.isBlank())
+                        ? LocalWebModelService.resolveSdzPath(kompileHome, srcStr) : null;
+                String outStr = text(params, "outputPath");
+                Path outPath = (outStr != null && !outStr.isBlank()) ? Path.of(outStr.trim()) : null;
+                ObjectNode packaged = LocalWebModelService.packageWebModel(
+                        kompileHome, Path.of(exportDirStr.trim()), srcPath, outPath);
+                return ToolResult.success("model_runtime web_package", packaged.toPrettyString(),
+                        Map.of("action", action, "outputPath", packaged.path("outputPath").asText("")));
             }
             if ("configure".equals(action)) {
                 Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath();

@@ -47,7 +47,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
     private static final String PEERS_MODELS = BASE + "/sources/peers/models";
     private static final String JOB_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
     private static final String ADAPTER_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
-    private static final Set<String> LOCAL_MODEL_QUERY_KEYS = Set.of("q", "ggufOnly", "limit", "repository", "revision", "modelId", "peer");
+    private static final Set<String> LOCAL_MODEL_QUERY_KEYS = Set.of("q", "ggufOnly", "limit", "repository", "revision", "modelId", "peer", "model", "plan", "autorun");
     private static final int LOCAL_MODELS_BODY_LIMIT = 65_536;
     private final ProductChatSessionService products;
     private final Environment environment;
@@ -212,7 +212,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
      */
     static boolean approvedLocalModelsRoute(String method, String path) {
         return switch (method) {
-            case "GET" -> path.equals(LOCAL_MODELS + "/status")
+            case "GET", "HEAD" -> path.equals(LOCAL_MODELS + "/status")
                     || path.equals(LOCAL_MODELS + "/list")
                     || path.equals(LOCAL_MODELS + "/search")
                     || path.equals(LOCAL_MODELS + "/inspect")
@@ -223,6 +223,14 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                     || path.equals(LOCAL_MODELS + "/config")
                     || path.equals(LOCAL_MODELS + "/adapters")
                     || path.equals(LOCAL_MODELS + "/diagnostics")
+                    || path.equals(LOCAL_MODELS + "/web-runner/status")
+                    || path.equals(LOCAL_MODELS + "/web-runner/model")
+                    || path.equals(LOCAL_MODELS + "/web-runner/app")
+                    || path.equals(LOCAL_MODELS + "/web-runner/app/")
+                    || path.equals(LOCAL_MODELS + "/web-runner/app/index.html")
+                    || path.equals(LOCAL_MODELS + "/web-runner/app/sdx-web-host.js")
+                    || path.equals(LOCAL_MODELS + "/web-runner/app/pkg/sdx_web_runtime.js")
+                    || path.equals(LOCAL_MODELS + "/web-runner/app/pkg/sdx_web_runtime_bg.wasm")
                     || path.equals(PEERS_MODELS);
             case "POST" -> path.equals(LOCAL_MODELS + "/download")
                     || path.equals(LOCAL_MODELS + "/downloads")
@@ -236,7 +244,8 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                     || path.equals(LOCAL_MODELS + "/remove")
                     || path.equals(LOCAL_MODELS + "/config")
                     || path.equals(LOCAL_MODELS + "/adapters")
-                    || path.equals(LOCAL_MODELS + "/diagnostics");
+                    || path.equals(LOCAL_MODELS + "/diagnostics")
+                    || path.equals(LOCAL_MODELS + "/web-runner/package");
             case "DELETE" -> path.matches(LOCAL_MODELS + "/adapters/" + ADAPTER_ID);
             default -> false;
         };
@@ -258,7 +267,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
             }
         }
         String method = request.getMethod();
-        if (method.equals("GET")) {
+        if (method.equals("GET") || method.equals("HEAD")) {
             chain.doFilter(request, response); return;
         }
         if (request.getContentLengthLong() > LOCAL_MODELS_BODY_LIMIT) {

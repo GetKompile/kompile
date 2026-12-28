@@ -632,4 +632,53 @@ object HarnessJsonParser {
             )
         }
     }
+
+    fun parseWebModelRunnerStatus(rawJson: String): HarnessWebModelRunnerStatusUi {
+        val root = parseObject(rawJson)
+        val models = list(root, "models").mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            HarnessWebModelItemUi(
+                id = str(m, "id"),
+                path = str(m, "path"),
+                hasWebPlan = bool(m, "hasWebPlan"),
+                shaderFormat = str(m, "shaderFormat"),
+                sdnbShardCount = intVal(m, "sdnbShardCount"),
+                archiveBytes = longVal(m, "archiveBytes"),
+            )
+        }
+        return HarnessWebModelRunnerStatusUi(
+            bundledWasmAvailable = bool(root, "bundledWasmAvailable"),
+            bundledWasmBytes = longVal(root, "bundledWasmBytes"),
+            spirvInBrowserCompiler = bool(root, "spirvInBrowserCompiler", true),
+            running = bool(root, "running"),
+            url = str(root, "url"),
+            port = intVal(root, "port"),
+            modelPath = str(root, "modelPath"),
+            totalSdzModels = intVal(root, "totalSdzModels", models.size),
+            webReadyModels = intVal(root, "webReadyModels"),
+            models = models,
+        )
+    }
 }
+
+data class HarnessWebModelItemUi(
+    val id: String,
+    val path: String,
+    val hasWebPlan: Boolean = false,
+    val shaderFormat: String = "none",
+    val sdnbShardCount: Int = 0,
+    val archiveBytes: Long = 0L,
+)
+
+data class HarnessWebModelRunnerStatusUi(
+    val bundledWasmAvailable: Boolean = false,
+    val bundledWasmBytes: Long = 0L,
+    val spirvInBrowserCompiler: Boolean = true,
+    val running: Boolean = false,
+    val url: String = "",
+    val port: Int = 0,
+    val modelPath: String = "",
+    val totalSdzModels: Int = 0,
+    val webReadyModels: Int = 0,
+    val models: List<HarnessWebModelItemUi> = emptyList(),
+)

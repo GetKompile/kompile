@@ -50,6 +50,7 @@ public final class SdxChatModel implements ChatModel, Closeable {
 
     private final String modelPath;
     private final String tokenizerPath; // may be null
+    private final String targetProfile; // optional compiled SDZ target profile
     private final ChatTemplate template;
 
     private Pointer runtime;
@@ -67,7 +68,15 @@ public final class SdxChatModel implements ChatModel, Closeable {
      * @param tokenizerPath  filesystem path to the tokenizer, or {@code null} to auto-detect
      */
     public SdxChatModel(String modelPath, String tokenizerPath) {
-        this(modelPath, tokenizerPath, ChatTemplate.MODEL_OWNED);
+        this(modelPath, tokenizerPath, null, ChatTemplate.MODEL_OWNED);
+    }
+
+    /**
+     * Create a model instance targeting a compiled SDX bundle profile (e.g. {@code vulkan},
+     * {@code metal}, {@code cpu}, {@code cuda}) via {@code sdxLlmLoadCompiledModel}.
+     */
+    public SdxChatModel(String modelPath, String tokenizerPath, String targetProfile) {
+        this(modelPath, tokenizerPath, targetProfile, ChatTemplate.MODEL_OWNED);
     }
 
     /**
@@ -79,8 +88,13 @@ public final class SdxChatModel implements ChatModel, Closeable {
      * @param template       retained compatibility value; model metadata remains authoritative
      */
     public SdxChatModel(String modelPath, String tokenizerPath, ChatTemplate template) {
+        this(modelPath, tokenizerPath, null, template);
+    }
+
+    private SdxChatModel(String modelPath, String tokenizerPath, String targetProfile, ChatTemplate template) {
         this.modelPath = modelPath;
         this.tokenizerPath = tokenizerPath;
+        this.targetProfile = (targetProfile != null && !targetProfile.isBlank()) ? targetProfile.trim() : null;
         this.template = ChatTemplate.MODEL_OWNED;
     }
 
@@ -148,7 +162,9 @@ public final class SdxChatModel implements ChatModel, Closeable {
             throw new ChatException("SDX LLM ABI mismatch: required "
                     + SdxLlmAbi.ABI_VERSION + " but loaded " + abiVersion);
         }
-        model = SdxLlmAbi.INSTANCE.sdxLlmLoadModel(runtime, modelPath, tokenizerPath, null);
+        model = (targetProfile != null)
+                ? SdxLlmAbi.INSTANCE.sdxLlmLoadCompiledModel(runtime, modelPath, tokenizerPath, targetProfile, null)
+                : SdxLlmAbi.INSTANCE.sdxLlmLoadModel(runtime, modelPath, tokenizerPath, null);
         if (model == null) {
             String err = getLastError();
             SdxLlmAbi.INSTANCE.sdxLlmDestroyRuntime(runtime);

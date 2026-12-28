@@ -1429,6 +1429,23 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     return err?.error?.error || err?.error?.message || err?.message || fallback;
   }
 
+  webRunnerAppUrl(): string {
+    return '/api/agents/chat/sources/local-models/web-runner/app/';
+  }
+
+  webRunnerLaunchUrl(modelId: string): string {
+    const modelUrl = `/api/agents/chat/sources/local-models/web-runner/model?modelId=${encodeURIComponent(modelId)}`;
+    return `${this.webRunnerAppUrl()}?model=${encodeURIComponent(modelUrl)}`;
+  }
+
+  isSdzModel(model: { id?: string; path?: string; format?: string } | null | undefined): boolean {
+    if (!model) return false;
+    const p = (model.path || '').toLowerCase();
+    const fmt = (model.format || '').toLowerCase();
+    const id = (model.id || '').toLowerCase();
+    return p.endsWith('.sdz') || fmt.includes('sdz') || fmt.includes('webgpu') || id.startsWith('web/');
+  }
+
   private notify(msg: string): void {
     this.snackBar?.open(msg, 'Dismiss', { duration: 4000 });
   }

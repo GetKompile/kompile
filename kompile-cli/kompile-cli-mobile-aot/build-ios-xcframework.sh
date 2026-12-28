@@ -86,6 +86,7 @@ mkdir -p "$GENERATED_DIR" "$IMAGE_TMP"
     -H:TempDirectory="$IMAGE_TMP" \
     -H:IncludeResources='META-INF/services/.*' \
     -H:IncludeResources='META-INF/native-image/.*' \
+    -H:IncludeResources='ai/kompile/sdx/web/.*' \
     -H:IncludeResources='ai/kompile/.*\.json' \
     -H:IncludeResources='cli-agents\.json' \
     -H:IncludeResources='version\.properties' \

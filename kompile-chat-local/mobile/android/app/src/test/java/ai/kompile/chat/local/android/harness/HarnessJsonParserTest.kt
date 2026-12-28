@@ -265,4 +265,41 @@ class HarnessJsonParserTest {
         assertFalse(errParsed.ok)
         assertEquals("Host control disabled on peer", errParsed.error)
     }
+
+    @Test
+    fun parsesWebModelRunnerStatus() {
+        val raw = """
+            {
+              "ok": true,
+              "bundledWasmAvailable": true,
+              "bundledWasmBytes": 2370381,
+              "spirvInBrowserCompiler": true,
+              "running": true,
+              "url": "http://127.0.0.1:41234/",
+              "port": 41234,
+              "modelPath": "/models/qwen.sdz",
+              "totalSdzModels": 1,
+              "webReadyModels": 1,
+              "models": [
+                {
+                  "id": "qwen.sdz",
+                  "path": "/models/qwen.sdz",
+                  "hasWebPlan": true,
+                  "shaderFormat": "spirv",
+                  "sdnbShardCount": 1,
+                  "archiveBytes": 1048576
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = HarnessJsonParser.parseWebModelRunnerStatus(raw)
+        assertTrue(parsed.bundledWasmAvailable)
+        assertEquals(2_370_381L, parsed.bundledWasmBytes)
+        assertTrue(parsed.spirvInBrowserCompiler)
+        assertTrue(parsed.running)
+        assertEquals(41234, parsed.port)
+        assertEquals(1, parsed.models.size)
+        assertTrue(parsed.models[0].hasWebPlan)
+        assertEquals("spirv", parsed.models[0].shaderFormat)
+    }
 }

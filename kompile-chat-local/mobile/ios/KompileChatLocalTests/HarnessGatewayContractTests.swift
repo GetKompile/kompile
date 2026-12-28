@@ -175,6 +175,35 @@ final class HarnessGatewayContractTests: XCTestCase {
         vm.closeRemoteComputer()
         XCTAssertNil(vm.remoteComputerPeer)
     }
+
+    func testWebModelRunnerStatusParsing() {
+        let parsed = KompileHarnessGateway.parseWebModelRunnerStatus([
+            "bundledWasmAvailable": true,
+            "bundledWasmBytes": 2_370_381,
+            "spirvInBrowserCompiler": true,
+            "running": true,
+            "url": "http://127.0.0.1:41234/",
+            "port": 41234,
+            "modelPath": "/models/qwen.sdz",
+            "totalSdzModels": 1,
+            "webReadyModels": 1,
+            "models": [[
+                "id": "qwen.sdz",
+                "path": "/models/qwen.sdz",
+                "hasWebPlan": true,
+                "shaderFormat": "spirv",
+                "sdnbShardCount": 1,
+                "archiveBytes": 1_048_576
+            ]]
+        ])
+        XCTAssertTrue(parsed.bundledWasmAvailable)
+        XCTAssertEqual(parsed.bundledWasmBytes, 2_370_381)
+        XCTAssertTrue(parsed.spirvInBrowserCompiler)
+        XCTAssertTrue(parsed.running)
+        XCTAssertEqual(parsed.port, 41234)
+        XCTAssertEqual(parsed.models.count, 1)
+        XCTAssertEqual(parsed.models.first?.shaderFormat, "spirv")
+    }
 }
 
 private final class StubHarnessGateway: MobileHarnessGateway {

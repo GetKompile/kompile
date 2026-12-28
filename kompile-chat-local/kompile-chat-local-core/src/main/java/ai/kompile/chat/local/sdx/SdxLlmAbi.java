@@ -41,6 +41,18 @@ public interface SdxLlmAbi extends Library {
     int sdxLlmDestroyRuntime(Pointer runtime);
 
     /**
+     * Return the underlying GraalVM isolate pointer owned by this runtime so worker
+     * threads can attach/detach via {@link #sdxLlmAttachThread(Pointer)}.
+     */
+    Pointer sdxLlmGetIsolate(Pointer runtime);
+
+    /** Attach the calling OS thread to a GraalVM isolate returned by {@link #sdxLlmGetIsolate}. */
+    Pointer sdxLlmAttachThread(Pointer isolate);
+
+    /** Detach an OS thread previously attached by {@link #sdxLlmAttachThread}. */
+    int sdxLlmDetachThread(Pointer thread);
+
+    /**
      * Return the ABI version supported by the loaded library.
      *
      * @param runtime the active runtime
@@ -204,6 +216,16 @@ public interface SdxLlmAbi extends Library {
      */
     int sdxLlmDetokenize(Pointer runtime, Pointer model, int[] ids, int count,
                          int skipSpecialTokens, PointerByReference outText);
+
+    // ── Multimodal (VLM + Audio STT) ─────────────────────────────────────────
+
+    /** Run VLM OCR/extraction on an image or PDF using a loaded model. */
+    int sdxLlmVlmExtract(Pointer runtime, Pointer model, String inputPath,
+                         String optionsJson, PointerByReference outText);
+
+    /** Run speech-to-text transcription on a WAV file using a loaded audio model. */
+    int sdxLlmAudioTranscribe(Pointer runtime, Pointer model, String wavPath,
+                              String language, int maxNewTokens, PointerByReference outText);
 
     // ── Memory management ─────────────────────────────────────────────────────
 

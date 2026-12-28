@@ -11,6 +11,7 @@ package ai.kompile.cli.main.models;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.common.web.SdxWebModelRunner;
 import ai.kompile.cli.main.sync.PeerModelClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -71,6 +72,18 @@ public final class LocalModelsCommand implements Callable<Integer> {
     @CommandLine.Option(names = "--via-staging",
             description = "For start: delegate serving to kompile-model-staging on :8090 instead of standalone ServingSubprocessMain.")
     private boolean viaStaging;
+
+    @CommandLine.Option(names = "--export-dir",
+            description = "For web-package / web-serve: raw sdxExportWebPlan output directory containing plan.bin.")
+    private String webExportDir;
+
+    @CommandLine.Option(names = "--source-sdz",
+            description = "For web-package / web-serve: optional source .sdz archive carrying .sdnb weight shards.")
+    private String webSourceSdz;
+
+    @CommandLine.Option(names = "--open",
+            description = "For web-serve: open the self-contained browser WebGPU runner URL automatically.")
+    private boolean openBrowser;
 
     @CommandLine.Option(names = "--max-prefill",
             description = "For start/config: maxPrefillLength token limit (e.g. 16384, 16k, 0, or 'auto').")
@@ -765,9 +778,56 @@ public final class LocalModelsCommand implements Callable<Integer> {
                         ? PeerModelClient.listPeerModels(home, target.trim())
                         : PeerModelClient.discoverAllPeerModels(home);
                 case "audio", "speak", "tts" -> handleAudioAction(home, installRoot);
+                case "web-status" -> LocalWebModelService.webStatus(home);
+                case "web-package" -> {
+                    if (webExportDir == null || webExportDir.isBlank()) {
+                        throw new IllegalArgumentException(
+                                "Usage: kompile local-models web-package --export-dir <dir> [--source-sdz <in.sdz>] [--output <out.sdz>]");
+                    }
+                    Path src = (webSourceSdz != null && !webSourceSdz.isBlank())
+                            ? LocalWebModelService.resolveSdzPath(home, webSourceSdz)
+                            : ((target != null && !target.isBlank()) ? LocalWebModelService.resolveSdzPath(home, target) : null);
+                    Path outPath = (outputModelId != null && !outputModelId.isBlank()) ? Path.of(outputModelId.trim()) : null;
+                    yield LocalWebModelService.packageWebModel(home, Path.of(webExportDir.trim()), src, outPath);
+                }
+                case "web-serve" -> {
+                    int bindPort = port != null ? port : 8088;
+                    SdxWebModelRunner runner;
+                    if (webExportDir != null && !webExportDir.isBlank()) {
+                        Path src = (webSourceSdz != null && !webSourceSdz.isBlank())
+                                ? LocalWebModelService.resolveSdzPath(home, webSourceSdz)
+                                : ((target != null && !target.isBlank()) ? LocalWebModelService.resolveSdzPath(home, target) : null);
+                        runner = SdxWebModelRunner.serveExport(Path.of(webExportDir.trim()), src, host, bindPort, null);
+                    } else {
+                        if (target == null || target.isBlank()) {
+                            throw new IllegalArgumentException(
+                                    "Usage: kompile local-models web-serve <model-id|path.sdz> [--host 127.0.0.1] [--port 8088] [--open]");
+                        }
+                        Path modelSdz = LocalWebModelService.resolveSdzPath(home, target);
+                        runner = SdxWebModelRunner.serve(modelSdz, host, bindPort, null);
+                    }
+                    Runtime.getRuntime().addShutdownHook(new Thread(runner::close, "kompile-web-runner-shutdown"));
+                    ObjectNode info = JsonUtils.standardMapper().createObjectNode();
+                    info.put("ok", true);
+                    info.put("url", runner.url());
+                    info.put("port", runner.port());
+                    info.put("modelPath", runner.modelPath().toString());
+                    info.put("bundledWasmAvailable", SdxWebModelRunner.isBundledWasmAvailable());
+                    if (json) {
+                        System.out.println(info.toPrettyString());
+                    } else {
+                        System.out.println("Kompile SDX WebGPU runner serving '" + runner.modelPath() + "' at " + runner.url());
+                        System.out.println("Press Ctrl+C to stop.");
+                    }
+                    if (openBrowser) {
+                        runner.openInBrowser();
+                    }
+                    Thread.currentThread().join();
+                    yield info;
+                }
                 default -> throw new IllegalArgumentException(
                         "Unknown local-models action: " + action
-                                + " (expected: status, list, search, inspect, download, bootstrap, presets, select, register, workflows, finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate, jobs, job, cancel-job, start, stop, restart, remove, config, diagnostics, adapters, peers, audio)");
+                                + " (expected: status, list, search, inspect, download, bootstrap, presets, select, register, workflows, finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate, jobs, job, cancel-job, start, stop, restart, remove, config, diagnostics, adapters, peers, audio, web-status, web-package, web-serve)");
             };
 
             if (audioStreamNdjson && ("audio".equals(act) || "speak".equals(act) || "tts".equals(act))) {

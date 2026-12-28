@@ -15,6 +15,7 @@ final class HarnessViewModel: ObservableObject {
     @Published var statusBanner: String?
     @Published var errorBanner: String?
     @Published var speakingMessageId: String? = nil
+    @Published var webModelRunnerStatus: HarnessWebModelRunnerStatus? = nil
 
     // MARK: - Providers, Models, Capabilities
     @Published var providers: [HarnessProvider] = []
@@ -1002,6 +1003,37 @@ final class HarnessViewModel: ObservableObject {
         Task {
             await player.stop()
         }
+    }
+
+    // MARK: - Self-Contained WebGPU + WebAssembly Model Runner
+
+    func loadWebModelRunnerStatus() async -> HarnessWebModelRunnerStatus {
+        let obj = await gateway.callRaw(method: "models.web_runner_status", params: [:])
+        let parsed = KompileHarnessGateway.parseWebModelRunnerStatus(obj)
+        self.webModelRunnerStatus = parsed
+        return parsed
+    }
+
+    func startWebModelRunner(modelPath: String, port: Int = 0) async throws -> String {
+        let obj = await gateway.callRaw(
+            method: "models.web_runner_serve",
+            params: ["modelPath": modelPath, "port": port]
+        )
+        guard (obj["ok"] as? Bool) == true,
+              let url = obj["url"] as? String else {
+            let errMsg = (obj["error"] as? String) ?? "Failed to start WebGPU model runner"
+            self.errorBanner = errMsg
+            throw NSError(domain: "KompileHarness", code: 2, userInfo: [NSLocalizedDescriptionKey: errMsg])
+        }
+        self.statusBanner = "WebGPU model runner serving at \(url)"
+        _ = await loadWebModelRunnerStatus()
+        return url
+    }
+
+    func stopWebModelRunner() async {
+        _ = await gateway.callRaw(method: "models.web_runner_stop", params: [:])
+        self.statusBanner = "Stopped WebGPU model runner"
+        _ = await loadWebModelRunnerStatus()
     }
 
     // MARK: - Private Helpers

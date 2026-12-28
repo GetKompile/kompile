@@ -57,6 +57,7 @@ public class ChatCli {
         String sdxLib = null;
         String sdxBin = null;
         String sdxMode = null;
+        String targetProfile = null;
         String remoteUrl = null;
         String remoteModel = "gpt-4o-mini";
         String remoteKey = null;
@@ -80,6 +81,7 @@ public class ChatCli {
                 case "--sdx-bin" -> sdxBin = args[++i];
                 case "--sdx-lib" -> sdxLib = args[++i];
                 case "--sdx-mode" -> sdxMode = args[++i];
+                case "--target" -> targetProfile = args[++i];
                 case "--remote-url" -> remoteUrl = args[++i];
                 case "--remote-model" -> remoteModel = args[++i];
                 case "--remote-key" -> remoteKey = args[++i];
@@ -182,14 +184,16 @@ public class ChatCli {
             };
 
             if (useInProcess) {
-                localModel = new SdxChatModel(modelPath, tokenizerPath);
-                System.out.println("[sdx] mode=in-process (JNA), lib=" + (sdxLib != null ? sdxLib : "default-search"));
+                localModel = new SdxChatModel(modelPath, tokenizerPath, targetProfile);
+                System.out.println("[sdx] mode=in-process (JNA), lib=" + (sdxLib != null ? sdxLib : "default-search")
+                        + (targetProfile != null ? ", target=" + targetProfile : ""));
             } else {
                 if (sdxBin == null) {
                     System.err.println("[sdx] WARNING: subprocess mode requested but --sdx-bin not set; local inference disabled.");
                 } else {
-                    localModel = new SdxSubprocessChatModel(sdxBin, modelPath, tokenizerPath);
-                    System.out.println("[sdx] mode=subprocess, bin: " + sdxBin);
+                    localModel = new SdxSubprocessChatModel(sdxBin, null, modelPath, tokenizerPath, targetProfile, 120);
+                    System.out.println("[sdx] mode=subprocess, bin: " + sdxBin
+                            + (targetProfile != null ? ", target=" + targetProfile : ""));
                 }
             }
         }

@@ -1,0 +1,18 @@
+{
+  "resources": {
+    "includes": [
+      {
+        "pattern": "\\Qai/kompile/sdx/web/index.html\\E"
+      },
+      {
+        "pattern": "\\Qai/kompile/sdx/web/sdx-web-host.js\\E"
+      },
+      {
+        "pattern": "\\Qai/kompile/sdx/web/pkg/sdx_web_runtime.js\\E"
+      },
+      {
+        "pattern": "\\Qai/kompile/sdx/web/pkg/sdx_web_runtime_bg.wasm\\E"
+      }
+    ]
+  }
+}

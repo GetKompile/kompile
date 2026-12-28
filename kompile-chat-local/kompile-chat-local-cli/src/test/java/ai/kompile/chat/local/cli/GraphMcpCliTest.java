@@ -38,7 +38,7 @@ class GraphMcpCliTest {
         assertEquals(2, responses.length);
         Map<String, Object> listResult = object(MiniJson.parseObject(responses[1]).get("result"));
         List<?> tools = (List<?>) listResult.get("tools");
-        assertEquals(16, tools.size());
+        assertEquals(17, tools.size());
         assertTrue(tools.stream()
                 .map(GraphMcpCliTest::object)
                 .anyMatch(tool -> "graph_reasoning_query".equals(tool.get("name"))));
