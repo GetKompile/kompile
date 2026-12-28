@@ -118,6 +118,7 @@ export default defineConfig({
             url: siteUrl,
             sameAs: [
               'https://github.com/GetKompile/kompile',
+              'https://www.linkedin.com/company/getkompile/',
               'https://getkompile.substack.com/',
               'https://medium.com/kompile'
             ]
@@ -496,7 +497,8 @@ export default defineConfig({
     ],
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/GetKompile/kompile' }
+      { icon: 'github', link: 'https://github.com/GetKompile/kompile' },
+      { icon: 'linkedin', link: 'https://www.linkedin.com/company/getkompile/' }
     ],
 
     editLink: {

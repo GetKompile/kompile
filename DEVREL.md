@@ -74,6 +74,7 @@ Kompile lets engineers running Claude Code, Codex, OpenCode, Hermes, or local mo
 - **Library Development docs:** https://library.getkompile.com/
 - **Blog (Substack):** https://getkompile.substack.com/
 - **Medium publication:** https://medium.com/kompile
+- **LinkedIn company page:** https://www.linkedin.com/company/getkompile/
 - **Cross-portfolio funnel telemetry (PostHog + read-only MCP):** `docs/plans/portfolio-analytics-funnel.md`
 
 ## Voice and guardrails
