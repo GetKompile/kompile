@@ -29,7 +29,7 @@ flowchart LR
 
 ## Supported Platforms & Release Artifacts
 
-Prebuilt AOT harness archives — alongside standalone installable **`kompile-chat-local`** mobile apps (Android Vulkan & Pixel Tensor G3 APKs and iOS ARM64 Metal `.xcarchive`) and standalone **`kompile-graph-reasoning-local`** mobile reasoning SDKs — are published on [GitHub Releases](https://github.com/GetKompile/kompile/releases). See **[Docker, GPU Compose & Mobile Phone Harnesses](/getting-started/docker#_4-mobile-phone-harnesses-android-ios)** for direct download links and `adb install` instructions.
+Prebuilt AOT harness archives — alongside standalone installable **`kompile-chat-local`** mobile apps (Android Vulkan & Pixel Tensor G3 APKs and iOS ARM64 Metal `.xcarchive`) and standalone **`kompile-graph-reasoning-local`** mobile reasoning SDKs — are published on [GitHub Releases](https://github.com/GetKompile/kompile/releases). See **[Docker, GPU Compose & Mobile Phone Harnesses](/getting-started/docker#_5-mobile-phone-harnesses-android-ios)** for direct download links and `adb install` instructions.
 
 ### 1. Android ARM64 (`arm64-v8a`, Android API 28+)
 

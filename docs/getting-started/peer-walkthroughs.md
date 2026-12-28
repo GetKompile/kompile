@@ -7,6 +7,9 @@ A common Kompile setup pairs two machines working on the **same project**:
 
 This walkthrough covers **pairing both peers on the CLI and in the Web Harness (`/#/sources`)**, followed by **setting up remote memories, transcripts, tools/extensions, and write offloading**.
 
+> [!TIP]
+> **Want to spin up a local 3-peer federated mesh in Docker Compose?** See **[Multi-Peer Federated Docker Compose](./docker.md#_3-multi-peer-federated-docker-compose-compose-multi-peer-yml)** (`deploy/docker-compose/compose.multi-peer.yml`).
+
 ```mermaid
 flowchart LR
     subgraph MainBox["main-box (More Disk / RAM / GPU)"]

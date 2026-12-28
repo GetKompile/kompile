@@ -75,7 +75,7 @@ docker run --rm -it -p 8081:8081 -v "$(pwd)":/workspace -v kompile-home:/home/ko
   ghcr.io/getkompile/kompile:latest chat --web --web-port 8081
 ```
 
-*Need GPU passthrough (**NVIDIA CUDA**, **AMD ROCm/ZLUDA**, **Vulkan**), hardware-optimized presets (**NVIDIA DGX Spark GB10**, **AMD Strix Halo `gfx1151`**, **RTX 5090/4090**), CPU `local-runtime`, or **Mobile Phone Harnesses** (Android Vulkan/Tensor G3 APKs, iOS Metal archive, and embeddable AOT libraries)?* See **[Docker, GPU Compose & Mobile Harnesses](https://docs.getkompile.com/getting-started/docker)**, [`deploy/docker-compose/`](deploy/docker-compose/), and **[Embeddable AOT Mobile Harness](https://docs.getkompile.com/concepts/mobile-embeddable-harness)**.
+*Need GPU passthrough (**NVIDIA CUDA**, **AMD ROCm/ZLUDA**, **Vulkan**), hardware-optimized presets (**NVIDIA DGX Spark GB10**, **AMD Strix Halo `gfx1151`**, **RTX 5090/4090**), **multi-peer federated Compose**, **all Kompile sub-applications** (`:8081`–`:8084`, `:8090`, `:8080`), or **Mobile Phone Harnesses** (Android Vulkan/Tensor G3 APKs, iOS Metal archive, and embeddable AOT libraries)?* See **[Docker, GPU Compose & Mobile Harnesses](https://docs.getkompile.com/getting-started/docker)**, [`deploy/docker-compose/`](deploy/docker-compose/), and **[Embeddable AOT Mobile Harness](https://docs.getkompile.com/concepts/mobile-embeddable-harness)**.
 
 *Prefer not to run a remote install script?* Follow the **[Step-by-Step Manual Install (No Script)](https://getkompile.github.io/kompile/getting-started/manual-install)** to download a release archive, verify its SHA-256 checksum, and install by hand.
 

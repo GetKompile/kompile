@@ -1,18 +1,52 @@
-# Full Companion Workspace overlay for Kompile
+# Kompile Sub-Applications (Full Companion Workspace) overlay for compose.yml
 #
-# Adds modular Kompile companion web services alongside the slim Web Harness (:8081):
-#   - Contextual Intelligence (:8083) — Graph Explorer, Fact Sheets, OWL RL & GraphRAG QA
-#   - Crawl Manager (:8082)           — Managed document/connector crawl pool
-#   - Model Staging (:8090)           — Model download, conversion, quantization & staging UI
+# Runs every modular Kompile sub-application alongside the Web Chat Harness (:8081)
+# on a shared Docker network with automatic inter-service discovery env vars:
+#
+#   - kompile (base)           :8081  Web Chat Harness (chat, /channels, /integrations, /sources)
+#   - crawl-manager            :8082  Managed document/connector crawls, chunks & Graph-Matrix Authority (:8096)
+#   - contextual-intelligence  :8083  Graph Explorer, .kgraph, Fact Sheets, OWL-RL & GraphRAG QA
+#   - coding-tools             :8084  Diff Index, staged Drafts, Code Index, build provenance & Test Milestones
+#   - model-staging            :8090  HuggingFace downloads, ONNX/GGUF -> .sdz conversion & OpenAI /v1 serving
+#   - pipeline-serving         worker Installed by companions-init for isolated Unified Pipeline execution
+#   - admin-console (optional) :8080  Full kompile-app-main / kompile-server admin console (--profile admin)
 #
 # Quick start:
-#   # 1. One-time: install the companion add-ons into the shared persistent kompile-home volume
+#   # 1. One-time: install all sub-applications into the shared persistent kompile-home volume
 #   docker compose -f compose.yml -f compose.companions.yml --profile bootstrap run --rm companions-init
 #
-#   # 2. Launch the full workspace (optionally add -f compose.cuda.yml or -f compose.amd-zluda.yml)
+#   # 2. Launch the full sub-application workspace (or pick individual services, e.g. `up -d coding-tools`)
+#   #    Stack with a GPU preset if desired: -f compose.dgx-spark.yml / compose.strix-halo.yml / compose.cuda.yml
 #   docker compose -f compose.yml -f compose.companions.yml up -d
+#
+#   # 3. Optional: also install and start the :8080 Admin Console (kompile-app)
+#   docker compose -f compose.yml -f compose.companions.yml --profile admin-bootstrap run --rm admin-init
+#   docker compose -f compose.yml -f compose.companions.yml --profile admin up -d admin-console
 
 services:
+  # Wire inter-container service URLs into the base Web Chat Harness (:8081)
+  kompile:
+    environment:
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CRAWL_MANAGER_URL=http://crawl-manager:8082
+      - KOMPILE_CRAWL_URL=http://crawl-manager:8082
+      - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
+      - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
+      - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
+    networks:
+      - kompile-apps
+
+  kompile-cli:
+    environment:
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CRAWL_MANAGER_URL=http://crawl-manager:8082
+      - KOMPILE_CRAWL_URL=http://crawl-manager:8082
+      - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
+      - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
+      - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
+    networks:
+      - kompile-apps
+
   companions-init:
     image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
     profiles: ["bootstrap"]
@@ -21,38 +55,128 @@ services:
       - |
         set -euo pipefail
         kompile install contextual-intelligence --dir /home/kompile/.kompile
+        kompile install coding-tools --dir /home/kompile/.kompile
         kompile install crawl-manager --dir /home/kompile/.kompile
         kompile install model-staging --dir /home/kompile/.kompile
+        kompile install pipeline-serving --dir /home/kompile/.kompile
     volumes:
       - kompile-home:/home/kompile/.kompile
       - kompile-cache:/home/kompile/.cache/kompile
-
-  contextual-intelligence:
-    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
-    container_name: kompile-contextual-intelligence
-    restart: unless-stopped
-    command: ["web", "--app", "contextual-intelligence"]
-    ports:
-      - "${KOMPILE_CI_PORT:-8083}:8083"
-    environment:
-      - HF_TOKEN=${HF_TOKEN:-}
-    volumes:
-      - ${KOMPILE_WORKSPACE:-.}:/workspace
-      - kompile-home:/home/kompile/.kompile
-      - kompile-cache:/home/kompile/.cache/kompile
-    working_dir: /workspace
+    networks:
+      - kompile-apps
 
   crawl-manager:
     image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
     container_name: kompile-crawl-manager
     restart: unless-stopped
-    command: ["web", "--app", "crawl-manager"]
+    command: ["web", "--app", "crawl-manager", "--port", "8082", "--no-open"]
     ports:
       - "${KOMPILE_CRAWL_PORT:-8082}:8082"
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
+      - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
     volumes:
       - ${KOMPILE_WORKSPACE:-.}:/workspace
       - kompile-home:/home/kompile/.kompile
       - kompile-cache:/home/kompile/.cache/kompile
     working_dir: /workspace
+    networks:
+      - kompile-apps
+
+  contextual-intelligence:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-contextual-intelligence
+    restart: unless-stopped
+    command: ["web", "--app", "contextual-intelligence", "--port", "8083", "--no-open"]
+    ports:
+      - "${KOMPILE_CI_PORT:-8083}:8083"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CRAWL_MANAGER_URL=http://crawl-manager:8082
+      - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
+      - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-apps
+
+  coding-tools:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-coding-tools
+    restart: unless-stopped
+    command: ["web", "--app", "coding-tools", "--port", "8084", "--no-open"]
+    ports:
+      - "${KOMPILE_CODING_PORT:-8084}:8084"
+    environment:
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-apps
+
+  model-staging:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-model-staging
+    restart: unless-stopped
+    command: ["web", "--app", "model-staging", "--port", "8090", "--no-open"]
+    ports:
+      - "${KOMPILE_STAGING_PORT:-8090}:8090"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CRAWL_MANAGER_URL=http://crawl-manager:8082
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-apps
+
+  # Optional: Full Admin Console (:8080, kompile-app-main / kompile-server)
+  admin-init:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    profiles: ["admin-bootstrap"]
+    command: ["install", "kompile-app", "--dir", "/home/kompile/.kompile"]
+    volumes:
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    networks:
+      - kompile-apps
+
+  admin-console:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-admin-console
+    profiles: ["admin"]
+    restart: unless-stopped
+    command: ["web", "--app", "admin", "--port", "8080", "--no-open", "--no-staging"]
+    ports:
+      - "${KOMPILE_ADMIN_PORT:-8080}:8080"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CRAWL_MANAGER_URL=http://crawl-manager:8082
+      - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
+      - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
+      - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-apps
+
+networks:
+  kompile-apps:
+    driver: bridge

@@ -216,24 +216,115 @@ KOMPILE_LOCAL_BACKEND=vulkan \
 docker compose -f compose.yml -f compose.vulkan.yml up -d --build
 ```
 
-### Full Companion Workspace (`compose.companions.yml`)
+### Running All Kompile Sub-Applications (`compose.companions.yml`)
 
-Adds **Contextual Intelligence (`:8083`)**, **Crawl Manager (`:8082`)**, and **Model Staging (`:8090`)** alongside the Web Harness (`:8081`), sharing the same workspace and `kompile-home` volume. Stack it with any GPU overlay:
+Kompile splits its web surfaces into independent modular sub-applications so you can run only the surfaces you need — or launch the entire workspace together with inter-container service discovery (`KOMPILE_CHAT_URL`, `KOMPILE_CRAWL_MANAGER_URL`, `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL`, `KOMPILE_CODING_TOOLS_URL`, `KOMPILE_MODEL_STAGING_URL`):
+
+| Sub-Application | Service Name | Port | Launch Command Inside Container | What It Serves |
+|---|---|---|---|---|
+| **Web Chat Harness** | `kompile` *(base)* | **`:8081`** | `kompile chat --web --web-port 8081` | Interactive chat, `/channels`, `/integrations`, `/sources`, live MCP traces |
+| **Crawl Manager** | `crawl-manager` | **`:8082`** | `kompile web --app crawl-manager --port 8082 --no-open` | Managed document/connector crawl pool, schedules, chunks, Graph-Matrix Authority (`:8096`) |
+| **Contextual Intelligence** | `contextual-intelligence` | **`:8083`** | `kompile web --app contextual-intelligence --port 8083 --no-open` | Graph Explorer, `.kgraph`, Fact Sheets, OWL-RL, GraphRAG QA |
+| **Coding Tools** | `coding-tools` | **`:8084`** | `kompile web --app coding-tools --port 8084 --no-open` | Diff Index, staged Drafts, Code Index, build provenance, Test Milestones, scripts |
+| **Model Staging** | `model-staging` | **`:8090`** | `kompile web --app model-staging --port 8090 --no-open` | HuggingFace downloads, ONNX/TF/GGUF → `.sdz` conversion, quantization, OpenAI `/v1` API |
+| **Pipeline Serving** | *(worker binary)* | *(on-demand)* | Staged by `companions-init` (`kompile install pipeline-serving`) | Isolated worker for versioned Unified Pipelines (`pipeline` MCP tool) |
+| **Admin Console** *(optional)* | `admin-console` (`--profile admin`) | **`:8080`** | `kompile web --app admin --port 8080 --no-open --no-staging` | Full `kompile-app-main` / `kompile-server` admin console |
 
 ```bash
 cd deploy/docker-compose
 
-# 1. Install companions into the shared persistent volume
+# 1. One-time: install all modular sub-applications into the shared persistent kompile-home volume
 docker compose -f compose.yml -f compose.companions.yml --profile bootstrap run --rm companions-init
 
-# 2. Start Web Harness (:8081), Contextual Intelligence (:8083), and Crawl Manager (:8082)
-#    Add -f compose.cuda.yml, -f compose.amd-zluda.yml, or -f compose.vulkan.yml for GPU acceleration
-docker compose -f compose.yml -f compose.companions.yml -f compose.cuda.yml up -d
+# 2. Launch the full workspace (:8081 Web Chat, :8082 Crawl Manager, :8083 Contextual Intelligence,
+#    :8084 Coding Tools, :8090 Model Staging) — optionally stack a GPU preset like compose.dgx-spark.yml
+docker compose -f compose.yml -f compose.companions.yml up -d
+
+# Or launch just the sub-applications you want:
+docker compose -f compose.yml -f compose.companions.yml up -d kompile coding-tools contextual-intelligence
+
+# 3. Optional: also install and start the :8080 Admin Console (kompile-app)
+docker compose -f compose.yml -f compose.companions.yml --profile admin-bootstrap run --rm admin-init
+docker compose -f compose.yml -f compose.companions.yml --profile admin up -d admin-console
 ```
 
 ---
 
-## 3. Hardware-Optimized Presets (DGX Spark, Strix Halo & RTX Workstations)
+## 3. Multi-Peer Federated Docker Compose (`compose.multi-peer.yml`)
+
+Run a full **3-peer encrypted Kompile mesh** (`peer-hub`, `peer-worker-a`, `peer-worker-b`) on an isolated Docker bridge network (`kompile-peers`) to test or deploy federated memories, transcripts, skills, artifact distribution, model offloading, and two-way agent mailboxes.
+
+```mermaid
+flowchart LR
+    subgraph Hub["peer-hub (Web :8081 · TLS :7337)"]
+      HL["peer-hub-listener\n--allow-artifacts --allow-models"]
+      HW["peer-hub-web (:8081)"]
+      HV[("peer-hub-home\n(isolated ~/.kompile)")]
+      HL --- HV
+      HW --- HV
+    end
+
+    subgraph WA["peer-worker-a (Web :18081 · TLS :7337)"]
+      WAL["peer-worker-a-listener"]
+      WAW["peer-worker-a-web (:18081)"]
+      WAV[("peer-worker-a-home\n(isolated ~/.kompile)")]
+      WAL --- WAV
+      WAW --- WAV
+    end
+
+    subgraph WB["peer-worker-b (Web :28081 · TLS :7337)"]
+      WBL["peer-worker-b-listener"]
+      WBW["peer-worker-b-web (:28081)"]
+      WBV[("peer-worker-b-home\n(isolated ~/.kompile)")]
+      WBL --- WBV
+      WBW --- WBV
+    end
+
+    WA <-->|"Pinned TLS\ntls://peer-hub:7337"| Hub
+    WB <-->|"Pinned TLS\ntls://peer-hub:7337"| Hub
+    WB <-->|"Pinned TLS\ntls://peer-worker-a:7337"| WA
+```
+
+> [!IMPORTANT]
+> **Isolated `~/.kompile` volumes are mandatory per peer:** Kompile intentionally rejects pairing two processes that share the same `~/.kompile` home directory (`same Kompile home`). [`compose.multi-peer.yml`](https://github.com/GetKompile/kompile/blob/main/deploy/docker-compose/compose.multi-peer.yml) gives each peer its own named volume (`peer-hub-home`, `peer-worker-a-home`, `peer-worker-b-home`) while sharing only your project `/workspace`.
+
+### Launch and pair the 3-peer mesh
+
+```bash
+cd deploy/docker-compose
+
+# 1. Start all three peers (pinned-TLS listeners + Web Harnesses on :8081, :18081, :28081)
+docker compose -f compose.multi-peer.yml up -d
+
+# 2. Pair the peers into a two-way mesh and attach unified harness sources
+docker compose -f compose.multi-peer.yml --profile pair run --rm peer-pair-init
+
+# 3. Verify pinned-TLS reachability, federated search, and agent mailbox messaging
+docker compose -f compose.multi-peer.yml exec peer-worker-a-web kompile peer status peer-hub
+docker compose -f compose.multi-peer.yml exec peer-worker-a-web kompile sources test peer-hub
+docker compose -f compose.multi-peer.yml exec peer-worker-a-web \
+  kompile peer send peer-hub --message "Worker A ready for delegated subtasks"
+docker compose -f compose.multi-peer.yml exec peer-hub-web kompile peer inbox
+```
+
+### Hardening for multi-host / VPN production deployments
+
+`compose.multi-peer.yml` keeps `:7337` private to the internal `kompile-peers` bridge network. When federating **across separate physical hosts over WireGuard, Tailscale, or a corporate VPN**:
+
+1. Add `--no-broadcast` to `kompile peer listen` so LAN UDP discovery (`:7338`) and TLS auto-pair stay disabled.
+2. Pair explicitly with the listener's 64-character SHA-256 certificate fingerprint and an out-of-band `chmod 600` bearer token file:
+   ```bash
+   kompile peer add peer-hub \
+     --address tls://<HUB_VPN_IP>:7337 \
+     --fingerprint <HUB_SHA256_FINGERPRINT> \
+     --token-file ~/.kompile/peer/hub.token \
+     --yes
+   ```
+3. See **[Connecting Peers & Remote Storage](./peer-walkthroughs.md)** for full security guidance, write offloading (`default_write_for=transcripts,memories`), and GPU model sharing.
+
+---
+
+## 4. Hardware-Optimized Presets (DGX Spark, Strix Halo & RTX Workstations)
 
 Beyond the generic GPU overlays above, [`deploy/docker-compose/`](https://github.com/GetKompile/kompile/tree/main/deploy/docker-compose) ships dedicated presets tuned for flagship **unified-memory APUs** and **discrete workstation GPUs**.
 
@@ -318,7 +409,7 @@ docker compose -f compose.yml -f compose.rtx-workstation.yml exec kompile \
 
 ---
 
-## 4. Mobile Phone Harnesses (Android & iOS)
+## 5. Mobile Phone Harnesses (Android & iOS)
 
 Kompile ships **two layers of native mobile harnesses** on **[GitHub Releases](https://github.com/GetKompile/kompile/releases)** — zero cloud inference required, with full `.kgraph` knowledge graph reasoning and on-device acceleration:
 

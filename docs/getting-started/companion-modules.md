@@ -20,6 +20,8 @@ Instead, every capability ships as an independent **companion add-on** that you 
 | **Full Platform (`kompile-server`)** | `install.sh --variant full` | `:8080` (`bin/kompile-server`) + all personas | Full [Kompile Server](/server/) admin console, team channels, and external DB connectors (`pgvector`, Neo4j, Vespa) |
 
 > [!TIP]
+> **Running every sub-application in Docker Compose?** See **[Running All Kompile Sub-Applications](./docker.md#running-all-kompile-sub-applications-compose-companions-yml)** (`deploy/docker-compose/compose.companions.yml`) to launch `:8081` Web Chat, `:8082` Crawl Manager, `:8083` Contextual Intelligence, `:8084` Coding Tools, `:8090` Model Staging, and optional `:8080` Admin Console together.
+>
 > **Every companion can also be added directly via `install.sh`:**
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --variant contextual-intelligence

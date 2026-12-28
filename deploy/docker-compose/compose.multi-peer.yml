@@ -1,0 +1,242 @@
+# Multi-Peer Federated Kompile Stack (Pinned-TLS Peers on an Isolated Docker Network)
+#
+# Runs three independent Kompile peers with SEPARATE ~/.kompile volumes (required: Kompile
+# rejects pairing peers that share the same Kompile home) on a private Docker bridge network:
+#
+#   - peer-hub      : Primary hub / workstation peer (Web :8081, TLS Peer Listener :7337)
+#                     Exposes memories, transcripts, skills, roles, prompts, agents, config,
+#                     extensions, runtime artifacts (--allow-artifacts), and models (--allow-models).
+#   - peer-worker-a : Secondary dev/agent peer (Web :18081, TLS Peer Listener :17337)
+#   - peer-worker-b : Third worker/laptop peer (Web :28081, TLS Peer Listener :27337)
+#
+# Security note:
+#   By default this Compose file binds peer TLS ports ONLY on the internal Docker bridge
+#   network (`kompile-peers`) and does NOT publish :7337 to 0.0.0.0 on the host.
+#   For multi-host / VPN federation (WireGuard / Tailscale / private LAN), pass --no-broadcast
+#   on the listener and pair explicitly with --fingerprint <sha256> --token-file <0600-file>.
+#
+# Quick start:
+#   # 1. Start all three peers (listeners + Web Harnesses on :8081, :18081, :28081)
+#   docker compose -f compose.multi-peer.yml up -d
+#
+#   # 2. Pair peer-worker-a and peer-worker-b with peer-hub (pinned TLS + unified sources)
+#   docker compose -f compose.multi-peer.yml --profile pair run --rm peer-pair-init
+#
+#   # 3. Verify peer status, federated search, and agent messaging
+#   docker compose -f compose.multi-peer.yml exec peer-worker-a-web kompile peer status peer-hub
+#   docker compose -f compose.multi-peer.yml exec peer-worker-a-web kompile sources test peer-hub
+#   docker compose -f compose.multi-peer.yml exec peer-worker-a-web \
+#     kompile peer send peer-hub --message "Worker A online and ready for tasks"
+#   docker compose -f compose.multi-peer.yml exec peer-hub-web kompile peer inbox
+#
+# Optional: attach a GPU to peer-hub-listener (e.g. NVIDIA CUDA / DGX Spark / Strix Halo)
+# so peer-worker-a and peer-worker-b can offload local model inference to peer-hub!
+
+services:
+  # ── Peer 1: Primary Hub (Memories, Transcripts, Artifacts & Local Models) ───
+  peer-hub-listener:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-peer-hub-listener
+    hostname: peer-hub
+    restart: unless-stopped
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        set -euo pipefail
+        if [ ! -f /home/kompile/.kompile/peer/identity/identity.p12 ]; then
+          kompile peer init --yes
+        fi
+        exec kompile peer listen \
+          --bind 0.0.0.0 \
+          --port 7337 \
+          --only memories,transcripts,skills,roles,prompts,agents,config,extensions \
+          --allow-artifacts \
+          --allow-models \
+          --yes
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - peer-hub-home:/home/kompile/.kompile
+      - peer-hub-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      kompile-peers:
+        aliases:
+          - peer-hub
+
+  peer-hub-web:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-peer-hub-web
+    restart: unless-stopped
+    depends_on:
+      - peer-hub-listener
+    command: ["chat", "--web", "--web-port", "8081"]
+    ports:
+      - "${PEER_HUB_WEB_PORT:-8081}:8081"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - peer-hub-home:/home/kompile/.kompile
+      - peer-hub-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-peers
+
+  # ── Peer 2: Worker A (Isolated ~/.kompile Home, Paired with peer-hub) ───────
+  peer-worker-a-listener:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-peer-worker-a-listener
+    hostname: peer-worker-a
+    restart: unless-stopped
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        set -euo pipefail
+        if [ ! -f /home/kompile/.kompile/peer/identity/identity.p12 ]; then
+          kompile peer init --yes
+        fi
+        exec kompile peer listen \
+          --bind 0.0.0.0 \
+          --port 7337 \
+          --only memories,skills,roles,prompts,agents \
+          --search-only transcripts \
+          --yes
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - peer-worker-a-home:/home/kompile/.kompile
+      - peer-worker-a-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      kompile-peers:
+        aliases:
+          - peer-worker-a
+
+  peer-worker-a-web:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-peer-worker-a-web
+    restart: unless-stopped
+    depends_on:
+      - peer-worker-a-listener
+    command: ["chat", "--web", "--web-port", "8081"]
+    ports:
+      - "${PEER_WORKER_A_WEB_PORT:-18081}:8081"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - peer-worker-a-home:/home/kompile/.kompile
+      - peer-worker-a-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-peers
+
+  # ── Peer 3: Worker B (Isolated ~/.kompile Home, Paired with Hub + Worker A) ─
+  peer-worker-b-listener:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-peer-worker-b-listener
+    hostname: peer-worker-b
+    restart: unless-stopped
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        set -euo pipefail
+        if [ ! -f /home/kompile/.kompile/peer/identity/identity.p12 ]; then
+          kompile peer init --yes
+        fi
+        exec kompile peer listen \
+          --bind 0.0.0.0 \
+          --port 7337 \
+          --only memories,skills,roles,prompts,agents \
+          --search-only transcripts \
+          --yes
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - peer-worker-b-home:/home/kompile/.kompile
+      - peer-worker-b-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-peers:
+        aliases:
+          - peer-worker-b
+
+  peer-worker-b-web:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-peer-worker-b-web
+    restart: unless-stopped
+    depends_on:
+      - peer-worker-b-listener
+    command: ["chat", "--web", "--web-port", "8081"]
+    ports:
+      - "${PEER_WORKER_B_WEB_PORT:-28081}:8081"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - peer-worker-b-home:/home/kompile/.kompile
+      - peer-worker-b-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-peers
+
+  # ── One-Shot Mesh Pairing Helper (--profile pair) ───────────────────────────
+  # Pairs Worker A & Worker B with peer-hub (plus hub -> workers for two-way
+  # agent mailbox & push sync), and attaches peer-hub as a unified harness source.
+  peer-pair-init:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    profiles: ["pair"]
+    depends_on:
+      - peer-hub-listener
+      - peer-worker-a-listener
+      - peer-worker-b-listener
+    entrypoint: ["/bin/bash", "-lc"]
+    command:
+      - |
+        set -euo pipefail
+        pair_peer() {
+          local target_home="$1"
+          local peer_name="$2"
+          local peer_addr="$3"
+          HOME="${target_home}" kompile peer add "${peer_name}" --address "${peer_addr}" --yes
+          HOME="${target_home}" kompile sources auto-attach --yes
+          HOME="${target_home}" kompile peer status "${peer_name}"
+        }
+
+        echo "=== Pairing peer-worker-a -> peer-hub ==="
+        pair_peer /peers/worker-a peer-hub tls://peer-hub:7337
+
+        echo "=== Pairing peer-worker-b -> peer-hub & peer-worker-a ==="
+        pair_peer /peers/worker-b peer-hub tls://peer-hub:7337
+        pair_peer /peers/worker-b peer-worker-a tls://peer-worker-a:7337
+
+        echo "=== Pairing peer-hub -> peer-worker-a & peer-worker-b (two-way mesh) ==="
+        pair_peer /peers/hub peer-worker-a tls://peer-worker-a:7337
+        pair_peer /peers/hub peer-worker-b tls://peer-worker-b:7337
+
+        echo "=== Multi-peer mesh ready ==="
+    volumes:
+      - peer-hub-home:/peers/hub/.kompile
+      - peer-worker-a-home:/peers/worker-a/.kompile
+      - peer-worker-b-home:/peers/worker-b/.kompile
+    networks:
+      - kompile-peers
+
+networks:
+  kompile-peers:
+    driver: bridge
+
+volumes:
+  peer-hub-home:
+  peer-hub-cache:
+  peer-worker-a-home:
+  peer-worker-a-cache:
+  peer-worker-b-home:
+  peer-worker-b-cache:
