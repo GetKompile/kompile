@@ -138,4 +138,20 @@ class SameDiffLanguageModelOptionsTest {
                 () -> SameDiffLanguageModelImpl.toolCallFormatOpt(
                         Map.of("toolCallFormat", "not-a-format")));
     }
+
+    @Test
+    void defaultsQwen4SpeculativeDraftLengthToThreeWhileKeepingOthersAtFour() {
+        assertEquals(3, SameDiffLanguageModelImpl.defaultMaxSpeculativeTokens(
+                "unsloth/Qwen4-35B-A3B-GGUF", null));
+        assertEquals(3, SameDiffLanguageModelImpl.defaultMaxSpeculativeTokens(
+                "local-model", java.nio.file.Path.of("/tmp/Qwen4-35B-A3B-UD-Q4_K_XL.sdz")));
+        assertEquals(3, SameDiffLanguageModelImpl.defaultMaxSpeculativeTokens(
+                "qwen-4-exp", null));
+        assertEquals(4, SameDiffLanguageModelImpl.defaultMaxSpeculativeTokens(
+                "nvidia/Qwen3.6-27B-NVFP4", null));
+        assertEquals(4, SameDiffLanguageModelImpl.defaultMaxSpeculativeTokens(
+                "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", null));
+        assertEquals(4, SameDiffLanguageModelImpl.defaultMaxSpeculativeTokens(
+                "DevQuasar-5/LGAI-EXAONE.EXAONE-3.5-32B-Instruct-GGUF", null));
+    }
 }

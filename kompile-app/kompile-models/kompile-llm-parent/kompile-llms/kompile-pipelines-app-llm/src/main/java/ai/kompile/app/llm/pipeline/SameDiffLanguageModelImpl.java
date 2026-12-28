@@ -26,7 +26,9 @@ import ai.kompile.pipelines.framework.core.context.DefaultContext;
 import ai.kompile.pipelines.framework.core.context.NoOpProfiler;
 import ai.kompile.pipelines.steps.samediff.llm.SameDiffLanguageModelStepRunner;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.GgufMetadataReader;
 import ai.kompile.utils.LocalModelMetadata;
+import ai.kompile.utils.SameDiffMetadataReader;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
@@ -2081,8 +2083,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 if (explicitDecodeStrategy != null) {
                     samplingBuilder.decodeStrategy(explicitDecodeStrategy);
                 }
+                int defaultMaxSpecK = defaultMaxSpeculativeTokens(modelId, modelFile);
                 int maxSpeculativeTokens = Math.max(0, intOpt(opts, "maxSpeculativeTokens",
-                        Integer.getInteger("kompile.local.serving.maxSpeculativeTokens", 4)));
+                        Integer.getInteger("kompile.local.serving.maxSpeculativeTokens", defaultMaxSpecK)));
                 boolean speculationExplicitlyDisabled = "NONE".equalsIgnoreCase(rawSpeculativeDrafter.trim())
                         || "OFF".equalsIgnoreCase(rawSpeculativeDrafter.trim());
                 Path resolvedDraftFile = (!speculationExplicitlyDisabled && !rawDraftModelPath.isBlank())
@@ -2100,19 +2103,19 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                         speculativeDrafter = parseSpeculativeDrafter(rawSpeculativeDrafter);
                     }
                     if (maxSpeculativeTokens <= 0) {
-                        maxSpeculativeTokens = 4;
+                        maxSpeculativeTokens = defaultMaxSpecK;
                     }
                 } else if (resolvedMtpHeadPath != null) {
                     speculativeDrafter = rawSpeculativeDrafter.isBlank()
                             ? SpeculativeDrafter.MTP_AUTO
                             : parseSpeculativeDrafter(rawSpeculativeDrafter);
                     if (maxSpeculativeTokens <= 0) {
-                        maxSpeculativeTokens = 4;
+                        maxSpeculativeTokens = defaultMaxSpecK;
                     }
                 } else if (rawSpeculativeDrafter.isBlank() && enableNgramSpeculationOpt) {
                     speculativeDrafter = SpeculativeDrafter.AUTO;
                     if (maxSpeculativeTokens <= 0) {
-                        maxSpeculativeTokens = 4;
+                        maxSpeculativeTokens = defaultMaxSpecK;
                     }
                 } else {
                     speculativeDrafter = parseSpeculativeDrafter(rawSpeculativeDrafter);
@@ -2760,6 +2763,47 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             + java.util.Arrays.toString(KvCacheStrategy.values()),
                     e);
         }
+    }
+
+    /**
+     * Architecture-aware default speculative draft length ({@code K}) when neither per-model config nor
+     * {@code kompile.local.serving.maxSpeculativeTokens} is explicitly set.
+     *
+     * <p>Qwen4 bundled MTP models use a 248K-vocab LM head whose extra 4th sequential draft step costs a full
+     * LM-head pass for marginal acceptance; {@code K=3} delivers ~+21% higher steady-state tok/s than {@code K=4}
+     * (63.8 vs 52.7 tok/s on DGX Spark GB10), while other MTP models (e.g. Qwen3.6) keep {@code K=4}.</p>
+     */
+    static int defaultMaxSpeculativeTokens(String modelId, Path modelFile) {
+        if (modelFile != null && Files.isRegularFile(modelFile)) {
+            if (SameDiffMetadataReader.isSameDiffArtifact(modelFile)) {
+                String arch = SameDiffMetadataReader.readArchitecture(modelFile).orElse("");
+                if (isQwen4Hint(arch)) {
+                    return 3;
+                }
+            } else if (modelFile.getFileName() != null
+                    && modelFile.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf")) {
+                String arch = GgufMetadataReader.readString(modelFile, "general.architecture").orElse("");
+                if (isQwen4Hint(arch)) {
+                    return 3;
+                }
+            }
+        }
+        if (isQwen4Hint(modelId)) {
+            return 3;
+        }
+        if (modelFile != null && modelFile.getFileName() != null
+                && isQwen4Hint(modelFile.getFileName().toString())) {
+            return 3;
+        }
+        return 4;
+    }
+
+    private static boolean isQwen4Hint(String value) {
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        String lower = value.toLowerCase(Locale.ROOT);
+        return lower.contains("qwen4") || lower.contains("qwen-4") || lower.contains("qwen_4");
     }
 
     private static SpeculativeDrafter parseSpeculativeDrafter(String raw) {
