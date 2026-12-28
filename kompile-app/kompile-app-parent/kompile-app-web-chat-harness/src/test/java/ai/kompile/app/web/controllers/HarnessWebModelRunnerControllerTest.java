@@ -15,6 +15,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
@@ -44,6 +45,56 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class HarnessWebModelRunnerControllerTest {
 
     @Test
+    void documentIsolationHeadersOnlySentOnTrustworthyOrigins(@TempDir Path tempHome) {
+        HarnessWebModelRunnerController controller = new HarnessWebModelRunnerController(tempHome);
+
+        // Plain HTTP remote Tailscale / LAN origin must NOT get COOP/COEP (Chrome rejects COOP on untrustworthy origins)
+        MockHttpServletRequest plainRemote = new MockHttpServletRequest("GET", "/api/agents/chat/sources/local-models/web-runner/app/");
+        plainRemote.setScheme("http");
+        plainRemote.setSecure(false);
+        plainRemote.setServerName("fedora.tail883e56.ts.net");
+        plainRemote.setServerPort(8081);
+        plainRemote.addHeader("Host", "fedora.tail883e56.ts.net:8081");
+        ResponseEntity<byte[]> plainRemoteResp = controller.appIndex(plainRemote);
+        assertEquals(HttpStatus.OK, plainRemoteResp.getStatusCode());
+        assertNull(plainRemoteResp.getHeaders().getFirst("Cross-Origin-Opener-Policy"));
+        assertNull(plainRemoteResp.getHeaders().getFirst("Cross-Origin-Embedder-Policy"));
+
+        // HTTPS remote origin gets full COOP/COEP cross-origin isolation
+        MockHttpServletRequest httpsRemote = new MockHttpServletRequest("GET", "/api/agents/chat/sources/local-models/web-runner/app/");
+        httpsRemote.setScheme("https");
+        httpsRemote.setSecure(true);
+        httpsRemote.setServerName("fedora.tail883e56.ts.net");
+        httpsRemote.setServerPort(8081);
+        httpsRemote.addHeader("Host", "fedora.tail883e56.ts.net:8081");
+        ResponseEntity<byte[]> httpsRemoteResp = controller.appIndex(httpsRemote);
+        assertEquals("same-origin", httpsRemoteResp.getHeaders().getFirst("Cross-Origin-Opener-Policy"));
+        assertEquals("require-corp", httpsRemoteResp.getHeaders().getFirst("Cross-Origin-Embedder-Policy"));
+
+        // Reverse-proxied HTTPS (e.g. Tailscale Serve X-Forwarded-Proto: https) gets COOP/COEP
+        MockHttpServletRequest proxiedHttps = new MockHttpServletRequest("GET", "/api/agents/chat/sources/local-models/web-runner/app/");
+        proxiedHttps.setScheme("http");
+        proxiedHttps.setSecure(false);
+        proxiedHttps.setServerName("fedora.tail883e56.ts.net");
+        proxiedHttps.addHeader("Host", "fedora.tail883e56.ts.net");
+        proxiedHttps.addHeader("X-Forwarded-Proto", "https");
+        ResponseEntity<byte[]> proxiedResp = controller.appIndex(proxiedHttps);
+        assertEquals("same-origin", proxiedResp.getHeaders().getFirst("Cross-Origin-Opener-Policy"));
+        assertEquals("require-corp", proxiedResp.getHeaders().getFirst("Cross-Origin-Embedder-Policy"));
+
+        // Localhost HTTP is trustworthy per W3C Secure Contexts and keeps COOP/COEP
+        MockHttpServletRequest localhostReq = new MockHttpServletRequest("GET", "/api/agents/chat/sources/local-models/web-runner/app/");
+        localhostReq.setScheme("http");
+        localhostReq.setSecure(false);
+        localhostReq.setServerName("localhost");
+        localhostReq.setServerPort(8081);
+        localhostReq.addHeader("Host", "localhost:8081");
+        ResponseEntity<byte[]> localhostResp = controller.appIndex(localhostReq);
+        assertEquals("same-origin", localhostResp.getHeaders().getFirst("Cross-Origin-Opener-Policy"));
+        assertEquals("require-corp", localhostResp.getHeaders().getFirst("Cross-Origin-Embedder-Policy"));
+    }
+
+    @Test
     void servesBundledWasmPackagesAndStreamsLocalSdzWithRange(@TempDir Path tempHome) throws Exception {
         HarnessWebModelRunnerController controller = new HarnessWebModelRunnerController(tempHome);
 
@@ -57,6 +108,9 @@ class HarnessWebModelRunnerControllerTest {
         ResponseEntity<byte[]> wasm = controller.appPkgWasm();
         assertEquals(HttpStatus.OK, wasm.getStatusCode());
         assertEquals("application/wasm", wasm.getHeaders().getFirst("Content-Type"));
+        assertEquals("same-origin", wasm.getHeaders().getFirst("Cross-Origin-Resource-Policy"));
+        assertNull(wasm.getHeaders().getFirst("Cross-Origin-Opener-Policy"));
+        assertNull(wasm.getHeaders().getFirst("Cross-Origin-Embedder-Policy"));
         assertNotNull(wasm.getBody());
         assertTrue(wasm.getBody().length > 100_000);
         assertEquals(0x00, wasm.getBody()[0]);
@@ -86,6 +140,9 @@ class HarnessWebModelRunnerControllerTest {
         // 4. HEAD probe returns Content-Length without reading body, and Range streaming works
         ResponseEntity<StreamingResponseBody> head = controller.serveModel("web/demo-web", null, HttpMethod.HEAD);
         assertEquals(HttpStatus.OK, head.getStatusCode());
+        assertEquals("same-origin", head.getHeaders().getFirst("Cross-Origin-Resource-Policy"));
+        assertNull(head.getHeaders().getFirst("Cross-Origin-Opener-Policy"));
+        assertNull(head.getHeaders().getFirst("Cross-Origin-Embedder-Policy"));
         assertNull(head.getBody());
         assertTrue(head.getHeaders().getContentLength() > 16);
         assertEquals("bytes", head.getHeaders().getFirst("Accept-Ranges"));

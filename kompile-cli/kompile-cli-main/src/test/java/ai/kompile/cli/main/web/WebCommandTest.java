@@ -19,6 +19,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -260,5 +261,37 @@ class WebCommandTest {
         } else {
             assertEquals(cmd, detached);
         }
+    }
+
+    @Test
+    void httpsOptionDocumentsParsesAndGeneratesPkcs12Keystore(@TempDir Path tempHome) throws Exception {
+        for (String[] args : new String[][]{{"--help"}, {"start", "--help"}}) {
+            CommandLine cmd = new CommandLine(new WebCommand());
+            StringWriter out = new StringWriter();
+            cmd.setOut(new PrintWriter(out));
+            assertEquals(0, cmd.execute(args));
+            String help = out.toString();
+            assertTrue(help.contains("--https"), "Help must document --https:\n" + help);
+            assertTrue(help.contains("--tls"), "Help must document --tls:\n" + help);
+        }
+
+        WebCommand root = new WebCommand();
+        new CommandLine(root).parseArgs("--https", "--no-open");
+        assertTrue(root.isHttps());
+
+        WebCommand.StartCommand start = new WebCommand.StartCommand();
+        new CommandLine(start).parseArgs("--tls", "--app", "chat-harness");
+        assertTrue(start.isHttps());
+
+        WebCommand.WebTlsConfig tls = WebCommand.ensureWebTlsKeystore(tempHome.toFile(), false);
+        assertTrue(Files.isRegularFile(tls.keystorePath()));
+        assertTrue(Files.size(tls.keystorePath()) > 512L);
+        assertEquals(WebCommand.WEB_TLS_KEY_ALIAS, tls.alias());
+
+        List<String> sslArgs = WebCommand.buildTlsAppArgs(tls);
+        assertTrue(sslArgs.contains("--server.ssl.enabled=true"));
+        assertTrue(sslArgs.contains("--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath()));
+        assertTrue(sslArgs.contains("--server.ssl.key-store-type=PKCS12"));
+        assertTrue(sslArgs.contains("--server.ssl.key-alias=" + WebCommand.WEB_TLS_KEY_ALIAS));
     }
 }

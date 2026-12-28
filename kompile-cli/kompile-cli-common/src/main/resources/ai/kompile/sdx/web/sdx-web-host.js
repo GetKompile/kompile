@@ -21,29 +21,34 @@ function log(msg) {
 }
 
 async function ensureInit() {
-  if (!navigator.gpu) {
-    gpuBadge.textContent = 'WebGPU unavailable';
+  const origin = window.location?.origin || 'this origin';
+  const port = window.location?.port || '8081';
+  if (window.isSecureContext === false) {
+    gpuBadge.textContent = 'Insecure HTTP origin';
     gpuBadge.className = 'badge err';
-    if (window.isSecureContext === false) {
-      const origin = window.location?.origin || 'this page';
-      throw new Error(
-        `WebGPU requires a secure context (HTTPS or http://localhost). ${origin} is plain HTTP — `
-        + `use HTTPS (e.g. Tailscale Serve), open http://localhost, or allow ${origin} in `
-        + `chrome://flags/#unsafely-treat-insecure-origin-as-secure.`
-      );
-    }
     throw new Error(
-      'WebGPU (navigator.gpu) is disabled in this browser. On Linux / AMD APUs, enable '
-      + 'chrome://flags/#enable-unsafe-webgpu and chrome://flags/#enable-vulkan (check chrome://gpu) and relaunch.'
+      `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on HTTPS or http://localhost. `
+      + `Run 'kompile web --https' (or 'tailscale serve https / http://127.0.0.1:${port}'), open http://localhost:${port}, `
+      + `or allow ${origin} in chrome://flags/#unsafely-treat-insecure-origin-as-secure.`
     );
   }
-  const adapter = await navigator.gpu.requestAdapter();
+  if (!navigator.gpu) {
+    gpuBadge.textContent = 'WebGPU disabled in browser flags';
+    gpuBadge.className = 'badge err';
+    throw new Error(
+      `Secure context OK (${origin}), but navigator.gpu is disabled in Chrome on this OS/GPU. `
+      + `Check chrome://gpu and enable chrome://flags/#enable-unsafe-webgpu + chrome://flags/#enable-vulkan `
+      + `(Linux / AMD APU Mesa RADV), then relaunch Chrome.`
+    );
+  }
+  const adapter = (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }))
+    || (await navigator.gpu.requestAdapter());
   if (!adapter) {
     gpuBadge.textContent = 'No WebGPU adapter';
     gpuBadge.className = 'badge err';
     throw new Error(
-      'navigator.gpu is available, but requestAdapter() returned null (check chrome://gpu; on Linux AMD APUs '
-      + 'ensure Mesa RADV Vulkan is installed and chrome://flags/#enable-vulkan + #enable-unsafe-webgpu are enabled).'
+      `Secure context OK (${origin}) and navigator.gpu is exposed, but requestAdapter() returned null `
+      + `(check chrome://gpu; on Linux AMD APUs verify Mesa RADV Vulkan + chrome://flags/#enable-vulkan + #ignore-gpu-blocklist).`
     );
   }
   gpuBadge.textContent = 'WebGPU available';

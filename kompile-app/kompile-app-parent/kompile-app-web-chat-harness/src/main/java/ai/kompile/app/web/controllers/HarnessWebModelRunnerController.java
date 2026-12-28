@@ -17,6 +17,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -166,23 +167,27 @@ public class HarnessWebModelRunnerController {
     }
 
     @RequestMapping(value = {"/app", "/app/", "/app/index.html"}, method = {RequestMethod.GET, RequestMethod.HEAD})
-    public ResponseEntity<byte[]> appIndex() {
-        return serveBundledAsset("/index.html");
+    public ResponseEntity<byte[]> appIndex(HttpServletRequest request) {
+        return serveBundledAsset("/index.html", true, request);
+    }
+
+    ResponseEntity<byte[]> appIndex() {
+        return appIndex(null);
     }
 
     @RequestMapping(value = "/app/sdx-web-host.js", method = {RequestMethod.GET, RequestMethod.HEAD})
     public ResponseEntity<byte[]> appHostJs() {
-        return serveBundledAsset("/sdx-web-host.js");
+        return serveBundledAsset("/sdx-web-host.js", false, null);
     }
 
     @RequestMapping(value = "/app/pkg/sdx_web_runtime.js", method = {RequestMethod.GET, RequestMethod.HEAD})
     public ResponseEntity<byte[]> appPkgJs() {
-        return serveBundledAsset("/pkg/sdx_web_runtime.js");
+        return serveBundledAsset("/pkg/sdx_web_runtime.js", false, null);
     }
 
     @RequestMapping(value = "/app/pkg/sdx_web_runtime_bg.wasm", method = {RequestMethod.GET, RequestMethod.HEAD})
     public ResponseEntity<byte[]> appPkgWasm() {
-        return serveBundledAsset("/pkg/sdx_web_runtime_bg.wasm");
+        return serveBundledAsset("/pkg/sdx_web_runtime_bg.wasm", false, null);
     }
 
     @RequestMapping(value = "/model", method = {RequestMethod.GET, RequestMethod.HEAD})
@@ -225,7 +230,7 @@ public class HarnessWebModelRunnerController {
 
             long length = totalLen == 0 ? 0L : (end - start + 1);
 
-            HttpHeaders headers = securityHeaders();
+            HttpHeaders headers = subresourceSecurityHeaders();
             headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
             headers.set(HttpHeaders.ACCEPT_RANGES, "bytes");
             headers.setContentLength(length);
@@ -274,7 +279,7 @@ public class HarnessWebModelRunnerController {
         }
         try {
             long size = Files.size(companion);
-            HttpHeaders headers = securityHeaders();
+            HttpHeaders headers = subresourceSecurityHeaders();
             headers.setContentType(cleanFile.endsWith(".json")
                     ? MediaType.APPLICATION_JSON
                     : MediaType.TEXT_PLAIN);
@@ -852,13 +857,13 @@ public class HarnessWebModelRunnerController {
         }
     }
 
-    private ResponseEntity<byte[]> serveBundledAsset(String route) {
+    private ResponseEntity<byte[]> serveBundledAsset(String route, boolean isDocument, HttpServletRequest request) {
         try {
             SdxWebModelRunner.BundledAsset asset = SdxWebModelRunner.loadBundledAsset(route, null);
             if (asset == null) {
                 throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Bundled web runner asset not found: " + route);
             }
-            HttpHeaders headers = securityHeaders();
+            HttpHeaders headers = isDocument ? documentSecurityHeaders(request) : subresourceSecurityHeaders();
             headers.set(HttpHeaders.CONTENT_TYPE, asset.contentType());
             headers.setContentLength(asset.bytes().length);
             return new ResponseEntity<>(asset.bytes(), headers, HttpStatus.OK);
@@ -867,12 +872,59 @@ public class HarnessWebModelRunnerController {
         }
     }
 
-    private static HttpHeaders securityHeaders() {
+    /**
+     * Document-level isolation headers: browsers reject COOP/COEP on untrustworthy (plain-HTTP
+     * non-localhost) origins with a cross-origin security warning, so only emit them when the
+     * request is on a trustworthy origin (HTTPS, TLS-terminating proxy, or loopback).
+     */
+    private static HttpHeaders documentSecurityHeaders(HttpServletRequest request) {
         HttpHeaders headers = new HttpHeaders();
         headers.setCacheControl("no-store");
-        headers.set("Cross-Origin-Opener-Policy", "same-origin");
-        headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+        if (isTrustworthyOrigin(request)) {
+            headers.set("Cross-Origin-Opener-Policy", "same-origin");
+            headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+        }
         return headers;
+    }
+
+    /**
+     * Subresource headers for JS, WASM, model, and companion fetches: declare CORP same-origin so
+     * cross-origin-isolated documents can load them cleanly without emitting document-only COOP/COEP
+     * headers on subresources.
+     */
+    private static HttpHeaders subresourceSecurityHeaders() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setCacheControl("no-store");
+        headers.set("Cross-Origin-Resource-Policy", "same-origin");
+        return headers;
+    }
+
+    static boolean isTrustworthyOrigin(HttpServletRequest request) {
+        if (request == null) {
+            return true;
+        }
+        if (request.isSecure()) {
+            return true;
+        }
+        String forwardedProto = request.getHeader("X-Forwarded-Proto");
+        if (forwardedProto != null && !forwardedProto.isBlank()) {
+            String first = forwardedProto.split(",")[0].trim();
+            if ("https".equalsIgnoreCase(first)) {
+                return true;
+            }
+        }
+        String forwarded = request.getHeader("Forwarded");
+        if (forwarded != null && forwarded.toLowerCase(Locale.ROOT).contains("proto=https")) {
+            return true;
+        }
+        String host = request.getHeader("X-Forwarded-Host");
+        if (host == null || host.isBlank()) {
+            host = request.getHeader("Host");
+        }
+        if (host == null || host.isBlank()) {
+            host = request.getServerName();
+        }
+        return SdxWebModelRunner.isLoopbackHost(host);
     }
 
     private Path resolveHome() {

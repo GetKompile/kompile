@@ -21,6 +21,7 @@ import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.routing.ServiceEndpointsConfigManager;
 import ai.kompile.cli.common.util.EnvironmentUtils;
+import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.cli.main.GlobalBootstrap;
 import ai.kompile.cli.main.Info;
 import ai.kompile.cli.main.install.ComponentInstaller;
@@ -31,6 +32,8 @@ import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.manage.ServiceManager;
 import ai.kompile.cli.main.manage.ServiceManager.ComponentStatus;
 import ai.kompile.cli.main.manage.ServiceManager.ProcessResult;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.maven.shared.invoker.*;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -38,9 +41,14 @@ import picocli.CommandLine.Option;
 
 import java.io.*;
 import java.lang.reflect.Method;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
@@ -71,6 +79,7 @@ import java.util.zip.ZipFile;
                 "  admin                   Admin Console: kompile-app-main / kompile-server (default port 8080)%n%n" +
                 "Examples:%n" +
                 "  kompile web start                                # start installed Web Chat Harness on :8081%n" +
+                "  kompile web start --https                        # serve over HTTPS (exposes browser WebGPU on Tailscale/LAN URLs)%n" +
                 "  kompile web start --daemon                       # start detached in background (survives SSH exit)%n" +
                 "  kompile web                                      # same as `kompile web start`%n" +
                 "  kompile web --app chat-harness                   # Web Chat Harness on :8081%n" +
@@ -294,6 +303,12 @@ public class WebCommand implements Callable<Integer> {
             defaultValue = "false")
     private boolean daemon;
 
+    @Option(names = {"--https", "--tls"},
+            description = "Serve over HTTPS (required by browsers to expose WebGPU navigator.gpu on non-localhost Tailscale/LAN URLs). " +
+                    "Uses `tailscale cert` when available, otherwise generates a local PKCS12 certificate at ~/.kompile/certs/kompile-web.p12.",
+            defaultValue = "false")
+    private boolean https;
+
     @Option(names = {"--jvm-args"},
             description = "Additional JVM arguments for the web application (comma-separated)",
             split = ",")
@@ -338,7 +353,7 @@ public class WebCommand implements Callable<Integer> {
 
         int effectivePort = resolveEffectivePort(appPort, target);
         if (serviceManager.checkHealth(effectivePort)) {
-            String url = "http://localhost:" + effectivePort;
+            String url = scheme() + "://localhost:" + effectivePort;
             System.out.println("\n  " + target.instancePrefix() + " is already running at " + url);
             if (!noOpenBrowser) {
                 openBrowser(url);
@@ -375,10 +390,12 @@ public class WebCommand implements Callable<Integer> {
             }
         }
 
-        List<String> appArgs = buildAppArgsForTarget(target, homeDir);
+        List<String> appArgs = new ArrayList<>(buildAppArgsForTarget(target, homeDir));
+        WebTlsConfig tlsConfig = applyHttpsIfRequested(homeDir, effectivePort, appArgs);
         String instanceName = target.instancePrefix() + "-" + effectivePort;
         System.out.println("  App JAR: " + appJar.getAbsolutePath());
         System.out.println("  Port:    " + effectivePort);
+        printTlsSummary(tlsConfig, effectivePort);
         if (!loaderPath.isEmpty()) {
             System.out.println("  Runtime: " + loaderPath);
         }
@@ -431,6 +448,14 @@ public class WebCommand implements Callable<Integer> {
         return daemon;
     }
 
+    boolean isHttps() {
+        return https;
+    }
+
+    private String scheme() {
+        return https ? "https" : "http";
+    }
+
     @FunctionalInterface
     interface DaemonHealthWaiter {
         boolean waitUntilReady(int port, int timeoutSeconds, Process process);
@@ -466,6 +491,7 @@ public class WebCommand implements Callable<Integer> {
         int exit = waitForDaemonReady(
                 instanceName,
                 port,
+                scheme(),
                 logDir,
                 stopHint,
                 appProcess,
@@ -476,7 +502,7 @@ public class WebCommand implements Callable<Integer> {
                     } catch (Exception ignored) { }
                 });
         if (exit == 0 && !noOpenBrowser) {
-            openBrowser("http://localhost:" + port);
+            openBrowser(scheme() + "://localhost:" + port);
         }
         return exit;
     }
@@ -488,9 +514,20 @@ public class WebCommand implements Callable<Integer> {
                                   Process appProcess,
                                   DaemonHealthWaiter waiter,
                                   InstanceUnregistrar unregistrar) {
+        return waitForDaemonReady(instanceName, port, "http", logDir, stopHint, appProcess, waiter, unregistrar);
+    }
+
+    static int waitForDaemonReady(String instanceName,
+                                  int port,
+                                  String scheme,
+                                  File logDir,
+                                  String stopHint,
+                                  Process appProcess,
+                                  DaemonHealthWaiter waiter,
+                                  InstanceUnregistrar unregistrar) {
         System.out.println("  Waiting for service to become ready (timeout: " + DAEMON_STARTUP_TIMEOUT_SECONDS + "s)...");
         boolean healthy = waiter.waitUntilReady(port, DAEMON_STARTUP_TIMEOUT_SECONDS, appProcess);
-        String url = "http://localhost:" + port;
+        String url = (scheme == null || scheme.isBlank() ? "http" : scheme) + "://localhost:" + port;
         if (healthy) {
             System.out.println("  ✓ " + instanceName + " is running in background at " + url);
             System.out.println("  Stop with: " + stopHint);
@@ -708,7 +745,9 @@ public class WebCommand implements Callable<Integer> {
         System.out.println("  Port:    " + effectivePort);
 
         // 5. Build app args with absolute paths for global mode
-        List<String> appArgs = harnessChatFallback ? List.of() : buildGlobalAppArgs(homeDir);
+        List<String> appArgs = new ArrayList<>(harnessChatFallback ? List.of() : buildGlobalAppArgs(homeDir));
+        WebTlsConfig tlsConfig = applyHttpsIfRequested(homeDir, effectivePort, appArgs);
+        printTlsSummary(tlsConfig, effectivePort);
         String launchType = harnessChatFallback ? ComponentRegistry.KOMPILE_APP_CHAT_HARNESS : TYPE_APP;
 
         if (daemon) {
@@ -883,7 +922,7 @@ public class WebCommand implements Callable<Integer> {
      * Schedule browser open after a delay to give the app time to start.
      */
     private void scheduleOpenBrowser(int port) {
-        String url = "http://localhost:" + port;
+        String url = scheme() + "://localhost:" + port;
         Thread t = new Thread(() -> {
             // Wait for the app to become healthy before opening browser
             boolean healthy = serviceManager.waitForHealth(port, 60);
@@ -894,6 +933,247 @@ public class WebCommand implements Callable<Integer> {
         });
         t.setDaemon(true);
         t.start();
+    }
+
+    static final String WEB_TLS_KEYSTORE_PASSWORD = "kompile-web-local";
+    static final String WEB_TLS_KEY_ALIAS = "kompile-web";
+
+    record WebTlsConfig(Path keystorePath, String password, String alias, String primaryHost, boolean tailscaleTrusted) { }
+
+    private WebTlsConfig applyHttpsIfRequested(File homeDir, int port, List<String> appArgs) throws IOException {
+        if (!https) {
+            return null;
+        }
+        WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
+        appArgs.addAll(buildTlsAppArgs(tls));
+        return tls;
+    }
+
+    private static void printTlsSummary(WebTlsConfig tls, int port) {
+        if (tls == null) {
+            return;
+        }
+        String trustLabel = tls.tailscaleTrusted()
+                ? "Tailscale HTTPS cert (browser-trusted)"
+                : "local PKCS12 cert (" + tls.keystorePath() + ")";
+        System.out.println("  TLS:     enabled — " + trustLabel);
+        System.out.println("  URL:     https://localhost:" + port);
+        if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
+            System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + port + "  (SecureContext for browser WebGPU)");
+        }
+    }
+
+    static List<String> buildTlsAppArgs(WebTlsConfig tls) {
+        return List.of(
+                "--server.ssl.enabled=true",
+                "--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath(),
+                "--server.ssl.key-store-type=PKCS12",
+                "--server.ssl.key-store-password=" + tls.password(),
+                "--server.ssl.key-alias=" + tls.alias());
+    }
+
+    static WebTlsConfig ensureWebTlsKeystore(File homeDir, boolean allowTailscale) throws IOException {
+        Path certsDir = homeDir.toPath().resolve("certs").toAbsolutePath().normalize();
+        Files.createDirectories(certsDir);
+        try {
+            Files.setPosixFilePermissions(certsDir, PosixFilePermissions.fromString("rwx------"));
+        } catch (UnsupportedOperationException | IOException ignored) {
+        }
+
+        Path keystorePath = certsDir.resolve("kompile-web.p12");
+        Path tailscaleMarker = certsDir.resolve("kompile-web.tailscale-dns");
+        String tailscaleDns = allowTailscale ? detectTailscaleDnsName() : null;
+
+        if (Files.isRegularFile(keystorePath) && Files.size(keystorePath) > 0) {
+            boolean alreadyTailscale = Files.isRegularFile(tailscaleMarker)
+                    && tailscaleDns != null
+                    && tailscaleDns.equalsIgnoreCase(Files.readString(tailscaleMarker, StandardCharsets.UTF_8).trim());
+            if (alreadyTailscale) {
+                return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, tailscaleDns, true);
+            }
+            if (tailscaleDns == null) {
+                return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, resolveLocalHostName(), false);
+            }
+        }
+
+        if (tailscaleDns != null && tryGenerateTailscalePkcs12(certsDir, keystorePath, tailscaleDns)) {
+            Files.writeString(tailscaleMarker, tailscaleDns + "\n", StandardCharsets.UTF_8);
+            return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, tailscaleDns, true);
+        }
+
+        if (Files.isRegularFile(keystorePath) && Files.size(keystorePath) > 0) {
+            String host = tailscaleDns != null ? tailscaleDns : resolveLocalHostName();
+            return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, host, false);
+        }
+
+        String primaryHost = tailscaleDns != null ? tailscaleDns : resolveLocalHostName();
+        generateSelfSignedPkcs12(keystorePath, primaryHost, tailscaleDns);
+        Files.deleteIfExists(tailscaleMarker);
+        return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, primaryHost, false);
+    }
+
+    private static String detectTailscaleDnsName() {
+        try {
+            Process p = new ProcessBuilder("tailscale", "status", "--json")
+                    .redirectErrorStream(true)
+                    .start();
+            boolean finished = p.waitFor(3, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                return null;
+            }
+            if (p.exitValue() != 0) {
+                return null;
+            }
+            String json = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            JsonNode root = new ObjectMapper().readTree(json);
+            String dns = root.path("Self").path("DNSName").asText("").trim();
+            if (dns.endsWith(".")) {
+                dns = dns.substring(0, dns.length() - 1);
+            }
+            return dns.isBlank() ? null : dns;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean tryGenerateTailscalePkcs12(Path certsDir, Path keystorePath, String dnsName) {
+        try {
+            Path crt = certsDir.resolve("tailscale.crt");
+            Path key = certsDir.resolve("tailscale.key");
+            Process certProc = new ProcessBuilder(
+                    "tailscale", "cert",
+                    "--cert-file", crt.toString(),
+                    "--key-file", key.toString(),
+                    dnsName)
+                    .redirectErrorStream(true)
+                    .start();
+            if (!certProc.waitFor(15, TimeUnit.SECONDS) || certProc.exitValue() != 0) {
+                certProc.destroyForcibly();
+                return false;
+            }
+            if (!Files.isRegularFile(crt) || !Files.isRegularFile(key)) {
+                return false;
+            }
+            Path tmpP12 = certsDir.resolve("kompile-web.p12.tmp");
+            Files.deleteIfExists(tmpP12);
+            Process pkcsProc = new ProcessBuilder(
+                    "openssl", "pkcs12", "-export",
+                    "-in", crt.toString(),
+                    "-inkey", key.toString(),
+                    "-out", tmpP12.toString(),
+                    "-name", WEB_TLS_KEY_ALIAS,
+                    "-passout", "pass:" + WEB_TLS_KEYSTORE_PASSWORD)
+                    .redirectErrorStream(true)
+                    .start();
+            if (!pkcsProc.waitFor(10, TimeUnit.SECONDS) || pkcsProc.exitValue() != 0 || !Files.isRegularFile(tmpP12)) {
+                pkcsProc.destroyForcibly();
+                Files.deleteIfExists(tmpP12);
+                return false;
+            }
+            Files.move(tmpP12, keystorePath, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.setPosixFilePermissions(keystorePath, PosixFilePermissions.fromString("rw-------"));
+            } catch (UnsupportedOperationException | IOException ignored) {
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static void generateSelfSignedPkcs12(Path keystorePath, String primaryHost, String tailscaleDns) throws IOException {
+        String keytool = resolveKeytoolExecutable();
+        String san = buildSanExtension(primaryHost, tailscaleDns);
+        Files.deleteIfExists(keystorePath);
+        List<String> cmd = List.of(
+                keytool,
+                "-genkeypair",
+                "-alias", WEB_TLS_KEY_ALIAS,
+                "-keyalg", "RSA",
+                "-keysize", "2048",
+                "-storetype", "PKCS12",
+                "-keystore", keystorePath.toAbsolutePath().toString(),
+                "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                "-keypass", WEB_TLS_KEYSTORE_PASSWORD,
+                "-validity", "825",
+                "-dname", "CN=" + (primaryHost == null || primaryHost.isBlank() ? "localhost" : primaryHost) + ", O=Kompile Local",
+                "-ext", "SAN=" + san);
+        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        String output;
+        try {
+            boolean done = p.waitFor(20, TimeUnit.SECONDS);
+            output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (!done || p.exitValue() != 0 || !Files.isRegularFile(keystorePath)) {
+                p.destroyForcibly();
+                throw new IOException("Failed to generate HTTPS keystore via keytool (exit " + (done ? p.exitValue() : -1) + "): " + output);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            p.destroyForcibly();
+            throw new IOException("Interrupted while generating HTTPS keystore", e);
+        }
+        try {
+            Files.setPosixFilePermissions(keystorePath, PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException | IOException ignored) {
+        }
+    }
+
+    private static String resolveKeytoolExecutable() {
+        String javaExe = JavaRuntimeLocator.javaExecutable();
+        if (javaExe != null && !javaExe.isBlank()) {
+            Path javaPath = Path.of(javaExe);
+            Path binDir = javaPath.getParent();
+            if (binDir != null) {
+                boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+                Path candidate = binDir.resolve(isWin ? "keytool.exe" : "keytool");
+                if (Files.isExecutable(candidate)) {
+                    return candidate.toAbsolutePath().toString();
+                }
+            }
+        }
+        return "keytool";
+    }
+
+    private static String resolveLocalHostName() {
+        try {
+            String host = InetAddress.getLocalHost().getHostName();
+            if (host != null && !host.isBlank()) {
+                return host.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return "localhost";
+    }
+
+    private static String buildSanExtension(String primaryHost, String tailscaleDns) {
+        Set<String> entries = new LinkedHashSet<>();
+        entries.add("dns:localhost");
+        entries.add("ip:127.0.0.1");
+        if (primaryHost != null && !primaryHost.isBlank() && !primaryHost.contains(",")) {
+            entries.add("dns:" + primaryHost.trim());
+        }
+        if (tailscaleDns != null && !tailscaleDns.isBlank() && !tailscaleDns.contains(",")) {
+            entries.add("dns:" + tailscaleDns.trim());
+        }
+        try {
+            Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+            while (nics != null && nics.hasMoreElements()) {
+                NetworkInterface nic = nics.nextElement();
+                if (!nic.isUp() || nic.isLoopback()) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = nic.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                        entries.add("ip:" + addr.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return String.join(",", entries);
     }
 
     // ─── Project mode (existing behavior) ──────────────────────────────────────
@@ -974,6 +1254,8 @@ public class WebCommand implements Callable<Integer> {
                     "http://localhost:" + stagingPort));
             appArgs.add("--kompile.staging.port=" + stagingPort);
         }
+        WebTlsConfig tlsConfig = applyHttpsIfRequested(Info.homeDirectory(), effectivePort, appArgs);
+        printTlsSummary(tlsConfig, effectivePort);
 
         if (daemon) {
             int exit = launchDaemon(
@@ -1403,6 +1685,12 @@ public class WebCommand implements Callable<Integer> {
                 defaultValue = "false")
         private boolean daemon;
 
+        @Option(names = {"--https", "--tls"},
+                description = "Serve over HTTPS (required by browsers to expose WebGPU navigator.gpu on non-localhost Tailscale/LAN URLs). " +
+                        "Uses `tailscale cert` when available, otherwise generates a local PKCS12 certificate at ~/.kompile/certs/kompile-web.p12.",
+                defaultValue = "false")
+        private boolean https;
+
         @Option(names = {"--jvm-args"},
                 description = "Additional JVM arguments for the web application (comma-separated)",
                 split = ",")
@@ -1421,6 +1709,10 @@ public class WebCommand implements Callable<Integer> {
             return daemon;
         }
 
+        boolean isHttps() {
+            return https;
+        }
+
         @Override
         public Integer call() throws Exception {
             WebCommand delegate = new WebCommand();
@@ -1432,6 +1724,7 @@ public class WebCommand implements Callable<Integer> {
             delegate.rebuild = this.rebuild;
             delegate.noOpenBrowser = this.noOpenBrowser;
             delegate.daemon = this.daemon;
+            delegate.https = this.https;
             delegate.jvmArgs = this.jvmArgs;
             delegate.javacppPlatform = this.javacppPlatform;
             delegate.mavenHome = this.mavenHome;

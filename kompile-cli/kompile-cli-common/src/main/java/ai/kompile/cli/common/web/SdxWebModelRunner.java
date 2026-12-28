@@ -396,7 +396,7 @@ public final class SdxWebModelRunner implements AutoCloseable {
     private void serveModelWithRange(HttpExchange exchange, boolean headOnly) throws IOException {
         long totalLen = Files.size(modelSdz);
         Headers resp = exchange.getResponseHeaders();
-        addSecurityHeaders(resp);
+        addSubresourceSecurityHeaders(resp);
         resp.set("Content-Type", "application/octet-stream");
         resp.set("Accept-Ranges", "bytes");
 
@@ -456,7 +456,11 @@ public final class SdxWebModelRunner implements AutoCloseable {
             HttpExchange exchange, int status, String contentType, byte[] body, boolean headOnly)
             throws IOException {
         Headers resp = exchange.getResponseHeaders();
-        addSecurityHeaders(resp);
+        if (contentType != null && contentType.toLowerCase(Locale.ROOT).startsWith("text/html")) {
+            addDocumentSecurityHeaders(exchange, resp);
+        } else {
+            addSubresourceSecurityHeaders(resp);
+        }
         resp.set("Content-Type", contentType);
         if (headOnly) {
             resp.set("Content-Length", Integer.toString(body.length));
@@ -469,10 +473,77 @@ public final class SdxWebModelRunner implements AutoCloseable {
         }
     }
 
-    private static void addSecurityHeaders(Headers headers) {
+    private static void addDocumentSecurityHeaders(HttpExchange exchange, Headers headers) {
         headers.set("Cache-Control", "no-store");
-        headers.set("Cross-Origin-Opener-Policy", "same-origin");
-        headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+        if (isTrustworthyOrigin(exchange)) {
+            headers.set("Cross-Origin-Opener-Policy", "same-origin");
+            headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+        }
+    }
+
+    private static void addSubresourceSecurityHeaders(Headers headers) {
+        headers.set("Cache-Control", "no-store");
+        headers.set("Cross-Origin-Resource-Policy", "same-origin");
+    }
+
+    private static boolean isTrustworthyOrigin(HttpExchange exchange) {
+        if (exchange == null) {
+            return true;
+        }
+        Headers reqHeaders = exchange.getRequestHeaders();
+        if (reqHeaders != null) {
+            String forwardedProto = reqHeaders.getFirst("X-Forwarded-Proto");
+            if (forwardedProto != null && !forwardedProto.isBlank()) {
+                String first = forwardedProto.split(",")[0].trim();
+                if ("https".equalsIgnoreCase(first)) {
+                    return true;
+                }
+            }
+            String forwarded = reqHeaders.getFirst("Forwarded");
+            if (forwarded != null && forwarded.toLowerCase(Locale.ROOT).contains("proto=https")) {
+                return true;
+            }
+            String host = reqHeaders.getFirst("X-Forwarded-Host");
+            if (host == null || host.isBlank()) {
+                host = reqHeaders.getFirst("Host");
+            }
+            if (host != null && !host.isBlank()) {
+                return isLoopbackHost(host);
+            }
+        }
+        InetSocketAddress local = exchange.getLocalAddress();
+        return local != null && local.getAddress() != null && local.getAddress().isLoopbackAddress();
+    }
+
+    /**
+     * Returns true when the given {@code Host} header or hostname refers to a browser-trustworthy
+     * loopback origin ({@code localhost}, {@code *.localhost}, {@code 127.0.0.1}, or {@code ::1}).
+     */
+    public static boolean isLoopbackHost(String rawHost) {
+        if (rawHost == null || rawHost.isBlank()) {
+            return false;
+        }
+        String host = rawHost.split(",")[0].trim().toLowerCase(Locale.ROOT);
+        if (host.startsWith("[")) {
+            int close = host.indexOf(']');
+            if (close > 1) {
+                host = host.substring(1, close);
+            }
+        } else {
+            int firstColon = host.indexOf(':');
+            int lastColon = host.lastIndexOf(':');
+            if (firstColon > 0 && firstColon == lastColon) {
+                host = host.substring(0, firstColon);
+            }
+        }
+        if (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        return "localhost".equals(host)
+                || host.endsWith(".localhost")
+                || "127.0.0.1".equals(host)
+                || "::1".equals(host)
+                || "0:0:0:0:0:0:0:1".equals(host);
     }
 
     private static String normalizeRoute(String route) {

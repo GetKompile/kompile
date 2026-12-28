@@ -22,6 +22,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SdxWebModelRunnerTest {
@@ -69,6 +71,9 @@ class SdxWebModelRunnerTest {
             HttpURLConnection wasmConn = (HttpURLConnection) new URL(runner.url() + "pkg/sdx_web_runtime_bg.wasm").openConnection();
             assertEquals(200, wasmConn.getResponseCode());
             assertEquals("application/wasm", wasmConn.getContentType());
+            assertEquals("same-origin", wasmConn.getHeaderField("Cross-Origin-Resource-Policy"));
+            assertNull(wasmConn.getHeaderField("Cross-Origin-Opener-Policy"));
+            assertNull(wasmConn.getHeaderField("Cross-Origin-Embedder-Policy"));
             byte[] wasm = wasmConn.getInputStream().readAllBytes();
             assertEquals(0x00, wasm[0]);
             assertEquals('a', wasm[1]);
@@ -78,7 +83,16 @@ class SdxWebModelRunnerTest {
             HttpURLConnection rangeConn = (HttpURLConnection) new URL(runner.url() + "model.sdz").openConnection();
             rangeConn.setRequestProperty("Range", "bytes=0-15");
             assertEquals(206, rangeConn.getResponseCode());
+            assertEquals("same-origin", rangeConn.getHeaderField("Cross-Origin-Resource-Policy"));
+            assertNull(rangeConn.getHeaderField("Cross-Origin-Opener-Policy"));
             assertEquals(16, rangeConn.getInputStream().readAllBytes().length);
+
+            assertTrue(SdxWebModelRunner.isLoopbackHost("localhost:8081"));
+            assertTrue(SdxWebModelRunner.isLoopbackHost("127.0.0.1:8081"));
+            assertTrue(SdxWebModelRunner.isLoopbackHost("[::1]:8081"));
+            assertTrue(SdxWebModelRunner.isLoopbackHost("app.localhost"));
+            assertFalse(SdxWebModelRunner.isLoopbackHost("fedora.tail883e56.ts.net:8081"));
+            assertFalse(SdxWebModelRunner.isLoopbackHost("100.76.202.79:8081"));
         }
     }
 }

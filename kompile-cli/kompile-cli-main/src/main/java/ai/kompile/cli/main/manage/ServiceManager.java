@@ -32,12 +32,18 @@ import java.io.File;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeoutException;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * Manages the lifecycle of Kompile components (start, stop, status, restart).
@@ -345,9 +351,17 @@ public class ServiceManager {
         }
         // Non-persona services do not mount /api/setup/status. Probe their
         // stable read endpoints after the shared Kompile readiness check.
-        return probeHealthEndpoint(baseUrl + "/api/staging/models", timeoutMs)
+        if (probeHealthEndpoint(baseUrl + "/api/staging/models", timeoutMs)
                 || probeHealthEndpoint(baseUrl + "/health", timeoutMs)
-                || probeHealthEndpoint(baseUrl + "/", timeoutMs);
+                || probeHealthEndpoint(baseUrl + "/", timeoutMs)) {
+            return true;
+        }
+        // Also support services launched with --https / --tls on loopback.
+        String httpsBase = "https://127.0.0.1:" + port;
+        return probeLoopbackHttpsHealthEndpoint(httpsBase + "/api/setup/status", timeoutMs)
+                || probeLoopbackHttpsHealthEndpoint(httpsBase + "/api/staging/models", timeoutMs)
+                || probeLoopbackHttpsHealthEndpoint(httpsBase + "/health", timeoutMs)
+                || probeLoopbackHttpsHealthEndpoint(httpsBase + "/", timeoutMs);
     }
 
     private boolean probeHealthEndpoint(String endpoint, int timeoutMs) {
@@ -363,6 +377,38 @@ public class ServiceManager {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private boolean probeLoopbackHttpsHealthEndpoint(String endpoint, int timeoutMs) {
+        try {
+            URL url = new URL(endpoint);
+            String host = url.getHost();
+            if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host)) {
+                return false;
+            }
+            HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
+            conn.setSSLSocketFactory(loopbackHealthSslContext().getSocketFactory());
+            conn.setHostnameVerifier((hostname, session) ->
+                    "127.0.0.1".equals(hostname) || "localhost".equalsIgnoreCase(hostname));
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            int responseCode = conn.getResponseCode();
+            conn.disconnect();
+            return responseCode >= 200 && responseCode < 300;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static SSLContext loopbackHealthSslContext() throws Exception {
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new TrustManager[]{new X509TrustManager() {
+            @Override public void checkClientTrusted(X509Certificate[] chain, String authType) { }
+            @Override public void checkServerTrusted(X509Certificate[] chain, String authType) { }
+            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        }}, new SecureRandom());
+        return ctx;
     }
 
     /**

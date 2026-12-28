@@ -184,36 +184,47 @@ export class BrowserWebGpuChatService {
   }
 
   /**
-   * Explain precisely why WebGPU is unavailable (insecure HTTP origin vs disabled Chrome/Linux
-   * Vulkan flag vs missing GPU adapter) instead of blaming browser version.
+   * Diagnose the exact reason WebGPU cannot initialize (insecure HTTP origin / cross-origin iframe /
+   * disabled Chrome Linux Vulkan flag / null GPU adapter) without ever emitting a generic
+   * "unsupported browser" error.
    */
   private async diagnoseWebGpuUnavailable(): Promise<string> {
+    const origin = typeof window !== 'undefined' && window.location ? window.location.origin : 'this origin';
+    const port = typeof window !== 'undefined' && window.location && window.location.port ? window.location.port : '8081';
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
-      const origin = window.location?.origin || 'this origin';
-      return `WebGPU is hidden by the browser because ${origin} is not a secure context (plain HTTP). `
-        + `Open over https:// (e.g. Tailscale Serve) or http://localhost, or allow ${origin} in `
-        + `chrome://flags/#unsafely-treat-insecure-origin-as-secure and relaunch Chrome.`;
+      return `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on HTTPS or http://localhost. `
+        + `Run 'kompile web --https' (or 'tailscale serve https / http://127.0.0.1:${port}'), open http://localhost:${port}, `
+        + `or add ${origin} to chrome://flags/#unsafely-treat-insecure-origin-as-secure and relaunch Chrome.`;
     }
     const gpu = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { gpu?: { requestAdapter?: (opts?: unknown) => Promise<unknown> } }).gpu
       : undefined;
     if (!gpu) {
-      return 'WebGPU (navigator.gpu) is disabled in this browser. On Linux (including AMD APUs / Mesa RADV), '
-        + 'enable chrome://flags/#enable-unsafe-webgpu and chrome://flags/#enable-vulkan, verify chrome://gpu, '
-        + 'and relaunch Chrome.';
+      let inIframe = false;
+      try {
+        inIframe = typeof window !== 'undefined' && window.self !== window.top;
+      } catch {
+        inIframe = true;
+      }
+      if (inIframe) {
+        return `WebGPU blocked inside cross-origin iframe (${origin}): open the Web Harness directly in a top-level tab.`;
+      }
+      return `Secure context OK (${origin}), but Chrome has navigator.gpu disabled on this OS/GPU. `
+        + `Check chrome://gpu and enable chrome://flags/#enable-unsafe-webgpu + chrome://flags/#enable-vulkan `
+        + `(required on Linux / AMD APU Mesa RADV), then relaunch Chrome.`;
     }
     if (typeof gpu.requestAdapter === 'function') {
       try {
-        const adapter = await gpu.requestAdapter();
+        const adapter = (await gpu.requestAdapter({ powerPreference: 'high-performance' }))
+          || (await gpu.requestAdapter());
         if (!adapter) {
-          return 'navigator.gpu is present, but no WebGPU GPU adapter was returned (common on Linux AMD APUs '
-            + 'if Vulkan/RADV is disabled or blocklisted in Chrome). Check chrome://gpu and enable '
-            + 'chrome://flags/#enable-unsafe-webgpu + chrome://flags/#enable-vulkan (or launch with '
-            + '--enable-features=Vulkan).';
+          return `Secure context OK (${origin}) and navigator.gpu is exposed, but Chrome returned no WebGPU adapter `
+            + `(common on AMD APUs when Vulkan/RADV is disabled or blocklisted). Check chrome://gpu and enable `
+            + `chrome://flags/#enable-vulkan + chrome://flags/#ignore-gpu-blocklist (or launch with --enable-features=Vulkan).`;
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        return `WebGPU adapter request failed: ${msg}`;
+        return `WebGPU adapter request failed on ${origin}: ${msg}`;
       }
     }
     return '';
@@ -337,6 +348,13 @@ export class BrowserWebGpuChatService {
   async loadFromFile(file: File, planEntry = 'plan.bin'): Promise<BrowserWebGpuPlanSummary> {
     this.unloadModel();
     const label = file.name || 'local-file.sdz';
+    if (!this.wasmModuleLoader) {
+      const diag = await this.diagnoseWebGpuUnavailable();
+      if (diag) {
+        this.patchState({ status: 'error', modelId: label, error: diag, detail: diag });
+        throw new Error(diag);
+      }
+    }
     this.patchState({
       status: 'loading',
       modelId: label,
