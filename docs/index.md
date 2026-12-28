@@ -94,6 +94,8 @@ Plain vector search breaks down when an answer spans multiple documents, involve
 - **Walkable reasoning traces & gap analysis:** Every verdict produces an inspectable proof tree citing exact sources, rules, and rebuttals — and when a claim is `UNKNOWN`, gap analysis names the exact missing facts needed to resolve it.
 - **Visual decision workbenches:** Launch **[Contextual Intelligence (`:8083`)](/getting-started/contextual-intelligence-walkthrough)** to explore graphs, filter ambiguous/conflicted records, and edit facts or rules — or use **[Krucible](/krucible/)** for a dedicated plain-English analyst harness.
 
+![Kompile Contextual Intelligence Knowledge Graph Explorer](/images/sub-apps/ci-explore.png)
+
 **Next step:** **[Explore Hybrid Reasoning →](/concepts/hybrid-reasoning)** · **[Reasoning Traces & Explainability →](/concepts/reasoning-traces)** · **[Ontologies & Fuzzy Types →](/concepts/ontologies-and-type-schemas)** · **[118-Suite Benchmarks →](/concepts/graph-benchmarks)**
 
 ---
@@ -105,6 +107,8 @@ Before agents can research or decide, they need clean, structured data from wher
 - **Zero-LLM deterministic table projection:** Spreadsheets and tables project directly into structured table and row graph entities in seconds so agents compute exact counts, sums, and filtered rollups deterministically instead of miscounting raw text.
 - **Scoped Fact Sheets & live connectors:** Organize sources into domain-scoped **[Fact Sheets](/concepts/fact-sheets)** and pull from Google, Microsoft, Notion, Obsidian, Slack, Discord, Jira, Confluence, and 11 read-only ERPs behind encrypted local credentials.
 - **Scheduled team crawls:** Add **[Crawl Manager (`:8082`)](/getting-started/crawl-manager-walkthrough)** when you need recurring crawl pools, job scheduling, and shared team indices.
+
+![Kompile Crawl Manager New Crawl configuration wizard](/images/sub-apps/crawl-manager-new-crawl.png)
 
 **Next step:** **[Crawling PDFs & Knowledge Graphs →](/getting-started/pdf-crawl-graph-walkthrough)** · **[Data Wrangling & Messy Catalogs →](/getting-started/data-wrangling-and-logistics)** · **[Fact Sheets →](/concepts/fact-sheets)** · **[Integrations →](/concepts/integrations)**
 
@@ -118,6 +122,8 @@ Keep the coding CLIs your team already runs — **Claude Code, Codex, OpenCode, 
 - **Mechanical verification & PR review:** Pre-tool **Enforcer** rules block banned commands, fail-closed **LSP checks** verify every touched file, **Test Milestones** track pass/fail baselines, and **[Coding Tools (`:8084`)](/coding/)** provides a dedicated browser UI for diffs, Drafts, and build provenance.
 - **Zero quota waste on raw logs:** Oversized build and test outputs are cached out-of-band as paged handles so agents pull only the error lines instead of burning context and rate limits.
 
+![Kompile Coding Tools Pull Requests and Conversation Reviews](/images/sub-apps/coding-tools-reviews.png)
+
 **Next step:** **[Explore Coding Tools (:8084) →](/coding/)** · **[24/7 Software Factories →](/getting-started/software-factories)** · **[Quickstarts for Claude, Codex, OpenCode & Hermes →](/getting-started/quickstarts)**
 
 ---
@@ -129,6 +135,8 @@ Run open-weight models directly on your own hardware — with no mandatory cloud
 - **Frontier orchestration + local execution:** Use a frontier model to supervise complex crawls and schema refinement while delegating bulk local extraction and everyday graph-backed queries to a small local model — or run 100% offline end-to-end.
 - **Dedicated model lifecycle (`:8090`):** Add **[Model Staging](/getting-started/model-staging-walkthrough)** when you want a browser catalog for downloading, converting, optimizing, fine-tuning, and serving local models.
 
+![Kompile Web Harness Models and Post-Training Studio](/images/web-harness/models.png)
+
 **Next step:** **[Complete Overview: Small Local Models + Graphs + Reasoning →](/getting-started/small-model-local-reasoning)** · **[Local Models & `local-runtime` →](/local-models/)** · **[Local Runtime Walkthrough →](/getting-started/local-runtime-walkthrough)**
 
 ---
@@ -136,6 +144,8 @@ Run open-weight models directly on your own hardware — with no mandatory cloud
 ## Start light — add capabilities only where needed
 
 The base install is a lightweight local CLI and browser workspace (`:8081`) with no eager model downloads and no required background servers. Add companion modules only when a workload needs them:
+
+![Kompile Web Harness multi-project workspace](/images/web-harness/workspace-landing.png)
 
 ```bash
 # 1. Install the base Kompile CLI & browser workspace (Apache-2.0)

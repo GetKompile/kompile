@@ -88,6 +88,18 @@ Krucible uses a few specific concepts to keep large catalogs organized. Here is 
 
 ## How an investigation works in four steps
 
+![Krucible Fact Sheets workspace for dropping in messy spreadsheets, PDFs, and ERP connectors](/images/sub-apps/ci-fact-sheets.png)
+
+*Step 1 — Drop in spreadsheets, CSVs, PDFs, or read-only ERP pulls inside a **Fact Sheet** (`MCP Harness Ready`).*
+
+![Krucible Category Tree and Merge/Deduplicate workspace](/images/sub-apps/ci-ontology.png)
+
+*Step 2 — Auto-detect or review your category tree (`Type Builder`), run type checks, and merge duplicate SKU/supplier names (`5. Merge & Deduplicate`).*
+
+![Krucible Ask & Logic QA workspace for citation-backed SUPPORTED/REFUTED/UNKNOWN answers](/images/sub-apps/ci-ask-qa.png)
+
+*Step 3 — Ask natural-language or logical questions (`Hybrid Multi-hop PPR`, `Causal`, `Probabilistic`) to get citation-backed `SUPPORTED`, `REFUTED`, or `UNKNOWN` verdicts.*
+
 ```text
   1. Drop In Your Files         Excel workbooks · CSV/part catalogs · PDFs · Emails · ERP pulls
          │

@@ -14,6 +14,7 @@ Kompile separates its core CLI and Web Harness (`:8081`) from optional browser c
 | Sub-Application | Default Port | Visual Guide |
 |---|---|---|
 | **Web Harness & Chat** | **`:8081`** | **[The Web Harness](../concepts/web-harness.md)** (14 screenshots across all 10 tabs & embedded terminal) |
+| **Crawl Manager** | **`:8082`** | **[Crawl Manager Walkthrough](../getting-started/crawl-manager-walkthrough.md)** (Unified Crawl-to-Graph Jobs & New Crawl Wizard) |
 | **Contextual Intelligence** | **`:8083`** | **[Contextual Intelligence Walkthrough](../getting-started/contextual-intelligence-walkthrough.md)** (Graph Explorer, `.kgraph`, Ontology, Reasoning, Ask & QA, Fact Sheets) |
 | **Coding Tools** | **`:8084`** | **[Coding Tools Overview](../coding/README.md)** (Pull Requests & Reviews, Code Explorer, Test Milestones) |
 | **Model Staging** | **`:8090`** | **[Model Staging Walkthrough](../getting-started/model-staging-walkthrough.md)** (Dashboard, Model Catalog, Model Converter) |

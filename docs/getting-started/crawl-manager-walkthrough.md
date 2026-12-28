@@ -86,6 +86,14 @@ kompile app crawl jobs
 
 You can trigger crawls either in the **`http://localhost:8082/#/crawl`** UI or from the CLI / chat:
 
+![Kompile Crawl Manager Unified Crawl-to-Graph Jobs console](/images/sub-apps/crawl-manager-jobs.png)
+
+*Crawl Manager (`/#/crawl`): monitor active and finished crawl jobs, active embedding model status (`bge-base-en-v1.5`), and source maintenance.*
+
+![Kompile Crawl Manager New Crawl configuration wizard](/images/sub-apps/crawl-manager-new-crawl.png)
+
+*New Crawl dialog: target a Fact Sheet, add local directories, URLs, or workspace connectors, tune crawl depth and document limits, and start background extraction into both the vector index and `.kgraph`.*
+
 ```bash
 # Point CLI crawl commands at Crawl Manager (:8082)
 export KOMPILE_CRAWL_MANAGER_URL=http://localhost:8082

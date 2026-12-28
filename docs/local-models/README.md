@@ -61,7 +61,9 @@ With no extra flags, the installer picks the right hardware package automaticall
 
 ## Managing local models (`kompile local-models`)
 
-`kompile local-models` handles HuggingFace discovery, downloads, local cache inspection, standalone model servers, and peer-hosted models:
+`kompile local-models` handles HuggingFace discovery, downloads, local cache inspection, standalone model servers, and peer-hosted models — with full browser parity in the Web Harness **`/#/models`** (**Models & Post-Training Studio**) tab:
+
+![Kompile Web Harness Models and Post-Training Studio](/images/web-harness/models.png)
 
 ```bash
 # 1. Search HuggingFace (defaults to GGUF-ready models; pass --no-gguf-only for all formats)

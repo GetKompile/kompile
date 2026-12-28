@@ -87,6 +87,14 @@ Before you open the workspace, here are the everyday ideas Kronicle builds aroun
 
 ## How Kronicle works in four steps {#how-kronicle-works}
 
+![Kronicle Read-Only Integrations for Obsidian Vaults, Notion, Google, Email, Slack, and Discord](/images/web-harness/integrations.png)
+
+*Connect existing Obsidian vaults, Notion pages, Google Drive, Gmail, Email (IMAP), Slack, and Discord directly through the local CredentialStore.*
+
+![Kronicle Portable Knowledge Graph (.kgraph) personal brain explorer](/images/sub-apps/ci-kgraph.png)
+
+*Keep your personal graph in one portable `.kgraph` archive on your own hardware — inspectable, searchable, and portable across machines.*
+
 ```text
   1. Capture Without Friction    Quick notes · Voice memos (Whisper) · Clippings · Scans & photos
          │                       Existing vaults & feeds (Obsidian, Notion, Google, Email, Slack, Discord)

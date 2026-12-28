@@ -46,6 +46,12 @@ Each Kompile sub-application runs as an independent, strictly isolated browser s
 
 *Interactive Knowledge Graph Explorer (`Explore`, `.kgraph`, `Ask & QA`, `Build`, `Ontology`, `Reasoning`, `Audit`, `Fact Sheets`) with node-type legends, live SSE refresh dock, and one-click companion launchers — see **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)**.*
 
+### Crawl Manager (`:8082`)
+
+![Kompile Crawl Manager Unified Crawl-to-Graph Console](/images/sub-apps/crawl-manager-jobs.png)
+
+*Dedicated managed crawl pool and ingestion console (`Crawl`, `Fact Sheets`, `Data`, `Graph`) with live encoder telemetry and multi-source crawl configuration — see **[Walkthrough: Crawl Manager (`:8082`)](./crawl-manager-walkthrough.md)**.*
+
 ### Coding Tools (`:8084`)
 
 ![Kompile Coding Tools Pull Requests and Conversation Reviews](/images/sub-apps/coding-tools-reviews.png)

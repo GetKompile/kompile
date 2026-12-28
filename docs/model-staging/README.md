@@ -17,6 +17,18 @@ See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.m
 
 Model Staging (`:8090`) integrates cleanly with Web Harness (`:8081`), Contextual Intelligence (`:8083`), Coding Tools (`:8084`), and Crawl Manager (`:8082`). The top navigation bar lets you inspect companion health and launch or jump straight to your other open Kompile workspaces with one click.
 
+![Kompile Model Staging Dashboard](/images/sub-apps/staging-dashboard.png)
+
+*Model Staging Dashboard (`/dashboard`): inspect total staged models, encoders, cross-encoders, and active role assignments across retrieval, reranking, OCR, table extraction, and document classification.*
+
+![Kompile Model Staging Model Catalog](/images/sub-apps/staging-catalog.png)
+
+*Model Catalog (`/catalog`): browse curated HuggingFace and GitHub models with one-click **Stage**, **Auto-Promote**, and **Auto-Optimization**.*
+
+![Kompile Model Staging Model Converter](/images/sub-apps/staging-convert.png)
+
+*Model Converter (`/convert`): convert ONNX, TensorFlow, or Keras models into portable SameDiff (`.sdz`) bundles with conversion job tracking.*
+
 ## The staging lifecycle
 
 Models progress through tracked lifecycle states:
