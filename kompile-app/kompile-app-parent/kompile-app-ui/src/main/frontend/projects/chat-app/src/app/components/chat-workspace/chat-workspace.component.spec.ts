@@ -959,4 +959,55 @@ describe('Chat workspace', () => {
     expect(ws.orderedOpened.map(item => item.chat.id)).toEqual(['proc-1', 'idle-1']);
     extra.destroy();
   });
+
+  it('auto-connects from Kourier deep-link query params for local, native, and remote peer sessions', () => {
+    const ws = fixture.componentInstance;
+
+    // 1. Local already-loaded chat opens directly without extra HTTP calls.
+    ws.connectFromQueryParams({ peer: 'local', source: 'kompile', sessionId: 'c1', autoConnect: '1' });
+    expect(ws.activeId).toBe('c1');
+
+    // 2. Unloaded native vendor chat calls POST /workspace/native/open and opens it.
+    ws.connectFromQueryParams({
+      peer: 'local',
+      source: 'codex',
+      sessionId: 'codex-unloaded-9',
+      workingDirectory: '/projects/two',
+      title: 'Unloaded Codex',
+      autoConnect: '1'
+    });
+    const nativeReq = http.expectOne(r => r.method === 'POST' && r.url.endsWith('/workspace/native/open'));
+    expect(nativeReq.request.body).toEqual(jasmine.objectContaining({
+      source: 'codex',
+      sessionId: 'codex-unloaded-9',
+      workingDirectory: '/projects/two'
+    }));
+    nativeReq.flush({
+      project: { ...projects[1], chats: [...projects[1].chats, { id: 'codex-ref-9', name: 'Unloaded Codex', nativeSource: 'codex', nativeSessionId: 'codex-unloaded-9' }] },
+      chat: { id: 'codex-ref-9', name: 'Unloaded Codex', nativeSource: 'codex', nativeSessionId: 'codex-unloaded-9' }
+    });
+    expect(ws.activeId).toBe('codex-ref-9');
+
+    // 3. Remote peer chat calls POST /workspace/peer/resume and opens the writable resumed session.
+    ws.connectFromQueryParams({
+      peer: 'dgx-spark',
+      source: 'claude-code',
+      sessionId: 'remote-blocked-7',
+      workingDirectory: '/projects/two',
+      title: 'Blocked GPU run',
+      autoConnect: '1'
+    });
+    const resumeReq = http.expectOne(r => r.method === 'POST' && r.url.endsWith('/workspace/peer/resume'));
+    expect(resumeReq.request.body).toEqual(jasmine.objectContaining({
+      peer: 'dgx-spark',
+      source: 'claude-code',
+      sessionId: 'remote-blocked-7'
+    }));
+    resumeReq.flush({
+      project: { ...projects[1], chats: [...projects[1].chats, { id: 'resumed-remote-7', name: 'Blocked GPU run', route: 'peer:dgx-spark' }] },
+      chat: { id: 'resumed-remote-7', name: 'Blocked GPU run', route: 'peer:dgx-spark' },
+      peer: 'dgx-spark'
+    });
+    expect(ws.activeId).toBe('resumed-remote-7');
+  });
 });

@@ -44,7 +44,7 @@ import {
 } from '../create-fact-sheet-dialog/create-fact-sheet-dialog.component';
 
 /** One entry in the shell's top-level tab bar. */
-export type ShellPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence' | 'coding-tools';
+export type ShellPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence' | 'coding-tools' | 'kourier';
 
 export interface ShellNavItem {
   /** Visible tab text. */
@@ -154,6 +154,8 @@ export class AppShellComponent implements OnInit, OnDestroy {
         return appId === 'contextual-intelligence';
       case 'coding-tools':
         return appId === 'coding-tools';
+      case 'kourier':
+        return appId === 'kourier';
       case 'crawl':
         return appId === 'crawl-manager';
       default:
@@ -353,7 +355,8 @@ export class AppShellComponent implements OnInit, OnDestroy {
     // Subscribe to config updates from the backend
     const configSub = this.configService.config$.subscribe(config => {
       this.updateFavicon(config.faviconUrl);
-      this.harnessMode = config.mode === 'harness' || config.mode === 'coding-tools' || this.persona === 'coding-tools';
+      this.harnessMode = config.mode === 'harness' || config.mode === 'coding-tools' || config.mode === 'kourier'
+        || this.persona === 'coding-tools' || this.persona === 'kourier';
     });
     this.subscriptions.push(configSub);
 
@@ -390,7 +393,8 @@ export class AppShellComponent implements OnInit, OnDestroy {
     // harness and standalone personas never fire requests to unmounted RAG/ingest endpoints.
     const initFullBackend = (cfg?: { mode?: string; ingestAvailable?: boolean }) => {
       const mode = cfg?.mode;
-      this.harnessMode = mode === 'harness' || mode === 'coding-tools' || this.persona === 'coding-tools';
+      this.harnessMode = mode === 'harness' || mode === 'coding-tools' || mode === 'kourier'
+        || this.persona === 'coding-tools' || this.persona === 'kourier';
       if (this.harnessMode || this.fullBackendInitialized) return;
       this.fullBackendInitialized = true;
       this.loadFactSheets();

@@ -111,12 +111,9 @@ public final class PeerLogClient {
                                           int offset,
                                           int limit) throws IOException {
         String cleanPeer = validatePeerName(peerName);
-        ObjectNode peer = loadTlsPeer(kompileHome, cleanPeer);
-        String address = peer.path("address").asText("");
-        String fingerprint = peer.path("fingerprint").asText("");
-        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
-        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
-                .withTimeouts(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)) {
+        loadTlsPeer(kompileHome, cleanPeer);
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                kompileHome, cleanPeer, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, 1, true)) {
             ObjectNode req = SyncProtocol.request(1, PeerLogHandler.OP_LOGS_LIST)
                     .put("scope", scope == null || scope.isBlank() ? ProcessLogBrowser.SCOPE_ALL : scope)
                     .put("query", query == null ? "" : query)
@@ -299,12 +296,9 @@ public final class PeerLogClient {
         if (remoteLogId == null || remoteLogId.isBlank()) {
             throw new IllegalArgumentException("logId is required.");
         }
-        ObjectNode peer = loadTlsPeer(kompileHome, cleanPeer);
-        String address = peer.path("address").asText("");
-        String fingerprint = peer.path("fingerprint").asText("");
-        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
-        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
-                .withTimeouts(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)) {
+        loadTlsPeer(kompileHome, cleanPeer);
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                kompileHome, cleanPeer, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, 1, true)) {
             ObjectNode req = SyncProtocol.request(1, PeerLogHandler.OP_LOG_READ)
                     .put("logId", remoteLogId.trim())
                     .put("mode", mode == null || mode.isBlank() ? ProcessLogBrowser.MODE_TAIL : mode);
@@ -358,12 +352,9 @@ public final class PeerLogClient {
             throw new IllegalArgumentException("out is required.");
         }
         int safeChunk = Math.max(1, Math.min(chunkBytes, PeerLogHandler.MAX_CHUNK_BYTES));
-        ObjectNode peer = loadTlsPeer(kompileHome, cleanPeer);
-        String address = peer.path("address").asText("");
-        String fingerprint = peer.path("fingerprint").asText("");
-        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
-        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
-                .withTimeouts(CONNECT_TIMEOUT_MS, Math.max(READ_TIMEOUT_MS, 30_000))) {
+        loadTlsPeer(kompileHome, cleanPeer);
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                kompileHome, cleanPeer, CONNECT_TIMEOUT_MS, Math.max(READ_TIMEOUT_MS, 30_000), 1, true)) {
             long offset = 0L;
             long written = 0L;
             int reqId = 1;

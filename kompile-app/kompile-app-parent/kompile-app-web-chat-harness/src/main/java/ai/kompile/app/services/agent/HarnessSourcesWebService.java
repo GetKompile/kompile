@@ -23,7 +23,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -34,6 +39,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -41,12 +47,17 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -119,10 +130,25 @@ public class HarnessSourcesWebService {
     private final Map<String, CachedNode> readCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<ObjectNode>> inFlightReads = new ConcurrentHashMap<>();
     private volatile long lastPeersDirSignature = Long.MIN_VALUE;
+    private static final Logger log = LoggerFactory.getLogger(HarnessSourcesWebService.class);
+    private static final String LISTENER_CONFIG_FILE = "listener-config.json";
     private final Map<String, LocalModelDownloadJob> downloadJobs = new ConcurrentHashMap<>();
     private final Map<String, LocalModelStartJob> startJobs = new ConcurrentHashMap<>();
     private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
     private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
+    private final AtomicBoolean listenerRestartScheduled = new AtomicBoolean(false);
+    private final AtomicInteger consecutiveListenerRestarts = new AtomicInteger(0);
+    private final ScheduledExecutorService peerWatchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "kompile-web-peer-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile boolean shuttingDown = false;
+    private volatile boolean userStoppedListener = false;
+    private volatile long listenerStartedAtMs = 0L;
+    private volatile long watchdogInitialBackoffMs = 2_000L;
+    @Value("${kompile.peer.auto-reconnect:true}")
+    private volatile boolean autoReconnectOnReady = true;
     @Autowired(required = false) private HarnessAuthWebService authWorker;
     @Autowired(required = false) private KompileCliHarnessClient harnessClient;
 
@@ -566,6 +592,16 @@ public class HarnessSourcesWebService {
 
     public ObjectNode peerStatus(String name) throws IOException {
         return runJson(List.of("peer", "status", validateName(name, "name")));
+    }
+
+    public ObjectNode reconnectPeers(String peerName) throws IOException {
+        List<String> args = new ArrayList<>(List.of("peer", "reconnect"));
+        if (peerName != null && !peerName.isBlank()) {
+            args.add(validateName(peerName, "peer"));
+        }
+        ObjectNode out = runJson(args);
+        readCache.clear();
+        return out;
     }
 
     public ObjectNode peerArtifacts(String name) throws IOException {
@@ -2674,10 +2710,18 @@ public class HarnessSourcesWebService {
         Path stateFile = home.resolve("peer").resolve("listener.json");
         Files.createDirectories(logFile.getParent());
 
+        userStoppedListener = false;
+        shuttingDown = false;
+        saveManagedListenerConfig(home, buildManagedListenerConfig(
+                validBind, validPort, validComponents, validSearchOnly,
+                allowSearch, allowArtifacts, allowModels, allowDelete, allowJudge, broadcast, true));
+
         Process child = detachedLauncher.start(cliArgs, logFile);
         if (child != null) {
             managedListenerProcess.set(child);
+            listenerStartedAtMs = System.currentTimeMillis();
             ensureListenerShutdownHook();
+            child.onExit().thenRun(() -> onManagedListenerExited(child));
         }
         long deadline = System.currentTimeMillis() + 8_000L;
         while (System.currentTimeMillis() < deadline) {
@@ -2715,6 +2759,8 @@ public class HarnessSourcesWebService {
     }
 
     public ObjectNode stopPeerListener() throws IOException {
+        userStoppedListener = true;
+        markManagedListenerConfigStopped(effectiveHome());
         Process tracked = managedListenerProcess.getAndSet(null);
         ObjectNode stopped = runJson(List.of("peer", "stop", "--yes"));
         if (tracked != null && tracked.isAlive()) {
@@ -2729,11 +2775,275 @@ public class HarnessSourcesWebService {
     }
 
     /**
+     * Automatically restores the managed peer listener (if it was active before the server shut
+     * down) and triggers bilateral peer reconnection when the web server finishes starting.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void onApplicationReadyRestorePeers() {
+        if (!autoReconnectOnReady || !enableReadCache || shuttingDown) {
+            return;
+        }
+        try {
+            peerWatchdog.execute(this::restoreAndReconnectPeersOnStartup);
+        } catch (RuntimeException ignored) {
+            // Watchdog already shut down.
+        }
+    }
+
+    /** Package-private test hook to shorten watchdog backoff in unit tests. */
+    void setWatchdogInitialBackoffMs(long backoffMs) {
+        this.watchdogInitialBackoffMs = Math.max(25L, backoffMs);
+    }
+
+    private void restoreAndReconnectPeersOnStartup() {
+        if (shuttingDown || userStoppedListener) return;
+        try {
+            restoreManagedListenerIfConfigured();
+        } catch (Exception ex) {
+            log.warn("Auto-restore of peer listener on startup failed (will retry): {}", ex.getMessage());
+            scheduleListenerAutoRestart(0);
+        }
+        if (hasConfiguredPeers(effectiveHome())) {
+            scheduleStartupPeerReconnect(0);
+        }
+    }
+
+    /**
+     * Restores the peer listener from {@code peer/listener-config.json} (or a stale crashed
+     * {@code peer/listener.json}) if {@code autoStart=true} and no live listener is already running.
+     *
+     * @return {@code true} if a listener was started by this call.
+     */
+    boolean restoreManagedListenerIfConfigured() throws IOException {
+        if (shuttingDown || userStoppedListener) return false;
+        Path home = effectiveHome();
+        Optional<ObjectNode> cfgOpt = readSavedListenerConfig(home);
+        if (cfgOpt.isEmpty()) return false;
+        ObjectNode cfg = cfgOpt.get();
+        if (!cfg.path("autoStart").asBoolean(false)) {
+            return false;
+        }
+        ObjectNode current = peerListenerStatus();
+        if (current.path("listening").asBoolean(false)) {
+            return false;
+        }
+        startPeerListenerFromConfig(cfg);
+        return true;
+    }
+
+    private void startPeerListenerFromConfig(ObjectNode cfg) throws IOException {
+        String bind = cfg.path("bind").asText("0.0.0.0");
+        int port = cfg.path("port").asInt(7337);
+        List<String> components = readStringArray(cfg.path("components")).stream()
+                .filter(AVAILABLE_LISTENER_COMPONENTS::contains)
+                .toList();
+        List<String> searchComponents = readStringArray(cfg.path("searchableComponents")).stream()
+                .filter(AVAILABLE_LISTENER_COMPONENTS::contains)
+                .toList();
+        boolean allowSearch = cfg.path("allowSearch").asBoolean(true);
+        boolean allowArtifacts = cfg.path("allowArtifacts").asBoolean(false);
+        boolean allowDelete = cfg.path("allowDelete").asBoolean(false);
+        boolean allowJudge = cfg.path("allowJudge").asBoolean(false);
+        boolean broadcast = cfg.path("broadcast").asBoolean(true);
+        boolean allowModels = cfg.path("allowModels").asBoolean(false);
+        startPeerListener(bind, port, components, searchComponents, allowSearch,
+                allowArtifacts, allowDelete, allowJudge, true, broadcast, allowModels);
+    }
+
+    private void onManagedListenerExited(Process exitedChild) {
+        if (shuttingDown || userStoppedListener) {
+            return;
+        }
+        if (!managedListenerProcess.compareAndSet(exitedChild, null)) {
+            return;
+        }
+        long uptimeMs = System.currentTimeMillis() - listenerStartedAtMs;
+        if (uptimeMs >= 60_000L) {
+            consecutiveListenerRestarts.set(0);
+        }
+        int attempt = consecutiveListenerRestarts.getAndIncrement();
+        log.warn("Managed peer listener exited unexpectedly (exit {}); scheduling auto-restart attempt {}",
+                safeExitCode(exitedChild), attempt + 1);
+        scheduleListenerAutoRestart(attempt);
+    }
+
+    private void scheduleListenerAutoRestart(int attempt) {
+        if (shuttingDown || userStoppedListener) return;
+        if (!listenerRestartScheduled.compareAndSet(false, true)) return;
+        long delayMs = Math.min(watchdogInitialBackoffMs << Math.min(Math.max(0, attempt), 4), 30_000L);
+        try {
+            peerWatchdog.schedule(() -> {
+                listenerRestartScheduled.set(false);
+                if (shuttingDown || userStoppedListener) return;
+                try {
+                    if (restoreManagedListenerIfConfigured()) {
+                        log.info("Auto-restarted managed peer listener successfully.");
+                        if (hasConfiguredPeers(effectiveHome())) {
+                            scheduleStartupPeerReconnect(0);
+                        }
+                    }
+                } catch (Exception ex) {
+                    log.warn("Managed peer listener auto-restart failed: {}", ex.getMessage());
+                    if (!shuttingDown && !userStoppedListener && attempt < 5) {
+                        scheduleListenerAutoRestart(attempt + 1);
+                    }
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) {
+            listenerRestartScheduled.set(false);
+        }
+    }
+
+    private void scheduleStartupPeerReconnect(int attempt) {
+        if (shuttingDown) return;
+        long delayMs = attempt == 0 ? 500L : Math.min(5_000L * attempt, 30_000L);
+        try {
+            peerWatchdog.schedule(() -> {
+                if (shuttingDown) return;
+                try {
+                    ObjectNode res = reconnectPeers(null);
+                    int failed = res.path("failed").asInt(0);
+                    if (failed > 0 && attempt < 3 && !shuttingDown) {
+                        scheduleStartupPeerReconnect(attempt + 1);
+                    }
+                } catch (Exception ex) {
+                    log.debug("Background peer reconnect attempt {} failed: {}", attempt + 1, ex.getMessage());
+                    if (attempt < 3 && !shuttingDown) {
+                        scheduleStartupPeerReconnect(attempt + 1);
+                    }
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) {
+            // Watchdog already shut down.
+        }
+    }
+
+    private static boolean hasConfiguredPeers(Path home) {
+        Path peersDir = home.resolve("sync").resolve("peers");
+        if (!Files.isDirectory(peersDir)) return false;
+        try (var stream = Files.list(peersDir)) {
+            return stream.anyMatch(p -> p.getFileName().toString().endsWith(".json"));
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static Optional<ObjectNode> readSavedListenerConfig(Path home) {
+        Path cfgFile = home.resolve("peer").resolve(LISTENER_CONFIG_FILE);
+        if (Files.isRegularFile(cfgFile)) {
+            try {
+                JsonNode node = MAPPER.readTree(cfgFile.toFile());
+                if (node instanceof ObjectNode obj) {
+                    return Optional.of(obj);
+                }
+            } catch (IOException ignored) {
+                // Fall through to stale listener.json check.
+            }
+        }
+        Path stateFile = home.resolve("peer").resolve("listener.json");
+        if (Files.isRegularFile(stateFile)) {
+            try {
+                JsonNode node = MAPPER.readTree(stateFile.toFile());
+                if (node instanceof ObjectNode obj && obj.path("port").asInt(0) > 0) {
+                    long pid = obj.path("pid").asLong(-1L);
+                    boolean alive = pid > 1 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+                    if (!alive) {
+                        ObjectNode migrated = obj.deepCopy();
+                        migrated.put("autoStart", true);
+                        migrated.put("updatedAt", Instant.now().toString());
+                        saveManagedListenerConfig(home, migrated);
+                        return Optional.of(migrated);
+                    }
+                }
+            } catch (IOException ignored) {
+                // Ignore malformed state file.
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static ObjectNode buildManagedListenerConfig(String bind, int port, List<String> components,
+                                                         List<String> searchComponents, boolean allowSearch,
+                                                         boolean allowArtifacts, boolean allowModels,
+                                                         boolean allowDelete, boolean allowJudge,
+                                                         boolean broadcast, boolean autoStart) {
+        ObjectNode cfg = MAPPER.createObjectNode();
+        cfg.put("autoStart", autoStart);
+        cfg.put("bind", bind);
+        cfg.put("port", port);
+        cfg.set("components", MAPPER.valueToTree(components));
+        cfg.set("searchableComponents", MAPPER.valueToTree(searchComponents));
+        cfg.put("allowSearch", allowSearch);
+        cfg.put("allowArtifacts", allowArtifacts);
+        cfg.put("allowModels", allowModels);
+        cfg.put("allowDelete", allowDelete);
+        cfg.put("allowJudge", allowJudge);
+        cfg.put("broadcast", broadcast);
+        cfg.put("updatedAt", Instant.now().toString());
+        return cfg;
+    }
+
+    private static void saveManagedListenerConfig(Path home, ObjectNode cfg) {
+        if (cfg == null) return;
+        Path target = home.resolve("peer").resolve(LISTENER_CONFIG_FILE);
+        try {
+            Files.createDirectories(target.getParent());
+            Path tmp = Files.createTempFile(target.getParent(), "listener-config-", ".tmp");
+            try {
+                MAPPER.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), cfg);
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        } catch (IOException ignored) {
+            // Non-fatal.
+        }
+    }
+
+    private static void markManagedListenerConfigStopped(Path home) {
+        Path target = home.resolve("peer").resolve(LISTENER_CONFIG_FILE);
+        if (!Files.isRegularFile(target)) return;
+        try {
+            JsonNode node = MAPPER.readTree(target.toFile());
+            if (node instanceof ObjectNode obj) {
+                obj.put("autoStart", false);
+                obj.put("updatedAt", Instant.now().toString());
+                saveManagedListenerConfig(home, obj);
+            }
+        } catch (IOException ignored) {
+            // Best-effort.
+        }
+    }
+
+    private static List<String> readStringArray(JsonNode node) {
+        if (node == null || !node.isArray()) return List.of();
+        List<String> out = new ArrayList<>();
+        node.forEach(item -> {
+            if (item != null && item.isTextual() && !item.asText().isBlank()) {
+                out.add(item.asText().trim());
+            }
+        });
+        return out;
+    }
+
+    private static String safeExitCode(Process process) {
+        try {
+            return Integer.toString(process.exitValue());
+        } catch (IllegalThreadStateException e) {
+            return "unknown";
+        }
+    }
+
+    /**
      * Stops any peer listener subprocess spawned by this web harness when the web application
-     * shuts down so port 7337/7338 are never left orphaned on restart.
+     * shuts down so port 7337/7338 are never left orphaned on restart. Preserves
+     * {@code peer/listener-config.json} {@code autoStart=true} so the next server start
+     * automatically restores the listener and reconnects to peers.
      */
     @PreDestroy
     public void shutdownManagedListener() {
+        shuttingDown = true;
+        peerWatchdog.shutdownNow();
         for (LocalModelDownloadJob job : downloadJobs.values()) {
             if (job.isActive()) {
                 job.markCancelled();

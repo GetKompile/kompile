@@ -1,5 +1,6 @@
 import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, Input, NgZone, Optional, Output, EventEmitter, OnDestroy, OnInit, QueryList, ViewChild, ViewChildren } from '@angular/core';
 import { HttpClient, HttpContext } from '@angular/common/http';
+import { ActivatedRoute, Params, Router } from '@angular/router';
 import { BaseService } from '@shared/services/base.service';
 import { MainPanelNavigationService } from '@shared/services/main-panel-navigation.service';
 import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
@@ -1257,9 +1258,22 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private activeCliSessions = new Set<string>();
   private activeProcessSessions: Record<string, number> = {};
   private activeSessionReasons: Record<string, string> = {};
+  private pendingDeepLink: Params | null = null;
   constructor(private http: HttpClient, private cdr: ChangeDetectorRef, private dialogs: MatDialog,
-              private zone: NgZone, @Optional() private mainPanelNav?: MainPanelNavigationService) { super(); }
+              private zone: NgZone, @Optional() private mainPanelNav?: MainPanelNavigationService,
+              @Optional() private route?: ActivatedRoute, @Optional() private router?: Router) { super(); }
   ngOnInit(): void {
+    if (this.route) {
+      this.subscriptions.add(this.route.queryParams.subscribe(params => {
+        if (params && params['sessionId']) {
+          if (!this.loading && this.enabled) {
+            this.connectFromQueryParams(params);
+          } else {
+            this.pendingDeepLink = params;
+          }
+        }
+      }));
+    }
     if (this.mainPanelNav) {
       this.subscriptions.add(this.mainPanelNav.mobileChatsOpen$.subscribe(open => {
         if (this.foldersOpen !== open) {
@@ -1298,7 +1312,11 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           this.loadPeerSources();
         }
         this.restoreOpen();
-        if (this.enabled && !this.opened.length) {
+        if (this.enabled && this.pendingDeepLink) {
+          const params = this.pendingDeepLink;
+          this.pendingDeepLink = null;
+          this.connectFromQueryParams(params);
+        } else if (this.enabled && !this.opened.length) {
           const project = this.projects.find(p => p.workingDirectory === view.workingDirectory && p.available !== false);
           if (project) {
             if (project.chats.length) this.open(project, project.chats[0]);
@@ -1312,6 +1330,127 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     this.activeCliSessions = new Set(view.activeCliSessions || []);
     this.activeProcessSessions = { ...(view.activeProcessSessions || {}) };
     this.activeSessionReasons = { ...(view.activeSessionReasons || {}) };
+  }
+
+  /**
+   * Automatically connects to and loads a target chat session requested via URL query params
+   * (e.g., from Kourier calendar/inbox/agent-card links):
+   * - Remote peer chat (`peer` != 'local') → auto-resumes into the matching local project
+   * - Local loaded chat → selects & opens its pane directly
+   * - Unloaded local Kompile chat → registers its workingDirectory and opens the chat
+   * - Unloaded local native vendor chat → invokes `/native/open` and opens the live pane
+   */
+  connectFromQueryParams(params: Params): void {
+    const sessionId = typeof params?.['sessionId'] === 'string' ? params['sessionId'].trim() : '';
+    if (!sessionId || !this.enabled) return;
+
+    const peer = typeof params['peer'] === 'string' ? params['peer'].trim() : '';
+    const source = typeof params['source'] === 'string' && params['source'].trim()
+      ? params['source'].trim().toLowerCase()
+      : 'kompile';
+    const workingDirectory = typeof params['workingDirectory'] === 'string'
+      ? params['workingDirectory'].trim()
+      : '';
+    const title = typeof params['title'] === 'string' && params['title'].trim()
+      ? params['title'].trim()
+      : sessionId;
+
+    if (this.router && this.route) {
+      this.router.navigate([], { relativeTo: this.route, queryParams: {}, replaceUrl: true });
+    }
+
+    // 1. Remote peer chat: carry-over resume into matching local project so writes work immediately.
+    if (peer && peer.toLowerCase() !== 'local') {
+      const peerChat: PeerChatItem = {
+        peer,
+        sessionId,
+        source,
+        sourceDisplayName: source,
+        title,
+        messageCount: 0,
+        lastModifiedMillis: Date.now(),
+        workingDirectory: workingDirectory || null,
+        liveActive: false
+      };
+      this.resumePeerChat(peerChat);
+      return;
+    }
+
+    // 2. Local chat already present in loaded workspace projects.
+    for (const project of this.projects) {
+      const existing = (project.chats || []).find(
+        c => c.id === sessionId || (c.nativeSessionId && c.nativeSessionId === sessionId)
+      );
+      if (existing) {
+        this.open(project, existing);
+        this.cdr.markForCheck();
+        return;
+      }
+    }
+
+    // 3. Unloaded local native vendor chat (claude-code, codex, opencode, agy, etc.).
+    if (source !== 'kompile') {
+      const matchedProject = workingDirectory
+        ? this.projects.find(p => p.workingDirectory === workingDirectory)
+        : undefined;
+      this.saving = true;
+      this.error = '';
+      const payload: Record<string, string> = { source, sessionId };
+      if (matchedProject?.id) payload['projectId'] = matchedProject.id;
+      if (workingDirectory) payload['workingDirectory'] = workingDirectory;
+      this.subscriptions.add(
+        this.http.post<{ project: WorkspaceProject; chat: WorkspaceChat }>(`${this.url}/native/open`, payload).subscribe({
+          next: selected => {
+            let project = this.projects.find(p => p.id === selected.project.id);
+            if (project) project.chats = selected.project.chats;
+            else { project = selected.project; this.projects = [...this.projects, project]; }
+            this.saving = false;
+            this.open(project, selected.chat);
+            this.cdr.markForCheck();
+          },
+          error: err => { this.saving = false; this.fail(err); }
+        })
+      );
+      return;
+    }
+
+    // 4. Unloaded local Kompile chat: register its folder if provided and open the matching session.
+    if (workingDirectory) {
+      this.saving = true;
+      this.error = '';
+      this.subscriptions.add(
+        this.http.post<WorkspaceProject>(`${this.url}/projects`, { workingDirectory }).subscribe({
+          next: project => {
+            this.saving = false;
+            const existingIdx = this.projects.findIndex(p => p.id === project.id);
+            if (existingIdx >= 0) {
+              this.projects[existingIdx] = project;
+              this.projects = [...this.projects];
+            } else {
+              this.projects = [...this.projects, project];
+            }
+            const targetChat = (project.chats || []).find(c => c.id === sessionId)
+              || { id: sessionId, name: title, framework: 'standard' };
+            if (!(project.chats || []).some(c => c.id === targetChat.id)) {
+              project.chats = [...(project.chats || []), targetChat];
+            }
+            this.open(project, targetChat);
+            this.cdr.markForCheck();
+          },
+          error: err => { this.saving = false; this.fail(err); }
+        })
+      );
+      return;
+    }
+
+    // 5. Fallback: open directly under the first available project so the transcript loads.
+    const fallbackProject = this.projects.find(p => p.available !== false);
+    if (fallbackProject) {
+      const synthetic: WorkspaceChat = { id: sessionId, name: title, framework: 'standard' };
+      fallbackProject.chats = [...(fallbackProject.chats || []), synthetic];
+      this.open(fallbackProject, synthetic);
+      this.cdr.markForCheck();
+    }
   }
   ngOnDestroy(): void {
     this.mainPanelNav?.setMobileChatsOpen(false);

@@ -66,6 +66,7 @@ import java.util.zip.ZipFile;
                 "  crawl-manager           Crawl Manager: crawls, ingest/indexing, document & index browser (default port 8082)%n" +
                 "  contextual-intelligence Contextual Intelligence: Graph Explorer, .kgraph, Fact Sheets, reasoning (default port 8083)%n" +
                 "  coding-tools            Coding Tools: Diff Index, build provenance, test milestones, scripts (default port 8084)%n" +
+                "  kourier                 Kourier: multi-peer scheduling, calendar, agent event index & shared inbox (default port 8085)%n" +
                 "  model-staging           Model Staging: HuggingFace downloads, model conversion, OpenAI /v1 serving (default port 8090)%n" +
                 "  admin                   Admin Console: kompile-app-main / kompile-server (default port 8080)%n%n" +
                 "Examples:%n" +
@@ -137,6 +138,15 @@ public class WebCommand implements Callable<Integer> {
                 InstallCodingTools.DEFAULT_PORT,
                 "kompile install coding-tools",
                 List.of("coding-tools", "code", "code-review", "diffs", "diff-index", "kompile-coding-tools", "kompile-app-coding-tools")),
+        KOURIER(
+                "kourier",
+                "Kompile Kourier",
+                ComponentRegistry.KOMPILE_APP_KOURIER,
+                null,
+                "kompile-kourier",
+                ai.kompile.cli.common.routing.CompanionModuleDetector.KOURIER_DEFAULT_PORT,
+                "kompile install kourier",
+                List.of("kourier", "inbox", "calendar", "schedule", "schedule-inbox", "kompile-kourier", "kompile-app-kourier")),
         MODEL_STAGING(
                 "model-staging",
                 "Kompile Model Staging",

@@ -42,6 +42,7 @@ public final class CompanionModuleDetector {
 
     public static final String CONTEXTUAL_INTELLIGENCE_MODULE = "contextual-intelligence";
     public static final String CODING_TOOLS_MODULE = "coding-tools";
+    public static final String KOURIER_MODULE = "kourier";
     public static final String CRAWL_MANAGER_MODULE = "crawl-manager";
     public static final String LOCAL_RUNTIME_MODULE = "local-runtime";
 
@@ -54,6 +55,11 @@ public final class CompanionModuleDetector {
     public static final String CODING_TOOLS_JAR = "kompile-coding-tools.jar";
     public static final String CODING_TOOLS_INFO_FILE = ".coding-tools-info.json";
     public static final String CODING_TOOLS_URL_CONFIG_KEY = "codingToolsUrl";
+
+    public static final String KOURIER_COMPONENT_ID = "kompile-app-kourier";
+    public static final String KOURIER_JAR = "kompile-kourier.jar";
+    public static final String KOURIER_INFO_FILE = ".kourier-info.json";
+    public static final String KOURIER_URL_CONFIG_KEY = "kourierUrl";
 
     public static final String CRAWL_MANAGER_COMPONENT_ID = "kompile-app-crawl-manager";
     public static final String CRAWL_MANAGER_JAR = "kompile-crawl-manager.jar";
@@ -85,6 +91,21 @@ public final class CompanionModuleDetector {
     public static final String CODING_TOOLS_URL_PROPERTY = "kompile.coding-tools.url";
     public static final String CODING_TOOLS_URL_ENV = "KOMPILE_CODING_TOOLS_URL";
     public static final String CODING_TOOLS_PROBE_PROPERTY = "kompile.coding-tools.probe";
+
+    public static final int KOURIER_DEFAULT_PORT = 8085;
+    public static final String KOURIER_DEFAULT_URL =
+            "http://localhost:" + KOURIER_DEFAULT_PORT;
+    public static final String KOURIER_URL_PROPERTY = "kompile.kourier.url";
+    public static final String KOURIER_URL_ENV = "KOMPILE_KOURIER_URL";
+    public static final String KOURIER_PROBE_PROPERTY = "kompile.kourier.probe";
+
+    /**
+     * API path prefixes served by {@code kompile-app-kourier} (:8085) when running
+     * alongside a slim harness.
+     */
+    public static final List<String> KOURIER_ROUTE_PREFIXES = List.of(
+            "/api/kourier"
+    );
 
     /**
      * API path prefixes served by {@code kompile-app-coding-tools} (:8084) when running
@@ -156,6 +177,8 @@ public final class CompanionModuleDetector {
     private static volatile boolean lastCrawlProbeReachable = false;
     private static volatile long lastCodingToolsProbeAtMs = 0L;
     private static volatile boolean lastCodingToolsProbeReachable = false;
+    private static volatile long lastKourierProbeAtMs = 0L;
+    private static volatile boolean lastKourierProbeReachable = false;
 
     private CompanionModuleDetector() {
     }
@@ -182,9 +205,13 @@ public final class CompanionModuleDetector {
             boolean codingToolsInstalled,
             boolean codingToolsRunning,
             String codingToolsUrl,
-            Source codingToolsSource) {
+            Source codingToolsSource,
+            boolean kourierInstalled,
+            boolean kourierRunning,
+            String kourierUrl,
+            Source kourierSource) {
 
-        /** Backwards-compatible 5-arg constructor (Crawl Manager & Coding Tools undetected). */
+        /** Backwards-compatible 5-arg constructor (Crawl Manager, Coding Tools & Kourier undetected). */
         public Status(
                 boolean contextualIntelligenceInstalled,
                 boolean contextualIntelligenceRunning,
@@ -194,10 +221,11 @@ public final class CompanionModuleDetector {
             this(contextualIntelligenceInstalled, contextualIntelligenceRunning, contextualIntelligenceUrl,
                     contextualIntelligenceSource, localRuntimeInstalled,
                     false, false, null, Source.NONE,
+                    false, false, null, Source.NONE,
                     false, false, null, Source.NONE);
         }
 
-        /** Backwards-compatible 9-arg constructor (Coding Tools undetected). */
+        /** Backwards-compatible 9-arg constructor (Coding Tools & Kourier undetected). */
         public Status(
                 boolean contextualIntelligenceInstalled,
                 boolean contextualIntelligenceRunning,
@@ -211,6 +239,29 @@ public final class CompanionModuleDetector {
             this(contextualIntelligenceInstalled, contextualIntelligenceRunning, contextualIntelligenceUrl,
                     contextualIntelligenceSource, localRuntimeInstalled,
                     crawlManagerInstalled, crawlManagerRunning, crawlManagerUrl, crawlManagerSource,
+                    false, false, null, Source.NONE,
+                    false, false, null, Source.NONE);
+        }
+
+        /** Backwards-compatible 13-arg constructor (Kourier undetected). */
+        public Status(
+                boolean contextualIntelligenceInstalled,
+                boolean contextualIntelligenceRunning,
+                String contextualIntelligenceUrl,
+                Source contextualIntelligenceSource,
+                boolean localRuntimeInstalled,
+                boolean crawlManagerInstalled,
+                boolean crawlManagerRunning,
+                String crawlManagerUrl,
+                Source crawlManagerSource,
+                boolean codingToolsInstalled,
+                boolean codingToolsRunning,
+                String codingToolsUrl,
+                Source codingToolsSource) {
+            this(contextualIntelligenceInstalled, contextualIntelligenceRunning, contextualIntelligenceUrl,
+                    contextualIntelligenceSource, localRuntimeInstalled,
+                    crawlManagerInstalled, crawlManagerRunning, crawlManagerUrl, crawlManagerSource,
+                    codingToolsInstalled, codingToolsRunning, codingToolsUrl, codingToolsSource,
                     false, false, null, Source.NONE);
         }
 
@@ -236,11 +287,19 @@ public final class CompanionModuleDetector {
                     : null;
         }
 
+        /** Active URL when Kourier (:8085) is running/configured, else {@code null}. */
+        public String activeKourierUrl() {
+            return kourierRunning && kourierUrl != null && !kourierUrl.isBlank()
+                    ? kourierUrl
+                    : null;
+        }
+
         /** Summary map of companion modules detected on disk or classpath. */
         public Map<String, Boolean> installedModules() {
             Map<String, Boolean> modules = new LinkedHashMap<>();
             modules.put(CONTEXTUAL_INTELLIGENCE_MODULE, contextualIntelligenceInstalled);
             modules.put(CODING_TOOLS_MODULE, codingToolsInstalled);
+            modules.put(KOURIER_MODULE, kourierInstalled);
             modules.put(CRAWL_MANAGER_MODULE, crawlManagerInstalled);
             modules.put(LOCAL_RUNTIME_MODULE, localRuntimeInstalled);
             return Map.copyOf(modules);
@@ -291,12 +350,28 @@ public final class CompanionModuleDetector {
             return Map.copyOf(routes);
         }
 
+        /**
+         * Prefix-to-persona route table for {@code /api/service-endpoints} when Kourier
+         * (:8085) is running, or an empty map when stopped.
+         */
+        public Map<String, String> kourierRoutes() {
+            if (!kourierRunning || activeKourierUrl() == null) {
+                return Map.of();
+            }
+            Map<String, String> routes = new LinkedHashMap<>();
+            for (String prefix : KOURIER_ROUTE_PREFIXES) {
+                routes.put(prefix, KOURIER_MODULE);
+            }
+            return Map.copyOf(routes);
+        }
+
         /** Combined route table for all running companion modules. */
         public Map<String, String> companionRoutes() {
             Map<String, String> routes = new LinkedHashMap<>();
             routes.putAll(contextualIntelligenceRoutes());
             routes.putAll(crawlManagerRoutes());
             routes.putAll(codingToolsRoutes());
+            routes.putAll(kourierRoutes());
             return Map.copyOf(routes);
         }
     }
@@ -307,6 +382,7 @@ public final class CompanionModuleDetector {
         boolean ciInstalled = isContextualIntelligenceInstalled(roots);
         boolean crawlInstalled = isCrawlManagerInstalled(roots);
         boolean codingInstalled = isCodingToolsInstalled(roots);
+        boolean kourierInstalled = isKourierInstalled(roots);
         boolean lrInstalled = isLocalRuntimeInstalled(roots, isLocalRuntimeOnClasspath());
         return detect(
                 ciInstalled,
@@ -330,7 +406,14 @@ public final class CompanionModuleDetector {
                 readConfiguredUrl(CODING_TOOLS_URL_CONFIG_KEY),
                 discoverRegisteredUrl(CODING_TOOLS_COMPONENT_ID, CODING_TOOLS_MODULE),
                 isProbeEnabled(CODING_TOOLS_PROBE_PROPERTY)
-                        ? CompanionModuleDetector::probeDefaultCodingToolsPortCached : () -> false);
+                        ? CompanionModuleDetector::probeDefaultCodingToolsPortCached : () -> false,
+                kourierInstalled,
+                System.getProperty(KOURIER_URL_PROPERTY),
+                System.getenv(KOURIER_URL_ENV),
+                readConfiguredUrl(KOURIER_URL_CONFIG_KEY),
+                discoverRegisteredUrl(KOURIER_COMPONENT_ID, KOURIER_MODULE),
+                isProbeEnabled(KOURIER_PROBE_PROPERTY)
+                        ? CompanionModuleDetector::probeDefaultKourierPortCached : () -> false);
     }
 
     /** Deterministic seam for unit tests — Contextual Intelligence only (backwards-compatible). */
@@ -370,7 +453,7 @@ public final class CompanionModuleDetector {
                 false, null, null, null, null, () -> false);
     }
 
-    /** Full deterministic seam for unit tests covering Contextual Intelligence, Crawl Manager, and Coding Tools. */
+    /** Deterministic seam for unit tests covering Contextual Intelligence, Crawl Manager, and Coding Tools. */
     public static Status detect(
             boolean contextualIntelligenceInstalled,
             boolean localRuntimeInstalled,
@@ -391,6 +474,43 @@ public final class CompanionModuleDetector {
             String codingManagedConfigUrl,
             String codingRegisteredInstanceUrl,
             BooleanSupplier codingLocalPortProbe) {
+        return detect(
+                contextualIntelligenceInstalled, localRuntimeInstalled,
+                ciPropertyUrl, ciEnvUrl, ciManagedConfigUrl, ciRegisteredInstanceUrl, ciLocalPortProbe,
+                crawlManagerInstalled, crawlPropertyUrl, crawlEnvUrl, crawlManagedConfigUrl,
+                crawlRegisteredInstanceUrl, crawlLocalPortProbe,
+                codingToolsInstalled, codingPropertyUrl, codingEnvUrl, codingManagedConfigUrl,
+                codingRegisteredInstanceUrl, codingLocalPortProbe,
+                false, null, null, null, null, () -> false);
+    }
+
+    /** Full deterministic seam for unit tests covering Contextual Intelligence, Crawl Manager, Coding Tools, and Kourier. */
+    public static Status detect(
+            boolean contextualIntelligenceInstalled,
+            boolean localRuntimeInstalled,
+            String ciPropertyUrl,
+            String ciEnvUrl,
+            String ciManagedConfigUrl,
+            String ciRegisteredInstanceUrl,
+            BooleanSupplier ciLocalPortProbe,
+            boolean crawlManagerInstalled,
+            String crawlPropertyUrl,
+            String crawlEnvUrl,
+            String crawlManagedConfigUrl,
+            String crawlRegisteredInstanceUrl,
+            BooleanSupplier crawlLocalPortProbe,
+            boolean codingToolsInstalled,
+            String codingPropertyUrl,
+            String codingEnvUrl,
+            String codingManagedConfigUrl,
+            String codingRegisteredInstanceUrl,
+            BooleanSupplier codingLocalPortProbe,
+            boolean kourierInstalled,
+            String kourierPropertyUrl,
+            String kourierEnvUrl,
+            String kourierManagedConfigUrl,
+            String kourierRegisteredInstanceUrl,
+            BooleanSupplier kourierLocalPortProbe) {
         EndpointResolution ci = resolveEndpoint(
                 contextualIntelligenceInstalled, CONTEXTUAL_INTELLIGENCE_DEFAULT_URL,
                 ciPropertyUrl, ciEnvUrl, ciManagedConfigUrl, ciRegisteredInstanceUrl, ciLocalPortProbe);
@@ -400,6 +520,9 @@ public final class CompanionModuleDetector {
         EndpointResolution coding = resolveEndpoint(
                 codingToolsInstalled, CODING_TOOLS_DEFAULT_URL,
                 codingPropertyUrl, codingEnvUrl, codingManagedConfigUrl, codingRegisteredInstanceUrl, codingLocalPortProbe);
+        EndpointResolution kourier = resolveEndpoint(
+                kourierInstalled, KOURIER_DEFAULT_URL,
+                kourierPropertyUrl, kourierEnvUrl, kourierManagedConfigUrl, kourierRegisteredInstanceUrl, kourierLocalPortProbe);
         return new Status(
                 contextualIntelligenceInstalled || ci.running(),
                 ci.running(), ci.url(), ci.source(),
@@ -407,7 +530,9 @@ public final class CompanionModuleDetector {
                 crawlManagerInstalled || crawl.running(),
                 crawl.running(), crawl.url(), crawl.source(),
                 codingToolsInstalled || coding.running(),
-                coding.running(), coding.url(), coding.source());
+                coding.running(), coding.url(), coding.source(),
+                kourierInstalled || kourier.running(),
+                kourier.running(), kourier.url(), kourier.source());
     }
 
     private record EndpointResolution(boolean running, String url, Source source) { }
@@ -486,6 +611,28 @@ public final class CompanionModuleDetector {
         return false;
     }
 
+    /** Check whether Kourier (:8085) artifacts exist under any of the given install roots. */
+    public static boolean isKourierInstalled(List<Path> installRoots) {
+        if (installRoots == null) {
+            return false;
+        }
+        for (Path root : installRoots) {
+            if (root == null) {
+                continue;
+            }
+            if (Files.isRegularFile(root.resolve("lib").resolve(KOURIER_JAR))
+                    || Files.isRegularFile(root.resolve(KOURIER_JAR))
+                    || Files.isRegularFile(root.resolve(KOURIER_INFO_FILE))) {
+                return true;
+            }
+            Path componentDir = root.resolve("components").resolve(KOURIER_COMPONENT_ID);
+            if (containsJar(componentDir)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Check whether Contextual Intelligence artifacts exist under any of the given install roots. */
     public static boolean isContextualIntelligenceInstalled(List<Path> installRoots) {
         if (installRoots == null) {
@@ -543,6 +690,8 @@ public final class CompanionModuleDetector {
         lastCrawlProbeReachable = false;
         lastCodingToolsProbeAtMs = 0L;
         lastCodingToolsProbeReachable = false;
+        lastKourierProbeAtMs = 0L;
+        lastKourierProbeReachable = false;
     }
 
     /**
@@ -724,6 +873,17 @@ public final class CompanionModuleDetector {
         boolean reachable = probeSetupStatus(CODING_TOOLS_DEFAULT_URL);
         lastCodingToolsProbeReachable = reachable;
         lastCodingToolsProbeAtMs = now;
+        return reachable;
+    }
+
+    private static boolean probeDefaultKourierPortCached() {
+        long now = System.currentTimeMillis();
+        if (now - lastKourierProbeAtMs < PROBE_CACHE_TTL_MS) {
+            return lastKourierProbeReachable;
+        }
+        boolean reachable = probeSetupStatus(KOURIER_DEFAULT_URL);
+        lastKourierProbeReachable = reachable;
+        lastKourierProbeAtMs = now;
         return reachable;
     }
 

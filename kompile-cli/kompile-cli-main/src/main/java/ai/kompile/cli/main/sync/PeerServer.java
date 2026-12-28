@@ -10,11 +10,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Bounded, serialized authenticated sessions prevent overlapping sync writes within one listener. */
 public final class PeerServer implements AutoCloseable {
+    private static final int MAX_CONSECUTIVE_ACCEPT_ERRORS = 50;
     @FunctionalInterface
     interface FrameEmitter {
         void emit(ObjectNode frame) throws IOException;
@@ -26,17 +28,26 @@ public final class PeerServer implements AutoCloseable {
     private final Thread acceptor;
     private final ThreadPoolExecutor worker;
     private final Set<SSLSocket> clients = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean closeNotified = new AtomicBoolean(false);
     private volatile boolean closed;
     private final Supplier<ObjectNode> discoveryPayload;
+    private final Runnable onClosed;
     public PeerServer(String bind, int port, SSLContext context, String token,
                       Supplier<Function<JsonNode, ObjectNode>> handlers) throws IOException {
-        this(bind, port, context, token, handlers, null);
+        this(bind, port, context, token, handlers, null, null);
     }
     public PeerServer(String bind, int port, SSLContext context, String token,
                       Supplier<Function<JsonNode, ObjectNode>> handlers,
                       Supplier<ObjectNode> discoveryPayload) throws IOException {
+        this(bind, port, context, token, handlers, discoveryPayload, null);
+    }
+    public PeerServer(String bind, int port, SSLContext context, String token,
+                      Supplier<Function<JsonNode, ObjectNode>> handlers,
+                      Supplier<ObjectNode> discoveryPayload,
+                      Runnable onClosed) throws IOException {
         if (token == null || !token.matches("[A-Fa-f0-9]{64}")) throw new IllegalArgumentException("Invalid listener token.");
         this.discoveryPayload = discoveryPayload;
+        this.onClosed = onClosed;
         server = (SSLServerSocket) context.getServerSocketFactory().createServerSocket();
         server.setReuseAddress(true);
         server.setEnabledProtocols(new String[]{"TLSv1.3", "TLSv1.2"});
@@ -46,18 +57,42 @@ public final class PeerServer implements AutoCloseable {
         });
         byte[] secret = token.getBytes(StandardCharsets.UTF_8);
         acceptor = new Thread(() -> {
-            while (!closed) {
-                try {
-                    SSLSocket socket = (SSLSocket) server.accept();
-                    socket.setSoTimeout(10_000); clients.add(socket);
-                    try { worker.execute(() -> serve(socket, secret, handlers)); }
-                    catch (RejectedExecutionException busy) { clients.remove(socket); socket.close(); }
-                } catch (IOException e) { if (!closed) close(); }
+            int consecutiveErrors = 0;
+            try {
+                while (!closed && !server.isClosed()) {
+                    try {
+                        SSLSocket socket = (SSLSocket) server.accept();
+                        consecutiveErrors = 0;
+                        socket.setSoTimeout(10_000);
+                        socket.setKeepAlive(true);
+                        clients.add(socket);
+                        try { worker.execute(() -> serve(socket, secret, handlers)); }
+                        catch (RejectedExecutionException busy) { clients.remove(socket); socket.close(); }
+                    } catch (IOException e) {
+                        if (closed || server.isClosed()) {
+                            break;
+                        }
+                        if (++consecutiveErrors >= MAX_CONSECUTIVE_ACCEPT_ERRORS) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(50L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            } finally {
+                if (!closed) {
+                    close();
+                }
             }
         }, "peer-accept");
         acceptor.setDaemon(true); acceptor.start();
     }
     public int port() { return server.getLocalPort(); }
+    public boolean isClosed() { return closed || server.isClosed(); }
     static InetAddress currentRemoteAddress() { return CURRENT_REMOTE_ADDRESS.get(); }
     static boolean emitIntermediateFrame(ObjectNode frame) throws IOException {
         FrameEmitter emitter = CURRENT_FRAME_EMITTER.get();
@@ -122,5 +157,8 @@ public final class PeerServer implements AutoCloseable {
         try { server.close(); } catch (IOException ignored) { }
         for (SSLSocket client : clients) try { client.close(); } catch (IOException ignored) { }
         worker.shutdownNow();
+        if (onClosed != null && closeNotified.compareAndSet(false, true)) {
+            try { onClosed.run(); } catch (RuntimeException ignored) { }
+        }
     }
 }

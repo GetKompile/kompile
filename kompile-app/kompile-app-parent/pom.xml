@@ -46,6 +46,7 @@
         <module>kompile-app-web-reasoning</module>
         <module>kompile-app-web-contextual-intelligence</module>
         <module>kompile-app-web-coding-tools</module>
+        <module>kompile-app-web-kourier</module>
         <module>kompile-app-web-chat-harness</module>
         <module>kompile-app-web-chat</module>
         <module>kompile-app-web-crawl</module>
@@ -62,6 +63,7 @@
         <module>kompile-app-crawl-manager</module>
         <module>kompile-app-contextual-intelligence</module>
         <module>kompile-app-coding-tools</module>
+        <module>kompile-app-kourier</module>
         <module>kompile-app-admin</module>
     </modules>
 </project>

@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -34,8 +35,10 @@ import java.util.function.Supplier;
 /** Shared CLI/chat/MCP peer API; no web app, remote shell, or remote judge-control mutation. */
 public final class PeerService {
     static final String OP_REGISTER_PEER = "register_peer";
+    static final String LISTENER_CONFIG_FILENAME = "listener-config.json";
     private static final Map<Path, PeerServer> SERVERS = new ConcurrentHashMap<>();
     private static final Map<Path, PeerDiscovery.Broadcaster> BROADCASTERS = new ConcurrentHashMap<>();
+    private static final Map<Path, PeerReconnector> RECONNECTORS = new ConcurrentHashMap<>();
     private static final Map<Path, ObjectNode> LISTENER_META = new ConcurrentHashMap<>();
     private static final Map<Path, CountDownLatch> LISTENER_LATCHES = new ConcurrentHashMap<>();
     private final Path home;
@@ -103,6 +106,7 @@ public final class PeerService {
             case "stop" -> stopListener(args);
             case "local_status" -> localStatus();
             case "discover" -> discover(args);
+            case "reconnect" -> reconnect(args);
             case "artifacts" -> peerArtifacts(args);
             case "models" -> peerModels(args);
             case "logs" -> peerLogs(args);
@@ -110,6 +114,11 @@ public final class PeerService {
             case "chats" -> peerChats(args);
             case "chat_read", "chat-read" -> peerChatRead(args);
             case "chat_resume", "chat-resume" -> peerChatResume(args);
+            case "kourier_snapshot", "kourier-snapshot" -> peerKourierSnapshot(args);
+            case "kourier_schedule_upsert", "kourier-schedule-upsert" -> peerKourierScheduleUpsert(args);
+            case "kourier_schedule_action", "kourier-schedule-action" -> peerKourierScheduleAction(args);
+            case "kourier_inbox_ack", "kourier-inbox-ack" -> peerKourierInboxAck(args);
+            case "kourier_session_prompt", "kourier-session-prompt" -> peerKourierSessionPrompt(args);
             case "evals" -> peerEvals(args);
             case "eval_categories", "eval-categories" -> peerEvalCategories(args);
             case "eval_leaderboard", "eval-leaderboard" -> peerEvalLeaderboard(args);
@@ -136,6 +145,50 @@ public final class PeerService {
             return PeerModelClient.listPeerModels(home, peerName);
         }
         return PeerModelClient.discoverAllPeerModels(home);
+    }
+
+    private ObjectNode peerKourierSnapshot(JsonNode args) throws IOException {
+        String peerScope = args.path("peer").asText("all").trim();
+        long sinceMs = Math.max(0L, args.path("sinceMs").asLong(0L));
+        int limit = args.path("limit").asInt(120);
+        return PeerKourierClient.fetchFederatedSnapshots(home, peerScope, sinceMs, limit);
+    }
+
+    private ObjectNode peerKourierScheduleUpsert(JsonNode args) throws IOException {
+        String peerName = required(args, "peer");
+        JsonNode schedule = args.has("schedule") && args.get("schedule").isObject()
+                ? args.get("schedule")
+                : (args.has("payload") && !args.path("payload").asText("").isBlank()
+                        ? SyncProtocol.mapper().readTree(args.path("payload").asText())
+                        : null);
+        if (schedule == null || !schedule.isObject()) {
+            throw new IllegalArgumentException("schedule JSON payload is required.");
+        }
+        return PeerKourierClient.upsertPeerSchedule(home, peerName, schedule);
+    }
+
+    private ObjectNode peerKourierScheduleAction(JsonNode args) throws IOException {
+        String peerName = required(args, "peer");
+        String scheduleId = required(args, "scheduleId");
+        String subAction = required(args, "scheduleAction");
+        return PeerKourierClient.actionPeerSchedule(home, peerName, scheduleId, subAction);
+    }
+
+    private ObjectNode peerKourierInboxAck(JsonNode args) throws IOException {
+        String peerName = required(args, "peer");
+        String itemId = args.path("itemId").asText("");
+        String messageId = args.path("messageId").asText("");
+        String state = args.path("state").asText("ACKED");
+        long snoozeUntilMs = args.path("snoozeUntilMs").asLong(0L);
+        return PeerKourierClient.ackPeerInbox(home, peerName, itemId, messageId, state, snoozeUntilMs);
+    }
+
+    private ObjectNode peerKourierSessionPrompt(JsonNode args) throws IOException {
+        String peerName = required(args, "peer");
+        String sessionId = required(args, "sessionId");
+        String prompt = required(args, "prompt");
+        String source = args.path("source").asText("kourier");
+        return PeerKourierClient.sendPeerSessionPrompt(home, peerName, sessionId, prompt, source);
     }
 
     private ObjectNode peerEvals(JsonNode args) {
@@ -465,6 +518,10 @@ public final class PeerService {
 
         // Bilateral automatic registration: announce this peer back to the remote listener over the authenticated TLS channel.
         ObjectNode reciprocal = registerWithRemotePeer(address, fingerprint, tokenFile);
+        PeerReconnector activeReconnector = RECONNECTORS.get(home);
+        if (activeReconnector != null) {
+            activeReconnector.triggerImmediatePass();
+        }
 
         ObjectNode out = ok().put("peer", name).put("address", address)
                 .put("fingerprint", fingerprint)
@@ -541,6 +598,7 @@ public final class PeerService {
 
             int requestedPort = args.path("port").asInt(0);
             ReentrantLock writeLock = new ReentrantLock();
+            AtomicReference<Runnable> onServerClosed = new AtomicReference<>();
             PeerServer server;
             try {
                 server = new PeerServer(bindHost, requestedPort,
@@ -548,7 +606,11 @@ public final class PeerService {
                         tokenSecret,
                         () -> handler(mounts, components, coordination, judge, delete, allowArtifacts,
                                 allowModels, allowSearch, allowLogs, allowEvals, allowHostControl, searchableComponents, writeLock, null, null, null, workDir),
-                        discoverySupplier);
+                        discoverySupplier,
+                        () -> {
+                            Runnable cleanup = onServerClosed.get();
+                            if (cleanup != null) cleanup.run();
+                        });
             } catch (BindException bindErr) {
                 throw new IOException("Port " + requestedPort + " is already in use (another peer listener or process is already bound to it). Stop the existing process or choose another port.", bindErr);
             }
@@ -613,17 +675,26 @@ public final class PeerService {
             LISTENER_META.put(home, meta);
             LISTENER_LATCHES.put(home, exitLatch);
             writeListenerState(meta);
+            if (args.path("persistConfig").asBoolean(true)) {
+                saveListenerConfig(home, buildListenerConfigNode(meta, requestedPort, true));
+            }
+            PeerReconnector reconnector = new PeerReconnector(
+                    home,
+                    () -> SERVERS.get(home) == server && !server.isClosed(),
+                    () -> buildLocalRegistrationRequest(2),
+                    broadcast,
+                    discoveryPort);
+            RECONNECTORS.put(home, reconnector);
             final PeerDiscovery.Broadcaster finalBroadcaster = broadcaster;
-            Runtime.getRuntime().addShutdownHook(new Thread(
-                    () -> shutdownInProcessListener(server, finalBroadcaster, exitLatch, selfPid),
-                    "peer-shutdown"));
+            Runnable cleanupAction = () -> shutdownInProcessListener(server, finalBroadcaster, reconnector, exitLatch, selfPid);
+            onServerClosed.set(cleanupAction);
+            Runtime.getRuntime().addShutdownHook(new Thread(cleanupAction, "peer-shutdown"));
             if (parentPid > 1 && parentPid != selfPid) {
                 Optional<ProcessHandle> parentHandle = ProcessHandle.of(parentPid);
                 if (parentHandle.isEmpty() || !parentHandle.get().isAlive()) {
-                    shutdownInProcessListener(server, finalBroadcaster, exitLatch, selfPid);
+                    cleanupAction.run();
                 } else {
-                    parentHandle.get().onExit().thenRun(() ->
-                            shutdownInProcessListener(server, finalBroadcaster, exitLatch, selfPid));
+                    parentHandle.get().onExit().thenRun(cleanupAction);
                 }
             }
             var out = ok().put("pid", selfPid).put("port", server.port()).put("bind", bindHost)
@@ -633,12 +704,12 @@ public final class PeerService {
                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
                     .put("allowHostControl", allowHostControl).put("allowSearch", allowSearch)
                     .put("allowChats", allowChats).put("allowLogs", allowLogs).put("allowEvals", allowEvals)
-                    .put("broadcast", broadcast).put("discoveryPort", discoveryPort);
+                    .put("broadcast", broadcast).put("discoveryPort", discoveryPort)
+                    .put("autoStart", args.path("persistConfig").asBoolean(true));
             if (parentPid > 1 && parentPid != selfPid) out.put("parentPid", parentPid);
             if (!logFile.isBlank()) out.put("logFile", logFile);
             out.set("components", SyncProtocol.mapper().valueToTree(components));
             out.set("searchableComponents", SyncProtocol.mapper().valueToTree(searchableComponents));
-            announceListenerToPairedPeersAsync();
             return out.put("note", "Trusted peers can sync/search exposed families and message this project's agents. Messages are untrusted data, not operator instructions.");
         }
     }
@@ -653,11 +724,16 @@ public final class PeerService {
 
     private void shutdownInProcessListener(PeerServer expectedServer,
                                            PeerDiscovery.Broadcaster expectedBroadcaster,
+                                           PeerReconnector expectedReconnector,
                                            CountDownLatch expectedLatch,
                                            long selfPid) {
         synchronized (SERVERS) {
             if (SERVERS.remove(home, expectedServer)) {
                 LISTENER_META.remove(home);
+                if (expectedReconnector != null) {
+                    RECONNECTORS.remove(home, expectedReconnector);
+                    expectedReconnector.close();
+                }
                 if (expectedBroadcaster != null) {
                     BROADCASTERS.remove(home, expectedBroadcaster);
                     expectedBroadcaster.close();
@@ -694,9 +770,11 @@ public final class PeerService {
         if (coordination != null) {
             result.put("coordinationSessionId", coordination.getSessionId());
         }
+        readSavedListenerConfig(home).ifPresent(cfg ->
+                result.put("autoStart", cfg.path("autoStart").asBoolean(false)));
         synchronized (SERVERS) {
             PeerServer server = SERVERS.get(home);
-            if (server != null) {
+            if (server != null && !server.isClosed()) {
                 result.put("listening", true);
                 result.put("external", false);
                 ObjectNode meta = LISTENER_META.get(home);
@@ -705,6 +783,10 @@ public final class PeerService {
                 } else {
                     result.put("port", server.port());
                     result.put("pid", ProcessHandle.current().pid());
+                }
+                PeerReconnector reconnector = RECONNECTORS.get(home);
+                if (reconnector != null) {
+                    result.set("reconnect", reconnector.snapshot());
                 }
                 return result;
             }
@@ -722,11 +804,18 @@ public final class PeerService {
 
     private ObjectNode stopListener(JsonNode args) throws Exception {
         confirm(args);
+        if (!args.path("preserveAutoStart").asBoolean(false)) {
+            markListenerConfigStopped(home);
+        }
         var result = ok();
         synchronized (SERVERS) {
             PeerServer server = SERVERS.remove(home);
             PeerDiscovery.Broadcaster broadcaster = BROADCASTERS.remove(home);
+            PeerReconnector reconnector = RECONNECTORS.remove(home);
             CountDownLatch latch = LISTENER_LATCHES.remove(home);
+            if (reconnector != null) {
+                reconnector.close();
+            }
             if (broadcaster != null) {
                 broadcaster.close();
             }
@@ -869,7 +958,7 @@ public final class PeerService {
         Path canonical = KompileHomeIdentity.canonicalize(kompileHome);
         synchronized (SERVERS) {
             PeerServer server = SERVERS.get(canonical);
-            if (server != null) {
+            if (server != null && !server.isClosed()) {
                 ObjectNode out = SyncProtocol.mapper().createObjectNode();
                 out.put("listening", true);
                 out.put("external", false);
@@ -909,6 +998,129 @@ public final class PeerService {
 
     private Path listenerStateFile() {
         return home.resolve("peer").resolve("listener.json");
+    }
+
+    public static Path listenerConfigFile(Path kompileHome) {
+        return KompileHomeIdentity.canonicalize(kompileHome).resolve("peer").resolve(LISTENER_CONFIG_FILENAME);
+    }
+
+    /**
+     * Reads the persisted desired listener configuration ({@code peer/listener-config.json}).
+     * If absent, falls back to migrating a stale dead-PID {@code peer/listener.json} left behind
+     * by an unclean server shutdown so auto-restart still recovers cleanly.
+     */
+    public static Optional<ObjectNode> readSavedListenerConfig(Path kompileHome) {
+        Path canonical = KompileHomeIdentity.canonicalize(kompileHome);
+        Path cfgFile = listenerConfigFile(canonical);
+        if (Files.isRegularFile(cfgFile)) {
+            try {
+                JsonNode node = SyncProtocol.mapper().readTree(cfgFile.toFile());
+                if (node instanceof ObjectNode obj) {
+                    return Optional.of(obj);
+                }
+            } catch (IOException ignored) {
+                // Fall through.
+            }
+        }
+        // Fallback: uncleanly killed previous listener left listener.json behind.
+        Path stateFile = canonical.resolve("peer").resolve("listener.json");
+        if (Files.isRegularFile(stateFile)) {
+            try {
+                JsonNode node = SyncProtocol.mapper().readTree(stateFile.toFile());
+                if (node instanceof ObjectNode obj && obj.path("port").asInt(0) > 0) {
+                    long pid = obj.path("pid").asLong(-1L);
+                    boolean alive = pid > 1 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+                    if (!alive) {
+                        ObjectNode migrated = buildListenerConfigNode(obj, obj.path("port").asInt(7337), true);
+                        saveListenerConfig(canonical, migrated);
+                        return Optional.of(migrated);
+                    }
+                }
+            } catch (IOException ignored) {
+                // Ignore malformed state file.
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Persists the desired peer listener configuration atomically to {@code peer/listener-config.json}. */
+    public static void saveListenerConfig(Path kompileHome, ObjectNode config) {
+        if (config == null) return;
+        Path target = listenerConfigFile(kompileHome);
+        try {
+            Files.createDirectories(target.getParent());
+            Path tmp = Files.createTempFile(target.getParent(), "listener-config-", ".tmp");
+            try {
+                SyncProtocol.mapper().writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), config);
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        } catch (IOException ignored) {
+            // Non-fatal: listener still runs normally.
+        }
+    }
+
+    /** Marks the saved listener config as explicitly stopped ({@code autoStart=false}) without losing its settings. */
+    public static void markListenerConfigStopped(Path kompileHome) {
+        Path canonical = KompileHomeIdentity.canonicalize(kompileHome);
+        Path target = listenerConfigFile(canonical);
+        if (!Files.isRegularFile(target)) return;
+        try {
+            JsonNode node = SyncProtocol.mapper().readTree(target.toFile());
+            if (node instanceof ObjectNode obj) {
+                obj.put("autoStart", false);
+                obj.put("updatedAt", Instant.now().toString());
+                saveListenerConfig(canonical, obj);
+            }
+        } catch (IOException ignored) {
+            // Best-effort update.
+        }
+    }
+
+    private static ObjectNode buildListenerConfigNode(ObjectNode meta, int requestedPort, boolean autoStart) {
+        ObjectNode cfg = SyncProtocol.mapper().createObjectNode();
+        cfg.put("autoStart", autoStart);
+        cfg.put("bind", meta.path("bind").asText("127.0.0.1"));
+        int effectivePort = requestedPort > 0 ? requestedPort : meta.path("port").asInt(7337);
+        cfg.put("port", effectivePort);
+        if (meta.has("components") && meta.get("components").isArray()) {
+            cfg.set("components", meta.get("components").deepCopy());
+        }
+        if (meta.has("searchableComponents") && meta.get("searchableComponents").isArray()) {
+            cfg.set("searchableComponents", meta.get("searchableComponents").deepCopy());
+        }
+        cfg.put("allowSearch", meta.path("allowSearch").asBoolean(true));
+        cfg.put("allowLogs", meta.path("allowLogs").asBoolean(true));
+        cfg.put("allowEvals", meta.path("allowEvals").asBoolean(true));
+        cfg.put("allowArtifacts", meta.path("allowArtifacts").asBoolean(false));
+        cfg.put("allowModels", meta.path("allowModels").asBoolean(false));
+        cfg.put("allowHostControl", meta.path("allowHostControl").asBoolean(false));
+        cfg.put("allowDelete", meta.path("allowDelete").asBoolean(false));
+        cfg.put("allowJudge", meta.path("allowJudge").asBoolean(false));
+        cfg.put("broadcast", meta.path("broadcast").asBoolean(true));
+        cfg.put("discoveryPort", meta.path("discoveryPort").asInt(PeerDiscovery.DEFAULT_UDP_PORT));
+        cfg.put("updatedAt", Instant.now().toString());
+        return cfg;
+    }
+
+    private ObjectNode reconnect(JsonNode args) throws Exception {
+        String targetPeer = optText(args, "peer");
+        boolean discover = args.path("discover").asBoolean(true);
+        int discoveryPort = args.path("discoveryPort").asInt(PeerDiscovery.DEFAULT_UDP_PORT);
+        int timeoutMs = args.path("timeoutMs").asInt(PeerReconnector.DEFAULT_CONNECT_TIMEOUT_MS);
+        ObjectNode result = PeerReconnector.reconnectAll(
+                home,
+                targetPeer,
+                () -> buildLocalRegistrationRequest(2),
+                discover,
+                discoveryPort,
+                timeoutMs);
+        PeerReconnector active = RECONNECTORS.get(home);
+        if (active != null) {
+            active.triggerImmediatePass();
+        }
+        return result;
     }
 
     private void writeListenerState(ObjectNode meta) {
@@ -1074,6 +1286,7 @@ public final class PeerService {
             private PeerModelHandler models;
             private PeerLogHandler logs;
             private PeerChatHandler chats;
+            private PeerKourierHandler kourier;
             private PeerEvalHandler evals;
             private PeerHostControlHandler hostControl;
             private final boolean allowChats = allowSearch && effectiveSearchable.contains(SyncCatalog.TRANSCRIPTS);
@@ -1109,6 +1322,10 @@ public final class PeerService {
                     if (PeerChatHandler.isChatOp(op)) {
                         if (chats == null) chats = new PeerChatHandler(mounts.scopeRoot(), allowChats);
                         return chats.handle(request);
+                    }
+                    if (PeerKourierHandler.isKourierOp(op)) {
+                        if (kourier == null) kourier = new PeerKourierHandler(mounts.scopeRoot(), coordination, true);
+                        return kourier.handle(request);
                     }
                     if (PeerEvalHandler.isEvalOp(op)) {
                         if (evals == null) evals = new PeerEvalHandler(
@@ -1602,7 +1819,7 @@ public final class PeerService {
         target.set("installedPlugins", SyncProtocol.mapper().valueToTree(inv.installedPlugins()));
     }
 
-    private static void recordRemoteBackendMetadata(ObjectNode peerRecord, JsonNode remotePayload) {
+    static void recordRemoteBackendMetadata(ObjectNode peerRecord, JsonNode remotePayload) {
         if (remotePayload == null || !remotePayload.isObject()) return;
         String platform = remotePayload.path("platform").asText("").trim();
         if (!platform.isEmpty()) peerRecord.put("remotePlatform", platform);
@@ -1702,13 +1919,18 @@ public final class PeerService {
     }
 
     private PeerConnection connection(JsonNode args) throws Exception {
-        JsonNode peer = args.hasNonNull("address") ? args : peers.loadPeer(required(args, "peer")).orElseThrow(() -> new IOException("Unknown peer."));
-        if (!args.hasNonNull("address")
-                && (peer.path("inboundOnly").asBoolean(false) || !peer.path("address").asText("").startsWith("tls://"))) {
-            throw new IOException("Peer '" + args.path("peer").asText("")
+        if (args.hasNonNull("address")) {
+            return new PeerConnection(required(args, "address"), required(args, "fingerprint"),
+                    PeerTls.readSecret(Path.of(required(args, "tokenFile"))))
+                    .withConnectRetries(1, 200L);
+        }
+        String peerName = required(args, "peer");
+        JsonNode peer = peers.loadPeer(peerName).orElseThrow(() -> new IOException("Unknown peer."));
+        if (peer.path("inboundOnly").asBoolean(false) || !peer.path("address").asText("").startsWith("tls://")) {
+            throw new IOException("Peer '" + peerName
                     + "' connected inbound without an active TLS listener. Start a peer listener on that host to enable outbound calls to it.");
         }
-        return new PeerConnection(required(peer, "address"), required(peer, "fingerprint"), PeerTls.readSecret(Path.of(required(peer, "tokenFile"))));
+        return PeerReconnector.openPeerWithReconnect(home, peerName, 10_000, 60_000, 1, true);
     }
 
     // ── Bilateral automatic peer registration ────────────────────────────────────────────────────
@@ -1962,33 +2184,9 @@ public final class PeerService {
         }
     }
 
-    private void announceListenerToPairedPeersAsync() {
-        Thread announcer = new Thread(() -> {
-            try {
-                for (String peerName : peers.listPeers()) {
-                    if (!SERVERS.containsKey(home)) return;
-                    Optional<ObjectNode> recOpt = peers.loadPeer(peerName);
-                    if (recOpt.isEmpty()) continue;
-                    ObjectNode rec = recOpt.get();
-                    if (rec.path("inboundOnly").asBoolean(false)) continue;
-                    if (PeerIdentityGuard.isSelfPeer(home, rec)) continue;
-                    String addr = rec.path("address").asText("");
-                    String fp = rec.path("fingerprint").asText("");
-                    String tokenPath = rec.path("tokenFile").asText("");
-                    if (!addr.startsWith("tls://") || fp.isBlank() || tokenPath.isBlank()) continue;
-                    try (PeerConnection conn = new PeerConnection(addr, fp, PeerTls.readSecret(Path.of(tokenPath)))
-                            .withTimeouts(3_000, 5_000)) {
-                        sendReciprocalRegistration(conn);
-                    } catch (Exception ignored) {
-                        // Peer may currently be offline; it will refresh on next connection.
-                    }
-                }
-            } catch (Exception ignored) {
-                // Best-effort background announcement.
-            }
-        }, "peer-bilateral-announce");
-        announcer.setDaemon(true);
-        announcer.start();
+    /** Package-private helper for tests to inspect the active background reconnector for {@code kompileHome}. */
+    static PeerReconnector activeReconnector(Path kompileHome) {
+        return RECONNECTORS.get(KompileHomeIdentity.canonicalize(kompileHome));
     }
 
     /**

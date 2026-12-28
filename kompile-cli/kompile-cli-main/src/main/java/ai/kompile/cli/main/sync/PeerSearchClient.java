@@ -177,10 +177,8 @@ public final class PeerSearchClient {
         if (!peer.hasNonNull("address")) {
             throw new IOException("Peer '" + peerName + "' is not a TLS peer (no tls:// address).");
         }
-        try (PeerConnection conn = new PeerConnection(
-                peer.path("address").asText(),
-                peer.path("fingerprint").asText(),
-                PeerTls.readSecret(Path.of(peer.path("tokenFile").asText())))) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                kompileHome, peerName, 10_000, 60_000, 1, true)) {
             ObjectNode req = SyncProtocol.request(1, PeerSearchHandler.OP_READ)
                     .put("component", component)
                     .put("path", path)
@@ -204,10 +202,8 @@ public final class PeerSearchClient {
         if (!peer.hasNonNull("address")) {
             throw new IOException("Peer '" + peerName + "' is not a TLS peer (no tls:// address).");
         }
-        try (PeerConnection conn = new PeerConnection(
-                peer.path("address").asText(),
-                peer.path("fingerprint").asText(),
-                PeerTls.readSecret(Path.of(peer.path("tokenFile").asText())))) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                kompileHome, peerName, 10_000, 60_000, 1, true)) {
             ObjectNode req = SyncProtocol.request(1, SyncProtocol.OP_INVENTORY)
                     .put("scope", SyncScope.GLOBAL);
             req.putArray("components").add(component);
@@ -239,10 +235,8 @@ public final class PeerSearchClient {
         }
         String sha256 = SyncSession.sha256(bytes);
         long now = System.currentTimeMillis();
-        try (PeerConnection conn = new PeerConnection(
-                peer.path("address").asText(),
-                peer.path("fingerprint").asText(),
-                PeerTls.readSecret(Path.of(peer.path("tokenFile").asText())))) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                kompileHome, peerName, 10_000, 60_000, 1, true)) {
             ObjectNode req = SyncProtocol.request(1, SyncProtocol.OP_APPLY)
                     .put("action", "write")
                     .put("dataBase64", Base64.getEncoder().encodeToString(bytes));
@@ -270,10 +264,8 @@ public final class PeerSearchClient {
         if (!peer.hasNonNull("address")) {
             throw new IOException("Peer '" + peerName + "' is not a TLS peer (no tls:// address).");
         }
-        try (PeerConnection conn = new PeerConnection(
-                peer.path("address").asText(),
-                peer.path("fingerprint").asText(),
-                PeerTls.readSecret(Path.of(peer.path("tokenFile").asText())))) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                kompileHome, peerName, 10_000, 60_000, 1, true)) {
             ObjectNode req = SyncProtocol.request(1, SyncProtocol.OP_APPLY)
                     .put("action", "delete");
             req.putObject("entry")
@@ -311,10 +303,9 @@ public final class PeerSearchClient {
         if (!peer.hasNonNull("address")) {
             throw new IOException("Peer is SSH-only (no tls:// address).");
         }
-        try (PeerConnection conn = new PeerConnection(
-                peer.path("address").asText(),
-                peer.path("fingerprint").asText(),
-                PeerTls.readSecret(Path.of(peer.path("tokenFile").asText())))) {
+        Path storeHome = store.peersDir().getParent().getParent();
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                storeHome, peerName, 10_000, 60_000, 1, true)) {
             ObjectNode req = params.deepCopy();
             req.put("id", 1).put("op", PeerSearchHandler.OP_SEARCH);
             JsonNode resp = conn.request(req);

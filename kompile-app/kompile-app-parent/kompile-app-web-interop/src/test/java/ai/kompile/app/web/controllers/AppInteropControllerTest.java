@@ -48,7 +48,7 @@ class AppInteropControllerTest {
         assertNotNull(topo);
         assertEquals("contextual-intelligence", topo.selfAppId());
         assertTrue(topo.harnessMcpAvailable());
-        assertEquals(5, topo.peers().size());
+        assertEquals(6, topo.peers().size());
 
         var ctHealth = controller.health("coding-tools");
         assertEquals(HttpStatus.OK, ctHealth.getStatusCode());

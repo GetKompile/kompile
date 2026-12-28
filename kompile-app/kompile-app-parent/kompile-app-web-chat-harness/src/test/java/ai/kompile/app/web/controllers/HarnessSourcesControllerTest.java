@@ -279,6 +279,27 @@ class HarnessSourcesControllerTest {
     }
 
     @Test
+    void reconnectPeersEndpointForwardsOptionalPeerName() {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> {
+                    captured.add(List.copyOf(args));
+                    return new HarnessSourcesWebService.CommandOutcome(0,
+                            "{\"ok\":true,\"attempted\":1,\"connected\":1,\"failed\":0,\"peers\":[]}", "");
+                },
+                temp);
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+
+        ObjectNode allRes = controller.reconnectPeers(null);
+        assertTrue(allRes.path("ok").asBoolean());
+        assertEquals(List.of("peer", "reconnect"), captured.get(0));
+
+        ObjectNode oneRes = controller.reconnectPeers("gpu-box");
+        assertTrue(oneRes.path("ok").asBoolean());
+        assertEquals(List.of("peer", "reconnect", "gpu-box"), captured.get(1));
+    }
+
+    @Test
     void inspectsAndTransfersPeerArtifactsAndPluginsWithValidation() {
         List<List<String>> captured = new ArrayList<>();
         HarnessSourcesWebService service = new HarnessSourcesWebService(

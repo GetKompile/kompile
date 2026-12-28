@@ -150,6 +150,12 @@ public final class PersonaSurfaces {
             "/api/git");
 
     /**
+     * Owned by {@code kompile-app-web-kourier} — mounted by Kourier (:8085).
+     */
+    public static final Set<String> KOURIER = Set.of(
+            "/api/kourier");
+
+    /**
      * Reachable on {@code :8080} and nowhere else.
      *
      * <p>Most of these come from {@code kompile-app-web-admin}, but membership is defined by

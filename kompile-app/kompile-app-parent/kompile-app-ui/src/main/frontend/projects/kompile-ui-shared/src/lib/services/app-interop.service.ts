@@ -22,6 +22,7 @@ export type KompileAppId =
   | 'chat-harness'
   | 'contextual-intelligence'
   | 'coding-tools'
+  | 'kourier'
   | 'crawl-manager'
   | 'model-staging';
 
@@ -355,7 +356,9 @@ export class AppInteropService implements OnDestroy {
           ? 'contextual-intelligence'
           : mode === 'coding-tools'
             ? 'coding-tools'
-            : 'unknown';
+            : mode === 'kourier'
+              ? 'kourier'
+              : 'unknown';
 
     const peers: AppPeerStatus[] = [
       {
@@ -422,6 +425,27 @@ export class AppInteropService implements OnDestroy {
             }
           : {},
         installHint: cfg.codingToolsRunning ? '' : 'kompile web --app coding-tools'
+      },
+      {
+        appId: 'kourier',
+        displayName: 'Kourier',
+        shortLabel: 'Kourier',
+        icon: 'inbox',
+        installed: selfAppId === 'kourier' || Boolean(cfg.kourierInstalled),
+        running: selfAppId === 'kourier' || Boolean(cfg.kourierRunning && cfg.kourierUrl),
+        self: selfAppId === 'kourier',
+        launchable: selfAppId !== 'kourier' && Boolean(cfg.kourierInstalled) && !cfg.kourierRunning,
+        url: selfAppId === 'kourier' ? '' : (cfg.kourierUrl || ''),
+        source: cfg.kourierRunning ? 'CONFIG_FALLBACK' : 'NONE',
+        deepLinks: cfg.kourierRunning && cfg.kourierUrl
+          ? {
+              home: `${cfg.kourierUrl}/#/inbox`,
+              inbox: `${cfg.kourierUrl}/#/inbox`,
+              calendar: `${cfg.kourierUrl}/#/calendar`,
+              schedules: `${cfg.kourierUrl}/#/schedules`
+            }
+          : {},
+        installHint: cfg.kourierRunning ? '' : 'kompile web --app kourier'
       }
     ];
 

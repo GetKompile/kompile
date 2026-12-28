@@ -93,7 +93,7 @@ public class AppInteropController {
             return ResponseEntity.badRequest().body(AppLaunchResult.failure(
                     appId,
                     "Unknown Kompile app '" + appId
-                            + "'. Expected one of: chat-harness, contextual-intelligence, coding-tools, crawl-manager."));
+                            + "'. Expected one of: chat-harness, contextual-intelligence, coding-tools, kourier, crawl-manager."));
         }
         AppLaunchResult result = launcher.apply(target, AppInteropRegistry.DEFAULT_LAUNCH_TIMEOUT);
         return result.ok()

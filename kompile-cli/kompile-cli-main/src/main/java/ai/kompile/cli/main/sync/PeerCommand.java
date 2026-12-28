@@ -14,7 +14,7 @@ import java.util.concurrent.Callable;
 @Command(name = "peer", mixinStandardHelpOptions = true,
         description = "Pair encrypted CLI peers, sync selected state, exchange agent messages and request advisory judgements.")
 public final class PeerCommand implements Callable<Integer> {
-    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|logs|log|chats|chat-read|chat-resume|evals|eval-categories|eval-leaderboard|eval-report|resources|schedule|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
+    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|reconnect|add|list|remove|status|local_status|artifacts|models|logs|log|chats|chat-read|chat-resume|evals|eval-categories|eval-leaderboard|eval-report|resources|schedule|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
     @Parameters(index = "1", arity = "0..1", description = "Registered peer name (or search query for 'search' when --query is omitted)") String peer;
     @Parameters(index = "2", arity = "0..1", description = "Optional logId for 'log' or sessionId for 'chat-read'/'chat-resume'") String logTarget;
     @Option(names = "--address", description = "tls://host:port (optional when peer is discoverable by name on LAN)") String address;
@@ -79,7 +79,14 @@ public final class PeerCommand implements Callable<Integer> {
     @Option(names = "--message") String message;
     @Option(names = "--message-id") String messageId;
     @Option(names = "--reply-to") String replyTo;
-    @Option(names = "--prompt", description = "Judge task prompt (advisory only)") String prompt;
+    @Option(names = "--prompt", description = "Judge task prompt (advisory only) or Kourier session prompt") String prompt;
+    @Option(names = "--payload", description = "JSON payload for kourier-schedule-upsert") String payload;
+    @Option(names = "--schedule-id", description = "Target schedule id for kourier-schedule-action") String scheduleId;
+    @Option(names = "--schedule-action", description = "Action for kourier-schedule-action (pause|resume|complete|delete)") String scheduleAction;
+    @Option(names = "--item-id", description = "Inbox item id for kourier-inbox-ack") String itemId;
+    @Option(names = "--state", description = "Triage state for kourier-inbox-ack (READ|ACKED|SNOOZED|ARCHIVED)") String triageState;
+    @Option(names = "--since-ms", description = "Incremental timestamp watermark in ms for kourier-snapshot") Long sinceMs;
+    @Option(names = "--snooze-until-ms", description = "Snooze deadline in ms for kourier-inbox-ack") Long snoozeUntilMs;
     @Option(names = "--output-file", description = "UTF-8 agent output to judge; maximum 64KiB") Path outputFile;
     @Option(names = "--direction", defaultValue = "both") String direction;
     @Option(names = "--conflict", defaultValue = "abort", description = "abort|local|remote") String conflict;
@@ -215,6 +222,19 @@ public final class PeerCommand implements Callable<Integer> {
         if (messageId != null) args.put("messageId", messageId);
         if (replyTo != null) args.put("replyTo", replyTo);
         if (prompt != null) args.put("prompt", prompt);
+        if (payload != null) args.put("payload", payload);
+        if (scheduleId != null) args.put("scheduleId", scheduleId);
+        if (scheduleAction != null) args.put("scheduleAction", scheduleAction);
+        if (itemId != null) args.put("itemId", itemId);
+        if (triageState != null) args.put("state", triageState);
+        if (sinceMs != null) args.put("sinceMs", sinceMs);
+        if (snoozeUntilMs != null) args.put("snoozeUntilMs", snoozeUntilMs);
+        if (List.of("kourier-session-prompt", "kourier_session_prompt").contains(action)) {
+            String effectiveChatSession = (session != null && !session.isBlank()) ? session : logTarget;
+            if (effectiveChatSession != null && !effectiveChatSession.isBlank()) {
+                args.put("sessionId", effectiveChatSession);
+            }
+        }
         if (outputFile != null) {
             try (var in = Files.newInputStream(outputFile)) {
                 byte[] bytes = in.readNBytes(65_537);

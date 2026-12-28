@@ -405,9 +405,12 @@ public final class PeerChatClient {
             throw new IOException("Peer '" + peerName + "' has no pinned certificate fingerprint.");
         }
         String tokenFile = record.path("tokenFile").asText("");
-        String token = tokenFile.isBlank() ? "" : PeerTls.readSecret(Path.of(tokenFile));
-        return new PeerConnection(address, fingerprint, token)
-                .withTimeouts(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+        if (tokenFile.isBlank()) {
+            return new PeerConnection(address, fingerprint, "")
+                    .withTimeouts(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+        }
+        return PeerReconnector.openPeerWithReconnect(
+                kompileHome, peerName, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, 1, true);
     }
 
     private static String requirePeerName(String peerName) {

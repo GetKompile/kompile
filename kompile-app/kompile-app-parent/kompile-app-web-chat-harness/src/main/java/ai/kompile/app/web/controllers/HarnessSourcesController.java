@@ -518,6 +518,11 @@ public class HarnessSourcesController {
         return invoke(() -> service.discoverPeers(timeoutMs));
     }
 
+    @PostMapping("/peers/reconnect")
+    public ObjectNode reconnectPeers(@RequestParam(required = false) String peer) {
+        return invoke(() -> service.reconnectPeers(peer));
+    }
+
     @PostMapping("/peers/init")
     public ObjectNode initPeerIdentity() {
         return invoke(service::initPeerIdentity);

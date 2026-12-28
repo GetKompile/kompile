@@ -29,6 +29,9 @@ class AppInteropRegistryTest {
         assertEquals(KompileAppId.CODING_TOOLS, KompileAppId.fromString("coding-tools"));
         assertEquals(KompileAppId.CODING_TOOLS, KompileAppId.fromString("code"));
         assertEquals(KompileAppId.CODING_TOOLS, KompileAppId.fromString("kompile-app-coding-tools"));
+        assertEquals(KompileAppId.KOURIER, KompileAppId.fromString("kourier"));
+        assertEquals(KompileAppId.KOURIER, KompileAppId.fromString("inbox"));
+        assertEquals(KompileAppId.KOURIER, KompileAppId.fromString("kompile-app-kourier"));
         assertEquals(KompileAppId.CRAWL_MANAGER, KompileAppId.fromString("crawl-manager"));
         assertEquals(KompileAppId.MODEL_STAGING, KompileAppId.fromString("model-staging"));
         assertEquals(KompileAppId.MODEL_STAGING, KompileAppId.fromString("kompile-model-staging"));
@@ -63,7 +66,10 @@ class AppInteropRegistryTest {
         AppInteropRegistry.InteropTopology topology = registry.discoverTopology(KompileAppId.CONTEXTUAL_INTELLIGENCE);
         assertEquals("contextual-intelligence", topology.selfAppId());
         assertTrue(topology.harnessMcpAvailable());
-        assertEquals(5, topology.peers().size());
+        assertEquals(6, topology.peers().size());
+        AppInteropRegistry.AppPeerStatus kourier = topology.peer(KompileAppId.KOURIER);
+        assertNotNull(kourier);
+        assertFalse(kourier.running());
 
         AppInteropRegistry.AppPeerStatus staging = topology.peer(KompileAppId.MODEL_STAGING);
         assertNotNull(staging);

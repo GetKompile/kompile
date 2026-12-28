@@ -195,6 +195,15 @@ public final class AppInteropRegistry {
                         ? status.codingToolsSource().name() : "NONE"
         ));
         peers.add(buildCompanionPeer(
+                KompileAppId.KOURIER,
+                self == KompileAppId.KOURIER,
+                status != null && status.kourierInstalled(),
+                status != null && status.kourierRunning(),
+                status != null ? status.activeKourierUrl() : null,
+                status != null && status.kourierSource() != null
+                        ? status.kourierSource().name() : "NONE"
+        ));
+        peers.add(buildCompanionPeer(
                 KompileAppId.CRAWL_MANAGER,
                 self == KompileAppId.CRAWL_MANAGER,
                 status != null && status.crawlManagerInstalled(),
@@ -222,6 +231,9 @@ public final class AppInteropRegistry {
             }
             if (self != KompileAppId.CODING_TOOLS) {
                 routes.putAll(status.codingToolsRoutes());
+            }
+            if (self != KompileAppId.KOURIER) {
+                routes.putAll(status.kourierRoutes());
             }
             if (self != KompileAppId.CRAWL_MANAGER) {
                 routes.putAll(status.crawlManagerRoutes());
@@ -265,7 +277,7 @@ public final class AppInteropRegistry {
                         ? AppLaunchResult.running(KompileAppId.CHAT_HARNESS, res.chatUrl(), res.started())
                         : AppLaunchResult.failure(KompileAppId.CHAT_HARNESS.id(), res.error());
             }
-            case CONTEXTUAL_INTELLIGENCE, CODING_TOOLS -> {
+            case CONTEXTUAL_INTELLIGENCE, CODING_TOOLS, KOURIER -> {
                 WebHarnessLauncher.CompanionLaunchResult res =
                         WebHarnessLauncher.launchCompanionIfNeeded(target.id(), effectiveTimeout);
                 yield res.ok()
@@ -286,6 +298,7 @@ public final class AppInteropRegistry {
         AppPeerStatus chat = topology.peer(KompileAppId.CHAT_HARNESS);
         AppPeerStatus ci = topology.peer(KompileAppId.CONTEXTUAL_INTELLIGENCE);
         AppPeerStatus ct = topology.peer(KompileAppId.CODING_TOOLS);
+        AppPeerStatus kourier = topology.peer(KompileAppId.KOURIER);
         AppPeerStatus crawl = topology.peer(KompileAppId.CRAWL_MANAGER);
         AppPeerStatus staging = topology.peer(KompileAppId.MODEL_STAGING);
 
@@ -304,6 +317,10 @@ public final class AppInteropRegistry {
         out.put("codingToolsInstalled", ct != null && ct.installed());
         out.put("codingToolsRunning", ct != null && ct.running());
         out.put("codingToolsUrl", ct != null && ct.running() ? ct.url() : "");
+
+        out.put("kourierInstalled", kourier != null && kourier.installed());
+        out.put("kourierRunning", kourier != null && kourier.running());
+        out.put("kourierUrl", kourier != null && kourier.running() ? kourier.url() : "");
 
         out.put("crawlManagerInstalled", crawl != null && crawl.installed());
         out.put("crawlManagerRunning", crawl != null && crawl.running());
@@ -326,6 +343,7 @@ public final class AppInteropRegistry {
         AppPeerStatus chat = topology.peer(KompileAppId.CHAT_HARNESS);
         AppPeerStatus ci = topology.peer(KompileAppId.CONTEXTUAL_INTELLIGENCE);
         AppPeerStatus ct = topology.peer(KompileAppId.CODING_TOOLS);
+        AppPeerStatus kourier = topology.peer(KompileAppId.KOURIER);
         AppPeerStatus crawl = topology.peer(KompileAppId.CRAWL_MANAGER);
         AppPeerStatus staging = topology.peer(KompileAppId.MODEL_STAGING);
 
@@ -335,6 +353,7 @@ public final class AppInteropRegistry {
         body.put("crawlUrl", crawl != null && !crawl.self() && crawl.running() ? crawl.url() : "");
         body.put("contextualIntelligenceUrl", ci != null && !ci.self() && ci.running() ? ci.url() : "");
         body.put("codingToolsUrl", ct != null && !ct.self() && ct.running() ? ct.url() : "");
+        body.put("kourierUrl", kourier != null && !kourier.self() && kourier.running() ? kourier.url() : "");
         body.put("stagingUrl", staging != null && !staging.self() && staging.running() ? staging.url() : "");
         body.put("servingUrl", "");
         body.put("routes", topology.routes());

@@ -17,7 +17,7 @@ public final class PeerTool implements CliTool {
     private final CoordinationStateManager coordination;
     private final Path kompileHomeOverride;
     private static final Set<String> ACTIONS = Set.of("init", "listen", "stop", "add", "list", "remove", "status",
-            "local_status", "discover", "artifacts", "models", "logs", "log", "chats", "chat_read", "chat_resume",
+            "local_status", "discover", "reconnect", "artifacts", "models", "logs", "log", "chats", "chat_read", "chat_resume",
             "evals", "eval_categories", "eval_leaderboard", "eval_report", "resources", "schedule",
             "agents", "sync", "search", "read", "send", "inbox", "ack", "judge", "host_computer");
     private static final Set<String> HOST_COMPUTER_SUB_ACTIONS = Set.of("status", "screenshot", "zoom",
@@ -34,7 +34,7 @@ public final class PeerTool implements CliTool {
     @Override public String permissionKey() { return "webfetch"; }
     @Override public String description() {
         return "Encrypted CLI peer pairing, scoped state/artifact sync, federated local+peer search/read without file transfer, agent messages, advisory judge requests, and remote peer desktop computer control. "
-                + "action=init|listen|stop|add|list|remove|status|local_status|discover|artifacts|models|agents|sync|search|read|send|inbox|ack|judge|host_computer. "
+                + "action=init|listen|stop|add|list|remove|status|local_status|discover|reconnect|artifacts|models|agents|sync|search|read|send|inbox|ack|judge|host_computer. "
                 + "Address is tls://host:port; pin fingerprint and supply a private tokenFile. "
                 + "init/listen/add/remove/stop/judge, applied sync, and mutating host_computer actions require confirmed=true with operator authorization. "
                 + "host_computer drives a paired peer's desktop mouse/keyboard/screen when its listener has allowHostControl=true "

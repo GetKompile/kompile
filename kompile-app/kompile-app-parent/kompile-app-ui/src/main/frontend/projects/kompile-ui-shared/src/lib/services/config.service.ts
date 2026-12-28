@@ -29,7 +29,7 @@ import { siblingUrlFieldsForBrowser } from './service-endpoint-routing';
  * opened under before anything links to them.
  */
 const SIBLING_URL_FIELDS = [
-  'chatUrl', 'chatSettingsUrl', 'chatSourcesUrl', 'contextualIntelligenceUrl', 'codingToolsUrl', 'url'
+  'chatUrl', 'chatSettingsUrl', 'chatSourcesUrl', 'contextualIntelligenceUrl', 'codingToolsUrl', 'kourierUrl', 'url'
 ];
 
 export interface AppConfig {
@@ -56,6 +56,9 @@ export interface AppConfig {
   codingToolsInstalled?: boolean;
   codingToolsRunning?: boolean;
   codingToolsUrl?: string;
+  kourierInstalled?: boolean;
+  kourierRunning?: boolean;
+  kourierUrl?: string;
   localRuntimeInstalled?: boolean;
   installedModules?: Record<string, boolean>;
   installHint?: string;
@@ -79,6 +82,7 @@ export function isIngestBackendAvailable(): boolean {
   if (_runtimeIngestAvailable === false) return false;
   if (_runtimeBackendMode === 'harness'
     || _runtimeBackendMode === 'coding-tools'
+    || _runtimeBackendMode === 'kourier'
     || _runtimeBackendMode === 'contextual-intelligence') {
     return false;
   }

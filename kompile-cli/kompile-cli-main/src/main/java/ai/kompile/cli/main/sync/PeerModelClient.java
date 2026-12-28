@@ -108,10 +108,8 @@ public final class PeerModelClient {
             throw new IOException("Peer '" + peerName + "' is not a TLS peer.");
         }
         String address = peer.path("address").asText("");
-        String fingerprint = peer.path("fingerprint").asText("");
-        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
-        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
-                .withTimeouts(DISCOVERY_CONNECT_TIMEOUT_MS, DISCOVERY_READ_TIMEOUT_MS)) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                home, peerName, DISCOVERY_CONNECT_TIMEOUT_MS, DISCOVERY_READ_TIMEOUT_MS, 1, true)) {
             JsonNode resp = conn.request(SyncProtocol.request(1, PeerModelHandler.OP_MODEL_LIST));
             if (!resp.path("ok").asBoolean(false)) {
                 throw new IOException(resp.path("error").asText("Peer rejected model_list request."));
@@ -241,12 +239,9 @@ public final class PeerModelClient {
         if (!isTlsPeer(peer)) {
             throw new IOException("Peer '" + peerName + "' is not a TLS peer.");
         }
-        String address = peer.path("address").asText("");
-        String fingerprint = peer.path("fingerprint").asText("");
-        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
         int readMs = (int) Math.max(30_000L, Math.min(timeout != null ? timeout.toMillis() : 290_000L, 300_000L));
-        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
-                .withTimeouts(CHAT_CONNECT_TIMEOUT_MS, readMs)) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                home, peerName, CHAT_CONNECT_TIMEOUT_MS, readMs, 1, true)) {
             if (deltaConsumer != null) {
                 ObjectNode streamReq = SyncProtocol.request(1, PeerModelHandler.OP_MODEL_CHAT_STREAM)
                         .put("model", modelId);
@@ -322,12 +317,9 @@ public final class PeerModelClient {
         if (!isTlsPeer(peer)) {
             throw new IOException("Peer '" + peerName + "' is not a TLS peer.");
         }
-        String address = peer.path("address").asText("");
-        String fingerprint = peer.path("fingerprint").asText("");
-        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
         int readMs = (int) Math.max(30_000L, Math.min(timeout != null ? timeout.toMillis() : 180_000L, 300_000L));
-        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
-                .withTimeouts(CHAT_CONNECT_TIMEOUT_MS, readMs)) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                home, peerName, CHAT_CONNECT_TIMEOUT_MS, readMs, 1, true)) {
             ObjectNode req = SyncProtocol.request(1, PeerModelHandler.OP_MODEL_AUDIO)
                     .put("model", modelId == null ? "" : modelId);
             req.set("request", requestPayload);

@@ -331,11 +331,8 @@ public final class PeerEvalClient {
         if (!isTlsPeer(peer)) {
             throw new IOException("Peer '" + peerName + "' is not a reachable TLS peer.");
         }
-        String address = peer.path("address").asText("");
-        String fingerprint = peer.path("fingerprint").asText("");
-        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
-        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
-                .withTimeouts(CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)) {
+        try (PeerConnection conn = PeerReconnector.openPeerWithReconnect(
+                home, peerName, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, 1, true)) {
             JsonNode resp = conn.request(request);
             if (!resp.path("ok").asBoolean(false)) {
                 throw new IOException(resp.path("error").asText("Peer rejected " + request.path("op").asText() + " request."));

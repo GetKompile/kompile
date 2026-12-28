@@ -82,6 +82,25 @@ public enum KompileAppId {
             "kompile web --app coding-tools"
     ),
 
+    KOURIER(
+            CompanionModuleDetector.KOURIER_MODULE,
+            "Kourier",
+            "Kourier",
+            "inbox",
+            CompanionModuleDetector.KOURIER_DEFAULT_PORT,
+            "kompile-kourier",
+            CompanionModuleDetector.KOURIER_JAR,
+            List.of("inbox", "schedule", "calendar", "schedule-inbox", "kompile-kourier", "kompile-app-kourier"),
+            Map.of(
+                    "home", "/#/inbox",
+                    "inbox", "/#/inbox",
+                    "calendar", "/#/calendar",
+                    "schedules", "/#/schedules"
+            ),
+            "kompile install kourier",
+            "kompile web --app kourier"
+    ),
+
     CRAWL_MANAGER(
             CompanionModuleDetector.CRAWL_MANAGER_MODULE,
             "Crawl Manager",
@@ -220,6 +239,9 @@ public enum KompileAppId {
         }
         if (norm.contains("coding-tools")) {
             return CODING_TOOLS;
+        }
+        if (norm.contains("kourier")) {
+            return KOURIER;
         }
         if (norm.contains("crawl-manager")) {
             return CRAWL_MANAGER;

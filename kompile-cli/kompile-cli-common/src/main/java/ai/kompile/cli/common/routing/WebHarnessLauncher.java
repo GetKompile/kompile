@@ -298,7 +298,8 @@ public final class WebHarnessLauncher {
         if (normalizedModule == null) {
             return CompanionLaunchResult.failure(
                     module == null ? "" : module,
-                    "Unsupported companion module '" + module + "'. Expected 'contextual-intelligence' or 'coding-tools'.");
+                    "Unsupported companion module '" + module
+                            + "'. Expected 'contextual-intelligence', 'coding-tools', or 'kourier'.");
         }
         Duration effectiveTimeout = timeout != null && !timeout.isNegative() && !timeout.isZero()
                 ? timeout
@@ -331,6 +332,10 @@ public final class WebHarnessLauncher {
         if (CompanionModuleDetector.CODING_TOOLS_MODULE.equals(norm) || "code".equals(norm)) {
             return CompanionModuleDetector.CODING_TOOLS_MODULE;
         }
+        if (CompanionModuleDetector.KOURIER_MODULE.equals(norm) || "inbox".equals(norm)
+                || "calendar".equals(norm) || "schedule".equals(norm)) {
+            return CompanionModuleDetector.KOURIER_MODULE;
+        }
         return null;
     }
 
@@ -344,6 +349,9 @@ public final class WebHarnessLauncher {
         if (CompanionModuleDetector.CODING_TOOLS_MODULE.equals(normalizedModule)) {
             return normalizeBaseUrl(status.activeCodingToolsUrl());
         }
+        if (CompanionModuleDetector.KOURIER_MODULE.equals(normalizedModule)) {
+            return normalizeBaseUrl(status.activeKourierUrl());
+        }
         return null;
     }
 
@@ -352,10 +360,12 @@ public final class WebHarnessLauncher {
             return null;
         }
         boolean isCi = CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_MODULE.equals(normalizedModule);
-        String binName = isCi ? "kompile-contextual-intelligence" : "kompile-coding-tools";
+        boolean isKourier = CompanionModuleDetector.KOURIER_MODULE.equals(normalizedModule);
+        String binName = isCi ? "kompile-contextual-intelligence"
+                : (isKourier ? "kompile-kourier" : "kompile-coding-tools");
         String jarName = isCi
                 ? CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_JAR
-                : CompanionModuleDetector.CODING_TOOLS_JAR;
+                : (isKourier ? CompanionModuleDetector.KOURIER_JAR : CompanionModuleDetector.CODING_TOOLS_JAR);
         Path wrapper = kompileHome.resolve("bin").resolve(binName).toAbsolutePath().normalize();
         Path jar = kompileHome.resolve("lib").resolve(jarName).toAbsolutePath().normalize();
 

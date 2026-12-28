@@ -31,12 +31,17 @@ export interface ManagedServiceEndpoints {
   crawlUrl: string;
   contextualIntelligenceUrl?: string;
   codingToolsUrl?: string;
+  kourierUrl?: string;
   stagingUrl: string;
   servingUrl: string;
   routes: Record<string, string>;
 }
 
-export type RoutedPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence' | 'coding-tools';
+export type RoutedPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence' | 'coding-tools' | 'kourier';
+
+const KOURIER_LOCAL_PREFIXES = [
+  '/api/kourier'
+];
 
 const CODING_TOOLS_LOCAL_PREFIXES = [
   '/api/diff-index',
@@ -220,6 +225,10 @@ export class ServiceEndpointRouter {
         && CODING_TOOLS_LOCAL_PREFIXES.some(p => clean === p || clean.startsWith(`${p}/`))) {
       return true;
     }
+    if (this.currentPersona === 'kourier'
+        && KOURIER_LOCAL_PREFIXES.some(p => clean === p || clean.startsWith(`${p}/`))) {
+      return true;
+    }
     const target = this.ownerForPath(clean);
     if (!target || target === this.currentPersona) {
       return true;
@@ -238,6 +247,9 @@ export class ServiceEndpointRouter {
     }
     if (this.endpoints?.codingToolsUrl) {
       personas.push('coding-tools');
+    }
+    if (this.endpoints?.kourierUrl) {
+      personas.push('kourier');
     }
     await Promise.all(personas.map(async persona => {
       try {
@@ -286,6 +298,11 @@ export class ServiceEndpointRouter {
       return requestUrl;
     }
 
+    if (this.currentPersona === 'kourier'
+        && KOURIER_LOCAL_PREFIXES.some(p => url.pathname === p || url.pathname.startsWith(`${p}/`))) {
+      return requestUrl;
+    }
+
     const target = this.ownerForPath(url.pathname);
     // The browser origin is authoritative for this UI, including LAN hosts and
     // dynamically assigned ports that differ from the managed topology defaults.
@@ -329,7 +346,9 @@ export class ServiceEndpointRouter {
           ? this.endpoints?.contextualIntelligenceUrl
           : persona === 'coding-tools'
             ? this.endpoints?.codingToolsUrl
-            : this.endpoints?.crawlUrl;
+            : persona === 'kourier'
+              ? this.endpoints?.kourierUrl
+              : this.endpoints?.crawlUrl;
     if (!raw || typeof raw !== 'string') {
       return null;
     }
@@ -347,7 +366,7 @@ export class ServiceEndpointRouter {
 
   private asPersona(value: string): RoutedPersona | null {
     return value === 'admin' || value === 'chat' || value === 'crawl'
-      || value === 'contextual-intelligence' || value === 'coding-tools'
+      || value === 'contextual-intelligence' || value === 'coding-tools' || value === 'kourier'
       ? value
       : null;
   }
