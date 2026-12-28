@@ -93,6 +93,18 @@ By default (`kompile chat --web`), the browser opens in **Workspace mode**:
 - **Bidirectional third-party native sessions & real-time polling**: Browse and open existing native sessions from external coding CLIs (`claude-code`, `codex`, `agy`, `opencode`, `gemini`, `qwen`, `pi`, etc.) directly inside the workspace — using the same import and resume flow documented in [Import & Resume](./import-and-resume.md). Opened third-party sessions default to their native vendor harness so typing in the browser **resumes the vendor session bilaterally** via managed passthrough while deduplicating mirrored turns against live vendor transcripts. Background transcript polling, live CLI activity indicators, and the live chat event log stream terminal-side progress into the browser pane in real time.
 - **Vendor thinking & Session Metadata header dropdown**: External session adapters capture vendor thinking/reasoning blocks alongside rich session metadata. Clicking the chat header model badge opens an expandable **Session Metadata** dropdown displaying **Source, Model, Provider, Thinking, Framework, Route, Git branch, Session ID, and Directory**, while keeping the Vendor, Model, and Thinking selectors synchronized across background polls.
 
+![Kompile Web Harness multi-project workspace showing top-bar companion Start pills, all ten navigation tabs, project sidebar, and bottom quick actions](/images/web-harness/workspace-landing.png)
+
+*Step 1 — Multi-project workspace landing (`/#/chat`): connect project directories, launch companion apps (`Start Graphs`, `Start Code`, `Start Models`), switch across all ten workspace tabs, or jump directly to the embedded CLI terminal.*
+
+![Kompile Web Harness zero-config New Chat browser setup modal](/images/web-harness/new-chat-setup.png)
+
+*Step 2 — Creating a new project chat right in the browser: pick Standard Chat or Passthrough mode, choose a saved project profile or fresh defaults, and configure runtime, provider authentication, and model routing without touching the terminal.*
+
+![Kompile Web Harness Chat view with multi-CLI source filter, quick slash-command chips, remote screen indicator, and vendor/model/thinking controls](/images/web-harness/chat-view.png)
+
+*Step 3 — Active chat surface (`/#/single-chat` & `/#/chat`): filter persisted transcripts across Kompile CLI, Claude Code, Codex, OpenCode, Gemini, Qwen, and Pi; invoke `/` slash commands; toggle remote screen (`Screen: Ready ASK`); and pick vendor, model, persona, and thinking effort inline.*
+
 ---
 
 ## Live controls, streaming & bounded reconnect
@@ -130,7 +142,7 @@ Disconnecting a browser tab or putting a laptop/phone to sleep **only detaches t
 
 ## Web Harness surfaces (UI tabs & embedded terminal)
 
-The browser UI exposes **eight primary navigation tabs** plus **Connections (`/settings`)** (and one-click launch links for **Coding Tools `:8084`**, **Contextual Intelligence `:8083`**, and **Crawl Manager `:8082`**):
+The browser UI exposes **ten primary navigation tabs** plus **Connections (`/settings`)** (and one-click launch links for **Coding Tools `:8084`**, **Contextual Intelligence `:8083`**, **Model Staging `:8090`**, and **Crawl Manager `:8082`**):
 
 | Route | What You Can Do |
 |---|---|
@@ -138,11 +150,23 @@ The browser UI exposes **eight primary navigation tabs** plus **Connections (`/s
 | **`/insights`** | **Dashboard & Cost**: cross-session reports for judge verdicts, tool calls, project-scoped `/test-milestones`, crawls, and graphs, plus week-over-week usage alarms (`/usage alarms`) and `/cost` summaries |
 | **`/processes`** | Terminal `/processes` parity: active watchers, running commands, recent finished processes, 2,000-line log viewer, completion wake-up monitor cancellation, child subagents, token breakdowns, and live timeline **Follow** |
 | **`/logs`** | Dedicated **Logs** browser across all local scopes (`project-process`, `global-process`, `runtime`, `subprocess`, `transcript`, `lsp`) **and authenticated mTLS peer logs** — with search/grep, deep-links, and full raw file downloads |
-| **`/sources`** | Discover, attach, search, pull/push, and install external sources (including external harnesses like Hermes, Claude Code, Codex, `agy`, Gemini, Qwen, OpenCode); manage pinned-TLS `kompile peer` connections, peer logs, and artifact transfers; manage **Local & Peer Models** (download, start/stop/restart, sizing, serving log level, stale-setting drift detection, and log links) |
+| **`/sources`** | Discover, attach, search, pull/push, and install external sources (including external harnesses like Hermes, Claude Code, Codex, `agy`, Gemini, Qwen, OpenCode); manage pinned-TLS `kompile peer` connections, peer logs, and artifact transfers; manage **Peer Models** |
 | **`/integrations`** | Manage read-only workspace & knowledge connectors (Obsidian + NoteSync, Notion, Google, Microsoft, Atlassian, Reddit, Slack, Discord, Email, ERP): inspect credentials, test connections, pull, and trigger sync |
 | **`/channels`** | Configure and manage messaging channels (Telegram, Slack, Discord, WhatsApp, Email), allowlists, pairing/webhooks, and live agent attachments |
+| **`/evals`** | **Built-In Evals**: launch and inspect Kompile's 98 built-in benchmark suites (Graph/PSL, HaluEval, HotpotQA, OfficeQA, LongMemEval-S, Chat Speed, Long-Context Quality & $/Token, KV Quant Drift, GUI & Mobile Grounding, Computer-Use Safety) plus Jobs, Reports, Tracker & Peer Scheduler |
+| **`/models`** | **Models & Post-Training Studio**: serve installed local models (`local-runtime`), launch the browser **WebGPU Runner**, configure Spec / MTP & adapters, curate masked conversation/preference/RLVR datasets, and run SFT, DPO, SimPO, ORPO, KTO, GRPO/RLVR, and distillation |
 | **`/storage`** | Non-overlapping project-aware disk breakdown of `~/.kompile` and active project, interactive file browser, `kompile gc` cleanup actions, conversation pin/unpin/restore, and retention policy editing |
-| **`/settings`** | **Connections**: provider auth status, API key login, named account switching, and logout (plus Model Staging connection settings). The header gear icon also opens Session Configuration in place without leaving an active chat |
+| **`/settings`** | **Connections**: optional Piper/Kokoro voice playback, provider auth status, API key login, named account switching, and logout (plus Harness Sources & Model Staging connection settings). The header gear icon also opens Session Configuration in place without leaving an active chat |
+
+### Dashboard, Insights & Cost (`/insights`) & Processes & Subagents (`/processes`)
+
+![Kompile Web Harness Dashboard, Insights & Cost tab](/images/web-harness/dashboard-cost.png)
+
+*Dashboard, Insights & Cost (`/#/insights`): inspect Overview, Judge verdicts, Tools, Tests, Crawls, Graphs, Cost & Usage, and Dashboard views with live 10-second polling.*
+
+![Kompile Web Harness Processes & Subagents tab](/images/web-harness/processes-subagents.png)
+
+*Processes & Subagents (`/#/processes`): monitor live background commands, active and saved durable child subagents, active agent sessions, runtime limits/policies, and process logs.*
 
 ### Failed-turn diagnostics, inline live log viewer & usage alarms
 
@@ -160,11 +184,47 @@ When **`local-runtime`** is installed (or a paired GPU peer exposes models with 
 - **Serving diagnostics & one-click stale Restart**: Adjust serving log verbosity (`ERROR`/`WARN`/`INFO`/`DEBUG`) directly from `/sources`. When a running model server was started with older settings, the UI flags the drift and provides a one-click **Restart** button (`kompile local-models restart`) alongside **View logs** and **Download raw** links.
 - **Template-derived local thinking levels & streaming**: Local model discovery reads each model's own chat template (`tokenizer_config.json`, `chat_template.jinja`, or GGUF header `tokenizer.chat_template` without loading weights) to populate the **Thinking/effort** dropdown (`on`/`off` or template-named `reasoning_effort` values) and streams reasoning tokens live.
 
+![Kompile Web Harness Harness Sources & Peers tab](/images/web-harness/sources-peers.png)
+
+*Harness Sources & Peers (`/#/sources`): connect TLS peers, blob stores, local directories, and external harnesses; browse and pull/push components; run federated search; and manage peer-hosted models.*
+
+![Kompile Web Harness Models & Post-Training Studio tab](/images/web-harness/models.png)
+
+*Models & Post-Training Studio (`/#/models`): start/stop installed `local-runtime` models, configure Spec/MTP and adapters, launch models in the browser WebGPU Runner, curate datasets, and run SFT/DPO/GRPO post-training.*
+
 ### Local & mTLS peer log browsing (`/logs`)
 
 - **Nested log discovery**: `ProcessLogBrowser` surfaces process logs (`project-process`, `global-process`), harness and CLI runtime logs (`runtime:cli/...`, `runtime:llm-failures/...`), nested subprocess logs (`subprocess:model-serving/...`), session transcripts (`transcript:<session>/<file>`), and LSP logs (`lsp:...`). The **Harness** quick-link filters specifically to actual chat/web harness logs rather than companion app logs.
 - **Authenticated mTLS peer logs**: Switch the peer selector in `/logs` (or click **Peer logs** on a paired peer in `/sources`) to list, search, grep, tail, and download raw logs from remote paired machines over mutual TLS. The same capability is available on the CLI (`kompile peer logs <peer>` / `kompile peer log <peer> <logId>`) and via the `peer` MCP tool (`logs` / `log`). Peers opt out by launching their listener with `kompile peer listen --no-logs`.
 - **Complete chunked raw downloads**: Downloading any local or peer log streams the full file chunked over HTTP (`StreamingResponseBody`) rather than truncating at the interactive tail limit.
+
+![Kompile Web Harness Process & Runtime Logs browser](/images/web-harness/logs-browser.png)
+
+*Logs browser (`/#/logs`): switch between local host and paired mTLS peers, filter by scope (`Project`, `Global`, `Runtime`, `Subprocess`, `Transcripts`, `LSP`), run Tail/Page/Search/Regex Grep, and open or download raw logs.*
+
+### Read-Only Integrations (`/integrations`), Chat Channels (`/channels`) & Built-In Evals (`/evals`)
+
+![Kompile Web Harness Read-Only Integrations tab](/images/web-harness/integrations.png)
+
+*Read-Only Integrations (`/#/integrations`): configure OAuth and read-only connectors for Atlassian (Jira/Confluence), Google, Microsoft, Notion, Reddit, Slack, Discord, Email, Obsidian Vaults, and ERP systems directly in the local CredentialStore.*
+
+![Kompile Web Harness Chat Channels tab](/images/web-harness/channels.png)
+
+*Chat Channels (`/#/channels`): connect Discord, WhatsApp, Slack, Telegram, or Email bots directly to your Kompile CLI Harness agent.*
+
+![Kompile Web Harness Built-In Evals tab](/images/web-harness/evals.png)
+
+*Built-In Evals (`/#/evals`): run 98 pure-Java benchmark suites with one-click presets (Graph Symbolic, HaluEval, HotpotQA, OfficeQA, LongMemEval-S, Chat Speed, Long-Context $/Token, KV Quant Drift, GUI/Mobile Grounding, Computer-Use Safety) and schedule across peers.*
+
+### Storage & Disk Space (`/storage`) & Connections (`/settings`)
+
+![Kompile Web Harness Storage & Disk Space tab](/images/web-harness/storage-disk.png)
+
+*Storage & Disk Space (`/#/storage`): inspect non-overlapping disk usage across `~/.kompile` and active projects, review GC reports, and reclaim caches and scratch directories safely.*
+
+![Kompile Web Harness Connections & Settings tab](/images/web-harness/settings-connections.png)
+
+*Connections (`/#/settings`): enable optional local Piper/Kokoro voice playback, manage provider OAuth/API-key accounts, and jump directly to Harness Sources, Peers & Blob Stores.*
 
 ### Settings drafts & saved child conversations
 
@@ -177,6 +237,10 @@ Need a raw interactive shell or terminal TUI without leaving the browser? The em
 
 - **Remote-browser access with strict anti-CSRF & public-internet boundaries**: Any browser that can reach the Web Harness (local, LAN, or Tailscale) can launch a host terminal — matching the same machine reach its agents already have. Access still requires a local `kompile chat --web` launch folder (`WebChatContext.workingDirectory()`), a strict same-origin `Origin` header check, the `X-Kompile-Terminal: 1` header on mutations (`POST`/`DELETE`), an established HTTP session bound to the terminal owner (`64 KiB` max WebSocket text frame), and **hard refusal of Tailscale Funnel** (`Tailscale-Funnel-Request` header) so host terminals are never exposed to the public internet.
 - **Session lifecycle**: Supports listing sessions, inspecting transcripts, launching new sessions, and stopping/reaping idle terminals cleanly (30-minute detached timeout).
+
+![Kompile Web Harness embedded interactive CLI terminal drawer](/images/web-harness/embedded-terminal.png)
+
+*Embedded CLI terminal (`CLI terminal` drawer in `/#/chat`): launch `kompile chat` or `kompile auth` in a real interactive PTY bound to the active project, reconnect to detached sessions, inspect transcripts, or send `Ctrl-C` / stop processes.*
 
 ### Embedded product chat (`/play`) & live channel attach
 

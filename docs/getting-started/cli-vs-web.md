@@ -88,6 +88,10 @@ kompile chat --web --single-chat
 
 `kompile chat --web` starts immediately even before you have logged into a provider and prints the local/LAN URL.
 
+![Kompile Web Harness multi-project workspace](/images/web-harness/workspace-landing.png)
+
+*See **[The Web Harness](../concepts/web-harness.md)** for a full visual tour of every tab — chat setup, slash commands, embedded CLI terminal, Dashboard & Cost, Processes, Logs, Sources & Peers, Integrations, Channels, Built-In Evals, Models & Post-Training Studio, Storage, and Connections.*
+
 ### 2. Configure providers & add projects in the browser
 
 1. Open **`/settings`** to connect provider API keys, switch named accounts, and configure **`/subagent-config`** or **`/model failover`** ladders (draft editors validate routes atomically and never echo secrets).
