@@ -41,17 +41,28 @@ async function ensureInit() {
       + `(Linux / AMD APU Mesa RADV), then relaunch Chrome.`
     );
   }
-  const adapter = (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }))
+  const hwAdapter = (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }))
+    || (await navigator.gpu.requestAdapter({ powerPreference: 'low-power' }))
     || (await navigator.gpu.requestAdapter());
+  const adapter = hwAdapter || (await navigator.gpu.requestAdapter({ forceFallbackAdapter: true }));
   if (!adapter) {
     gpuBadge.textContent = 'No WebGPU adapter';
     gpuBadge.className = 'badge err';
+    let renderer = '';
+    try {
+      const c = document.createElement('canvas');
+      const gl = c.getContext('webgl2') || c.getContext('webgl');
+      const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+      renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '').trim() : '';
+    } catch { /* ignore */ }
+    const rendererNote = renderer ? ` WebGL renderer: ${renderer}.` : '';
     throw new Error(
       `Secure context OK (${origin}) and navigator.gpu is exposed, but requestAdapter() returned null `
-      + `(check chrome://gpu; on Linux AMD APUs verify Mesa RADV Vulkan + chrome://flags/#enable-vulkan + #ignore-gpu-blocklist).`
+      + `(high-performance, low-power, default, and fallback all returned null).${rendererNote} `
+      + `Check chrome://gpu; on Linux AMD APUs verify Mesa RADV Vulkan + chrome://flags/#enable-vulkan + #enable-unsafe-webgpu + #ignore-gpu-blocklist.`
     );
   }
-  gpuBadge.textContent = 'WebGPU available';
+  gpuBadge.textContent = hwAdapter ? 'WebGPU available' : 'WebGPU (fallback adapter)';
   gpuBadge.className = 'badge ok';
   if (!wasmInitialized) {
     await init({ module_or_path: new URL('./pkg/sdx_web_runtime_bg.wasm', import.meta.url) });

@@ -21,9 +21,15 @@ import com.sun.jna.StringArray;
 import com.sun.jna.Structure;
 import com.sun.jna.ptr.PointerByReference;
 import org.bytedeco.javacpp.Loader;
+import org.eclipse.deeplearning4j.llm.generation.DecoderInputBuilder;
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
+import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.File;
 import java.io.IOException;
@@ -235,7 +241,7 @@ public final class WebPlanCompileSubprocessMain {
         void accept(ObjectNode event);
     }
 
-    private record InputSpec(String name, DataType dataType, long[] shape) {
+    private record InputSpec(String name, DataType dataType, long[] shape, byte[] hostBytes) {
     }
 
     private record GraphMetadata(Map<String, InputSpec> inputs, List<String> outputs) {
@@ -317,7 +323,7 @@ public final class WebPlanCompileSubprocessMain {
         }
 
         emitProgress(sink, "loading_graph", 20, "Reading SameDiff graph metadata & input signatures…");
-        GraphMetadata meta = inspectSameDiffMetadata(opts.sourceSdz());
+        GraphMetadata meta = inspectSameDiffMetadata(opts.sourceSdz(), opts.seqLen());
         emitProgress(sink, "initializing_vulkan", 35,
                 "Initializing Vulkan + MLIR WebGPU compiler (" + meta.inputs().size() + " inputs)…");
 
@@ -350,16 +356,35 @@ public final class WebPlanCompileSubprocessMain {
         }
     }
 
-    private static GraphMetadata inspectSameDiffMetadata(Path sourceSdz) {
+    private static GraphMetadata inspectSameDiffMetadata(Path sourceSdz, int seqLen) {
         Map<String, InputSpec> inputs = new LinkedHashMap<>();
         List<String> outputs = new ArrayList<>();
+        int effectiveSeqLen = Math.max(1, seqLen);
         SameDiff sd = SameDiff.load(sourceSdz.toFile(), false);
         try {
+            // For decoder / hybrid LLM graphs (KV cache, causal_conv1d, GDN, scalar controls
+            // like actual_sequence_length / cache_position / recurrent_state_commit), derive the
+            // exact input ranks, shapes, dtypes, and warmup values via DecoderInputBuilder so
+            // rank-0 scalars and recurrent state shapes match the op contracts verbatim.
+            populateDecoderScoringInputs(sd, effectiveSeqLen, inputs);
+
             for (String inName : sd.inputs()) {
+                if (inputs.containsKey(inName)) {
+                    continue;
+                }
                 SDVariable v = sd.getVariable(inName);
-                DataType dt = v != null && v.dataType() != null ? v.dataType() : DataType.FLOAT;
-                long[] shape = v != null && v.getShape() != null ? v.getShape() : new long[]{1L};
-                inputs.put(inName, new InputSpec(inName, dt, shape));
+                DataType dt = v != null && v.dataType() != null ? v.dataType() : inferFallbackDtype(inName);
+                long[] shape = v != null ? v.getShape() : null;
+                if (hasDynamicDimension(shape)) {
+                    try {
+                        long[] derived = GenerationPipeline.deriveRecurrentStateShape(sd, inName);
+                        if (derived != null && derived.length > 0) {
+                            shape = derived;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                inputs.put(inName, new InputSpec(inName, dt, shape, null));
             }
             List<String> graphOutputs = sd.outputs();
             if (graphOutputs != null) {
@@ -373,6 +398,107 @@ public final class WebPlanCompileSubprocessMain {
             sd.close();
         }
         return new GraphMetadata(inputs, outputs);
+    }
+
+    private static void populateDecoderScoringInputs(SameDiff sd, int seqLen, Map<String, InputSpec> out) {
+        ModelIOConfig ioConfig;
+        try {
+            ioConfig = ModelIOConfig.discover(sd);
+        } catch (Exception ignored) {
+            return;
+        }
+        String inputIdsName = ioConfig != null ? ioConfig.getInputIdsName() : null;
+        if (inputIdsName == null || !sd.hasVariable(inputIdsName)) {
+            return;
+        }
+        SDVariable idsVar = sd.getVariable(inputIdsName);
+        DataType idsType = idsVar != null && idsVar.dataType() != null && idsVar.dataType().isIntType()
+                ? idsVar.dataType()
+                : DataType.INT64;
+        INDArray inputIds = null;
+        Map<String, INDArray> scoring = null;
+        try {
+            inputIds = Nd4j.ones(idsType, 1, seqLen);
+            scoring = DecoderInputBuilder.buildScoringInputMap(sd, inputIds);
+            if (scoring == null || scoring.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<String, INDArray> entry : scoring.entrySet()) {
+                String name = entry.getKey();
+                INDArray arr = entry.getValue();
+                if (name == null || arr == null) {
+                    continue;
+                }
+                DataType dt = arr.dataType();
+                long[] shape = arr.rank() == 0 ? new long[0] : Arrays.copyOf(arr.shape(), arr.rank());
+                byte[] hostBytes = extractContiguousHostBytes(arr);
+                out.put(name, new InputSpec(name, dt, shape, hostBytes));
+            }
+        } catch (Exception e) {
+            System.err.println("WebPlanCompileSubprocessMain: DecoderInputBuilder fallback (" + e.getMessage() + ")");
+        } finally {
+            if (scoring != null) {
+                for (INDArray arr : scoring.values()) {
+                    if (arr != null && arr != inputIds) {
+                        try {
+                            arr.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            }
+            if (inputIds != null) {
+                try {
+                    inputIds.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static byte[] extractContiguousHostBytes(INDArray arr) {
+        if (arr.length() == 0) {
+            return new byte[0];
+        }
+        INDArray src = arr;
+        boolean closeCopy = false;
+        if (arr.isView() || (arr.rank() > 1 && arr.ordering() != 'c')) {
+            src = arr.dup('c');
+            closeCopy = true;
+        }
+        try {
+            // Ensure GPU-resident arrays (e.g. Nd4j.ones/zeros/scalar on nd4j-vulkan) are
+            // synchronized back to host memory, then copy raw native-endian bytes via asNio()
+            // (DataBuffer.asBytes() uses big-endian DataOutputStream, which byte-swaps scalars/indices!).
+            Nd4j.getExecutioner().commit();
+            Nd4j.getAffinityManager().ensureLocation(src, AffinityManager.Location.HOST);
+            int expectedBytes = Math.toIntExact(Math.multiplyExact(Math.max(0L, src.length()), Math.max(1L, src.dataType().width())));
+            ByteBuffer nio = src.data().asNio().duplicate();
+            nio.clear();
+            int toCopy = Math.min(expectedBytes, nio.remaining());
+            byte[] raw = new byte[expectedBytes];
+            nio.get(raw, 0, toCopy);
+            return raw;
+        } finally {
+            if (closeCopy) {
+                try {
+                    src.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean hasDynamicDimension(long[] shape) {
+        if (shape == null) {
+            return false;
+        }
+        for (long d : shape) {
+            if (d <= 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static SdxWebCApi loadVulkanSdxApi() throws Exception {
@@ -477,8 +603,13 @@ public final class WebPlanCompileSubprocessMain {
                 String inName = namePtr != null ? namePtr.getString(0) : ("input_" + i);
                 InputSpec spec = meta.inputs().get(inName);
                 DataType dt = spec != null ? spec.dataType() : inferFallbackDtype(inName);
-                long[] concreteShape = concretizeShape(inName, spec != null ? spec.shape() : null, opts.seqLen());
-                byte[] hostBytes = buildWarmupHostBytes(inName, dt, concreteShape);
+                boolean hasPrebuilt = spec != null && spec.hostBytes() != null;
+                long[] concreteShape = hasPrebuilt
+                        ? spec.shape()
+                        : concretizeShape(inName, spec != null ? spec.shape() : null, opts.seqLen());
+                byte[] hostBytes = hasPrebuilt
+                        ? spec.hostBytes()
+                        : buildWarmupHostBytes(inName, dt, concreteShape, opts.seqLen());
 
                 Memory dataMem = new Memory(Math.max(1L, hostBytes.length));
                 if (hostBytes.length > 0) {
@@ -486,14 +617,18 @@ public final class WebPlanCompileSubprocessMain {
                 }
                 ownedMemory.add(dataMem);
 
-                Memory shapeMem = new Memory(Math.max(1, concreteShape.length) * 8L);
-                for (int d = 0; d < concreteShape.length; d++) {
-                    shapeMem.setLong(d * 8L, concreteShape[d]);
+                Pointer shapePtr = null;
+                if (concreteShape.length > 0) {
+                    Memory shapeMem = new Memory(concreteShape.length * 8L);
+                    for (int d = 0; d < concreteShape.length; d++) {
+                        shapeMem.setLong(d * 8L, concreteShape[d]);
+                    }
+                    ownedMemory.add(shapeMem);
+                    shapePtr = shapeMem;
                 }
-                ownedMemory.add(shapeMem);
 
                 inputs[i].data = dataMem;
-                inputs[i].shape = shapeMem;
+                inputs[i].shape = shapePtr;
                 inputs[i].rank = concreteShape.length;
                 inputs[i].dtype = toSdxDtype(dt);
                 inputs[i].bytes = hostBytes.length;
@@ -548,15 +683,34 @@ public final class WebPlanCompileSubprocessMain {
 
     private static DataType inferFallbackDtype(String inputName) {
         String lower = inputName == null ? "" : inputName.toLowerCase(Locale.ROOT);
+        if (lower.contains("recurrent_state_commit")) {
+            return DataType.INT32;
+        }
         if (lower.contains("input_id") || lower.contains("token")
-                || lower.contains("position") || lower.contains("mask")) {
+                || lower.contains("position") || lower.contains("mask")
+                || lower.contains("actual_sequence_length") || lower.contains("actual_seq_len")) {
             return DataType.INT64;
         }
         return DataType.FLOAT;
     }
 
-    private static long[] concretizeShape(String inputName, long[] rawShape, int seqLen) {
-        if (rawShape == null || rawShape.length == 0) {
+    private static boolean isScalarControlInput(String inputName) {
+        String lower = inputName == null ? "" : inputName.toLowerCase(Locale.ROOT);
+        return lower.contains("actual_sequence_length")
+                || lower.contains("actual_seq_len")
+                || lower.equals("cache_position")
+                || lower.equals("position_offset")
+                || lower.equals("recurrent_state_commit");
+    }
+
+    static long[] concretizeShape(String inputName, long[] rawShape, int seqLen) {
+        if (rawShape != null && rawShape.length == 0) {
+            return new long[0];
+        }
+        if (rawShape == null) {
+            if (isScalarControlInput(inputName)) {
+                return new long[0];
+            }
             return new long[]{1L, Math.max(1, seqLen)};
         }
         long[] out = new long[rawShape.length];
@@ -576,7 +730,7 @@ public final class WebPlanCompileSubprocessMain {
         return out;
     }
 
-    private static byte[] buildWarmupHostBytes(String inputName, DataType dt, long[] shape) {
+    private static byte[] buildWarmupHostBytes(String inputName, DataType dt, long[] shape, int seqLen) {
         long elems = 1L;
         for (long d : shape) {
             elems = Math.multiplyExact(elems, Math.max(1L, d));
@@ -585,6 +739,16 @@ public final class WebPlanCompileSubprocessMain {
         long byteLen = Math.multiplyExact(elems, elemBytes);
         byte[] host = new byte[(int) Math.min(byteLen, Integer.MAX_VALUE)];
         String lower = inputName == null ? "" : inputName.toLowerCase(Locale.ROOT);
+        if (lower.contains("actual_sequence_length") || lower.contains("actual_seq_len")) {
+            long val = Math.max(1, seqLen);
+            ByteBuffer bb = ByteBuffer.wrap(host).order(ByteOrder.LITTLE_ENDIAN);
+            if (dt == DataType.LONG && bb.remaining() >= 8) {
+                bb.putLong(val);
+            } else if (dt == DataType.INT && bb.remaining() >= 4) {
+                bb.putInt((int) val);
+            }
+            return host;
+        }
         if (lower.contains("mask") || lower.contains("input_id") || lower.contains("token")) {
             ByteBuffer bb = ByteBuffer.wrap(host).order(ByteOrder.LITTLE_ENDIAN);
             if (dt == DataType.LONG) {

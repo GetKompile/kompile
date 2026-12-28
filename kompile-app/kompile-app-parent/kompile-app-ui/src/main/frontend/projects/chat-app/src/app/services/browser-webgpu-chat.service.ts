@@ -142,6 +142,7 @@ export class BrowserWebGpuChatService {
   private wasmModulePromise: Promise<SdxWasmModule> | null = null;
   private runner: SdxWasmRunnerHandle | null = null;
   private tokenizer: SdxWasmTokenizerHandle | null = null;
+  private usingFallbackAdapter = false;
   private activeAbortController: AbortController | null = null;
   private activePrepareSource: EventSource | null = null;
   private activePrepareJobId: string | null = null;
@@ -213,21 +214,73 @@ export class BrowserWebGpuChatService {
         + `Check chrome://gpu and enable chrome://flags/#enable-unsafe-webgpu + chrome://flags/#enable-vulkan `
         + `(required on Linux / AMD APU Mesa RADV), then relaunch Chrome.`;
     }
+    this.usingFallbackAdapter = false;
     if (typeof gpu.requestAdapter === 'function') {
       try {
-        const adapter = (await gpu.requestAdapter({ powerPreference: 'high-performance' }))
+        const hwAdapter =
+          (await gpu.requestAdapter({ powerPreference: 'high-performance' }))
+          || (await gpu.requestAdapter({ powerPreference: 'low-power' }))
           || (await gpu.requestAdapter());
-        if (!adapter) {
-          return `Secure context OK (${origin}) and navigator.gpu is exposed, but Chrome returned no WebGPU adapter `
-            + `(common on AMD APUs when Vulkan/RADV is disabled or blocklisted). Check chrome://gpu and enable `
-            + `chrome://flags/#enable-vulkan + chrome://flags/#ignore-gpu-blocklist (or launch with --enable-features=Vulkan).`;
+        if (hwAdapter) {
+          return '';
         }
+        const fallbackAdapter = await gpu.requestAdapter({ forceFallbackAdapter: true });
+        if (fallbackAdapter) {
+          this.usingFallbackAdapter = true;
+          return '';
+        }
+        const gpuInfo = this.detectBrowserGpuInfo();
+        const isLinux = gpuInfo.os === 'Linux';
+        const fixHint = isLinux
+          ? `On Linux Chrome + AMD APU, verify Mesa RADV is installed (vulkaninfo --summary) and launch Chrome with `
+            + `--enable-unsafe-webgpu --enable-features=Vulkan --ignore-gpu-blocklist (or enable chrome://flags/#enable-vulkan + #enable-unsafe-webgpu + #ignore-gpu-blocklist and fully quit/relaunch Chrome).`
+          : `Check chrome://gpu, verify hardware acceleration is enabled in chrome://settings/system, and enable `
+            + `chrome://flags/#ignore-gpu-blocklist (or update AMD/GPU drivers), then fully relaunch Chrome.`;
+        return `Secure context OK (${origin}) and navigator.gpu is exposed, but Chrome returned no WebGPU adapter `
+          + `(hardware high-performance, low-power, default, and fallback all returned null; detected ${gpuInfo.summary}). ${fixHint}`;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return `WebGPU adapter request failed on ${origin}: ${msg}`;
       }
     }
     return '';
+  }
+
+  private detectBrowserGpuInfo(): { os: string; summary: string } {
+    const ua = typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '';
+    const os = /Windows/i.test(ua)
+      ? 'Windows'
+      : /Mac OS X|Macintosh/i.test(ua)
+        ? 'macOS'
+        : /CrOS/i.test(ua)
+          ? 'ChromeOS'
+          : /Android/i.test(ua)
+            ? 'Android'
+            : /Linux/i.test(ua)
+              ? 'Linux'
+              : 'unknown OS';
+    const chromeMatch = ua.match(/Chrome\/([0-9.]+)/);
+    const browser = chromeMatch ? `Chrome ${chromeMatch[1]}` : 'browser';
+    let renderer = '';
+    try {
+      if (typeof document !== 'undefined') {
+        const canvas = document.createElement('canvas');
+        const gl = (canvas.getContext('webgl2') || canvas.getContext('webgl')) as WebGLRenderingContext | null;
+        if (gl) {
+          const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+          if (dbg) {
+            renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '').trim();
+          }
+          if (!renderer) {
+            renderer = String(gl.getParameter(gl.RENDERER) || '').trim();
+          }
+        }
+      }
+    } catch {
+      // Ignore WebGL probe failures.
+    }
+    const summary = renderer ? `${browser} on ${os}, WebGL renderer: ${renderer}` : `${browser} on ${os}`;
+    return { os, summary };
   }
 
   private patchState(patch: Partial<BrowserWebGpuState>): void {
@@ -313,6 +366,7 @@ export class BrowserWebGpuChatService {
       this.patchState({ progress: 94, detail: 'Loading tokenizer & chat template…' });
       this.tokenizer = await this.loadTokenizerForModel(mod, runner, readyModelId, cleanId);
 
+      const adapterTag = this.usingFallbackAdapter ? 'WebGPU fallback' : 'WebGPU';
       this.patchState({
         status: 'ready',
         modelId: cleanId,
@@ -321,8 +375,8 @@ export class BrowserWebGpuChatService {
         compileJobId: null,
         progress: 100,
         detail: this.tokenizer
-          ? `Ready on WebGPU (${summary.numShaders} shaders, vocab ${this.tokenizer.vocab_size().toLocaleString()})`
-          : `Ready on WebGPU (${summary.numShaders} shaders, ${summary.numSteps} steps — graph plan mode)`,
+          ? `Ready on ${adapterTag} (${summary.numShaders} shaders, vocab ${this.tokenizer.vocab_size().toLocaleString()})`
+          : `Ready on ${adapterTag} (${summary.numShaders} shaders, ${summary.numSteps} steps — graph plan mode)`,
         hasTokenizer: !!this.tokenizer,
         summary,
         error: null
