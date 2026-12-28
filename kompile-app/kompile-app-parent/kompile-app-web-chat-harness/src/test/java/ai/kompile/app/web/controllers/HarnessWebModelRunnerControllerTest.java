@@ -12,16 +12,20 @@ package ai.kompile.app.web.controllers;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -67,13 +71,35 @@ class HarnessWebModelRunnerControllerTest {
         assertEquals(1, status.path("webReadyModels").asInt());
         assertEquals("web/demo-web", status.path("models").get(0).path("id").asText());
 
-        // 4. Range streaming works
-        ResponseEntity<byte[]> partial = controller.serveModel("web/demo-web", "bytes=0-15");
+        // 4. HEAD probe returns Content-Length without reading body, and Range streaming works
+        ResponseEntity<StreamingResponseBody> head = controller.serveModel("web/demo-web", null, HttpMethod.HEAD);
+        assertEquals(HttpStatus.OK, head.getStatusCode());
+        assertNull(head.getBody());
+        assertTrue(head.getHeaders().getContentLength() > 16);
+        assertEquals("bytes", head.getHeaders().getFirst("Accept-Ranges"));
+
+        ResponseEntity<StreamingResponseBody> partial = controller.serveModel("web/demo-web", "bytes=0-15", HttpMethod.GET);
         assertEquals(HttpStatus.PARTIAL_CONTENT, partial.getStatusCode());
-        assertEquals(16, partial.getBody().length);
+        assertNotNull(partial.getBody());
+        ByteArrayOutputStream sliceBuf = new ByteArrayOutputStream();
+        partial.getBody().writeTo(sliceBuf);
+        assertEquals(16, sliceBuf.size());
         assertTrue(partial.getHeaders().getFirst("Content-Range").startsWith("bytes 0-15/"));
 
-        // 5. Path traversal rejected
-        assertThrows(ResponseStatusException.class, () -> controller.serveModel("../secret.sdz", null));
+        // 5. Cataloged model ID in models/catalog.json resolves even when nested in a custom directory
+        Path customDir = tempHome.resolve("custom-models");
+        Files.createDirectories(customDir);
+        Path catalogSdz = customDir.resolve("weights.sdz");
+        Files.copy(tempHome.resolve("models/web/demo-web.sdz"), catalogSdz);
+        String catalogJson = "[{\"id\":\"qwen-custom\",\"path\":\""
+                + customDir.toString().replace("\\", "\\\\") + "\"}]";
+        Files.writeString(tempHome.resolve("models/catalog.json"), catalogJson, StandardCharsets.UTF_8);
+
+        ResponseEntity<StreamingResponseBody> catalogHead = controller.serveModel("qwen-custom", null, HttpMethod.HEAD);
+        assertEquals(HttpStatus.OK, catalogHead.getStatusCode());
+        assertEquals(Files.size(catalogSdz), catalogHead.getHeaders().getContentLength());
+
+        // 6. Path traversal rejected
+        assertThrows(ResponseStatusException.class, () -> controller.serveModel("../secret.sdz", null, HttpMethod.GET));
     }
 }

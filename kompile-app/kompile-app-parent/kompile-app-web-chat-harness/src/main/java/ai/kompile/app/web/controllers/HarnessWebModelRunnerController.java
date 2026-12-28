@@ -12,10 +12,12 @@ package ai.kompile.app.web.controllers;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.common.web.SdxWebModelRunner;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -28,8 +30,10 @@ import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -38,7 +42,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Stream;
 
 /**
@@ -137,22 +143,14 @@ public class HarnessWebModelRunnerController {
     }
 
     @RequestMapping(value = "/model", method = {RequestMethod.GET, RequestMethod.HEAD})
-    public ResponseEntity<byte[]> serveModel(
+    public ResponseEntity<StreamingResponseBody> serveModel(
             @RequestParam("modelId") String modelId,
-            @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader) {
+            @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader,
+            HttpMethod method) {
         if (modelId == null || modelId.isBlank() || modelId.contains("..") || modelId.contains("\\")) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid modelId");
         }
-        Map<String, Path> discovered = discoverSdzModels(resolveHome());
-        Path modelPath = discovered.get(modelId.trim());
-        if (modelPath == null) {
-            for (Map.Entry<String, Path> entry : discovered.entrySet()) {
-                if (entry.getKey().equalsIgnoreCase(modelId.trim())) {
-                    modelPath = entry.getValue();
-                    break;
-                }
-            }
-        }
+        Path modelPath = resolveModelPath(resolveHome(), modelId.trim());
         if (modelPath == null || !Files.isRegularFile(modelPath)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Local .sdz model not found: " + modelId);
         }
@@ -183,16 +181,22 @@ public class HarnessWebModelRunnerController {
             }
 
             long length = totalLen == 0 ? 0L : (end - start + 1);
-            byte[] slice = readFileRange(modelPath, start, (int) length);
 
             HttpHeaders headers = securityHeaders();
             headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
             headers.set(HttpHeaders.ACCEPT_RANGES, "bytes");
-            headers.setContentLength(slice.length);
+            headers.setContentLength(length);
             if (status == HttpStatus.PARTIAL_CONTENT) {
                 headers.set(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + totalLen);
             }
-            return new ResponseEntity<>(slice, headers, status);
+            if (HttpMethod.HEAD.equals(method)) {
+                return new ResponseEntity<>(null, headers, status);
+            }
+            final Path targetFile = modelPath;
+            final long sliceStart = start;
+            final long sliceLength = length;
+            StreamingResponseBody body = outputStream -> streamFileRange(targetFile, sliceStart, sliceLength, outputStream);
+            return new ResponseEntity<>(body, headers, status);
         } catch (IOException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), e);
         }
@@ -268,40 +272,133 @@ public class HarnessWebModelRunnerController {
         return kompileHomeOverride != null ? kompileHomeOverride : KompileHome.homeDirectory().toPath();
     }
 
+    private static Path resolveModelPath(Path kompileHome, String modelId) {
+        Map<String, Path> discovered = discoverSdzModels(kompileHome);
+        Path direct = discovered.get(modelId);
+        if (direct != null) {
+            return direct;
+        }
+        String needle = modelId.toLowerCase(Locale.ROOT);
+        String needleStem = needle.endsWith(".sdz") ? needle.substring(0, needle.length() - 4) : needle;
+        for (Map.Entry<String, Path> entry : discovered.entrySet()) {
+            String key = entry.getKey().toLowerCase(Locale.ROOT);
+            if (key.equals(needle) || key.equals(needleStem)) {
+                return entry.getValue();
+            }
+            String fileName = entry.getValue().getFileName().toString().toLowerCase(Locale.ROOT);
+            String fileStem = fileName.endsWith(".sdz") ? fileName.substring(0, fileName.length() - 4) : fileName;
+            if (fileName.equals(needle) || fileStem.equals(needleStem)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
     private static Map<String, Path> discoverSdzModels(Path kompileHome) {
         Map<String, Path> out = new LinkedHashMap<>();
         Path modelsRoot = kompileHome.resolve("models");
-        if (!Files.isDirectory(modelsRoot)) {
-            return out;
+        // 1. Honor LocalModelCatalog entries (catalog.json) so any catalog ID shown in the
+        // Local Models panel resolves directly to its backing .sdz file.
+        Path catalogFile = modelsRoot.resolve("catalog.json");
+        if (Files.isRegularFile(catalogFile)) {
+            try {
+                JsonNode root = MAPPER.readTree(catalogFile.toFile());
+                JsonNode entries = root.isArray() ? root : root.path("models");
+                if (entries.isArray()) {
+                    for (JsonNode entry : entries) {
+                        String id = entry.path("id").asText("").trim();
+                        if (id.isEmpty()) {
+                            continue;
+                        }
+                        Path resolved = resolveCatalogEntrySdz(entry);
+                        if (resolved != null) {
+                            out.putIfAbsent(id, resolved);
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            }
         }
-        try (Stream<Path> walk = Files.walk(modelsRoot, 4)) {
-            walk.filter(Files::isRegularFile)
-                    .filter(p -> p.getFileName().toString().toLowerCase().endsWith(".sdz"))
-                    .sorted()
-                    .forEach(p -> {
-                        String rel = modelsRoot.relativize(p).toString().replace('\\', '/');
-                        String id = rel.toLowerCase().endsWith(".sdz") ? rel.substring(0, rel.length() - 4) : rel;
-                        out.putIfAbsent(id, p.toAbsolutePath().normalize());
-                    });
-        } catch (IOException ignored) {
-        }
+        // 2. Scan ~/.kompile/models/ and ~/.kompile/sdx-cache/ for .sdz archives.
+        scanSdzRoot(modelsRoot, "", out);
+        scanSdzRoot(kompileHome.resolve("sdx-cache"), "sdx-cache/", out);
         return out;
     }
 
-    private static byte[] readFileRange(Path file, long start, int length) throws IOException {
-        if (length <= 0) {
-            return new byte[0];
+    private static Path resolveCatalogEntrySdz(JsonNode entry) {
+        String modelFile = entry.path("modelFile").asText("").trim();
+        if (!modelFile.isEmpty()) {
+            Path p = Path.of(modelFile).toAbsolutePath().normalize();
+            if (Files.isRegularFile(p) && p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".sdz")) {
+                return p;
+            }
         }
-        byte[] out = new byte[length];
+        String rawPath = entry.path("path").asText("").trim();
+        if (!rawPath.isEmpty()) {
+            Path p = Path.of(rawPath).toAbsolutePath().normalize();
+            if (Files.isRegularFile(p) && p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".sdz")) {
+                return p;
+            }
+            if (Files.isDirectory(p)) {
+                return findFirstSdz(p).orElse(null);
+            }
+        }
+        return null;
+    }
+
+    private static Optional<Path> findFirstSdz(Path dir) {
+        try (Stream<Path> walk = Files.walk(dir, 2)) {
+            return walk.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".sdz"))
+                    .sorted()
+                    .findFirst()
+                    .map(p -> p.toAbsolutePath().normalize());
+        } catch (IOException ignored) {
+            return Optional.empty();
+        }
+    }
+
+    private static void scanSdzRoot(Path root, String idPrefix, Map<String, Path> out) {
+        if (!Files.isDirectory(root)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(root, 4)) {
+            walk.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".sdz"))
+                    .sorted()
+                    .forEach(p -> {
+                        String rel = root.relativize(p).toString().replace('\\', '/');
+                        String stem = rel.toLowerCase(Locale.ROOT).endsWith(".sdz")
+                                ? rel.substring(0, rel.length() - 4)
+                                : rel;
+                        out.putIfAbsent(idPrefix + stem, p.toAbsolutePath().normalize());
+                    });
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static void streamFileRange(Path file, long start, long length, OutputStream out) throws IOException {
+        if (length <= 0L) {
+            return;
+        }
+        byte[] chunk = new byte[(int) Math.min(length, 262_144L)];
+        ByteBuffer buf = ByteBuffer.wrap(chunk);
+        long remaining = length;
         try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
             ch.position(start);
-            ByteBuffer buf = ByteBuffer.wrap(out);
-            while (buf.hasRemaining()) {
-                if (ch.read(buf) < 0) {
+            while (remaining > 0L) {
+                int toRead = (int) Math.min(remaining, chunk.length);
+                buf.clear();
+                buf.limit(toRead);
+                int read = ch.read(buf);
+                if (read < 0) {
                     break;
+                }
+                if (read > 0) {
+                    out.write(chunk, 0, read);
+                    remaining -= read;
                 }
             }
         }
-        return out;
     }
 }
