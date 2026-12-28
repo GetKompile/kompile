@@ -2442,6 +2442,38 @@
         (authRequested)="openCliAuth($event)">
       </app-chat-model-selector>
 
+      <div class="chat-active-local-bar" *ngIf="browserWebGpuModelId" data-testid="chat-browser-webgpu-bar">
+        <div class="local-model-pill" data-testid="chat-browser-webgpu-pill">
+          <span class="local-model-dot" aria-hidden="true"></span>
+          <span class="local-model-name">Browser WebGPU · {{ browserWebGpuModelId }}</span>
+          <span class="local-model-meta" *ngIf="browserWebGpuState?.status === 'loading'">
+            {{ browserWebGpuState?.detail || ('Loading ' + (browserWebGpuState?.progress || 0) + '%') }}
+          </span>
+          <span class="local-model-meta" *ngIf="browserWebGpuState?.status === 'ready'">
+            {{ browserWebGpuState?.detail || 'Ready in browser' }}
+          </span>
+          <span class="local-model-meta" *ngIf="browserWebGpuState?.status === 'generating'">
+            Generating · {{ (browserWebGpuState?.tokensPerSec || 0).toFixed(1) }} tok/s
+          </span>
+          <span class="local-model-meta" *ngIf="browserWebGpuState?.status === 'error'">
+            {{ browserWebGpuState?.error }}
+          </span>
+          <a class="local-pill-btn"
+             [href]="browserWebGpuRunnerUrl(browserWebGpuModelId)"
+             target="_blank" rel="noopener"
+             data-testid="chat-browser-webgpu-runner-link"
+             title="Open standalone WebGPU inspector/runner tab">
+            Runner
+          </a>
+          <button type="button" class="local-pill-btn local-pill-btn-warn"
+                  (click)="exitBrowserWebGpuMode(true)"
+                  data-testid="chat-browser-webgpu-unload-btn"
+                  title="Unload browser WebGPU model and return to server/cloud chat">
+            Unload
+          </button>
+        </div>
+      </div>
+
       <div class="chat-active-local-bar" *ngIf="activeLocalServers.length > 0" data-testid="chat-active-local-model-bar">
         <div class="local-model-pill" *ngFor="let srv of activeLocalServers" data-testid="chat-active-local-model-pill">
           <span class="local-model-dot" aria-hidden="true"></span>

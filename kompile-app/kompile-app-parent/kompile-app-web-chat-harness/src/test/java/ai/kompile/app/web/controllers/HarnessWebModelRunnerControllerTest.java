@@ -99,7 +99,15 @@ class HarnessWebModelRunnerControllerTest {
         assertEquals(HttpStatus.OK, catalogHead.getStatusCode());
         assertEquals(Files.size(catalogSdz), catalogHead.getHeaders().getContentLength());
 
-        // 6. Path traversal rejected
+        // 6. Companion tokenizer.json next to cataloged .sdz is served and non-allowlisted files rejected
+        Files.writeString(customDir.resolve("tokenizer.json"), "{\"model\":{\"type\":\"BPE\"}}", StandardCharsets.UTF_8);
+        ResponseEntity<byte[]> tokRes = controller.serveCompanion("qwen-custom", "tokenizer.json", HttpMethod.GET);
+        assertEquals(HttpStatus.OK, tokRes.getStatusCode());
+        assertTrue(new String(tokRes.getBody(), StandardCharsets.UTF_8).contains("BPE"));
+        assertThrows(ResponseStatusException.class,
+                () -> controller.serveCompanion("qwen-custom", "../secrets.txt", HttpMethod.GET));
+
+        // 7. Path traversal rejected
         assertThrows(ResponseStatusException.class, () -> controller.serveModel("../secret.sdz", null, HttpMethod.GET));
     }
 }

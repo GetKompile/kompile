@@ -47,7 +47,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
     private static final String PEERS_MODELS = BASE + "/sources/peers/models";
     private static final String JOB_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
     private static final String ADAPTER_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
-    private static final Set<String> LOCAL_MODEL_QUERY_KEYS = Set.of("q", "ggufOnly", "limit", "repository", "revision", "modelId", "peer", "model", "plan", "autorun");
+    private static final Set<String> LOCAL_MODEL_QUERY_KEYS = Set.of("q", "ggufOnly", "limit", "repository", "revision", "modelId", "peer", "model", "plan", "autorun", "file");
     private static final int LOCAL_MODELS_BODY_LIMIT = 65_536;
     private final ProductChatSessionService products;
     private final Environment environment;
@@ -79,7 +79,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         response.setHeader("X-Content-Type-Options", "nosniff");
         response.setHeader("Referrer-Policy", "no-referrer");
         response.setHeader("Cache-Control", "no-store");
-        response.setHeader("Content-Security-Policy", "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'");
+        response.setHeader("Content-Security-Policy", "default-src 'self'; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'");
         if (request.getDispatcherType() == DispatcherType.ERROR) {
             // Container error dispatch uses /error (and retains the original
             // method). Do not turn a real 409/410/503 into the closed-route 404,
@@ -225,6 +225,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                     || path.equals(LOCAL_MODELS + "/diagnostics")
                     || path.equals(LOCAL_MODELS + "/web-runner/status")
                     || path.equals(LOCAL_MODELS + "/web-runner/model")
+                    || path.equals(LOCAL_MODELS + "/web-runner/companion")
                     || path.equals(LOCAL_MODELS + "/web-runner/app")
                     || path.equals(LOCAL_MODELS + "/web-runner/app/")
                     || path.equals(LOCAL_MODELS + "/web-runner/app/index.html")

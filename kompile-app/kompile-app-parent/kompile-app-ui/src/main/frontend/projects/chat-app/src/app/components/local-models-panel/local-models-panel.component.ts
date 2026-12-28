@@ -73,6 +73,7 @@ import {
 export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   @Input() openDiagnostics = false;
   @Output() useInChat = new EventEmitter<string>();
+  @Output() useInBrowserChat = new EventEmitter<string>();
   @Output() adaptModel = new EventEmitter<{ modelId: string; workflow: string }>();
   @Output() modelsChanged = new EventEmitter<void>();
 

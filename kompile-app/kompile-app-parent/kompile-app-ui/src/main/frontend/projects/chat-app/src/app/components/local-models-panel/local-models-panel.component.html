@@ -450,6 +450,13 @@
                   data-testid="local-model-adapt-btn">
             <mat-icon>tune</mat-icon> Adapt
           </button>
+          <button *ngIf="m.artifactKind !== 'PEFT_ADAPTER' && isSdzModel(m) && useInBrowserChat.observed"
+                  mat-stroked-button color="primary" type="button"
+                  (click)="useInBrowserChat.emit(m.id)"
+                  data-testid="local-model-browser-chat-btn"
+                  title="Chat directly in your browser using WebGPU + WebAssembly (no backend server required)">
+            <mat-icon>chat</mat-icon> Chat in Browser
+          </button>
           <a *ngIf="m.artifactKind !== 'PEFT_ADAPTER' && isSdzModel(m)"
              mat-stroked-button [href]="webRunnerLaunchUrl(m.id)"
              target="_blank" rel="noopener"

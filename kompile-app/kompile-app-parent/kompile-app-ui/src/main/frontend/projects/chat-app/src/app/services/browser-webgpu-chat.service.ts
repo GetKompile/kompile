@@ -1,0 +1,730 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+import { Injectable } from '@angular/core';
+import { BehaviorSubject, Observable } from 'rxjs';
+
+export interface BrowserWebGpuBufferDesc {
+  id: number;
+  name: string;
+  dtype: string;
+  byteSize: number;
+  shape: number[];
+}
+
+export interface BrowserWebGpuPlanSummary {
+  version: number;
+  flags: number;
+  numBuffers: number;
+  numWeights: number;
+  numShaders: number;
+  numSteps: number;
+  inputs: BrowserWebGpuBufferDesc[];
+  outputs: BrowserWebGpuBufferDesc[];
+}
+
+export interface BrowserWebGpuChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface BrowserWebGpuGenerateOptions {
+  maxTokens?: number;
+  temperature?: number;
+  topK?: number;
+  topP?: number;
+  seed?: number;
+}
+
+export interface BrowserWebGpuGenerateStats {
+  promptTokens: number;
+  completionTokens: number;
+  elapsedMs: number;
+  tokensPerSec: number;
+  stoppedReason: 'eos' | 'max_tokens' | 'aborted' | 'plan_run';
+}
+
+export interface BrowserWebGpuState {
+  supported: boolean;
+  status: 'idle' | 'loading' | 'ready' | 'generating' | 'error';
+  modelId: string | null;
+  progress: number;
+  detail: string;
+  hasTokenizer: boolean;
+  tokensPerSec: number;
+  summary: BrowserWebGpuPlanSummary | null;
+  error: string | null;
+}
+
+export interface SdxWasmRunnerHandle {
+  plan_summary_json(): string;
+  list_entries_json(): string;
+  read_entry_text(entryName: string): string;
+  write_input_bytes(name: string, data: Uint8Array): void;
+  write_input_f32(name: string, data: Float32Array): void;
+  write_input_i32(name: string, data: Int32Array): void;
+  write_input_i64_from_i32(name: string, data: Int32Array): void;
+  write_input_by_index_bytes(index: number, data: Uint8Array): void;
+  write_input_by_index_f32(index: number, data: Float32Array): void;
+  write_input_by_index_i32(index: number, data: Int32Array): void;
+  write_input_by_index_i64_from_i32(index: number, data: Int32Array): void;
+  run(): Promise<string>;
+  read_output_bytes(name: string): Promise<Uint8Array>;
+  read_output_f32(name: string): Promise<Float32Array>;
+  read_output_by_index_bytes(index: number): Promise<Uint8Array>;
+  read_output_by_index_f32(index: number): Promise<Float32Array>;
+  sample_logits_by_index_f32(
+    index: number,
+    vocabSize: number,
+    temperature: number,
+    topK: number,
+    topP: number,
+    seed: number
+  ): Promise<number>;
+  free?: () => void;
+}
+
+export interface SdxWasmTokenizerHandle {
+  vocab_size(): number;
+  eos_ids(): Int32Array;
+  format_chat(messagesJson: string): string;
+  encode(text: string, addSpecialTokens: boolean): Int32Array;
+  decode(ids: Int32Array, skipSpecialTokens: boolean): string;
+  free?: () => void;
+}
+
+export interface SdxWasmModule {
+  default: (moduleOrPath?: string | URL | Response | BufferSource | WebAssembly.Module) => Promise<unknown>;
+  SdxWebRunner: {
+    from_sdz_bytes(bytes: Uint8Array, planEntry: string): Promise<SdxWasmRunnerHandle>;
+  };
+  SdxWebTokenizer?: new (
+    tokenizerJson: string,
+    tokenizerConfigJson?: string | null,
+    generationConfigJson?: string | null
+  ) => SdxWasmTokenizerHandle;
+}
+
+const WEB_RUNNER_BASE = '/api/agents/chat/sources/local-models/web-runner';
+
+/**
+ * In-browser WebGPU + WebAssembly LLM execution engine for the Kompile Web Harness.
+ *
+ * Loads the harness-served `sdx_web_runtime_bg.wasm` (with in-browser Naga SPIR-V -> WGSL
+ * compiler + pure-Rust HuggingFace tokenizer + logits sampler), streams a local `.sdz` model
+ * directly into the browser's `navigator.gpu` WebGPU device, and runs an autoregressive
+ * token-streaming chat loop with zero backend LLM server required.
+ */
+@Injectable({ providedIn: 'root' })
+export class BrowserWebGpuChatService {
+  private wasmModulePromise: Promise<SdxWasmModule> | null = null;
+  private runner: SdxWasmRunnerHandle | null = null;
+  private tokenizer: SdxWasmTokenizerHandle | null = null;
+  private activeAbortController: AbortController | null = null;
+
+  /** Injectable loader hook for unit testing without hitting real WASM/WebGPU. */
+  wasmModuleLoader?: () => Promise<SdxWasmModule>;
+  /** Injectable fetch hook for unit testing. */
+  fetchImpl: typeof fetch = (input, init) => fetch(input, init);
+
+  private readonly stateSubject = new BehaviorSubject<BrowserWebGpuState>({
+    supported: this.detectWebGpuSupport(),
+    status: 'idle',
+    modelId: null,
+    progress: 0,
+    detail: '',
+    hasTokenizer: false,
+    tokensPerSec: 0,
+    summary: null,
+    error: null
+  });
+
+  readonly state$: Observable<BrowserWebGpuState> = this.stateSubject.asObservable();
+
+  get snapshot(): BrowserWebGpuState {
+    return this.stateSubject.value;
+  }
+
+  get isWebGpuSupported(): boolean {
+    return this.detectWebGpuSupport();
+  }
+
+  private detectWebGpuSupport(): boolean {
+    return typeof navigator !== 'undefined' && typeof (navigator as Navigator & { gpu?: unknown }).gpu !== 'undefined';
+  }
+
+  private patchState(patch: Partial<BrowserWebGpuState>): void {
+    this.stateSubject.next({ ...this.stateSubject.value, ...patch });
+  }
+
+  private async ensureWasmModule(): Promise<SdxWasmModule> {
+    if (!this.wasmModulePromise) {
+      this.wasmModulePromise = (async () => {
+        if (this.wasmModuleLoader) {
+          return this.wasmModuleLoader();
+        }
+        const jsUrl = `${WEB_RUNNER_BASE}/app/pkg/sdx_web_runtime.js`;
+        const wasmUrl = `${WEB_RUNNER_BASE}/app/pkg/sdx_web_runtime_bg.wasm`;
+        // Runtime ESM import from the harness server; CSP-safe (no eval / new Function).
+        const mod = (await import(/* @vite-ignore */ /* webpackIgnore: true */ jsUrl)) as SdxWasmModule;
+        await mod.default({ module_or_path: wasmUrl } as unknown as string);
+        return mod;
+      })().catch(err => {
+        this.wasmModulePromise = null;
+        throw err;
+      });
+    }
+    return this.wasmModulePromise;
+  }
+
+  /** Load a locally cached/cataloged `.sdz` model from the Web Harness into WebGPU. */
+  async loadModel(modelId: string, planEntry = 'plan.bin'): Promise<BrowserWebGpuPlanSummary> {
+    const cleanId = (modelId || '').trim();
+    if (!cleanId) {
+      throw new Error('Model ID is required');
+    }
+    if (this.snapshot.status === 'ready' && this.snapshot.modelId === cleanId && this.runner && this.snapshot.summary) {
+      return this.snapshot.summary;
+    }
+
+    this.unloadModel();
+    if (!this.wasmModuleLoader && !this.detectWebGpuSupport()) {
+      const msg = 'WebGPU (navigator.gpu) is not available in this browser. Use Chrome/Edge 113+ or Safari 18+ with WebGPU enabled.';
+      this.patchState({ status: 'error', modelId: cleanId, error: msg, detail: msg });
+      throw new Error(msg);
+    }
+
+    this.patchState({
+      status: 'loading',
+      modelId: cleanId,
+      progress: 5,
+      detail: 'Initializing WebGPU + WASM runtime…',
+      error: null
+    });
+
+    try {
+      const mod = await this.ensureWasmModule();
+      const modelUrl = `${WEB_RUNNER_BASE}/model?modelId=${encodeURIComponent(cleanId)}`;
+      this.patchState({ progress: 15, detail: `Fetching ${cleanId} (.sdz)…` });
+      const sdzBytes = await this.fetchBytesWithProgress(modelUrl, pct => {
+        const mapped = 15 + Math.round(pct * 0.65);
+        this.patchState({ progress: mapped, detail: `Downloading ${cleanId} (${pct}%)…` });
+      });
+
+      this.patchState({ progress: 85, detail: 'Compiling WebGPU shaders & uploading weights…' });
+      const runner = await mod.SdxWebRunner.from_sdz_bytes(sdzBytes, planEntry);
+      const summary = JSON.parse(runner.plan_summary_json()) as BrowserWebGpuPlanSummary;
+      this.runner = runner;
+
+      this.patchState({ progress: 94, detail: 'Loading tokenizer & chat template…' });
+      this.tokenizer = await this.loadTokenizerForModel(mod, runner, cleanId);
+
+      this.patchState({
+        status: 'ready',
+        modelId: cleanId,
+        progress: 100,
+        detail: this.tokenizer
+          ? `Ready on WebGPU (${summary.numShaders} shaders, vocab ${this.tokenizer.vocab_size().toLocaleString()})`
+          : `Ready on WebGPU (${summary.numShaders} shaders, ${summary.numSteps} steps — graph plan mode)`,
+        hasTokenizer: !!this.tokenizer,
+        summary,
+        error: null
+      });
+      return summary;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.patchState({ status: 'error', modelId: cleanId, error: message, detail: message });
+      throw err;
+    }
+  }
+
+  /** Load a `.sdz` directly from a user-selected browser File. */
+  async loadFromFile(file: File, planEntry = 'plan.bin'): Promise<BrowserWebGpuPlanSummary> {
+    this.unloadModel();
+    const label = file.name || 'local-file.sdz';
+    this.patchState({
+      status: 'loading',
+      modelId: label,
+      progress: 10,
+      detail: `Reading ${label}…`,
+      error: null
+    });
+    try {
+      const mod = await this.ensureWasmModule();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      this.patchState({ progress: 70, detail: 'Compiling WebGPU shaders & uploading weights…' });
+      const runner = await mod.SdxWebRunner.from_sdz_bytes(bytes, planEntry);
+      const summary = JSON.parse(runner.plan_summary_json()) as BrowserWebGpuPlanSummary;
+      this.runner = runner;
+      this.tokenizer = await this.loadTokenizerForModel(mod, runner, null);
+      this.patchState({
+        status: 'ready',
+        modelId: label,
+        progress: 100,
+        detail: this.tokenizer
+          ? `Ready on WebGPU (${summary.numShaders} shaders, vocab ${this.tokenizer.vocab_size().toLocaleString()})`
+          : `Ready on WebGPU (${summary.numShaders} shaders, ${summary.numSteps} steps)`,
+        hasTokenizer: !!this.tokenizer,
+        summary,
+        error: null
+      });
+      return summary;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.patchState({ status: 'error', modelId: label, error: message, detail: message });
+      throw err;
+    }
+  }
+
+  cancelGeneration(): void {
+    if (this.activeAbortController) {
+      this.activeAbortController.abort();
+      this.activeAbortController = null;
+    }
+  }
+
+  unloadModel(): void {
+    this.cancelGeneration();
+    try {
+      this.tokenizer?.free?.();
+    } catch {
+      // Ignore double-free on shutdown
+    }
+    try {
+      this.runner?.free?.();
+    } catch {
+      // Ignore double-free on shutdown
+    }
+    this.tokenizer = null;
+    this.runner = null;
+    this.patchState({
+      status: 'idle',
+      modelId: null,
+      progress: 0,
+      detail: '',
+      hasTokenizer: false,
+      tokensPerSec: 0,
+      summary: null,
+      error: null
+    });
+  }
+
+  /**
+   * Stream a chat completion directly on the browser's WebGPU device.
+   *
+   * Automatically handles:
+   * - Chat template formatting & BPE/Unigram/WordPiece encoding inside WASM
+   * - I64 and I32 token/position/attention-mask bindings
+   * - KV-cache loopback (`present_*` -> `past_*`) when exposed by the exported SDWP plan
+   * - Non-LLM raw `web_plan.sdwp` models (runs the plan and formats output tensors + metrics)
+   */
+  async generateStream(
+    modelId: string,
+    messages: BrowserWebGpuChatMessage[],
+    onDelta: (delta: string, stats: BrowserWebGpuGenerateStats) => void,
+    options: BrowserWebGpuGenerateOptions = {}
+  ): Promise<BrowserWebGpuGenerateStats> {
+    if (!this.runner || this.snapshot.modelId !== modelId) {
+      await this.loadModel(modelId);
+    }
+    const runner = this.runner!;
+    const summary = this.snapshot.summary!;
+    const tokenizer = this.tokenizer;
+
+    this.cancelGeneration();
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+    const signal = controller.signal;
+
+    this.patchState({ status: 'generating', error: null });
+    const startMs = performance.now();
+
+    try {
+      if (!tokenizer) {
+        // Non-LLM / raw tensor SDWP plan: execute directly on WebGPU and report outputs.
+        this.fillSampleInputs(runner, summary);
+        const repJson = await runner.run();
+        const rep = JSON.parse(repJson) as Record<string, unknown>;
+        const outPreview: string[] = [];
+        for (let i = 0; i < summary.outputs.length; i++) {
+          const outDesc = summary.outputs[i];
+          if (outDesc.dtype.toUpperCase().includes('F32') || outDesc.dtype.toUpperCase().includes('FLOAT')) {
+            const vals = Array.from(await runner.read_output_by_index_f32(i));
+            const head = vals.slice(0, 8).map(v => Number(v).toFixed(4)).join(', ');
+            outPreview.push(`- **${outDesc.name || `output[${i}]`}** \`[${outDesc.shape.join('x')}]\` (${outDesc.dtype}): \`[${head}${vals.length > 8 ? ', …' : ''}]\``);
+          } else {
+            const raw = await runner.read_output_by_index_bytes(i);
+            outPreview.push(`- **${outDesc.name || `output[${i}]`}** \`[${outDesc.shape.join('x')}]\` (${outDesc.dtype}): ${raw.byteLength} bytes`);
+          }
+        }
+        const elapsedMs = Math.max(0.1, performance.now() - startMs);
+        const text =
+          `Executed WebGPU plan **${modelId}** directly in browser (${elapsedMs.toFixed(1)} ms, ` +
+          `${rep['numGpuDispatches'] ?? summary.numSteps} GPU dispatches, ${rep['numComputePasses'] ?? 1} compute passes).\n\n` +
+          `No \`tokenizer.json\` was found inside or beside this \`.sdz\`, so outputs are shown directly:\n` +
+          outPreview.join('\n');
+        const stats: BrowserWebGpuGenerateStats = {
+          promptTokens: 0,
+          completionTokens: 1,
+          elapsedMs,
+          tokensPerSec: 1000 / elapsedMs,
+          stoppedReason: 'plan_run'
+        };
+        onDelta(text, stats);
+        return stats;
+      }
+
+      const maxTokens = Math.max(1, Math.min(options.maxTokens ?? 256, 2048));
+      const temperature = options.temperature ?? 0.0;
+      const topK = options.topK ?? 40;
+      const topP = options.topP ?? 0.95;
+      let seed = (options.seed ?? (Date.now() & 0x7fffffff)) >>> 0;
+
+      const formatted = tokenizer.format_chat(JSON.stringify(messages));
+      const promptIds = Array.from(tokenizer.encode(formatted, true));
+      const eosSet = new Set<number>(Array.from(tokenizer.eos_ids()));
+      const vocabSize = tokenizer.vocab_size();
+
+      const binding = this.analyzeLlmPlan(summary);
+      if (binding.tokenInputIdx < 0 || binding.logitsOutputIdx < 0) {
+        throw new Error(
+          `Model '${modelId}' does not expose recognizable token input / logits output buffers for autoregressive chat.`
+        );
+      }
+
+      const generatedIds: number[] = [];
+      let allIds = [...promptIds];
+      let emittedText = '';
+      let stoppedReason: BrowserWebGpuGenerateStats['stoppedReason'] = 'max_tokens';
+      const decodeStartMs = performance.now();
+
+      // If the plan uses a 1-token KV-cache step (seqLen === 1) with multiple prompt tokens,
+      // step through the prompt prefix first before sampling new tokens.
+      const singleTokenStep = binding.fixedSeqLen === 1;
+      if (singleTokenStep && promptIds.length > 1) {
+        for (let p = 0; p < promptIds.length - 1; p++) {
+          if (signal.aborted) {
+            stoppedReason = 'aborted';
+            break;
+          }
+          this.writeStepInputs(runner, binding, [promptIds[p]], p);
+          await runner.run();
+          await this.loopbackKvCache(runner, binding);
+        }
+      }
+
+      for (let step = 0; step < maxTokens; step++) {
+        if (signal.aborted) {
+          stoppedReason = 'aborted';
+          break;
+        }
+        const seqPos = singleTokenStep ? (promptIds.length - 1 + step) : 0;
+        const stepTokens = singleTokenStep
+          ? [allIds[allIds.length - 1]]
+          : this.windowTokens(allIds, binding.fixedSeqLen);
+
+        this.writeStepInputs(runner, binding, stepTokens, seqPos);
+        await runner.run();
+        await this.loopbackKvCache(runner, binding);
+
+        seed = (seed + 0x9e3779b9) >>> 0;
+        const nextId = await runner.sample_logits_by_index_f32(
+          binding.logitsOutputIdx,
+          vocabSize,
+          temperature,
+          topK,
+          topP,
+          seed
+        );
+        if (eosSet.has(nextId)) {
+          stoppedReason = 'eos';
+          break;
+        }
+
+        generatedIds.push(nextId);
+        allIds.push(nextId);
+
+        const decodedSoFar = tokenizer.decode(new Int32Array(generatedIds), true);
+        const delta = decodedSoFar.startsWith(emittedText)
+          ? decodedSoFar.slice(emittedText.length)
+          : decodedSoFar;
+        emittedText = decodedSoFar;
+
+        const elapsedMs = Math.max(0.1, performance.now() - decodeStartMs);
+        const tokensPerSec = (generatedIds.length * 1000) / elapsedMs;
+        const stats: BrowserWebGpuGenerateStats = {
+          promptTokens: promptIds.length,
+          completionTokens: generatedIds.length,
+          elapsedMs,
+          tokensPerSec,
+          stoppedReason: 'max_tokens'
+        };
+        this.patchState({ tokensPerSec });
+        if (delta) {
+          onDelta(delta, stats);
+        }
+        // Yield once per token so Angular can paint and Stop clicks respond immediately.
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
+
+      const elapsedMs = Math.max(0.1, performance.now() - decodeStartMs);
+      const finalStats: BrowserWebGpuGenerateStats = {
+        promptTokens: promptIds.length,
+        completionTokens: generatedIds.length,
+        elapsedMs,
+        tokensPerSec: generatedIds.length > 0 ? (generatedIds.length * 1000) / elapsedMs : 0,
+        stoppedReason
+      };
+      this.patchState({ status: 'ready', tokensPerSec: finalStats.tokensPerSec });
+      return finalStats;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.patchState({ status: 'ready', error: message });
+      throw err;
+    } finally {
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
+      if (this.snapshot.status === 'generating') {
+        this.patchState({ status: 'ready' });
+      }
+    }
+  }
+
+  private async loadTokenizerForModel(
+    mod: SdxWasmModule,
+    runner: SdxWasmRunnerHandle,
+    modelId: string | null
+  ): Promise<SdxWasmTokenizerHandle | null> {
+    if (!mod.SdxWebTokenizer) {
+      return null;
+    }
+    let entries: string[] = [];
+    try {
+      entries = JSON.parse(runner.list_entries_json()) as string[];
+    } catch {
+      entries = [];
+    }
+
+    const readText = async (fileName: string): Promise<string | null> => {
+      const exact = entries.find(e => e === fileName || e.endsWith(`/${fileName}`));
+      if (exact) {
+        try {
+          return runner.read_entry_text(exact);
+        } catch {
+          // Fall through to companion HTTP fetch
+        }
+      }
+      if (modelId) {
+        try {
+          const url = `${WEB_RUNNER_BASE}/companion?modelId=${encodeURIComponent(modelId)}&file=${encodeURIComponent(fileName)}`;
+          const res = await this.fetchImpl(url);
+          if (res.ok) {
+            return await res.text();
+          }
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    };
+
+    const tokenizerJson = await readText('tokenizer.json');
+    if (!tokenizerJson) {
+      return null;
+    }
+    const tokenizerConfigJson = await readText('tokenizer_config.json');
+    const generationConfigJson = await readText('generation_config.json');
+    return new mod.SdxWebTokenizer(tokenizerJson, tokenizerConfigJson, generationConfigJson);
+  }
+
+  private async fetchBytesWithProgress(url: string, onPct: (pct: number) => void): Promise<Uint8Array> {
+    const res = await this.fetchImpl(url);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching model ${url}`);
+    }
+    const total = Number(res.headers.get('content-length') || 0);
+    if (!res.body || !total) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      onPct(100);
+      return buf;
+    }
+    const reader = res.body.getReader();
+    const out = new Uint8Array(total);
+    let offset = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const end = Math.min(offset + value.byteLength, total);
+        out.set(value.subarray(0, end - offset), offset);
+        offset = end;
+        onPct(Math.min(100, Math.round((offset / total) * 100)));
+      }
+    }
+    return offset === total ? out : out.subarray(0, offset);
+  }
+
+  private analyzeLlmPlan(summary: BrowserWebGpuPlanSummary): {
+    tokenInputIdx: number;
+    tokenInputIsI64: boolean;
+    fixedSeqLen: number;
+    posInputIdx: number;
+    posInputIsI64: boolean;
+    maskInputIdx: number;
+    maskInputIsI64: boolean;
+    logitsOutputIdx: number;
+    kvPairs: Array<{ inIdx: number; outIdx: number }>;
+  } {
+    let tokenInputIdx = -1;
+    let posInputIdx = -1;
+    let maskInputIdx = -1;
+
+    summary.inputs.forEach((inp, idx) => {
+      const n = (inp.name || '').toLowerCase();
+      if (n.includes('input_ids') || n.includes('token_ids') || n === 'tokens' || n === 'ids') {
+        tokenInputIdx = idx;
+      } else if (n.includes('position') || n === 'pos' || n === 'step') {
+        posInputIdx = idx;
+      } else if (n.includes('attention_mask') || n === 'mask') {
+        maskInputIdx = idx;
+      }
+    });
+
+    if (tokenInputIdx < 0) {
+      tokenInputIdx = summary.inputs.findIndex(inp => {
+        const dt = (inp.dtype || '').toUpperCase();
+        return dt.includes('INT64') || dt.includes('I64') || dt.includes('INT32') || dt.includes('I32');
+      });
+    }
+    if (tokenInputIdx < 0 && summary.inputs.length > 0) {
+      tokenInputIdx = 0;
+    }
+
+    let logitsOutputIdx = summary.outputs.findIndex(out => (out.name || '').toLowerCase().includes('logit'));
+    if (logitsOutputIdx < 0 && summary.outputs.length > 0) {
+      logitsOutputIdx = 0;
+    }
+
+    const kvPairs: Array<{ inIdx: number; outIdx: number }> = [];
+    summary.inputs.forEach((inp, inIdx) => {
+      const n = (inp.name || '').toLowerCase();
+      if (!n.includes('past') && !n.includes('kv_in') && !n.includes('cache_in')) {
+        return;
+      }
+      const expectedOut = n
+        .replace('past_key_values', 'present')
+        .replace('past', 'present')
+        .replace('kv_in', 'kv_out')
+        .replace('cache_in', 'cache_out');
+      const outIdx = summary.outputs.findIndex(o => (o.name || '').toLowerCase() === expectedOut);
+      if (outIdx >= 0) {
+        kvPairs.push({ inIdx, outIdx });
+      }
+    });
+
+    const isI64 = (idx: number): boolean => {
+      if (idx < 0) return false;
+      const dt = (summary.inputs[idx]?.dtype || '').toUpperCase();
+      return dt.includes('INT64') || dt.includes('I64') || dt.includes('LONG');
+    };
+
+    let fixedSeqLen = 1;
+    if (tokenInputIdx >= 0) {
+      const inp = summary.inputs[tokenInputIdx];
+      const elemBytes = isI64(tokenInputIdx) ? 8 : 4;
+      const elems = inp.shape?.length
+        ? inp.shape.reduce((a, b) => a * Math.max(1, b), 1)
+        : Math.max(1, Math.floor(inp.byteSize / elemBytes));
+      fixedSeqLen = Math.max(1, elems);
+    }
+
+    return {
+      tokenInputIdx,
+      tokenInputIsI64: isI64(tokenInputIdx),
+      fixedSeqLen,
+      posInputIdx,
+      posInputIsI64: isI64(posInputIdx),
+      maskInputIdx,
+      maskInputIsI64: isI64(maskInputIdx),
+      logitsOutputIdx,
+      kvPairs
+    };
+  }
+
+  private windowTokens(tokens: number[], fixedLen: number): number[] {
+    if (tokens.length >= fixedLen) {
+      return tokens.slice(tokens.length - fixedLen);
+    }
+    const padded = new Array<number>(fixedLen).fill(0);
+    for (let i = 0; i < tokens.length; i++) {
+      padded[i] = tokens[i];
+    }
+    return padded;
+  }
+
+  private writeStepInputs(
+    runner: SdxWasmRunnerHandle,
+    binding: ReturnType<BrowserWebGpuChatService['analyzeLlmPlan']>,
+    tokens: number[],
+    basePos: number
+  ): void {
+    const tokenArr = new Int32Array(tokens);
+    if (binding.tokenInputIsI64) {
+      runner.write_input_by_index_i64_from_i32(binding.tokenInputIdx, tokenArr);
+    } else {
+      runner.write_input_by_index_i32(binding.tokenInputIdx, tokenArr);
+    }
+    if (binding.posInputIdx >= 0) {
+      const posArr = new Int32Array(tokens.length);
+      for (let i = 0; i < tokens.length; i++) {
+        posArr[i] = basePos + i;
+      }
+      if (binding.posInputIsI64) {
+        runner.write_input_by_index_i64_from_i32(binding.posInputIdx, posArr);
+      } else {
+        runner.write_input_by_index_i32(binding.posInputIdx, posArr);
+      }
+    }
+    if (binding.maskInputIdx >= 0) {
+      const maskArr = new Int32Array(tokens.length).fill(1);
+      if (binding.maskInputIsI64) {
+        runner.write_input_by_index_i64_from_i32(binding.maskInputIdx, maskArr);
+      } else {
+        runner.write_input_by_index_i32(binding.maskInputIdx, maskArr);
+      }
+    }
+  }
+
+  private async loopbackKvCache(
+    runner: SdxWasmRunnerHandle,
+    binding: ReturnType<BrowserWebGpuChatService['analyzeLlmPlan']>
+  ): Promise<void> {
+    for (const pair of binding.kvPairs) {
+      const bytes = await runner.read_output_by_index_bytes(pair.outIdx);
+      runner.write_input_by_index_bytes(pair.inIdx, bytes);
+    }
+  }
+
+  private fillSampleInputs(runner: SdxWasmRunnerHandle, summary: BrowserWebGpuPlanSummary): void {
+    summary.inputs.forEach((inp, idx) => {
+      const dt = (inp.dtype || '').toUpperCase();
+      if (dt.includes('F32') || dt.includes('FLOAT')) {
+        const count = Math.max(1, Math.floor(inp.byteSize / 4));
+        const vals = new Float32Array(count);
+        for (let i = 0; i < count; i++) {
+          vals[i] = ((i % 7) - 3) * 0.25;
+        }
+        runner.write_input_by_index_f32(idx, vals);
+      } else {
+        runner.write_input_by_index_bytes(idx, new Uint8Array(Math.max(4, inp.byteSize)));
+      }
+    });
+  }
+}

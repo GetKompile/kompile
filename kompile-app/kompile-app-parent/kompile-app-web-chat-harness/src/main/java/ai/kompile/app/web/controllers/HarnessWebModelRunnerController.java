@@ -45,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -63,6 +64,14 @@ public class HarnessWebModelRunnerController {
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final String RUNNER_APP_BASE = "/api/agents/chat/sources/local-models/web-runner/app/";
     private static final String RUNNER_MODEL_BASE = "/api/agents/chat/sources/local-models/web-runner/model?modelId=";
+    private static final Set<String> ALLOWED_COMPANION_FILES = Set.of(
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "config.json",
+            "generation_config.json",
+            "special_tokens_map.json",
+            "chat_template.jinja"
+    );
 
     private final Path kompileHomeOverride;
 
@@ -197,6 +206,49 @@ public class HarnessWebModelRunnerController {
             final long sliceLength = length;
             StreamingResponseBody body = outputStream -> streamFileRange(targetFile, sliceStart, sliceLength, outputStream);
             return new ResponseEntity<>(body, headers, status);
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Serve an allowlisted companion asset ({@code tokenizer.json}, {@code tokenizer_config.json},
+     * {@code config.json}, {@code generation_config.json}, etc.) located beside a local {@code .sdz}
+     * model so the in-browser WebGPU chat engine can tokenize and format chat prompts even when
+     * companion JSON files are stored next to the archive rather than embedded inside it.
+     */
+    @RequestMapping(value = "/companion", method = {RequestMethod.GET, RequestMethod.HEAD})
+    public ResponseEntity<byte[]> serveCompanion(
+            @RequestParam("modelId") String modelId,
+            @RequestParam("file") String file,
+            HttpMethod method) {
+        if (modelId == null || modelId.isBlank() || modelId.contains("..") || modelId.contains("\\")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid modelId");
+        }
+        String cleanFile = file == null ? "" : file.trim();
+        if (!ALLOWED_COMPANION_FILES.contains(cleanFile)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported companion file: " + cleanFile);
+        }
+        Path modelPath = resolveModelPath(resolveHome(), modelId.trim());
+        if (modelPath == null || !Files.isRegularFile(modelPath)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Local .sdz model not found: " + modelId);
+        }
+        Path parentDir = modelPath.getParent();
+        Path companion = parentDir != null ? parentDir.resolve(cleanFile).normalize() : null;
+        if (companion == null || !companion.startsWith(parentDir) || !Files.isRegularFile(companion)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Companion file not found: " + cleanFile);
+        }
+        try {
+            long size = Files.size(companion);
+            HttpHeaders headers = securityHeaders();
+            headers.setContentType(cleanFile.endsWith(".json")
+                    ? MediaType.APPLICATION_JSON
+                    : MediaType.TEXT_PLAIN);
+            headers.setContentLength(size);
+            if (HttpMethod.HEAD.equals(method)) {
+                return new ResponseEntity<>(null, headers, HttpStatus.OK);
+            }
+            return new ResponseEntity<>(Files.readAllBytes(companion), headers, HttpStatus.OK);
         } catch (IOException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), e);
         }

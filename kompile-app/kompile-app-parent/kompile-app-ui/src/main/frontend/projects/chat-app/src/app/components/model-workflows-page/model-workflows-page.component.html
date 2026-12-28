@@ -31,6 +31,7 @@
         <app-local-models-panel
           [openDiagnostics]="openDiagnosticsSection"
           (useInChat)="useInChat($event)"
+          (useInBrowserChat)="useInBrowserChat($event)"
           (adaptModel)="prepareWorkflowForModel($event.modelId, $event.workflow)"
           (modelsChanged)="loadCatalog()">
         </app-local-models-panel>

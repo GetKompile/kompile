@@ -43,6 +43,7 @@ import { ServiceEndpointRouter } from '@shared/services/service-endpoint-routing
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
 import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessPromptContext, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
+import { BrowserWebGpuChatMessage, BrowserWebGpuChatService, BrowserWebGpuState } from '../../services/browser-webgpu-chat.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
 import {
@@ -442,6 +443,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   unloadingLocalModelId = '';
   private localServersSub?: Subscription;
 
+  // In-browser WebGPU + WebAssembly local chat mode (?provider=browser-webgpu&model=<id>)
+  browserWebGpuModelId: string | null = null;
+  browserWebGpuState: BrowserWebGpuState | null = null;
+
   private isKompileLocalRoute(vendor?: string | null): boolean {
     const normalized = (vendor || '').trim().toLowerCase();
     return normalized === 'kompile-local' || normalized === 'local' || normalized === 'local-serving';
@@ -504,6 +509,121 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const target = (modelId || '').trim();
     if (!target) return;
     this.selectModel(`kompile-local:${target}`);
+  }
+
+  private initBrowserWebGpuFromQuery(): void {
+    if (this.browserWebGpuChat) {
+      this.subscriptions.push(
+        this.browserWebGpuChat.state$.subscribe(state => {
+          this.browserWebGpuState = state;
+          this.cdr.markForCheck();
+        })
+      );
+    }
+    const applyParams = (provider: string | null, model: string | null) => {
+      if ((provider || '').trim().toLowerCase() === 'browser-webgpu' && model && model.trim()) {
+        this.activateBrowserWebGpuModel(model.trim());
+      }
+    };
+    const initial = this.readCurrentQueryParams();
+    applyParams(initial.get('provider'), initial.get('model'));
+    if (this.route?.queryParamMap) {
+      this.subscriptions.push(
+        this.route.queryParamMap.subscribe(qpm => {
+          applyParams(qpm.get('provider'), qpm.get('model'));
+        })
+      );
+    }
+  }
+
+  activateBrowserWebGpuModel(modelId: string): void {
+    const target = (modelId || '').trim();
+    if (!target) return;
+    this.browserWebGpuModelId = target;
+    this.selectedRouteState = {
+      vendor: 'browser-webgpu',
+      vendorDisplay: 'Browser WebGPU',
+      model: target,
+      thinking: 'default'
+    };
+    this.cdr.markForCheck();
+    if (this.browserWebGpuChat) {
+      void this.browserWebGpuChat.loadModel(target).catch(err => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.snackBar?.open(`Browser WebGPU load failed: ${msg}`, 'Dismiss', { duration: 5000 });
+        this.cdr.markForCheck();
+      });
+    }
+  }
+
+  exitBrowserWebGpuMode(unload = true): void {
+    this.browserWebGpuModelId = null;
+    if (unload) {
+      this.browserWebGpuChat?.unloadModel();
+    }
+    this.cdr.markForCheck();
+  }
+
+  browserWebGpuRunnerUrl(modelId: string): string {
+    const modelUrl = `/api/agents/chat/sources/local-models/web-runner/model?modelId=${encodeURIComponent(modelId)}`;
+    return `/api/agents/chat/sources/local-models/web-runner/app/?model=${encodeURIComponent(modelUrl)}`;
+  }
+
+  private async sendBrowserWebGpuMessage(_content: string): Promise<void> {
+    const modelId = this.browserWebGpuModelId;
+    if (!modelId || !this.browserWebGpuChat) return;
+
+    const assistantMessage: UnifiedMessage = {
+      id: this.generateId(),
+      role: 'assistant',
+      content: '',
+      timestamp: new Date(),
+      isStreaming: true,
+      agent: this.selectedAgent || undefined
+    };
+    this.messages.push(assistantMessage);
+    this.isStreaming = true;
+    this.updateCurrentSession();
+    this.shouldScrollToBottom = true;
+    this.cdr.detectChanges();
+
+    const history: BrowserWebGpuChatMessage[] = [];
+    if (this.systemPrompt?.trim()) {
+      history.push({ role: 'system', content: this.systemPrompt.trim() });
+    }
+    for (const m of this.messages) {
+      if (m === assistantMessage) continue;
+      if (m.role === 'user' || m.role === 'assistant') {
+        history.push({ role: m.role, content: m.content || '' });
+      }
+    }
+
+    try {
+      const stats = await this.browserWebGpuChat.generateStream(
+        modelId,
+        history,
+        delta => {
+          assistantMessage.content += delta;
+          this.shouldScrollToBottom = true;
+          this.cdr.markForCheck();
+        }
+      );
+      if (stats.stoppedReason === 'aborted') {
+        assistantMessage.stopped = true;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      assistantMessage.error = true;
+      assistantMessage.content = assistantMessage.content
+        ? `${assistantMessage.content}\n\nBrowser WebGPU error: ${message}`
+        : `Browser WebGPU error: ${message}`;
+    } finally {
+      assistantMessage.isStreaming = false;
+      this.isStreaming = false;
+      this.lastLocalTurnEndedAt = Date.now();
+      this.updateCurrentSession();
+      this.cdr.markForCheck();
+    }
   }
 
   formatLocalServerStreamLoad(server: LocalModelServerInfo): string {
@@ -1114,7 +1234,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     @Optional() @Inject(ActivatedRoute) private route: ActivatedRoute | null,
     @Optional() private endpointRouter?: ServiceEndpointRouter,
     @Optional() private readonly realTimeAudioService?: RealTimeAudioStreamService,
-    @Optional() private readonly harnessComputer?: HarnessComputerService
+    @Optional() private readonly harnessComputer?: HarnessComputerService,
+    @Optional() private readonly browserWebGpuChat?: BrowserWebGpuChatService
   ) {}
 
   /**
@@ -1388,6 +1509,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
     this.loadNoDetailsMode();
     this.initOneOffModeFromQuery();
+    this.initBrowserWebGpuFromQuery();
     this.registerSessionConfigOpener();
     this.loadSessions();
     this.loadAgents();
@@ -3695,6 +3817,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.cdr.detectChanges();
     this.stickyScroll?.pinToBottom();
 
+    // Send directly to in-browser WebGPU + WASM engine when browser-webgpu mode is active
+    if (this.browserWebGpuModelId && !content.trimStart().startsWith('/')) {
+      void this.sendBrowserWebGpuMessage(content);
+      return;
+    }
+
     // Send to agent (with optional RAG augmentation)
     this.sendAgentMessage(content, attachments);
   }
@@ -4560,6 +4688,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
     // Cancel via the service (this aborts fetch and kills backend process)
     this.agentChatService.cancelStreaming();
+    this.browserWebGpuChat?.cancelGeneration();
 
     if (this.streamingSubscription) {
       this.streamingSubscription.unsubscribe();
@@ -6540,6 +6669,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    */
   selectModel(modelId: string): void {
     if (this.transcriptReadOnly || this.lifecycleBusy) return;
+    if (modelId.toLowerCase().startsWith('browser-webgpu:')) {
+      this.activateBrowserWebGpuModel(modelId.slice('browser-webgpu:'.length));
+      return;
+    }
+    if (this.browserWebGpuModelId) {
+      this.exitBrowserWebGpuMode(false);
+    }
     this.userExplicitlyPickedModel = true;
     const colon = modelId.indexOf(':');
     const pickedVendor = colon > 0 ? modelId.slice(0, colon) : this.selectedRouteState?.vendor;
