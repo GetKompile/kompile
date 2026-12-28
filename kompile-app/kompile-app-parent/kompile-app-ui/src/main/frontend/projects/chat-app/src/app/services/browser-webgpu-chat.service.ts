@@ -546,6 +546,7 @@ export class BrowserWebGpuChatService {
     this.activeAbortController = controller;
     const signal = controller.signal;
 
+    const baseReadyDetail = (this.snapshot.detail || 'Ready on WebGPU').replace(/\s*·\s*[0-9.]+\s*tok\/s$/, '');
     this.patchState({ status: 'generating', error: null });
     const startMs = performance.now();
 
@@ -707,18 +708,21 @@ export class BrowserWebGpuChatService {
         tokensPerSec: generatedIds.length > 0 ? (generatedIds.length * 1000) / elapsedMs : 0,
         stoppedReason
       };
-      this.patchState({ status: 'ready', tokensPerSec: finalStats.tokensPerSec });
+      const doneDetail = finalStats.tokensPerSec > 0
+        ? `${baseReadyDetail} · ${finalStats.tokensPerSec.toFixed(1)} tok/s`
+        : baseReadyDetail;
+      this.patchState({ status: 'ready', detail: doneDetail, tokensPerSec: finalStats.tokensPerSec });
       return finalStats;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.patchState({ status: 'ready', error: message });
+      this.patchState({ status: 'ready', detail: baseReadyDetail, error: message });
       throw err;
     } finally {
       if (this.activeAbortController === controller) {
         this.activeAbortController = null;
       }
       if (this.snapshot.status === 'generating') {
-        this.patchState({ status: 'ready' });
+        this.patchState({ status: 'ready', detail: baseReadyDetail });
       }
     }
   }

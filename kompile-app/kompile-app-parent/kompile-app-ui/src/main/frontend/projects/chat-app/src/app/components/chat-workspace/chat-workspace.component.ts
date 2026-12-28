@@ -1265,6 +1265,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   ngOnInit(): void {
     if (this.route) {
       this.subscriptions.add(this.route.queryParams.subscribe(params => {
+        if ((params?.['provider'] || '').trim().toLowerCase() === 'browser-webgpu' && params?.['model']) {
+          void this.router?.navigate(['/single-chat'], { queryParams: params, replaceUrl: true });
+          return;
+        }
         if (params && params['sessionId']) {
           if (!this.loading && this.enabled) {
             this.connectFromQueryParams(params);

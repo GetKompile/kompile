@@ -660,12 +660,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   onRouteStateChanged(state: { vendor?: string; vendorDisplay?: string; model?: string; thinking?: string }): void {
     const prevVendor = this.selectedRouteState?.vendor || '';
     const prevModel = this.selectedRouteState?.model || '';
-    this.selectedRouteState = state;
     const normalizedVendor = (state?.vendor || '').trim().toLowerCase();
     if (normalizedVendor === 'browser-webgpu' && state?.model?.trim()) {
+      this.selectedRouteState = state;
       this.activateBrowserWebGpuModel(state.model.trim());
-    } else if (normalizedVendor && normalizedVendor !== 'browser-webgpu' && this.browserWebGpuModelId) {
-      this.exitBrowserWebGpuMode(false);
+    } else if (this.browserWebGpuModelId) {
+      // Passive backend route hydration/polling from ChatModelSelector must not exit
+      // an active in-browser WebGPU session; explicit model switches exit via selectModel().
+      return;
+    } else {
+      this.selectedRouteState = state;
     }
     if (!this.managedEmbedding && (this.isKompileLocalRoute(state?.vendor) || this.activeLocalServers.length > 0)) {
       this.refreshActiveLocalServers();
@@ -6684,7 +6688,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   selectModel(modelId: string): void {
     if (this.transcriptReadOnly || this.lifecycleBusy) return;
     if (modelId.toLowerCase().startsWith('browser-webgpu:')) {
+      this.userExplicitlyPickedModel = true;
       this.activateBrowserWebGpuModel(modelId.slice('browser-webgpu:'.length));
+      return;
     } else if (this.browserWebGpuModelId) {
       this.exitBrowserWebGpuMode(false);
     }
