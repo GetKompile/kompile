@@ -21,6 +21,7 @@ public final class ChatProviderRegistry {
     private static final ChatProvider OPENAI_CODEX_ALIAS = new OpenAiCodexChatProvider();
     private static final ChatProvider KOMPILE_LOCAL_ALIAS = new KompileLocalChatProvider();
     private static final ChatProvider KOMPILE_PEER_ALIAS = new KompilePeerChatProvider();
+    private static final ChatProvider BROWSER_WEBGPU_ALIAS = new BrowserWebGpuChatProvider();
 
     private ChatProviderRegistry() {
     }
@@ -77,6 +78,9 @@ public final class ChatProviderRegistry {
         }
         if ("kompile-peer".equals(normalized)) {
             return KOMPILE_PEER_ALIAS;
+        }
+        if ("browser-webgpu".equals(normalized)) {
+            return BROWSER_WEBGPU_ALIAS;
         }
         return all().stream()
                 .filter(provider -> normalized.equals(normalize(provider.id())))

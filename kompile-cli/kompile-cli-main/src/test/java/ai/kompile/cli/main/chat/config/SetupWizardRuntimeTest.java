@@ -140,9 +140,11 @@ class SetupWizardRuntimeTest {
     void standardChatPutsFirstPartyLocalServingBeforeExternalAndInstanceRoutes() {
         List<String> options = SetupWizard.standardRuntimeOptions();
 
-        assertEquals(5, options.size());
+        assertEquals(6, options.size());
         assertTrue(options.get(SetupWizard.StandardRuntime.KOMPILE_LOCAL.ordinal())
                 .contains("first-party serving subprocess"));
+        assertTrue(options.get(SetupWizard.StandardRuntime.BROWSER_WEBGPU.ordinal())
+                .contains("web browser"));
         assertTrue(options.get(SetupWizard.StandardRuntime.KOMPILE_PEER.ordinal())
                 .contains("paired TLS peer"));
         assertTrue(options.get(SetupWizard.StandardRuntime.EXTERNAL_LOCAL.ordinal())

@@ -440,6 +440,9 @@ public final class WebChatSetup {
                 var catalog = ModelCatalogSelection.listForPicker(discovery, catalogKey);
                 // Models are only ever chosen from this list; the browser offers no free-text model entry.
                 for (String id : catalog.models()) models.addObject().put("id", id).put("label", id);
+                if (config.isBrowserWebGpu() && !defaults.has("model") && !catalog.models().isEmpty()) {
+                    defaults.put("model", catalog.models().get(0));
+                }
                 if (!catalog.banner().isBlank()) errors.add(catalog.banner());
                 else if (catalog.models().isEmpty()) errors.add(discovery.message() == null || discovery.message().isBlank()
                         ? "The provider returned no models; check this route's account or endpoint, then refresh." : discovery.message());
@@ -500,6 +503,7 @@ public final class WebChatSetup {
         return switch (runtime) {
             case "kompile" -> List.of("kompile");
             case "kompile-local" -> List.of("kompile-local", "kompile-peer");
+            case "browser-webgpu" -> List.of("browser-webgpu");
             case "kompile-peer" -> List.of("kompile-peer");
             case "external-local" -> java.util.stream.Stream.concat(ChatProviderRegistry.localProviders().stream().map(ChatProvider::id),
                     java.util.stream.Stream.of("custom")).distinct().toList();
@@ -508,7 +512,7 @@ public final class WebChatSetup {
         };
     }
     private static List<SetupWizard.AuthMethod> methods(String vendor) {
-        return List.of("kompile", "kompile-local", "kompile-peer").contains(vendor) || ChatProviderRegistry.localProviders().stream().anyMatch(p -> p.id().equals(vendor))
+        return List.of("kompile", "kompile-local", "browser-webgpu", "kompile-peer").contains(vendor) || ChatProviderRegistry.localProviders().stream().anyMatch(p -> p.id().equals(vendor))
                 ? List.of(SetupWizard.AuthMethod.NONE) : SetupWizard.authMethodsForPicker(vendor);
     }
     private static SetupWizard.AuthMethod auth(String value, String vendor) {
@@ -522,6 +526,7 @@ public final class WebChatSetup {
     }
     private static String runtime(ChatConfig c) {
         if (c.isKompileServer()) return "kompile";
+        if (c.isBrowserWebGpu()) return "browser-webgpu";
         if (c.isKompilePeerServing()) return "kompile-peer";
         if (c.isKompileLocalServing()) return "kompile-local";
         return c.getProvider() != null && vendors("external-local").contains(c.getProvider()) ? "external-local" : "direct";

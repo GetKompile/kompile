@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.chat.exec;
 
+import ai.kompile.cli.common.web.SdxWebModelRunner;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
@@ -246,6 +247,10 @@ public final class WebModelCatalog {
         if (ai.kompile.cli.main.extensions.InstalledCliExtensions.isLocalRuntimePresent()
                 || "kompile-local".equalsIgnoreCase(currentVendor)) {
             vendorIds.add("kompile-local");
+        }
+        if (SdxWebModelRunner.isBundledWasmAvailable()
+                || "browser-webgpu".equalsIgnoreCase(currentVendor)) {
+            vendorIds.add("browser-webgpu");
         }
         if (hasPairedTlsPeers() || "kompile-peer".equalsIgnoreCase(currentVendor)) {
             vendorIds.add("kompile-peer");

@@ -6,13 +6,17 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.web.SdxWebModelRunner;
 import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.models.LocalWebModelService;
 import ai.kompile.cli.main.sync.PeerModelClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Provider-specific model-list routes.
@@ -52,6 +56,48 @@ final class ProviderModelDiscoveryStrategies {
                         List.of("local:kompile-local"));
             }
             return ModelDiscovery.Result.success(models, List.of("local:kompile-local"));
+        };
+    }
+
+    static ModelDiscovery.Strategy browserWebGpu() {
+        return context -> {
+            Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+            Map<String, Path> sdzMap = LocalWebModelService.discoverLocalSdzModels(home);
+            List<LiveModelDiscovery.Model> webReady = new ArrayList<>();
+            List<LiveModelDiscovery.Model> otherSdz = new ArrayList<>();
+            for (Map.Entry<String, Path> entry : sdzMap.entrySet()) {
+                SdxWebModelRunner.SdzInspection info = SdxWebModelRunner.inspectSdz(entry.getValue());
+                if (!info.validZip()) {
+                    continue;
+                }
+                LiveModelDiscovery.Model model = new LiveModelDiscovery.Model(
+                        entry.getKey(),
+                        List.of(),
+                        Map.of(),
+                        "",
+                        false,
+                        info.hasWebPlan() ? "browser-webgpu:" + info.shaderFormat() : "browser-webgpu:sdz",
+                        0,
+                        0);
+                if (info.hasWebPlan()) {
+                    webReady.add(model);
+                } else {
+                    otherSdz.add(model);
+                }
+            }
+            List<LiveModelDiscovery.Model> models = new ArrayList<>(webReady.size() + otherSdz.size());
+            models.addAll(webReady);
+            models.addAll(otherSdz);
+            if (models.isEmpty()) {
+                models.addAll(KompileLocalModels.discover());
+            }
+            if (models.isEmpty()) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.SUCCESS_EMPTY,
+                        "No local .sdz models found yet — download or import a model in Local Models first.",
+                        List.of("local:browser-webgpu"));
+            }
+            return ModelDiscovery.Result.success(models, List.of("local:browser-webgpu"));
         };
     }
 

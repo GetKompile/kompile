@@ -1298,8 +1298,10 @@ public class ChatConfig {
                     || (acpPreset != null && AcpAgentPresets.find(acpPreset) != null);
         }
         if (model == null || model.isBlank()) return false;
-        // First-party Kompile serving (local or mTLS peer) never requires an API key.
-        if ("kompile-local".equals(provider) || "kompile-peer".equals(provider)) {
+        // First-party Kompile serving (local, browser WebGPU, or mTLS peer) never requires an API key.
+        if ("kompile-local".equals(provider)
+                || "browser-webgpu".equals(provider)
+                || "kompile-peer".equals(provider)) {
             return true;
         }
         // Native OpenCode's API-key route still needs a resolvable key; its native route needs none.
@@ -1342,6 +1344,14 @@ public class ChatConfig {
     @JsonIgnore
     public boolean isKompileLocalServing() {
         return "kompile-local".equals(provider);
+    }
+
+    /**
+     * Whether this config executes chat inference directly in the user's browser via WebGPU + WASM.
+     */
+    @JsonIgnore
+    public boolean isBrowserWebGpu() {
+        return "browser-webgpu".equals(provider);
     }
 
     /**
@@ -1758,6 +1768,7 @@ public class ChatConfig {
         Map<String, String> descriptions = new LinkedHashMap<>();
         descriptions.put("kompile", "Kompile instance");
         descriptions.put("kompile-local", "Kompile local model");
+        descriptions.put("browser-webgpu", "Browser WebGPU");
         descriptions.put("kompile-peer", "Kompile peer model");
         descriptions.put("custom", "OpenAI-compatible endpoint");
         descriptions.putAll(ChatProviderRegistry.descriptions());

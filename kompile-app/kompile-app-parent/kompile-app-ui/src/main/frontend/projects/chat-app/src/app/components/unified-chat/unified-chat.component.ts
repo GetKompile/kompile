@@ -539,6 +539,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   activateBrowserWebGpuModel(modelId: string): void {
     const target = (modelId || '').trim();
     if (!target) return;
+    const alreadyActive = this.browserWebGpuModelId === target
+      && (this.browserWebGpuState?.status === 'loading'
+        || this.browserWebGpuState?.status === 'ready'
+        || this.browserWebGpuState?.status === 'generating');
     this.browserWebGpuModelId = target;
     this.selectedRouteState = {
       vendor: 'browser-webgpu',
@@ -547,7 +551,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       thinking: 'default'
     };
     this.cdr.markForCheck();
-    if (this.browserWebGpuChat) {
+    if (!alreadyActive && this.browserWebGpuChat) {
       void this.browserWebGpuChat.loadModel(target).catch(err => {
         const msg = err instanceof Error ? err.message : String(err);
         this.snackBar?.open(`Browser WebGPU load failed: ${msg}`, 'Dismiss', { duration: 5000 });
@@ -653,6 +657,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const prevVendor = this.selectedRouteState?.vendor || '';
     const prevModel = this.selectedRouteState?.model || '';
     this.selectedRouteState = state;
+    const normalizedVendor = (state?.vendor || '').trim().toLowerCase();
+    if (normalizedVendor === 'browser-webgpu' && state?.model?.trim()) {
+      this.activateBrowserWebGpuModel(state.model.trim());
+    } else if (normalizedVendor && normalizedVendor !== 'browser-webgpu' && this.browserWebGpuModelId) {
+      this.exitBrowserWebGpuMode(false);
+    }
     if (!this.managedEmbedding && (this.isKompileLocalRoute(state?.vendor) || this.activeLocalServers.length > 0)) {
       this.refreshActiveLocalServers();
     }
@@ -6671,9 +6681,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (this.transcriptReadOnly || this.lifecycleBusy) return;
     if (modelId.toLowerCase().startsWith('browser-webgpu:')) {
       this.activateBrowserWebGpuModel(modelId.slice('browser-webgpu:'.length));
-      return;
-    }
-    if (this.browserWebGpuModelId) {
+    } else if (this.browserWebGpuModelId) {
       this.exitBrowserWebGpuMode(false);
     }
     this.userExplicitlyPickedModel = true;

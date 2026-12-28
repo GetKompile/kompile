@@ -85,6 +85,7 @@ public class SetupWizard {
 
     enum StandardRuntime {
         KOMPILE_LOCAL,
+        BROWSER_WEBGPU,
         KOMPILE_PEER,
         EXTERNAL_LOCAL,
         DIRECT,
@@ -390,6 +391,7 @@ public class SetupWizard {
 
     private static final List<String> STANDARD_RUNTIME_OPTIONS = List.of(
             "Kompile local model — start the packaged first-party serving subprocess (no full Kompile instance)",
+            "Browser WebGPU — run a local model directly in your web browser (no backend serving process)",
             "Kompile peer model — run a local model hosted on a paired TLS peer (no local GPU required)",
             "External local endpoint — OpenAI-compatible (no Kompile instance)",
             "Direct model provider — cloud API (no Kompile instance)",
@@ -2057,6 +2059,12 @@ public class SetupWizard {
                         + "Kompile local model — first-party serving subprocess" + RESET);
                 System.out.println();
                 yield new ProviderSelection("kompile-local", "kompile-local", AuthMethod.NONE);
+            }
+            case BROWSER_WEBGPU -> {
+                System.out.println("  → " + GREEN
+                        + "Browser WebGPU — run local model directly in your web browser" + RESET);
+                System.out.println();
+                yield new ProviderSelection("browser-webgpu", "browser-webgpu", AuthMethod.NONE);
             }
             case KOMPILE_PEER -> {
                 System.out.println("  → " + GREEN

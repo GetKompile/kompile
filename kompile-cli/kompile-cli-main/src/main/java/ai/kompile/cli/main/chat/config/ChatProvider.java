@@ -211,3 +211,29 @@ final class KompilePeerChatProvider extends StaticChatProvider {
         return false;
     }
 }
+
+final class BrowserWebGpuChatProvider extends StaticChatProvider {
+    BrowserWebGpuChatProvider() {
+        super("browser-webgpu", "Browser WebGPU", null, null);
+    }
+
+    @Override
+    public boolean localOnly() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsApiKey() {
+        return false;
+    }
+
+    @Override
+    public ModelDiscovery.Strategy modelDiscoveryStrategy() {
+        return ProviderModelDiscoveryStrategies.browserWebGpu();
+    }
+
+    @Override
+    public boolean modelDiscoveryRequiresBaseUrl() {
+        return false;
+    }
+}
