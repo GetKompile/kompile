@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat.mcp;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpProtocol;
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -1640,7 +1641,7 @@ public class McpToolInjection {
     }
 
     static Path agyMcpConfig() {
-        return Path.of(System.getProperty("user.home"), ".gemini", "config", "mcp_config.json");
+        return AgyAccountPolicy.geminiDir(System.getenv()).resolve("config").resolve("mcp_config.json");
     }
 
     private static boolean isAgyMcpConfig(Path settingsFile) {
@@ -1713,6 +1714,10 @@ public class McpToolInjection {
         // Keep memory eager so agy can satisfy the memory mandate on its first tool call without
         // having to read a lazy schema file while the memory pre-tool gate is closed.
         eager.putObject(MemoryResponseMandate.MEMORY_TOOL).put("eager", true);
+        // Keep computer and phone eager alongside browser so desktop and mobile automation are
+        // directly callable without searching the lazy tool catalog.
+        eager.putObject("computer").put("eager", true);
+        eager.putObject("phone").put("eager", true);
         Files.writeString(settingsFile, OM.writerWithDefaultPrettyPrinter().writeValueAsString(root));
         McpDiagnostics.log("[MCP] Injected kompile MCP tools (stdio) into Antigravity config " + settingsFile);
         return settingsFile;

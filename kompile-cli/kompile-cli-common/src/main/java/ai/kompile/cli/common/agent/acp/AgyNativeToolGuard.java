@@ -66,13 +66,16 @@ public final class AgyNativeToolGuard {
 
     private static Map<String, String> redirects() {
         Map<String, String> map = new LinkedHashMap<>();
-        // agy declares different built-ins per mode: read_file/write_file/edit_file over ACP,
-        // view_file/write_to_file/replace_file_content and the rest in print mode.
+        // agy declares different built-ins per mode: read_file/write_file/edit_file/manage_task/
+        // schedule/invoke_subagent/run_workflow/swarm/update_steps over ACP, and
+        // view_file/write_to_file/replace_file_content/send_command_input/command_status in print mode.
         map.put("view_file", "read");
         map.put("read_file", "read");
         map.put("run_command", "bash");
         map.put("send_command_input", "process");
         map.put("command_status", "process");
+        map.put("manage_task", "process");
+        map.put("schedule", "process");
         map.put("write_to_file", "write");
         map.put("write_file", "write");
         map.put("replace_file_content", "edit");
@@ -84,6 +87,14 @@ public final class AgyNativeToolGuard {
         map.put("grep_search", "grep");
         map.put("search_web", "websearch");
         map.put("read_url_content", "webfetch");
+        map.put("invoke_subagent", "task");
+        map.put("define_subagent", "task");
+        map.put("manage_subagents", "poll");
+        map.put("run_workflow", "multi_task");
+        map.put("swarm", "multi_task");
+        map.put("send_message", "edit_coordinator");
+        map.put("browser_subagent", "browser");
+        map.put("update_steps", "todowrite");
         return Collections.unmodifiableMap(map);
     }
 
@@ -96,9 +107,29 @@ public final class AgyNativeToolGuard {
     public static String reason(String nativeTool) {
         String kompile = REDIRECTS.get(nativeTool);
         if (kompile == null) return null;
+        if ("schedule".equals(nativeTool)) {
+            return "BLOCKED: agy's schedule is disabled in Kompile (native timer/cron polling holds the turn open "
+                    + "and bypasses Kompile's host monitors). Never poll on timers or sleep. Use Kompile's `process` "
+                    + "tool instead: mcp_kompile_process, or if that name is not loaded, call_mcp_tool with "
+                    + "ServerName \"kompile\" and ToolName \"process\". Launch long-running commands or external-job "
+                    + "watchers (e.g. `gh run watch <id>`) with action=\"launch\" (which automatically installs a "
+                    + "host completion monitor), or attach with action=\"monitor\" / action=\"notify\" (or `poll` "
+                    + "action=\"monitor\" for background subagents), then end your turn so Kompile wakes you when it finishes.";
+        }
         String also = switch (kompile) {
-            case "bash" -> " Long-running or background commands go through Kompile's `process` tool.";
-            case "process" -> " Start, watch and stop commands with Kompile's `process` tool.";
+            case "bash" -> " Long-running or background commands go through Kompile's `process` tool "
+                    + "(action=\"launch\", auto-monitored so Kompile wakes you on exit).";
+            case "process" -> " Start, list, watch (action=\"monitor\"), inspect, and stop commands with "
+                    + "Kompile's `process` tool — wait with completion monitors, never poll.";
+            case "task" -> " Native agy subagents run outside Kompile's harness with no panel row, monitor, "
+                    + "or usage tracking; delegate through Kompile's `task`, `multi_task`, or `quorum_task` tools instead.";
+            case "multi_task" -> " Native agy workflows and swarms run outside Kompile's harness; fan out or "
+                    + "coordinate agents through Kompile's `multi_task`, `quorum_task`, or `task` tools instead.";
+            case "poll" -> " Inspect or monitor Kompile subagents with `poll` (action=\"list\" or action=\"monitor\"); "
+                    + "never poll in loops.";
+            case "edit_coordinator" -> " Send cross-agent messages through Kompile's `edit_coordinator` "
+                    + "(action=\"send_message\", \"read_messages\", \"query_agents\").";
+            case "todowrite" -> " Track multi-step checklists in Kompile with `todowrite` / `todoread`.";
             default -> "";
         };
         return "BLOCKED: agy's " + nativeTool + " is disabled in Kompile. Use Kompile's `" + kompile
@@ -107,8 +138,9 @@ public final class AgyNativeToolGuard {
     }
 
     /**
-     * The guard workspace's {@code AGENTS.md}: agy's own tools for files, commands, search and
-     * the web are refused, and the Kompile tool to call instead for each.
+     * The guard workspace's {@code AGENTS.md}: agy's own tools for files, commands, search, web,
+     * timers/polling, subagents/swarms/workflows, messaging and checklists are refused, and the
+     * Kompile tool to call instead for each.
      */
     public static String routingNote() {
         Map<String, List<String>> nativesByKompile = new LinkedHashMap<>();
@@ -117,7 +149,8 @@ public final class AgyNativeToolGuard {
         StringBuilder note = new StringBuilder("""
                 # Kompile tool routing
 
-                This session runs inside Kompile. agy's own tools for files, commands, search and the web
+                This session runs inside Kompile. agy's own tools for files, commands, search, web,
+                timers/polling, background tasks, subagents, workflows, swarms, messaging and checklists
                 are disabled here, and every call to one of them is refused. Use the Kompile MCP server's
                 tools from the start. Call each one as mcp_kompile_<tool>, or, when that name is not
                 loaded, through call_mcp_tool with ServerName "kompile" and ToolName "<tool>".
@@ -125,8 +158,22 @@ public final class AgyNativeToolGuard {
                 """);
         nativesByKompile.forEach((kompile, natives) -> note.append("- `").append(kompile)
                 .append("` instead of ").append(String.join(", ", natives)).append('\n'));
-        note.append("\nLong-running or background commands go through Kompile's `process` tool.\n");
         note.append("""
+
+                # Background work and process monitors (do not poll)
+
+                Long-running or background commands go through Kompile's `process` tool (`mcp_kompile_process`).
+                NEVER use `schedule`, `manage_task`, shell `sleep`/loops, or repeated status polling to wait.
+
+                - Launch builds, tests, or external-job watchers (for example `gh run watch <run-id>`) with
+                  `mcp_kompile_process` (`action="launch"`). Every launch detaches immediately and installs a
+                  host completion monitor.
+                - Attach to an already-running local or shared process (or OS PID) with `mcp_kompile_process`
+                  (`action="monitor"` or `action="notify"`).
+                - Monitor background Kompile subagents (`task`, `multi_task`, `quorum_task`) with
+                  `mcp_kompile_poll` (`action="monitor"`).
+                - After starting or monitoring background work, END YOUR TURN — Kompile's host monitor wakes
+                  you automatically when the process or task finishes.
 
                 # Persistent memory (do not read Antigravity's brain)
 
@@ -135,6 +182,16 @@ public final class AgyNativeToolGuard {
                 search, or shell tools. Use Kompile's `memory` tool (`mcp_kompile_memory`, or
                 `call_mcp_tool` with ServerName "kompile" and ToolName "memory") for persistent memory,
                 notes, recall, and cross-session context.
+
+                # Computer use, browser, phone, and viewing screenshots
+
+                Desktop (`mcp_kompile_computer`), browser (`mcp_kompile_browser`), and phone
+                (`mcp_kompile_phone`) automation tools are declared eagerly. Because Kompile's `read`
+                tool is text-only and agy offloads MCP image blocks, `read_file` is permitted ONLY for
+                binary images and media (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.heic`, `.heif`,
+                `.pdf`, audio, video), including screenshots saved by `computer`/`browser`/`phone` and
+                agy's offloaded `.system_generated/steps/*/media_*` files. All text, code, config, and
+                markdown files must still use `mcp_kompile_read`.
                 """);
         return note.toString();
     }
@@ -175,15 +232,25 @@ public final class AgyNativeToolGuard {
                 .put("command", (windows ? "cmd /c " : "sh ") + brainGuardScript)
                 .put("timeout", 10);
 
+        String readFileGuardScript = windows ? "read-file-guard.cmd" : "read-file-guard.sh";
+        writeIfChanged(agents.resolve(readFileGuardScript),
+                windows ? windowsReadFileGuardScript() : unixReadFileGuardScript());
+
         ArrayNode preToolUse = root.putObject(HOOK_NAME).putArray("PreToolUse");
         for (String nativeTool : REDIRECTS.keySet()) {
             String decisionFile = "deny-" + nativeTool + ".json";
             ObjectNode decision = JSON.createObjectNode().put("decision", "deny").put("reason", reason(nativeTool));
             writeIfChanged(agents.resolve(decisionFile), JSON.writeValueAsString(decision) + "\n");
             ObjectNode entry = preToolUse.addObject().put("matcher", "^" + nativeTool + "$");
+            String hookCmd;
+            if ("read_file".equals(nativeTool) || "view_file".equals(nativeTool)) {
+                hookCmd = (windows ? "cmd /c " : "sh ") + readFileGuardScript + " " + decisionFile;
+            } else {
+                hookCmd = (windows ? "type " : "cat ") + decisionFile;
+            }
             entry.putArray("hooks").addObject()
                     .put("type", "command")
-                    .put("command", (windows ? "type " : "cat ") + decisionFile)
+                    .put("command", hookCmd)
                     .put("timeout", 10);
         }
         // Memory mandate pre-tool gate: enforces KOMPILE_MEMORY_MANDATE_STATE uniformly with
@@ -264,10 +331,52 @@ public final class AgyNativeToolGuard {
     }
 
     /**
+     * POSIX hook for {@code read_file}/{@code view_file}: allows binary multimodal media
+     * (screenshots, images, PDFs, audio, video) that Kompile's text-only {@code read} tool
+     * cannot display to agy's vision model, while continuing to deny all text/code reads.
+     */
+    private static String unixReadFileGuardScript() {
+        return "#!/bin/sh\n"
+                + "DECISION=\"$1\"\n"
+                + "INPUT=$(cat)\n"
+                + "TARGET=\"\"\n"
+                + "if command -v jq >/dev/null 2>&1; then\n"
+                + "  TARGET=$(printf '%s' \"$INPUT\" | jq -r '\n"
+                + "    def norm_obj: if type == \"string\" then (try fromjson catch {}) else . end;\n"
+                + "    (.toolCall.arguments // .tool_input // {}) | norm_obj |\n"
+                + "    (to_entries[] | select((.key | ascii_downcase) as $k | $k == \"path\" or $k == \"file_path\" or $k == \"absolute_path\" or $k == \"absolutepath\" or $k == \"target_file\" or $k == \"targetfile\" or $k == \"file\") | .value | strings)\n"
+                + "  ' 2>/dev/null | head -n 1)\n"
+                + "fi\n"
+                + "if [ -z \"$TARGET\" ]; then\n"
+                + "  TARGET=$(printf '%s' \"$INPUT\" | tr '\\n' ' ' | sed -nE 's/.*\"([Pp]ath|file_path|[Aa]bsolute[Pp]ath|absolute_path|[Tt]arget[Ff]ile|target_file|file)\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\\2/p')\n"
+                + "fi\n"
+                + "if [ -n \"$TARGET\" ] && printf '%s' \"$TARGET\" | grep -Eiq '\\.(png|jpe?g|webp|gif|heic|heif|pdf|mp3|wav|m4a|mp4|webm)$'; then\n"
+                + "  exit 0\n"
+                + "fi\n"
+                + "cat \"$DECISION\"\n";
+    }
+
+    private static String windowsReadFileGuardScript() {
+        return "@echo off\r\n"
+                + "set \"DECISION=%~1\"\r\n"
+                + "powershell -NoProfile -NonInteractive -Command \""
+                + "$raw = [Console]::In.ReadToEnd(); "
+                + "$target = ''; "
+                + "try { $j = $raw | ConvertFrom-Json; $a = if ($j.toolCall -and $null -ne $j.toolCall.arguments) { $j.toolCall.arguments } else { $j.tool_input }; "
+                + "if ($a -is [string]) { $a = $a | ConvertFrom-Json }; "
+                + "foreach ($p in $a.PSObject.Properties) { $k = $p.Name.ToLowerInvariant(); if (@('path','file_path','absolute_path','absolutepath','target_file','targetfile','file') -contains $k -and $p.Value -is [string]) { $target = $p.Value; break } } "
+                + "} catch { }; "
+                + "if ($target -imatch '\\.(png|jpe?g|webp|gif|heic|heif|pdf|mp3|wav|m4a|mp4|webm)$') { exit 0 }; "
+                + "Get-Content -Raw $env:DECISION\"\r\n";
+    }
+
+    /**
      * POSIX hook blocking direct reads, listings, searches, edits, or shell commands targeting
      * Antigravity's {@code brain} directory ({@code antigravity-cli/brain}, {@code antigravity/brain}).
      * Inspects only path, URI, and shell command fields so code edits and regex searches that merely
      * mention the path string in content or patterns remain allowed.
+     * Narrowly exempts {@code read_file}/{@code view_file} on agy's own offloaded MCP media
+     * attachments ({@code .system_generated/steps/<N>/media_<N>.<ext>}).
      */
     private static String unixBrainGuardScript(String decisionFile) {
         return "#!/bin/sh\n"
@@ -275,6 +384,9 @@ public final class AgyNativeToolGuard {
                 + "if command -v jq >/dev/null 2>&1; then\n"
                 + "  MATCH=$(printf '%s' \"$INPUT\" | jq -r '\n"
                 + "    def norm_obj: if type == \"string\" then (try fromjson catch {}) else . end;\n"
+                + "    def is_offloaded_media($t; $s):\n"
+                + "      (($t == \"read_file\" or $t == \"view_file\")\n"
+                + "        and ($s | gsub(\"\\\\\\\\\"; \"/\") | ascii_downcase | test(\"(^|[^a-z0-9_-])antigravity(-cli)?/brain/[^/]+/\\\\.system_generated/steps/[0-9]+/media_[0-9]+\\\\.(png|jpe?g|webp|gif|heic|heif|mp3|wav|m4a|mp4|webm|pdf)$\")));\n"
                 + "    def exempt($t):\n"
                 + "      ($t == \"memory\" or $t == \"mcp_kompile_memory\"\n"
                 + "        or $t == \"transcript_search\" or $t == \"mcp_kompile_transcript_search\"\n"
@@ -308,7 +420,7 @@ public final class AgyNativeToolGuard {
                 + "    ((.toolCall.name // .tool_name // \"\") | ascii_downcase) as $t\n"
                 + "    | (.toolCall.arguments // .tool_input // {})\n"
                 + "    | [target_strings($t)]\n"
-                + "    | any(gsub(\"\\\\\\\\\"; \"/\") | ascii_downcase | test(\"(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])\"))\n"
+                + "    | any((. as $s | ($s | gsub(\"\\\\\\\\\"; \"/\") | ascii_downcase | test(\"(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])\")) and (is_offloaded_media($t; $s) | not)))\n"
                 + "  ' 2>/dev/null)\n"
                 + "  [ \"$MATCH\" = \"true\" ] && cat " + decisionFile + "\n"
                 + "  exit 0\n"
@@ -320,6 +432,11 @@ public final class AgyNativeToolGuard {
                 + "case \"$TOOL\" in\n"
                 + "  memory|mcp_kompile_memory|transcript_search|mcp_kompile_transcript_search|sources|mcp_kompile_sources|resume|mcp_kompile_resume|conversation_import|mcp_kompile_conversation_import|subagent_resume|mcp_kompile_subagent_resume)\n"
                 + "    exit 0\n"
+                + "    ;;\n"
+                + "  read_file|view_file)\n"
+                + "    if printf '%s' \"$INPUT\" | tr '\\\\' '/' | grep -Eiq '\"(file_path|path|file|target_file|targetfile|absolute_path|absolutepath)\"[[:space:]]*:[[:space:]]*\"[^\"]*(^|[^a-z0-9_-])antigravity(-cli)?/brain/[^/\"]+/\\.system_generated/steps/[0-9]+/media_[0-9]+\\.(png|jpe?g|webp|gif|heic|heif|mp3|wav|m4a|mp4|webm|pdf)\"'; then\n"
+                + "      exit 0\n"
+                + "    fi\n"
                 + "    ;;\n"
                 + "esac\n"
                 + "if printf '%s' \"$INPUT\" | tr '\\\\' '/' | grep -Eiq '\"(file_path|path|file|notebook_path|directory_path|directorypath|search_path|searchpath|target_file|targetfile|absolute_path|absolutepath|uri|command|cmd|commandline|shell_command|bash_command)\"[[:space:]]*:[[:space:]]*\"[^\"]*(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])'; then\n"
@@ -355,7 +472,9 @@ public final class AgyNativeToolGuard {
                 + "  }; return $out; "
                 + "}; "
                 + "$args = if ($j.toolCall -and $null -ne $j.toolCall.arguments) { $j.toolCall.arguments } else { $j.tool_input }; "
-                + "foreach ($s in (Collect $args $t)) { if (($s -replace '\\\\','/') -imatch '(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])') { Get-Content -Raw '" + decisionFile + "'; exit 0 } }\"\r\n";
+                + "foreach ($s in (Collect $args $t)) { $norm = ($s -replace '\\\\','/'); "
+                + "if (($t -eq 'read_file' -or $t -eq 'view_file') -and $norm -imatch '(^|[^a-z0-9_-])antigravity(-cli)?/brain/[^/]+/\\.system_generated/steps/[0-9]+/media_[0-9]+\\.(png|jpe?g|webp|gif|heic|heif|mp3|wav|m4a|mp4|webm|pdf)$') { continue }; "
+                + "if ($norm -imatch '(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])') { Get-Content -Raw '" + decisionFile + "'; exit 0 } }\"\r\n";
     }
 
     private static void writeIfChanged(Path file, String content) throws IOException {

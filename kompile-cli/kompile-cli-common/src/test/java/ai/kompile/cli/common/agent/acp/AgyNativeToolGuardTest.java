@@ -53,16 +53,38 @@ class AgyNativeToolGuardTest {
         assertEquals("edit", AgyNativeToolGuard.REDIRECTS.get("replace_file_content"));
         assertEquals("write", AgyNativeToolGuard.REDIRECTS.get("write_to_file"));
         assertEquals("grep", AgyNativeToolGuard.REDIRECTS.get("grep_search"));
+        // Hidden polling, background-task, delegation, swarm/workflow, messaging and checklist tools
+        // are redirected to Kompile's host-monitored equivalents.
+        assertEquals("process", AgyNativeToolGuard.REDIRECTS.get("schedule"));
+        assertEquals("process", AgyNativeToolGuard.REDIRECTS.get("manage_task"));
+        assertEquals("task", AgyNativeToolGuard.REDIRECTS.get("invoke_subagent"));
+        assertEquals("task", AgyNativeToolGuard.REDIRECTS.get("define_subagent"));
+        assertEquals("poll", AgyNativeToolGuard.REDIRECTS.get("manage_subagents"));
+        assertEquals("multi_task", AgyNativeToolGuard.REDIRECTS.get("run_workflow"));
+        assertEquals("multi_task", AgyNativeToolGuard.REDIRECTS.get("swarm"));
+        assertEquals("edit_coordinator", AgyNativeToolGuard.REDIRECTS.get("send_message"));
+        assertEquals("browser", AgyNativeToolGuard.REDIRECTS.get("browser_subagent"));
+        assertEquals("todowrite", AgyNativeToolGuard.REDIRECTS.get("update_steps"));
         assertEquals(List.of("read", "bash", "process", "write", "edit", "list", "glob", "grep", "websearch",
-                "webfetch"), AgyNativeToolGuard.kompileTools());
+                "webfetch", "task", "poll", "multi_task", "edit_coordinator", "browser", "todowrite"),
+                AgyNativeToolGuard.kompileTools());
 
         String run = AgyNativeToolGuard.reason("run_command");
         assertTrue(run.startsWith("BLOCKED: agy's run_command is disabled in Kompile"), run);
         assertTrue(run.contains("mcp_kompile_bash") && run.contains("ToolName \"bash\"")
                 && run.contains("`process`"), run);
+        String schedule = AgyNativeToolGuard.reason("schedule");
+        assertTrue(schedule.startsWith("BLOCKED: agy's schedule is disabled in Kompile"), schedule);
+        assertTrue(schedule.contains("mcp_kompile_process") && schedule.contains("action=\"monitor\"")
+                && schedule.contains("end your turn"), schedule);
+        assertTrue(AgyNativeToolGuard.reason("manage_task").contains("mcp_kompile_process"));
+        assertTrue(AgyNativeToolGuard.reason("invoke_subagent").contains("mcp_kompile_task"));
+        assertTrue(AgyNativeToolGuard.reason("send_message").contains("mcp_kompile_edit_coordinator"));
         assertTrue(AgyNativeToolGuard.reason("view_file").contains("mcp_kompile_read"));
         assertNull(AgyNativeToolGuard.reason("ask_question"), "tools Kompile has no counterpart for stay agy's");
         assertNull(AgyNativeToolGuard.reason("call_mcp_tool"), "the way to Kompile's lazy tools stays open");
+        assertNull(AgyNativeToolGuard.reason("list_resources"), "MCP resource plumbing stays open");
+        assertNull(AgyNativeToolGuard.reason("read_resource"), "MCP resource plumbing stays open");
     }
 
     @Test
@@ -83,10 +105,34 @@ class AgyNativeToolGuardTest {
             assertTrue(tool.matches(matcher) && !("mcp_kompile_" + tool).matches(matcher)
                     && !(tool + "_x").matches(matcher), matcher);
             String command = entry.path("hooks").get(0).path("command").asText();
-            Path decisionFile = workspace.resolve(".agents").resolve(command.substring(command.indexOf(' ') + 1));
+            String decisionToken = command.substring(command.lastIndexOf(' ') + 1);
+            Path decisionFile = workspace.resolve(".agents").resolve(decisionToken);
             JsonNode decision = json.readTree(Files.readString(decisionFile));
             assertEquals("deny", decision.path("decision").asText());
             assertEquals(AgyNativeToolGuard.reason(tool), decision.path("reason").asText());
+
+            if (("read_file".equals(tool) || "view_file".equals(tool))
+                    && !System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
+                Path agentsDir = workspace.resolve(".agents");
+                // Text/code reads remain denied.
+                String deniedText = runHook(agentsDir, command, null,
+                        "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"/repo/src/App.java\"}}}");
+                assertEquals(AgyNativeToolGuard.reason(tool), json.readTree(deniedText).path("reason").asText());
+                String deniedSvg = runHook(agentsDir, command, null,
+                        "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"/repo/logo.svg\"}}}");
+                assertEquals("deny", json.readTree(deniedSvg).path("decision").asText());
+                // Binary media/screenshots are allowed so agy can view computer/browser/phone screenshots.
+                for (String mediaPath : List.of(
+                        "/home/u/.kompile/tmp/kompile-desktop-123.png",
+                        "/home/u/.gemini/antigravity-cli/brain/123/.system_generated/steps/9/media_0.jpg",
+                        "/repo/assets/diagram.webp",
+                        "/repo/docs/spec.pdf",
+                        "/repo/demo.mp4")) {
+                    assertEquals("", runHook(agentsDir, command, null,
+                            "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"" + mediaPath + "\"}}}"),
+                            tool + " should allow binary media: " + mediaPath);
+                }
+            }
         }
         assertEquals(new ArrayList<>(AgyNativeToolGuard.REDIRECTS.keySet()), guarded);
 
@@ -150,12 +196,13 @@ class AgyNativeToolGuardTest {
         assertTrue(deniedJson.path("reason").asText().contains("MEMORY MANDATE"), deniedRead);
 
         String deniedBuiltin = runHook(agentsDir, command, gateFile,
-                "{\"toolCall\":{\"name\":\"update_steps\",\"arguments\":{}}}");
+                "{\"toolCall\":{\"name\":\"ask_question\",\"arguments\":{}}}");
         assertEquals("deny", json.readTree(deniedBuiltin).path("decision").asText());
 
         // Closed gate → exempts memory, activate_tools, edit_coordinator, call_mcp_tool, and redirected native tools
         for (String allowed : List.of("memory", "mcp_kompile_memory", "activate_tools", "mcp_kompile_activate_tools",
-                "edit_coordinator", "mcp_kompile_edit_coordinator", "call_mcp_tool", "read_file", "run_command")) {
+                "edit_coordinator", "mcp_kompile_edit_coordinator", "call_mcp_tool", "read_file", "run_command",
+                "schedule", "manage_task", "update_steps")) {
             assertEquals("", runHook(agentsDir, command, gateFile,
                     "{\"toolCall\":{\"name\":\"" + allowed + "\",\"arguments\":{}}}"), allowed);
         }
@@ -202,7 +249,9 @@ class AgyNativeToolGuardTest {
                 "{\"toolCall\":{\"name\":\"mcp_kompile_grep\",\"arguments\":{\"pattern\":\"antigravity-cli/brain\",\"path\":\"kompile-cli\"}}}",
                 "{\"toolCall\":{\"name\":\"mcp_kompile_memory\",\"arguments\":{\"action\":\"recall\",\"query\":\"antigravity-cli/brain\"}}}",
                 "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"memory\",\"Arguments\":{\"action\":\"save\",\"content\":\"~/.gemini/antigravity-cli/brain\"}}}}",
-                "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"transcript_search\",\"Arguments\":{\"query\":\"antigravity-cli/brain\"}}}}")) {
+                "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"transcript_search\",\"Arguments\":{\"query\":\"antigravity-cli/brain\"}}}}",
+                "{\"toolCall\":{\"name\":\"read_file\",\"arguments\":{\"Path\":\"/home/u/.gemini/antigravity-cli/brain/123/.system_generated/steps/327/media_0.jpg\"}}}",
+                "{\"toolCall\":{\"name\":\"view_file\",\"arguments\":{\"AbsolutePath\":\"/home/u/.gemini/antigravity/brain/abc/.system_generated/steps/12/media_1.png\"}}}")) {
             assertEquals("", runHook(agentsDir, command, null, allowedPayload), allowedPayload);
         }
         assertFalse(Files.readString(agentsDir.resolve("deny-brain-guard.json")).isBlank());

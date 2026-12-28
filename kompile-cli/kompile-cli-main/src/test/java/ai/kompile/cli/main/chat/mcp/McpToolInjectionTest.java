@@ -1277,6 +1277,8 @@ class McpToolInjectionTest {
                 assertTrue(kompile.path("tools").path(tool).path("eager").asBoolean(false), tool + ": " + kompile);
             }
             assertTrue(kompile.path("tools").path("memory").path("eager").asBoolean(false), "memory: " + kompile);
+            assertTrue(kompile.path("tools").path("computer").path("eager").asBoolean(false), "computer: " + kompile);
+            assertTrue(kompile.path("tools").path("phone").path("eager").asBoolean(false), "phone: " + kompile);
             assertFalse(kompile.path("tools").has("progress"), "the rest stay lazy: " + kompile);
             assertFalse(Files.exists(home.resolve(".agy")), "Antigravity reads no ~/.agy/settings.json");
 
