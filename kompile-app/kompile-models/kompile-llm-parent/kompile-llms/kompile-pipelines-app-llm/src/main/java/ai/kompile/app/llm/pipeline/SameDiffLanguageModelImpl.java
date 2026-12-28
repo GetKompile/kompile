@@ -2794,35 +2794,73 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         }
     }
 
+    private static Path expandHomePrefix(String trimmed, Path userHome) {
+        if (userHome != null && (trimmed.equals("~") || trimmed.startsWith("~/") || trimmed.startsWith("~\\"))) {
+            String rest = trimmed.length() <= 2 ? "" : trimmed.substring(2);
+            return rest.isEmpty() ? userHome : userHome.resolve(rest);
+        }
+        return Path.of(trimmed);
+    }
+
+    private static Path defaultPipelinesCacheDir() {
+        String prop = System.getProperty("kompile.models.cache.dir");
+        if (prop != null && !prop.isBlank()) {
+            return Path.of(prop.trim()).toAbsolutePath().normalize();
+        }
+        return ai.kompile.cli.common.KompileHome.userHomeDirectory()
+                .resolve(".cache").resolve("kompile").resolve("models").resolve("pipelines");
+    }
+
     /**
      * Resolves {@code draftModelPath} from an explicit model file path, a directory containing
-     * a GGUF/SDZ decoder, or a local installed pipeline model ID under {@code ~/.kompile/models/pipelines/<id>}.
+     * a GGUF/SDZ decoder, or a local installed pipeline model ID under
+     * {@code ~/.cache/kompile/models/pipelines/<id>} or {@code ~/.kompile/models/pipelines/<id>}.
      */
     static Path resolveDraftModelFile(String rawDraftPath) {
+        return resolveDraftModelFile(
+                rawDraftPath,
+                ai.kompile.cli.common.KompileHome.modelsDirectory().toPath(),
+                defaultPipelinesCacheDir(),
+                ai.kompile.cli.common.KompileHome.userHomeDirectory());
+    }
+
+    static Path resolveDraftModelFile(String rawDraftPath, Path modelsRoot, Path pipelinesCacheDir, Path userHome) {
         if (rawDraftPath == null || rawDraftPath.isBlank()) {
             return null;
         }
         String trimmed = rawDraftPath.trim();
-        Path direct = Path.of(trimmed);
+        Path direct = expandHomePrefix(trimmed, userHome);
         if (Files.isRegularFile(direct)) {
             return direct.toAbsolutePath().normalize();
         }
-        Path pipelinesRoot = ai.kompile.cli.common.KompileHome.modelsDirectory().toPath().resolve("pipelines");
-        Path candidateDir;
+        Path candidateDir = null;
         if (Files.isDirectory(direct)) {
             candidateDir = direct;
         } else {
-            Path exact = pipelinesRoot.resolve(trimmed);
-            if (Files.isDirectory(exact)) {
-                candidateDir = exact;
-            } else {
-                String sanitized = trimmed.replace('/', '_');
-                candidateDir = pipelinesRoot.resolve(sanitized);
+            String doubleUnder = trimmed.replace('/', '_').replace("_", "__");
+            String repoDoubleUnder = trimmed.replace("/", "__");
+            String singleUnder = trimmed.replace('/', '_');
+            List<Path> searchRoots = new ArrayList<>();
+            if (pipelinesCacheDir != null) searchRoots.add(pipelinesCacheDir);
+            if (modelsRoot != null) {
+                searchRoots.add(modelsRoot.resolve("pipelines"));
+                searchRoots.add(modelsRoot.resolve("huggingface"));
+                searchRoots.add(modelsRoot);
+            }
+            outer:
+            for (Path root : searchRoots) {
+                for (String name : List.of(trimmed, repoDoubleUnder, singleUnder, doubleUnder)) {
+                    Path p = root.resolve(name);
+                    if (Files.isDirectory(p)) {
+                        candidateDir = p;
+                        break outer;
+                    }
+                }
             }
         }
-        if (!Files.isDirectory(candidateDir)) {
-            logger.warn("Draft model '{}' does not exist as a file or local pipeline model directory (checked {})",
-                    trimmed, candidateDir);
+        if (candidateDir == null || !Files.isDirectory(candidateDir)) {
+            logger.warn("Draft model '{}' does not exist as a file or local pipeline model directory",
+                    trimmed);
             return null;
         }
         try (java.util.stream.Stream<Path> entries = Files.list(candidateDir)) {
@@ -2848,50 +2886,81 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     /**
      * Resolves {@code mtpHeadPath} from an explicit SafeTensors directory, single
      * {@code .safetensors}/{@code .gguf} head file, or a local staged model ID under
-     * {@code ~/.kompile/models/pipelines/<id>} or {@code ~/.kompile/models/huggingface/<id>}.
+     * {@code ~/.cache/kompile/models/pipelines/<id>}, {@code ~/.kompile/models/pipelines/<id>},
+     * {@code ~/.kompile/models/huggingface/<id>}, {@code ~/.kompile/models/mtp-heads/<id>},
+     * or {@code ~/.kompile/models/<id>}.
      */
     static Path resolveMtpHeadPath(String rawMtpHeadPath) {
+        return resolveMtpHeadPath(
+                rawMtpHeadPath,
+                ai.kompile.cli.common.KompileHome.modelsDirectory().toPath(),
+                defaultPipelinesCacheDir(),
+                ai.kompile.cli.common.KompileHome.userHomeDirectory());
+    }
+
+    static Path resolveMtpHeadPath(String rawMtpHeadPath, Path modelsRoot, Path pipelinesCacheDir, Path userHome) {
         if (rawMtpHeadPath == null || rawMtpHeadPath.isBlank()) {
             return null;
         }
         String trimmed = rawMtpHeadPath.trim();
-        Path direct = Path.of(trimmed);
-        if (Files.exists(direct)) {
+        Path direct = expandHomePrefix(trimmed, userHome);
+        if (Files.isRegularFile(direct)) {
             return direct.toAbsolutePath().normalize();
         }
-        Path modelsRoot = ai.kompile.cli.common.KompileHome.modelsDirectory().toPath();
-        String sanitized = trimmed.replace('/', '_');
-        List<Path> candidates = List.of(
-                modelsRoot.resolve("pipelines").resolve(trimmed),
-                modelsRoot.resolve("pipelines").resolve(sanitized),
-                modelsRoot.resolve("huggingface").resolve(trimmed),
-                modelsRoot.resolve("huggingface").resolve(sanitized),
-                modelsRoot.resolve("mtp-heads").resolve(trimmed),
-                modelsRoot.resolve("mtp-heads").resolve(sanitized)
-        );
-        for (Path cand : candidates) {
-            if (Files.isDirectory(cand)) {
-                try (java.util.stream.Stream<Path> entries = Files.list(cand)) {
-                    List<Path> files = entries.filter(Files::isRegularFile).sorted().toList();
-                    boolean hasSafeTensors = files.stream().anyMatch(
-                            f -> f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".safetensors"));
-                    if (hasSafeTensors) {
-                        return cand.toAbsolutePath().normalize();
-                    }
-                    for (Path f : files) {
-                        if (f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf")) {
-                            return f.toAbsolutePath().normalize();
-                        }
-                    }
-                } catch (IOException ignored) {
+        if (Files.isDirectory(direct)) {
+            return selectMtpArtifactInDirectory(direct);
+        }
+        String repoDoubleUnder = trimmed.replace("/", "__");
+        String singleUnder = trimmed.replace('/', '_');
+        List<Path> searchRoots = new ArrayList<>();
+        if (pipelinesCacheDir != null) searchRoots.add(pipelinesCacheDir);
+        if (modelsRoot != null) {
+            searchRoots.add(modelsRoot.resolve("pipelines"));
+            searchRoots.add(modelsRoot.resolve("huggingface"));
+            searchRoots.add(modelsRoot.resolve("mtp-heads"));
+            searchRoots.add(modelsRoot);
+        }
+        for (Path root : searchRoots) {
+            for (String name : List.of(trimmed, repoDoubleUnder, singleUnder)) {
+                Path cand = root.resolve(name);
+                if (Files.isDirectory(cand)) {
+                    return selectMtpArtifactInDirectory(cand);
+                } else if (Files.isRegularFile(cand)) {
+                    return cand.toAbsolutePath().normalize();
                 }
-                return cand.toAbsolutePath().normalize();
-            } else if (Files.isRegularFile(cand)) {
-                return cand.toAbsolutePath().normalize();
             }
         }
         logger.warn("External MTP head '{}' does not exist as a file/directory or local model ID", trimmed);
         return null;
+    }
+
+    private static Path selectMtpArtifactInDirectory(Path dir) {
+        try (java.util.stream.Stream<Path> entries = Files.list(dir)) {
+            List<Path> files = entries.filter(Files::isRegularFile).sorted().toList();
+            boolean hasSafeTensors = files.stream().anyMatch(
+                    f -> f.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".safetensors"));
+            if (hasSafeTensors) {
+                return dir.toAbsolutePath().normalize();
+            }
+            Path firstGguf = null;
+            for (Path f : files) {
+                String lower = f.getFileName().toString().toLowerCase(Locale.ROOT);
+                if (!lower.endsWith(".gguf") || lower.contains("mmproj")) {
+                    continue;
+                }
+                if (lower.contains("mtp") || lower.contains("eagle")) {
+                    return f.toAbsolutePath().normalize();
+                }
+                if (firstGguf == null) {
+                    firstGguf = f;
+                }
+            }
+            if (firstGguf != null) {
+                return firstGguf.toAbsolutePath().normalize();
+            }
+        } catch (IOException ignored) {
+        }
+        return dir.toAbsolutePath().normalize();
     }
 
     private static QuantizedPagedKVCache.QuantFormat parseKvCacheQuantFormat(String raw) {

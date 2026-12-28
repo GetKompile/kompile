@@ -614,4 +614,121 @@ describe('LocalModelsPanelComponent', () => {
     const viaChatBadge = fixture.nativeElement.querySelector('[data-testid="serving-loaded-by-chat-badge"]');
     expect(viaChatBadge?.textContent).toContain('via chat');
   });
+
+  it('displays external MTP / EAGLE-3 sidecar badges, allows picking/customizing/detaching MTP head, and Save & Restart', () => {
+    const fakeEs = {
+      addEventListener: jasmine.createSpy('addEventListener'),
+      close: jasmine.createSpy('close')
+    };
+    spyOn<any>(component, 'createEventSource').and.returnValue(fakeEs);
+
+    flushInitial({
+      runningServers: [
+        {
+          modelId: 'unsloth/Qwen4-35B-A3B-GGUF',
+          mode: 'local-serving',
+          baseUrl: 'http://127.0.0.1:8095',
+          pid: 9001,
+          activeDecodeMode: 'SPECULATIVE_MTP',
+          activeSpeculativeDrafter: 'MTP',
+          maxSpeculativeTokens: 4,
+          mtpHeadSource: 'EXTERNAL',
+          mtpHeadFormat: 'EAGLE3',
+          mtpHeadPath: '/models/yuhuili/EAGLE3-Qwen4',
+          speculativeProposedTokens: 100,
+          speculativeAcceptedTokens: 76,
+          speculativeAcceptanceRate: 0.76,
+          meanTokensPerStep: 4.04
+        }
+      ],
+      models: [
+        {
+          id: 'unsloth/Qwen4-35B-A3B-GGUF',
+          source: 'huggingface-cache',
+          sizeBytes: 22_000_000_000,
+          serving: true,
+          removable: true
+        },
+        {
+          id: 'yuhuili/EAGLE3-Qwen4',
+          source: 'huggingface-cache',
+          sizeBytes: 600_000_000,
+          serving: false,
+          removable: true
+        }
+      ],
+      runtimeConfig: {
+        defaults: { maxStreams: 4 },
+        models: {
+          'unsloth/qwen4-35b-a3b-gguf': {
+            speculativeDrafter: 'MTP',
+            maxSpeculativeTokens: 4,
+            mtpHeadPath: 'yuhuili/EAGLE3-Qwen4'
+          }
+        }
+      }
+    });
+
+    // Serving row shows format-qualified MTP badge + visible external sidecar badge + tok/step
+    const decBadge: HTMLElement | null = fixture.nativeElement.querySelector('[data-testid="serving-decoder-badge"]');
+    expect(decBadge?.textContent).toContain('MTP (EAGLE3) · K=4 · 76% acc');
+    const extBadge: HTMLElement | null = fixture.nativeElement.querySelector('[data-testid="serving-external-mtp-badge"]');
+    expect(extBadge?.textContent).toContain('Sidecar: EAGLE3-Qwen4');
+
+    // Installed row shows configured per-model MTP sidecar badge
+    const instMtpBadge: HTMLElement | null = fixture.nativeElement.querySelector('[data-testid="installed-model-mtp-head-badge"]');
+    expect(instMtpBadge?.textContent).toContain('MTP sidecar: yuhuili/EAGLE3-Qwen4');
+
+    // Clicking Spec / MTP scopes the runtime panel to the model and opens the section
+    component.focusSpeculativeConfig('unsloth/Qwen4-35B-A3B-GGUF');
+    fixture.detectChanges();
+    expect(component.localRuntimeConfigModel).toBe('unsloth/Qwen4-35B-A3B-GGUF');
+    expect(component.speculativeDetailsOpen).toBeTrue();
+    expect(component.localRuntimeMtpHeadInput).toBe('yuhuili/EAGLE3-Qwen4');
+    expect(component.selectedMtpHeadModelId).toBe('yuhuili/EAGLE3-Qwen4');
+    expect(component.candidateSidecarModels.map(m => m.id)).toEqual(['yuhuili/EAGLE3-Qwen4']);
+
+    // Custom filesystem path + K preset + Save & Restart posts config and immediately starts the model
+    component.applySpecTokenPreset('3');
+    component.localRuntimeMtpHeadInput = '~/heads/custom-eagle3.gguf';
+    component.saveLocalRuntimeConfig(false, 'restart');
+
+    const saveReq = http.expectOne('/api/agents/chat/sources/local-models/config');
+    expect(saveReq.request.method).toBe('POST');
+    expect(saveReq.request.body.modelId).toBe('unsloth/Qwen4-35B-A3B-GGUF');
+    expect(saveReq.request.body.speculativeDrafter).toBe('MTP');
+    expect(saveReq.request.body.maxSpeculativeTokens).toBe('3');
+    expect(saveReq.request.body.mtpHeadPath).toBe('~/heads/custom-eagle3.gguf');
+    saveReq.flush({ ok: true, message: 'Updated local runtime settings' });
+
+    // refreshLocalModels(true) + startLocalModelAsync triggered by Save & Restart
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({ ok: true, diagnostics: {}, recentLogs: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
+    http.expectOne({ method: 'GET', url: '/api/agents/chat/sources/local-models/starts' }).flush({ ok: true, count: 0, starts: [] });
+
+    const startReq = http.expectOne({ method: 'POST', url: '/api/agents/chat/sources/local-models/starts' });
+    expect(startReq.request.body.modelId).toBe('unsloth/Qwen4-35B-A3B-GGUF');
+    startReq.flush({
+      ok: true,
+      jobId: 'restart-mtp-1',
+      modelId: 'unsloth/Qwen4-35B-A3B-GGUF',
+      action: 'start',
+      status: 'starting',
+      phase: 'loading_model',
+      active: true
+    });
+
+    // Detach MTP Head clears mtpHeadPath to 'none'
+    component.clearAndSaveMtpHead();
+    const detachReq = http.expectOne('/api/agents/chat/sources/local-models/config');
+    expect(detachReq.request.body.mtpHeadPath).toBe('none');
+    detachReq.flush({ ok: true, message: 'Detached MTP head' });
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({ ok: true, diagnostics: {}, recentLogs: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/starts').flush({ ok: true, count: 0, starts: [] });
+  });
 });

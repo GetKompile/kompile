@@ -797,6 +797,38 @@ class SameDiffLanguageModelImplTest {
         assertEquals(17, impl.getDspFrozenCount());
     }
 
+    @Test
+    void resolveMtpHeadPathExpandsTildeAndFindsHuggingFaceCacheAndSidecarGguf() throws Exception {
+        Path fakeHome = tempDir.resolve("home");
+        Path modelsRoot = fakeHome.resolve(".kompile").resolve("models");
+        Path hfCache = fakeHome.resolve(".cache").resolve("kompile").resolve("models").resolve("pipelines");
+
+        // 1. Leading ~/ expansion to SafeTensors dir
+        Path tildeHead = fakeHome.resolve("heads").resolve("eagle3-dir");
+        Files.createDirectories(tildeHead);
+        Files.writeString(tildeHead.resolve("model.safetensors"), "stub");
+        assertEquals(
+                tildeHead.toAbsolutePath().normalize(),
+                SameDiffLanguageModelImpl.resolveMtpHeadPath("~/heads/eagle3-dir", modelsRoot, hfCache, fakeHome));
+
+        // 2. HuggingFace downloaded repo in ~/.cache/kompile/models/pipelines/owner__repo
+        Path hfRepoDir = hfCache.resolve("yuhuili__EAGLE3-Qwen3");
+        Files.createDirectories(hfRepoDir);
+        Files.writeString(hfRepoDir.resolve("model.safetensors"), "stub");
+        assertEquals(
+                hfRepoDir.toAbsolutePath().normalize(),
+                SameDiffLanguageModelImpl.resolveMtpHeadPath("yuhuili/EAGLE3-Qwen3", modelsRoot, hfCache, fakeHome));
+
+        // 3. Directory with both base GGUF and sidecar MTP/EAGLE GGUF prefers the sidecar GGUF
+        Path ggufDir = modelsRoot.resolve("pipelines").resolve("org_model-with-sidecar");
+        Files.createDirectories(ggufDir);
+        Files.writeString(ggufDir.resolve("a-base-q4.gguf"), "base");
+        Path sidecar = Files.writeString(ggufDir.resolve("mtp-head-q8.gguf"), "sidecar");
+        assertEquals(
+                sidecar.toAbsolutePath().normalize(),
+                SameDiffLanguageModelImpl.resolveMtpHeadPath("org/model-with-sidecar", modelsRoot, hfCache, fakeHome));
+    }
+
     private static void bindModelExecutionDevice(
             SameDiffLanguageModelImpl target, int deviceId) throws Exception {
         Field deviceField = SameDiffLanguageModelImpl.class.getDeclaredField("modelExecutionDevice");

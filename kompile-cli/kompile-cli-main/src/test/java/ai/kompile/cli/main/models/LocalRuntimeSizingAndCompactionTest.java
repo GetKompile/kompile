@@ -245,4 +245,32 @@ class LocalRuntimeSizingAndCompactionTest {
 
         assertFalse(LocalRuntimeSettings.execute(home, cfg, "active-kv-quant bogus", true).ok());
     }
+
+    @Test
+    void localRuntimeSlashCommandPersistsMtpHeadAndSpeculativeKnobs(@TempDir Path home) {
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "qwen4-35b", null);
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "spec-drafter MTP", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "spec-tokens 4", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "mtp-head yuhuili/EAGLE3-Qwen", true).ok());
+
+        LocalModelRuntimeConfig.RuntimeOverrides resolved =
+                LocalModelRuntimeConfig.resolveForModel(home, "qwen4-35b");
+        assertEquals("MTP", resolved.speculativeDrafter());
+        assertEquals(4, resolved.maxSpeculativeTokens());
+        assertEquals("yuhuili/EAGLE3-Qwen", resolved.mtpHeadPath());
+
+        Map<String, Object> opts = new LinkedHashMap<>();
+        LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, "qwen4-35b", home);
+        assertEquals("MTP", opts.get("speculativeDrafter"));
+        assertEquals(4, opts.get("maxSpeculativeTokens"));
+        assertEquals("yuhuili/EAGLE3-Qwen", opts.get("mtpHeadPath"));
+
+        LocalRuntimeSettings.Outcome status = LocalRuntimeSettings.execute(home, cfg, "status", true);
+        assertTrue(status.ok());
+        assertTrue(status.message().contains("mtpHead=yuhuili/EAGLE3-Qwen"));
+
+        // Clearing back to none unsets mtpHeadPath
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "mtp-head none", true).ok());
+        assertNull(LocalModelRuntimeConfig.resolveForModel(home, "qwen4-35b").mtpHeadPath());
+    }
 }

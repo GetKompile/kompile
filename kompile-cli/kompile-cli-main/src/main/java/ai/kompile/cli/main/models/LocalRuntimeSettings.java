@@ -43,6 +43,11 @@ public final class LocalRuntimeSettings {
                    /local-runtime active-kv-quant <INT8|FP8|INT4|off|auto> [global]
                    /local-runtime async-detok <on|off|auto> [global]
                    /local-runtime lora-hooks <on|off|auto> [global]
+                   /local-runtime spec-drafter <AUTO|MTP_AUTO|MTP|DRAFT|NGRAM|NONE|default> [global]
+                   /local-runtime spec-tokens <0..16|auto> [global]
+                   /local-runtime draft-model <model-id|path|none> [global]
+                   /local-runtime mtp-head <model-id|path|none> [global]
+                   /local-runtime decode-strategy <AUTO|GREEDY|SAMPLE|SPECULATIVE|default> [global]
                    /local-runtime reset [global]""";
 
     public record Outcome(boolean ok, boolean changed, String message, int recycledServers) { }
@@ -249,7 +254,7 @@ public final class LocalRuntimeSettings {
                                     null, false, null, false, null, false, parsed, true));
                     valueLabel = formatBooleanSetting(parsed);
                 }
-                case "speculative", "speculative-drafter", "drafter" -> {
+                case "speculative", "speculative-drafter", "spec-drafter", "drafter" -> {
                     String parsed = LocalModelRuntimeConfig.parseSpeculativeDrafterSetting(parts[1]);
                     LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
                             new LocalModelRuntimeConfig.RuntimePatch(
@@ -282,7 +287,19 @@ public final class LocalRuntimeSettings {
                                     null, false, null, false, null, false, null, false, null, false,
                                     null, false, null, false, null, false, null, false,
                                     null, false, null, false, null, false,
-                                    null, false, null, false, parsed, true, null, false));
+                                    null, false, null, false, parsed, true, null, false, null, false));
+                    valueLabel = parsed == null ? "none" : parsed;
+                }
+                case "mtp-head", "mtp-head-path" -> {
+                    String parsed = LocalModelRuntimeConfig.parseDraftModelPathSetting(parts[1]);
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, parsed, true));
                     valueLabel = parsed == null ? "none" : parsed;
                 }
                 case "decode-strategy", "decode" -> {
@@ -346,7 +363,14 @@ public final class LocalRuntimeSettings {
                     }
                     dec.append(")");
                 }
-                if (Boolean.TRUE.equals(st.bundledMtpDetected())) {
+                if ("EXTERNAL".equalsIgnoreCase(st.mtpHeadSource())) {
+                    String fmt = st.mtpHeadFormat().isBlank() ? "" : " " + st.mtpHeadFormat();
+                    dec.append(" [external MTP").append(fmt);
+                    if (!st.mtpHeadPath().isBlank()) {
+                        dec.append(": ").append(st.mtpHeadPath());
+                    }
+                    dec.append("]");
+                } else if (Boolean.TRUE.equals(st.bundledMtpDetected())) {
                     dec.append(Boolean.TRUE.equals(st.bundledMtpActive())
                             ? " [MTP active]"
                             : " [MTP detected" + (st.bundledMtpDisabledReason().isBlank() ? "" : ": " + st.bundledMtpDisabledReason()) + "]");
@@ -370,6 +394,7 @@ public final class LocalRuntimeSettings {
                         + ", specDrafter=" + (effective.speculativeDrafter() == null ? "default (MTP_AUTO)" : effective.speculativeDrafter())
                         + ", specK=" + formatTokenSetting(effective.maxSpeculativeTokens())
                         + ", draftModel=" + (effective.draftModelPath() == null ? "none" : effective.draftModelPath())
+                        + ", mtpHead=" + (effective.mtpHeadPath() == null ? "none" : effective.mtpHeadPath())
                         + ", decodeStrategy=" + (effective.decodeStrategy() == null ? "default" : effective.decodeStrategy())
                         + ", kvPreempt=" + formatBooleanSetting(effective.enableKvPreemption())
                         + ", kvHostSwap=" + formatBooleanSetting(effective.enableKvHostSwap())

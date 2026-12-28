@@ -44,6 +44,7 @@ import {
   LocalModelDiagnosticsResponse,
   LocalModelDownloadJob,
   LocalModelEntry,
+  LocalModelRuntimeOverrides,
   LocalModelServerInfo,
   LocalModelStartJob,
   LocalModelsStatusResponse
@@ -76,6 +77,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   @Output() modelsChanged = new EventEmitter<void>();
 
   @ViewChild('localDiagDetails') localDiagDetailsRef?: ElementRef<HTMLDetailsElement>;
+  @ViewChild('speculativeDetails') speculativeDetailsRef?: ElementRef<HTMLDetailsElement>;
 
   error = '';
   localModelsStatus: LocalModelsStatusResponse | null = null;
@@ -114,9 +116,17 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   localRuntimeNgramSpecInput = 'auto';
   localRuntimeSpecDrafterInput = 'default';
   localRuntimeSpecTokensInput = 'auto';
-  localRuntimeDraftModelInput = 'none';
-  localRuntimeMtpHeadInput = 'none';
+  localRuntimeDraftModelInput = '';
+  localRuntimeMtpHeadInput = '';
   localRuntimeDecodeStrategyInput = 'default';
+  speculativeDetailsOpen = false;
+  readonly specTokenPresets = [
+    { label: 'Auto', value: 'auto' },
+    { label: '2', value: '2' },
+    { label: '3', value: '3' },
+    { label: '4', value: '4' },
+    { label: '6', value: '6' }
+  ];
   localRuntimeKvPreemptInput = 'auto';
   localRuntimeKvHostSwapInput = 'auto';
   localRuntimePersistPrefixInput = 'auto';
@@ -334,14 +344,20 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     const drafter = (srv.activeSpeculativeDrafter || '').toUpperCase();
     if (!mode && !drafter) return '';
     let label = 'Scalar';
-    if (mode === 'SPECULATIVE_MTP' || drafter === 'MTP') label = 'MTP';
-    else if (mode === 'SPECULATIVE_DRAFT' || drafter === 'DRAFT') label = 'DRAFT';
+    if (mode === 'SPECULATIVE_MTP' || drafter === 'MTP') {
+      if ((srv.mtpHeadSource || '').toUpperCase() === 'EXTERNAL') {
+        const fmt = (srv.mtpHeadFormat || '').trim();
+        label = fmt ? `MTP (${fmt})` : 'MTP (External)';
+      } else {
+        label = 'MTP';
+      }
+    } else if (mode === 'SPECULATIVE_DRAFT' || drafter === 'DRAFT') label = 'DRAFT';
     else if (mode === 'SPECULATIVE_NGRAM' || drafter === 'NGRAM') label = 'N-gram';
     else if (mode === 'SCALAR_GREEDY') label = 'Scalar greedy';
     else if (mode === 'SCALAR_SAMPLE') label = 'Scalar sample';
     else if (mode) label = mode.toLowerCase().replace(/_/g, ' ');
 
-    const isSpec = label === 'MTP' || label === 'DRAFT' || label === 'N-gram';
+    const isSpec = label.startsWith('MTP') || label === 'DRAFT' || label === 'N-gram';
     if (isSpec) {
       const parts = [label];
       if (srv.maxSpeculativeTokens && srv.maxSpeculativeTokens > 0) {
@@ -354,6 +370,151 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       return parts.join(' · ');
     }
     return label;
+  }
+
+  shortArtifactLabel(raw?: string | null): string {
+    const trimmed = (raw || '').trim().replace(/[\\/]+$/, '');
+    if (!trimmed || trimmed.toLowerCase() === 'none') return '';
+    // Preserve HuggingFace owner/repo identifiers verbatim
+    if (/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(trimmed)) {
+      return trimmed;
+    }
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : trimmed;
+  }
+
+  externalMtpHeadBadge(srv: LocalModelServerInfo): string {
+    if ((srv.mtpHeadSource || '').toUpperCase() !== 'EXTERNAL') return '';
+    const shortName = this.shortArtifactLabel(srv.mtpHeadPath);
+    const fmt = (srv.mtpHeadFormat || '').trim();
+    if (shortName) return `Sidecar: ${shortName}`;
+    return fmt ? `External ${fmt}` : 'External MTP';
+  }
+
+  modelOverridesFor(modelId?: string | null): LocalModelRuntimeOverrides | null {
+    const key = (modelId || '').trim().toLowerCase();
+    if (!key) return null;
+    return this.localModelsStatus?.runtimeConfig?.models?.[key] || null;
+  }
+
+  get candidateSidecarModels(): LocalModelEntry[] {
+    const scoped = this.localRuntimeConfigModel.trim().toLowerCase();
+    return this.localModels.filter(m =>
+      m.artifactKind !== 'PEFT_ADAPTER'
+      && (!scoped || m.id.toLowerCase() !== scoped)
+    );
+  }
+
+  get selectedMtpHeadModelId(): string {
+    const cur = this.localRuntimeMtpHeadInput.trim().toLowerCase();
+    if (!cur || cur === 'none') return '';
+    const match = this.candidateSidecarModels.find(m => m.id.toLowerCase() === cur);
+    return match ? match.id : '';
+  }
+
+  onSelectMtpHeadModel(modelId: string): void {
+    this.localRuntimeMtpHeadInput = (modelId || '').trim();
+  }
+
+  clearMtpHeadInput(): void {
+    this.localRuntimeMtpHeadInput = '';
+  }
+
+  get selectedDraftModelId(): string {
+    const cur = this.localRuntimeDraftModelInput.trim().toLowerCase();
+    if (!cur || cur === 'none') return '';
+    const match = this.candidateSidecarModels.find(m => m.id.toLowerCase() === cur);
+    return match ? match.id : '';
+  }
+
+  onSelectDraftModel(modelId: string): void {
+    this.localRuntimeDraftModelInput = (modelId || '').trim();
+  }
+
+  clearDraftModelInput(): void {
+    this.localRuntimeDraftModelInput = '';
+  }
+
+  applySpecTokenPreset(value: string): void {
+    this.localRuntimeSpecTokensInput = value;
+  }
+
+  get scopedRunningServer(): LocalModelServerInfo | null {
+    const key = this.localRuntimeConfigModel.trim().toLowerCase();
+    if (!key) return null;
+    const servers = this.localModelsStatus?.runningServers || [];
+    return servers.find(s => (s.modelId || '').trim().toLowerCase() === key) || null;
+  }
+
+  get inheritedSpeculativeSummary(): string {
+    const key = this.localRuntimeConfigModel.trim().toLowerCase();
+    if (!key) return '';
+    const cfg = this.localModelsStatus?.runtimeConfig;
+    const modelOv = cfg?.models?.[key];
+    const defaults = cfg?.defaults;
+    if (!defaults) return '';
+    const inherited: string[] = [];
+    if (!modelOv?.speculativeDrafter && defaults.speculativeDrafter) {
+      inherited.push(`drafter=${defaults.speculativeDrafter}`);
+    }
+    if (modelOv?.maxSpeculativeTokens == null && defaults.maxSpeculativeTokens != null) {
+      inherited.push(`K=${defaults.maxSpeculativeTokens}`);
+    }
+    if (!modelOv?.mtpHeadPath && defaults.mtpHeadPath) {
+      inherited.push(`MTP head=${this.shortArtifactLabel(defaults.mtpHeadPath)}`);
+    }
+    if (!modelOv?.draftModelPath && defaults.draftModelPath) {
+      inherited.push(`draft=${this.shortArtifactLabel(defaults.draftModelPath)}`);
+    }
+    return inherited.join(' · ');
+  }
+
+  get speculativeConfigSummary(): string {
+    const parts: string[] = [];
+    if (this.localRuntimeConfigModel.trim()) {
+      parts.push(this.localRuntimeConfigModel.trim());
+    } else {
+      parts.push('Global');
+    }
+    const drafter = this.localRuntimeSpecDrafterInput && this.localRuntimeSpecDrafterInput !== 'default'
+      ? this.localRuntimeSpecDrafterInput : 'MTP auto';
+    parts.push(drafter);
+    const k = this.localRuntimeSpecTokensInput.trim();
+    if (k && k.toLowerCase() !== 'auto') {
+      parts.push(`K=${k}`);
+    }
+    const mtp = this.localRuntimeMtpHeadInput.trim();
+    if (mtp && mtp.toLowerCase() !== 'none') {
+      parts.push(`Sidecar: ${this.shortArtifactLabel(mtp)}`);
+    }
+    const draft = this.localRuntimeDraftModelInput.trim();
+    if (draft && draft.toLowerCase() !== 'none') {
+      parts.push(`Draft: ${this.shortArtifactLabel(draft)}`);
+    }
+    return parts.join(' · ');
+  }
+
+  onSpeculativeDetailsToggle(event: Event): void {
+    this.speculativeDetailsOpen = Boolean((event.target as HTMLDetailsElement | null)?.open);
+  }
+
+  focusSpeculativeConfig(modelId: string): void {
+    const clean = (modelId || '').trim();
+    this.localRuntimeConfigModel = clean;
+    this.syncLocalRuntimeInputs();
+    this.speculativeDetailsOpen = true;
+    setTimeout(() => {
+      const el = this.speculativeDetailsRef?.nativeElement;
+      if (el) {
+        el.open = true;
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 0);
+  }
+
+  clearAndSaveMtpHead(): void {
+    this.localRuntimeMtpHeadInput = '';
+    this.saveLocalRuntimeConfig(false, 'save');
   }
 
   decodingBadgeTooltip(srv: LocalModelServerInfo): string {
@@ -895,9 +1056,12 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     this.localRuntimeNgramSpecInput = overrides?.enableNgramSpeculation == null ? 'auto' : (overrides.enableNgramSpeculation ? 'on' : 'off');
     this.localRuntimeSpecDrafterInput = overrides?.speculativeDrafter || 'default';
     this.localRuntimeSpecTokensInput = overrides?.maxSpeculativeTokens == null ? 'auto' : String(overrides.maxSpeculativeTokens);
-    this.localRuntimeDraftModelInput = overrides?.draftModelPath || 'none';
-    this.localRuntimeMtpHeadInput = overrides?.mtpHeadPath || 'none';
+    this.localRuntimeDraftModelInput = overrides?.draftModelPath || '';
+    this.localRuntimeMtpHeadInput = overrides?.mtpHeadPath || '';
     this.localRuntimeDecodeStrategyInput = overrides?.decodeStrategy || 'default';
+    if (overrides?.mtpHeadPath || overrides?.draftModelPath || overrides?.speculativeDrafter) {
+      this.speculativeDetailsOpen = true;
+    }
     this.localRuntimeKvPreemptInput = overrides?.enableKvPreemption == null ? 'auto' : (overrides.enableKvPreemption ? 'on' : 'off');
     this.localRuntimeKvHostSwapInput = overrides?.enableKvHostSwap == null ? 'auto' : (overrides.enableKvHostSwap ? 'on' : 'off');
     this.localRuntimePersistPrefixInput = overrides?.enablePersistentPrefixCache == null ? 'auto' : (overrides.enablePersistentPrefixCache ? 'on' : 'off');
@@ -907,10 +1071,12 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     this.localRuntimeLoraHooksInput = overrides?.enableRuntimeLoraHooks == null ? 'auto' : (overrides.enableRuntimeLoraHooks ? 'on' : 'off');
   }
 
-  saveLocalRuntimeConfig(reset = false): void {
+  saveLocalRuntimeConfig(reset = false, applyAction: 'save' | 'restart' | 'start' = 'save'): void {
     this.localRuntimeSaving = true;
     this.error = '';
     const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    const rawDraft = this.localRuntimeDraftModelInput.trim();
+    const rawMtpHead = this.localRuntimeMtpHeadInput.trim();
     this.api.updateLocalModelsConfig(reset
       ? { modelId, reset: true }
       : {
@@ -930,8 +1096,8 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           enableNgramSpeculation: this.localRuntimeNgramSpecInput || 'auto',
           speculativeDrafter: this.localRuntimeSpecDrafterInput || 'default',
           maxSpeculativeTokens: this.localRuntimeSpecTokensInput.trim() || 'auto',
-          draftModelPath: this.localRuntimeDraftModelInput.trim() || 'none',
-          mtpHeadPath: this.localRuntimeMtpHeadInput.trim() || 'none',
+          draftModelPath: rawDraft || 'none',
+          mtpHeadPath: rawMtpHead || 'none',
           decodeStrategy: this.localRuntimeDecodeStrategyInput || 'default',
           enableKvPreemption: this.localRuntimeKvPreemptInput || 'auto',
           enableKvHostSwap: this.localRuntimeKvHostSwapInput || 'auto',
@@ -951,6 +1117,9 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           }
           this.notify(res.message || 'Updated local runtime settings');
           this.refreshLocalModels(true);
+          if (!reset && modelId && (applyAction === 'restart' || applyAction === 'start')) {
+            this.startLocalModel(modelId, false);
+          }
         },
         error: err => { this.error = this.errMsg(err, 'Could not update local runtime settings.'); }
       });

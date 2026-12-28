@@ -121,8 +121,14 @@
                   data-testid="serving-decoder-badge">
               {{ decLabel }}
             </span>
+            <span class="badge backend-badge"
+                  *ngIf="externalMtpHeadBadge(srv) as extBadge"
+                  [title]="(srv.mtpHeadFormat ? (srv.mtpHeadFormat + ' sidecar: ') : 'External MTP sidecar: ') + (srv.mtpHeadPath || 'attached')"
+                  data-testid="serving-external-mtp-badge">
+              {{ extBadge }}
+            </span>
             <span class="badge muted-badge"
-                  *ngIf="srv.bundledMtpDetected && !srv.bundledMtpActive"
+                  *ngIf="srv.bundledMtpDetected && !srv.bundledMtpActive && srv.mtpHeadSource !== 'EXTERNAL'"
                   [title]="srv.bundledMtpDisabledReason ? ('Bundled MTP detected but inactive: ' + srv.bundledMtpDisabledReason) : 'Bundled MTP predictor detected on model'"
                   data-testid="serving-mtp-inactive-badge">
               MTP inactive
@@ -141,6 +147,9 @@
             <span *ngIf="srv.estimatedMemoryBytes && srv.estimatedMemoryBytes > 0">
               · est. {{ formatBytes(srv.estimatedMemoryBytes) }}
             </span>
+            <span *ngIf="srv.speculativeProposedTokens && srv.speculativeProposedTokens > 0 && srv.meanTokensPerStep">
+              · {{ srv.meanTokensPerStep | number:'1.2-2' }} tok/step
+            </span>
           </div>
         </div>
         <div class="row-actions">
@@ -148,6 +157,12 @@
                   (click)="onUseInChat(srv.modelId)"
                   data-testid="serving-use-in-chat-btn">
             <mat-icon>chat</mat-icon> Chat
+          </button>
+          <button mat-stroked-button type="button"
+                  (click)="focusSpeculativeConfig(srv.modelId)"
+                  title="Configure speculative decoding &amp; MTP / EAGLE sidecar head for this model"
+                  data-testid="serving-tune-mtp-btn">
+            <mat-icon>bolt</mat-icon> Spec / MTP
           </button>
           <a *ngIf="serverLogId(srv) as logId"
              mat-stroked-button [href]="rawLogUrl(logId, false)"
@@ -291,6 +306,26 @@
                   data-testid="installed-model-mtp-badge">
               MTP<ng-container *ngIf="m.mtpPredictorLayers && m.mtpPredictorLayers > 1"> ×{{ m.mtpPredictorLayers }}</ng-container>
             </span>
+            <ng-container *ngIf="modelOverridesFor(m.id) as mOv">
+              <span class="badge backend-badge"
+                    *ngIf="mOv.mtpHeadPath"
+                    [title]="'Configured external MTP / EAGLE sidecar head: ' + mOv.mtpHeadPath"
+                    data-testid="installed-model-mtp-head-badge">
+                MTP sidecar: {{ shortArtifactLabel(mOv.mtpHeadPath) }}
+              </span>
+              <span class="badge muted-badge"
+                    *ngIf="mOv.draftModelPath"
+                    [title]="'Configured draft model: ' + mOv.draftModelPath"
+                    data-testid="installed-model-draft-badge">
+                Draft: {{ shortArtifactLabel(mOv.draftModelPath) }}
+              </span>
+              <span class="badge muted-badge"
+                    *ngIf="mOv.speculativeDrafter"
+                    [title]="'Configured speculative drafter: ' + mOv.speculativeDrafter + (mOv.maxSpeculativeTokens != null ? (' (K=' + mOv.maxSpeculativeTokens + ')') : '')"
+                    data-testid="installed-model-drafter-badge">
+                {{ mOv.speculativeDrafter }}<ng-container *ngIf="mOv.maxSpeculativeTokens != null"> K={{ mOv.maxSpeculativeTokens }}</ng-container>
+              </span>
+            </ng-container>
             <span class="badge" *ngIf="m.serving && (m.maxPrefillLength || m.maxKvCacheLength)">
               prefill {{ formatTokenCount(m.maxPrefillLength) }} / kv {{ formatTokenCount(m.maxKvCacheLength) }}
               <ng-container *ngIf="m.prefillChunkSize"> · chunk {{ formatTokenCount(m.prefillChunkSize) }}</ng-container>
@@ -403,6 +438,12 @@
           <button *ngIf="m.artifactKind === 'PEFT_ADAPTER'" mat-stroked-button type="button"
                   (click)="onAdaptModel(m.id, 'peft-merge')">
             <mat-icon>merge_type</mat-icon> Merge
+          </button>
+          <button *ngIf="m.artifactKind !== 'PEFT_ADAPTER'" mat-stroked-button type="button"
+                  (click)="focusSpeculativeConfig(m.id)"
+                  title="Configure speculative decoding &amp; MTP / EAGLE sidecar head for this model"
+                  data-testid="local-model-tune-mtp-btn">
+            <mat-icon>bolt</mat-icon> Spec / MTP
           </button>
           <button *ngIf="m.artifactKind !== 'PEFT_ADAPTER'" mat-stroked-button type="button"
                   (click)="onAdaptModel(m.id, 'finetune')"
@@ -759,6 +800,162 @@
       </button>
     </div>
 
+    <details #speculativeDetails class="runtime-sizing-details"
+             [open]="speculativeDetailsOpen"
+             (toggle)="onSpeculativeDetailsToggle($event)"
+             data-testid="local-speculative-mtp-details">
+      <summary class="muted small" style="cursor: pointer;">
+        <strong>Speculative Decoding &amp; MTP / EAGLE Sidecar Head</strong> —
+        <span data-testid="speculative-config-summary">{{ speculativeConfigSummary }}</span>
+      </summary>
+      <div style="margin-top: 10px;">
+        <div *ngIf="scopedRunningServer as srv" class="spec-status-strip small" data-testid="speculative-live-status">
+          <span class="badge" [class.ok-badge]="isSpeculativeActive(srv)" [class.muted-badge]="!isSpeculativeActive(srv)">
+            Live: {{ decodingBadgeLabel(srv) || 'Scalar' }}
+          </span>
+          <span *ngIf="srv.mtpHeadSource === 'EXTERNAL'" class="badge backend-badge">
+            External {{ srv.mtpHeadFormat || 'MTP' }}: <code>{{ srv.mtpHeadPath || 'attached' }}</code>
+          </span>
+          <span *ngIf="srv.mtpHeadSource === 'BUNDLED' || srv.bundledMtpActive" class="badge ok-badge">
+            Bundled {{ srv.mtpHeadFormat || 'MTP' }} active
+          </span>
+          <span *ngIf="srv.speculativeProposedTokens && srv.speculativeProposedTokens > 0" class="muted">
+            {{ srv.speculativeAcceptedTokens || 0 }}/{{ srv.speculativeProposedTokens }} accepted
+            ({{ ((srv.speculativeAcceptanceRate || 0) * 100) | number:'1.0-0' }}%,
+            {{ (srv.meanTokensPerStep || 1) | number:'1.2-2' }} tok/step)
+          </span>
+        </div>
+        <div *ngIf="inheritedSpeculativeSummary as inherited" class="muted small" style="margin-bottom: 8px;" data-testid="speculative-inherited-hint">
+          Inheriting global defaults: <code>{{ inherited }}</code>
+        </div>
+
+        <div class="toolbar-row">
+          <mat-form-field appearance="outline" style="width: 225px;">
+            <mat-label>Speculative Drafter</mat-label>
+            <mat-select [(ngModel)]="localRuntimeSpecDrafterInput" data-testid="runtime-spec-drafter-select">
+              <mat-option value="default">Default (MTP auto — bundled or external)</mat-option>
+              <mat-option value="AUTO">Auto (Draft → MTP → N-gram)</mat-option>
+              <mat-option value="MTP_AUTO">MTP Auto (bundled or external sidecar)</mat-option>
+              <mat-option value="MTP">MTP (require bundled or external sidecar)</mat-option>
+              <mat-option value="DRAFT">Draft model</mat-option>
+              <mat-option value="NGRAM">N-gram lookup</mat-option>
+              <mat-option value="NONE">Off (scalar)</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" style="width: 125px;">
+            <mat-label>Spec Tokens (K)</mat-label>
+            <input matInput [(ngModel)]="localRuntimeSpecTokensInput" placeholder="auto (4)" data-testid="runtime-spec-tokens-input">
+          </mat-form-field>
+          <mat-form-field appearance="outline" style="width: 165px;">
+            <mat-label>Decode Strategy</mat-label>
+            <mat-select [(ngModel)]="localRuntimeDecodeStrategyInput" data-testid="runtime-decode-strategy-select">
+              <mat-option value="default">Default</mat-option>
+              <mat-option value="AUTO">Auto</mat-option>
+              <mat-option value="GREEDY">Greedy (scalar)</mat-option>
+              <mat-option value="SAMPLE">Sample</mat-option>
+              <mat-option value="SPECULATIVE">Speculative</mat-option>
+            </mat-select>
+          </mat-form-field>
+        </div>
+
+        <div class="spec-preset-row">
+          <span class="muted small">K presets:</span>
+          <button mat-stroked-button type="button" *ngFor="let preset of specTokenPresets"
+                  (click)="applySpecTokenPreset(preset.value)"
+                  [color]="localRuntimeSpecTokensInput.trim().toLowerCase() === preset.value ? 'primary' : undefined"
+                  class="compact-btn"
+                  [attr.data-testid]="'spec-k-preset-' + preset.value">
+            {{ preset.label }}
+          </button>
+        </div>
+
+        <div class="toolbar-row">
+          <mat-form-field appearance="outline" style="width: 250px;">
+            <mat-label>Pick Installed MTP / EAGLE Head</mat-label>
+            <mat-select [ngModel]="selectedMtpHeadModelId"
+                        (ngModelChange)="onSelectMtpHeadModel($event)"
+                        data-testid="runtime-mtp-head-select">
+              <mat-option value="">None / Custom path</mat-option>
+              <mat-option *ngFor="let lm of candidateSidecarModels" [value]="lm.id">{{ lm.id }}</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="grow-field">
+            <mat-label>External MTP / EAGLE Head (path or model ID)</mat-label>
+            <input matInput [(ngModel)]="localRuntimeMtpHeadInput"
+                   placeholder="Leave empty for bundled MTP, or enter SafeTensors dir, .gguf, ~/path, or owner/repo"
+                   data-testid="runtime-mtp-head-input">
+            <button *ngIf="localRuntimeMtpHeadInput.trim()"
+                    mat-icon-button matSuffix type="button"
+                    aria-label="Clear external MTP head"
+                    (click)="clearMtpHeadInput()"
+                    data-testid="runtime-mtp-head-clear-btn">
+              <mat-icon>close</mat-icon>
+            </button>
+          </mat-form-field>
+        </div>
+
+        <div class="toolbar-row">
+          <mat-form-field appearance="outline" style="width: 250px;">
+            <mat-label>Pick Installed Draft Model</mat-label>
+            <mat-select [ngModel]="selectedDraftModelId"
+                        (ngModelChange)="onSelectDraftModel($event)"
+                        data-testid="runtime-draft-model-select">
+              <mat-option value="">None / Custom path</mat-option>
+              <mat-option *ngFor="let lm of candidateSidecarModels" [value]="lm.id">{{ lm.id }}</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="grow-field">
+            <mat-label>Draft Model (DRAFT / AUTO mode path or model ID)</mat-label>
+            <input matInput [(ngModel)]="localRuntimeDraftModelInput"
+                   placeholder="Optional smaller draft model ID or path (e.g. EXAONE-7.8B)"
+                   data-testid="runtime-draft-model-input">
+            <button *ngIf="localRuntimeDraftModelInput.trim()"
+                    mat-icon-button matSuffix type="button"
+                    aria-label="Clear draft model"
+                    (click)="clearDraftModelInput()"
+                    data-testid="runtime-draft-model-clear-btn">
+              <mat-icon>close</mat-icon>
+            </button>
+          </mat-form-field>
+        </div>
+
+        <p class="muted small" style="margin: 2px 0 8px;">
+          External MTP / EAGLE-1/2/3 sidecar heads accept a HuggingFace-downloaded model ID, a SafeTensors directory or
+          <code>.safetensors</code> file, or a <code>.gguf</code> sidecar (including <code>~/</code> paths). Saving recycles any affected running server so the new head loads cleanly.
+        </p>
+
+        <div class="spec-action-row">
+          <button mat-flat-button color="primary" type="button"
+                  (click)="saveLocalRuntimeConfig(false, 'save')"
+                  [disabled]="localRuntimeSaving"
+                  data-testid="save-speculative-config-btn">
+            <mat-icon>save</mat-icon> {{ localRuntimeSaving ? 'Saving…' : 'Save Speculation' }}
+          </button>
+          <button *ngIf="localRuntimeConfigModel && scopedRunningServer"
+                  mat-stroked-button color="primary" type="button"
+                  (click)="saveLocalRuntimeConfig(false, 'restart')"
+                  [disabled]="localRuntimeSaving || isModelStarting(localRuntimeConfigModel)"
+                  data-testid="save-and-restart-speculative-btn">
+            <mat-icon>restart_alt</mat-icon> Save &amp; Restart
+          </button>
+          <button *ngIf="localRuntimeConfigModel && !scopedRunningServer"
+                  mat-stroked-button color="primary" type="button"
+                  (click)="saveLocalRuntimeConfig(false, 'start')"
+                  [disabled]="localRuntimeSaving || isModelStarting(localRuntimeConfigModel) || !localModelsStatus?.modelServingInstalled"
+                  data-testid="save-and-start-speculative-btn">
+            <mat-icon>play_arrow</mat-icon> Save &amp; Start
+          </button>
+          <button *ngIf="localRuntimeMtpHeadInput.trim() && localRuntimeMtpHeadInput.trim().toLowerCase() !== 'none'"
+                  mat-stroked-button color="warn" type="button"
+                  (click)="clearAndSaveMtpHead()"
+                  [disabled]="localRuntimeSaving"
+                  data-testid="detach-mtp-head-btn">
+            <mat-icon>link_off</mat-icon> Detach MTP Head
+          </button>
+        </div>
+      </div>
+    </details>
+
     <details class="runtime-sizing-details">
       <summary class="muted small" style="cursor: pointer;">
         <strong>Advanced Context, KV Cache &amp; Scheduling Overrides</strong> — Auto by default · click to override
@@ -803,43 +1000,6 @@
               <mat-option value="auto">Auto</mat-option>
               <mat-option value="on">On</mat-option>
               <mat-option value="off">Off</mat-option>
-            </mat-select>
-          </mat-form-field>
-          <mat-form-field appearance="outline" style="width: 175px;">
-            <mat-label>Speculative Drafter</mat-label>
-            <mat-select [(ngModel)]="localRuntimeSpecDrafterInput" data-testid="runtime-spec-drafter-select">
-              <mat-option value="default">Default (MTP auto)</mat-option>
-              <mat-option value="AUTO">Auto (Draft → MTP → N-gram)</mat-option>
-              <mat-option value="MTP_AUTO">MTP Auto (if bundled)</mat-option>
-              <mat-option value="MTP">MTP (require bundled)</mat-option>
-              <mat-option value="DRAFT">Draft model</mat-option>
-              <mat-option value="NGRAM">N-gram lookup</mat-option>
-              <mat-option value="NONE">Off (scalar)</mat-option>
-            </mat-select>
-          </mat-form-field>
-          <mat-form-field appearance="outline" style="width: 120px;">
-            <mat-label>Spec Tokens (K)</mat-label>
-            <input matInput [(ngModel)]="localRuntimeSpecTokensInput" placeholder="auto (4)" data-testid="runtime-spec-tokens-input">
-          </mat-form-field>
-          <mat-form-field appearance="outline" style="width: 210px;">
-            <mat-label>Draft Model</mat-label>
-            <mat-select [(ngModel)]="localRuntimeDraftModelInput" data-testid="runtime-draft-model-select">
-              <mat-option value="none">None</mat-option>
-              <mat-option *ngFor="let lm of localModels" [value]="lm.id">{{ lm.id }}</mat-option>
-            </mat-select>
-          </mat-form-field>
-          <mat-form-field appearance="outline" style="width: 220px;">
-            <mat-label>External MTP / EAGLE Head</mat-label>
-            <input matInput [(ngModel)]="localRuntimeMtpHeadInput" placeholder="none (or path / model ID)" data-testid="runtime-mtp-head-input">
-          </mat-form-field>
-          <mat-form-field appearance="outline" style="width: 155px;">
-            <mat-label>Decode Strategy</mat-label>
-            <mat-select [(ngModel)]="localRuntimeDecodeStrategyInput" data-testid="runtime-decode-strategy-select">
-              <mat-option value="default">Default</mat-option>
-              <mat-option value="AUTO">Auto</mat-option>
-              <mat-option value="GREEDY">Greedy (scalar)</mat-option>
-              <mat-option value="SAMPLE">Sample</mat-option>
-              <mat-option value="SPECULATIVE">Speculative</mat-option>
             </mat-select>
           </mat-form-field>
           <mat-form-field appearance="outline" style="width: 145px;">
