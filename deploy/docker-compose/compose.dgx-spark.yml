@@ -1,0 +1,118 @@
+# Hardware-Optimized Preset: NVIDIA DGX Spark / ThinkStation PGX (GB10, ARM64, 128 GB Unified Memory)
+#
+# Tuned for NVIDIA GB10 (sm_121 Blackwell APU, linux/arm64, 128 GiB LPDDR5X unified memory):
+#   - Uses native linux/arm64 ghcr.io/getkompile/kompile image
+#   - Installs local-runtime-linux-arm64-cuda-13.1-compile (CUDA 13.1 SBSA)
+#   - Caps GPU pool at ~100 GiB (SD_MAX_DEVICE_BYTES) leaving ~28 GiB headroom for OS & JVM
+#   - Kompile/libnd4j automatically evicts duplicate host copies of frozen GPU weights on APUs
+#   - Raises shm_size (16g) and memlock (-1) for large NVFP4 / GGUF / KV-cache allocations
+#   - Includes optional --profile peer-gpu (:7337) to share Spark's 128 GB GPU over pinned TLS
+#
+# Quick start:
+#   # 1. One-time install of the ARM64 CUDA 13.1 local-runtime overlay
+#   docker compose -f compose.yml -f compose.dgx-spark.yml --profile bootstrap run --rm local-runtime-init
+#
+#   # 2. Launch Kompile Web Harness (:8081)
+#   docker compose -f compose.yml -f compose.dgx-spark.yml up -d
+#
+#   # 3. Recommended local-models defaults for 128 GB unified memory (optional):
+#   #    docker compose -f compose.yml -f compose.dgx-spark.yml exec kompile \
+#   #      kompile local-models config <model-id> \
+#   #      --max-prefill 32k --max-kv-cache 64k --prefill-chunk 2048 --persistent-prefix-cache on
+#
+#   # 4. Optional: serve models to paired laptops & mobile harnesses over pinned mutual TLS (:7337)
+#   docker compose -f compose.yml -f compose.dgx-spark.yml --profile peer-gpu up -d kompile-peer-gpu
+
+services:
+  kompile:
+    platform: linux/arm64
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      # Default ~100 GiB device ceiling on 128 GiB unified LPDDR5X (leaves ~28 GiB for Linux/JVM)
+      - SD_MAX_DEVICE_BYTES=${KOMPILE_MAX_DEVICE_BYTES:-107374182400}
+    shm_size: ${KOMPILE_SHM_SIZE:-16g}
+    ulimits:
+      memlock: -1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  local-runtime-init:
+    platform: linux/arm64
+    command:
+      - install
+      - local-runtime
+      - --dir
+      - /home/kompile/.kompile
+      - --backend
+      - ${KOMPILE_LOCAL_BACKEND:-cuda-13.1}
+      - --force
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  kompile-cli:
+    platform: linux/arm64
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - SD_MAX_DEVICE_BYTES=${KOMPILE_MAX_DEVICE_BYTES:-107374182400}
+    shm_size: ${KOMPILE_SHM_SIZE:-16g}
+    ulimits:
+      memlock: -1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  kompile-peer-gpu:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    platform: linux/arm64
+    profiles: ["peer-gpu"]
+    restart: unless-stopped
+    command:
+      - peer
+      - listen
+      - --bind
+      - "0.0.0.0"
+      - --port
+      - "7337"
+      - --allow-models
+      - --yes
+    ports:
+      - "${KOMPILE_PEER_PORT:-7337}:7337"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - SD_MAX_DEVICE_BYTES=${KOMPILE_MAX_DEVICE_BYTES:-107374182400}
+      - HF_TOKEN=${HF_TOKEN:-}
+    shm_size: ${KOMPILE_SHM_SIZE:-16g}
+    ulimits:
+      memlock: -1
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

@@ -20,6 +20,16 @@ Official multi-architecture container images (`linux/amd64` and `linux/arm64`) a
 | **Vulkan GPU (AMD / Intel / NVIDIA, x86_64 & ARM64)** | `KOMPILE_LOCAL_BACKEND=vulkan docker compose -f compose.yml -f compose.vulkan.yml --profile bootstrap run --rm local-runtime-init` then `docker compose -f compose.yml -f compose.vulkan.yml up -d --build` | `vulkan` or `vulkan-compile` |
 | **Full Companion Workspace (`:8081`, `:8082`, `:8083`)** | `docker compose -f compose.yml -f compose.companions.yml --profile bootstrap run --rm companions-init` then `docker compose -f compose.yml -f compose.companions.yml up -d` | Combine with `-f compose.cuda.yml`, `-f compose.amd-zluda.yml`, or `-f compose.vulkan.yml` |
 
+### Hardware-Optimized Presets
+
+Pre-tuned overlays for flagship unified-memory APUs and discrete workstation GPUs (with `SD_MAX_DEVICE_BYTES` headroom, `memlock: -1`, elevated `shm_size`, and `--profile peer-gpu` pinned-TLS LAN model sharing):
+
+| Machine / Hardware | Overlay | Default Backend | Tuned For |
+|---|---|---|---|
+| **NVIDIA DGX Spark / ThinkStation PGX (GB10, ARM64, 128 GB UMA)** | `compose.dgx-spark.yml` | `cuda-13.1` (`linux/arm64`) | 100 GiB GPU pool cap (`SD_MAX_DEVICE_BYTES`), `16g` SHM, NVFP4 / MTP 27B–32B local serving & LAN peer GPU sharing |
+| **AMD Ryzen AI Max+ 395 / Strix Halo (`gfx1151`, up to 128 GB UMA)** | `compose.strix-halo.yml` | `zluda-rocm-10.0.0` (or `compose.vulkan.yml` + `vulkan-compile`) | 96 GiB default GPU pool cap (adjustable for 64/32 GB), `/dev/kfd` + `/dev/dri` + `/opt/rocm`, `16g` SHM, APU frozen-weight eviction |
+| **NVIDIA Discrete Workstation (RTX 5090 / 4090 / 3090 / A6000)** | `compose.rtx-workstation.yml` | `cuda-13.1` (or `cuda-12.9`) | `8g` SHM, `memlock: -1`, optional VRAM desktop headroom cap (`SD_MAX_DEVICE_BYTES`), multi-GPU & FP8 KV cache |
+
 > **Apple Silicon (macOS Metal / MPS):** Linux containers on macOS run inside a Linux VM without direct Metal GPU passthrough. For Apple Silicon Metal acceleration (`local-runtime-macosx-arm64-mps-compile`), install Kompile natively via `install.sh` and run `kompile install local-runtime`.
 
 ---

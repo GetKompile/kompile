@@ -287,13 +287,13 @@ docker run --rm -it \
   ghcr.io/getkompile/kompile:latest chat --web --web-port 8081
 ```
 
-For ready-to-run **Docker Compose** stacks covering **NVIDIA CUDA (`cuda-12.9` / `cuda-13.1`)**, **AMD ROCm/ZLUDA (`zluda-rocm-7.2.4` / `zluda-rocm-10.0.0`)**, **Vulkan GPUs**, **CPU `local-runtime`**, **pinned-TLS GPU peer sharing**, and the **Full Companion Workspace (`:8081`, `:8082`, `:8083`)**, see **[Docker, GPU Compose & Mobile Phone Harnesses](./docker.md)** and [`deploy/docker-compose/`](https://github.com/GetKompile/kompile/tree/main/deploy/docker-compose).
+For ready-to-run **Docker Compose** stacks covering **NVIDIA CUDA (`cuda-12.9` / `cuda-13.1`)**, **AMD ROCm/ZLUDA (`zluda-rocm-7.2.4` / `zluda-rocm-10.0.0`)**, **Vulkan GPUs**, **hardware-optimized presets (NVIDIA DGX Spark GB10, AMD Strix Halo `gfx1151`, RTX 5090/4090)**, **CPU `local-runtime`**, **pinned-TLS GPU peer sharing**, and the **Full Companion Workspace (`:8081`, `:8082`, `:8083`)**, see **[Docker, GPU Compose & Mobile Phone Harnesses](./docker.md)** and [`deploy/docker-compose/`](https://github.com/GetKompile/kompile/tree/main/deploy/docker-compose).
 
 ## Mobile Phone Harnesses (Android & iOS)
 
 Kompile also publishes native mobile harnesses on **[GitHub Releases](https://github.com/GetKompile/kompile/releases)**:
 
-- **Standalone offline mobile graph-chat apps (`kompile-chat-local`):** Android ARM64 APKs (`android-vulkan`, `android-tensorG3`) and iOS ARM64 Metal archive (`ios-arm64-metal`) with on-device `.kgraph` reasoning and SDX LLM acceleration — see **[Mobile Phone Harnesses](./docker.md#_3-mobile-phone-harnesses-android-ios)**.
+- **Standalone offline mobile graph-chat apps (`kompile-chat-local`):** Android ARM64 APKs (`android-vulkan`, `android-tensorG3`) and iOS ARM64 Metal archive (`ios-arm64-metal`) with on-device `.kgraph` reasoning and SDX LLM acceleration — see **[Mobile Phone Harnesses](./docker.md#_4-mobile-phone-harnesses-android-ios)**.
 - **Embeddable native AOT libraries (zero JVM / zero Spring):** Android ARM64 `.so` (`kompile-cli-mobile-aot-*-android-arm64.zip`, `kompile-graph-reasoning-local-*-android-arm64.zip`) and iOS ARM64 XCFrameworks (`kompile-cli-mobile-aot-*-ios-arm64.xcframework.zip`, `kompile-graph-reasoning-local-*-ios-arm64.xcframework.zip`) — see **[Embeddable AOT Mobile Harness (Android & iOS)](/concepts/mobile-embeddable-harness)**.
 
 ## First-time configuration

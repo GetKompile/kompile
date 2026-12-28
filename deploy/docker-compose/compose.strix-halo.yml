@@ -1,0 +1,135 @@
+# Hardware-Optimized Preset: AMD Ryzen AI Max+ 395 / Strix Halo (gfx1151, RDNA 3.5 Unified Memory)
+#
+# Tuned for AMD Strix Halo (gfx1151, 32 / 64 / 128 GB unified LPDDR5X):
+#   - Uses linux/amd64 ghcr.io/getkompile/kompile with AMD /dev/kfd + /dev/dri passthrough
+#   - Defaults to zluda-rocm-10.0.0 (ROCm 10 / TheRock native gfx1151 lane);
+#     set KOMPILE_LOCAL_BACKEND=zluda-rocm-7.2.4 if your host runs ROCm 7.2.x
+#   - Caps GPU pool via SD_MAX_DEVICE_BYTES (default ~96 GiB for 128 GB Strix Halo;
+#     set KOMPILE_MAX_DEVICE_BYTES=51539607552 for 64 GB or 25769803776 for 32 GB)
+#   - Kompile/libnd4j automatically evicts duplicate host copies of frozen GPU weights on APUs
+#   - Host Linux tip: configure BIOS UMA / Linux amdgpu GTT/TTM pool so Linux allows large
+#     GPU allocations across unified RAM (e.g. ttm.pages_limit / amdgpu.gttsize).
+#
+# Prefer Mesa RADV Vulkan instead of ROCm/ZLUDA on Strix Halo?
+#   Use compose.vulkan.yml with KOMPILE_LOCAL_BACKEND=vulkan-compile and
+#   SD_MAX_DEVICE_BYTES=103079215104 (96 GiB on 128 GB systems).
+#
+# Quick start:
+#   # 1. One-time install of the ROCm 10 / ZLUDA local-runtime overlay
+#   docker compose -f compose.yml -f compose.strix-halo.yml --profile bootstrap run --rm local-runtime-init
+#
+#   # 2. Launch Kompile Web Harness (:8081)
+#   docker compose -f compose.yml -f compose.strix-halo.yml up -d
+#
+#   # 3. Optional: share your Strix Halo APU over pinned mutual TLS (:7337)
+#   docker compose -f compose.yml -f compose.strix-halo.yml --profile peer-gpu up -d kompile-peer-gpu
+
+services:
+  kompile:
+    platform: linux/amd64
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp:unconfined
+    ipc: host
+    shm_size: ${KOMPILE_SHM_SIZE:-16g}
+    ulimits:
+      memlock: -1
+    environment:
+      - ROCM_PATH=/opt/rocm
+      - LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib64
+      - HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
+      # Native gfx1151 on ROCm 10 / TheRock needs no override; set only if required by older ROCm builds
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+      # Default ~96 GiB device ceiling for 128 GB Strix Halo (51539607552 for 64 GB, 25769803776 for 32 GB)
+      - SD_MAX_DEVICE_BYTES=${KOMPILE_MAX_DEVICE_BYTES:-103079215104}
+    volumes:
+      - ${ROCM_HOST_PATH:-/opt/rocm}:/opt/rocm:ro
+
+  local-runtime-init:
+    platform: linux/amd64
+    command:
+      - install
+      - local-runtime
+      - --dir
+      - /home/kompile/.kompile
+      - --backend
+      - ${KOMPILE_LOCAL_BACKEND:-zluda-rocm-10.0.0}
+      - --force
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    volumes:
+      - ${ROCM_HOST_PATH:-/opt/rocm}:/opt/rocm:ro
+
+  kompile-cli:
+    platform: linux/amd64
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp:unconfined
+    ipc: host
+    shm_size: ${KOMPILE_SHM_SIZE:-16g}
+    ulimits:
+      memlock: -1
+    environment:
+      - ROCM_PATH=/opt/rocm
+      - LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib64
+      - HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+      - SD_MAX_DEVICE_BYTES=${KOMPILE_MAX_DEVICE_BYTES:-103079215104}
+    volumes:
+      - ${ROCM_HOST_PATH:-/opt/rocm}:/opt/rocm:ro
+
+  kompile-peer-gpu:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    platform: linux/amd64
+    profiles: ["peer-gpu"]
+    restart: unless-stopped
+    command:
+      - peer
+      - listen
+      - --bind
+      - "0.0.0.0"
+      - --port
+      - "7337"
+      - --allow-models
+      - --yes
+    ports:
+      - "${KOMPILE_PEER_PORT:-7337}:7337"
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    security_opt:
+      - seccomp:unconfined
+    ipc: host
+    shm_size: ${KOMPILE_SHM_SIZE:-16g}
+    ulimits:
+      memlock: -1
+    environment:
+      - ROCM_PATH=/opt/rocm
+      - LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib64
+      - HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0}
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+      - SD_MAX_DEVICE_BYTES=${KOMPILE_MAX_DEVICE_BYTES:-103079215104}
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+      - ${ROCM_HOST_PATH:-/opt/rocm}:/opt/rocm:ro
+    working_dir: /workspace

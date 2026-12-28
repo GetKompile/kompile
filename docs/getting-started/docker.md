@@ -233,7 +233,92 @@ docker compose -f compose.yml -f compose.companions.yml -f compose.cuda.yml up -
 
 ---
 
-## 3. Mobile Phone Harnesses (Android & iOS)
+## 3. Hardware-Optimized Presets (DGX Spark, Strix Halo & RTX Workstations)
+
+Beyond the generic GPU overlays above, [`deploy/docker-compose/`](https://github.com/GetKompile/kompile/tree/main/deploy/docker-compose) ships dedicated presets tuned for flagship **unified-memory APUs** and **discrete workstation GPUs**.
+
+> [!TIP]
+> **Why unified-memory APUs need a memory ceiling (`SD_MAX_DEVICE_BYTES`):** On 128 GB unified-memory systems like **NVIDIA DGX Spark (GB10)** and **AMD Strix Halo (`gfx1151`)**, Kompile's native engine automatically evicts duplicate host-primary copies of frozen GPU weights once a compiled plan reaches steady-state replay so a 20+ GB model is never held twice in LPDDR5X. Setting `SD_MAX_DEVICE_BYTES` caps the GPU memory pool cleanly below physical RAM so Linux and the JVM keep comfortable headroom.
+
+### NVIDIA DGX Spark / Lenovo ThinkStation PGX (`compose.dgx-spark.yml`)
+
+- **Target hardware:** NVIDIA GB10 (`sm_121` Blackwell, `linux/arm64`, 128 GB unified LPDDR5X)
+- **Local runtime:** `cuda-13.1` (`local-runtime-linux-arm64-cuda-13.1-compile.zip`) running natively on `linux/arm64`
+- **Container tuning:** `SD_MAX_DEVICE_BYTES=107374182400` (~100 GiB GPU ceiling), `shm_size: 16g`, `ulimits.memlock: -1`
+- **Native acceleration highlights:** Built-in Blackwell FP8/NVFP4 kernels and automatic MTP speculative decoding (`nvidia/Qwen3.6-27B-NVFP4`, Gemma-4-31B, Qwen4)
+
+```bash
+cd deploy/docker-compose
+
+# 1. One-time install of the ARM64 CUDA 13.1 local-runtime overlay
+docker compose -f compose.yml -f compose.dgx-spark.yml --profile bootstrap run --rm local-runtime-init
+
+# 2. Start Web Harness (:8081)
+docker compose -f compose.yml -f compose.dgx-spark.yml up -d
+
+# 3. Recommended large-context settings for 128 GB unified memory
+docker compose -f compose.yml -f compose.dgx-spark.yml exec kompile \
+  kompile local-models config <model-id> \
+  --max-prefill 32k --max-kv-cache 64k --prefill-chunk 2048 --persistent-prefix-cache on
+
+# 4. Optional: turn DGX Spark into a pinned-TLS LAN GPU peer (:7337) for laptops & phones
+docker compose -f compose.yml -f compose.dgx-spark.yml --profile peer-gpu up -d kompile-peer-gpu
+```
+
+### AMD Ryzen AI Max+ 395 / Strix Halo (`compose.strix-halo.yml`)
+
+- **Target hardware:** AMD Strix Halo (`gfx1151` RDNA 3.5 iGPU, `linux/amd64`, 32 / 64 / 128 GB unified LPDDR5X)
+- **Local runtime (ROCm / ZLUDA):** Defaults to `zluda-rocm-10.0.0` (ROCm 10 / TheRock native `gfx1151` lane; override with `KOMPILE_LOCAL_BACKEND=zluda-rocm-7.2.4` on ROCm 7.2.x hosts)
+- **Container tuning:** `/dev/kfd`, `/dev/dri`, `video`/`render` groups, `/opt/rocm:ro`, `ipc: host`, `shm_size: 16g`, `ulimits.memlock: -1`, and `SD_MAX_DEVICE_BYTES=103079215104` (~96 GiB default for 128 GB systems; set `KOMPILE_MAX_DEVICE_BYTES=51539607552` on 64 GB or `25769803776` on 32 GB)
+- **Host Linux note:** Ensure your BIOS UMA split or Linux kernel `amdgpu` GTT/TTM pool (`amdgpu.gttsize` / `ttm.pages_limit`) permits large unified GPU allocations.
+
+```bash
+cd deploy/docker-compose
+
+# 1. One-time install of ROCm 10 / ZLUDA local-runtime for Strix Halo (gfx1151)
+docker compose -f compose.yml -f compose.strix-halo.yml --profile bootstrap run --rm local-runtime-init
+
+# 2. Start Web Harness (:8081) on 128 GB Strix Halo (override KOMPILE_MAX_DEVICE_BYTES for 64/32 GB)
+docker compose -f compose.yml -f compose.strix-halo.yml up -d
+
+# 3. Optional: share your Strix Halo APU over pinned mutual TLS (:7337)
+docker compose -f compose.yml -f compose.strix-halo.yml --profile peer-gpu up -d kompile-peer-gpu
+```
+
+**Prefer Mesa RADV Vulkan on Strix Halo (no `/opt/rocm` required)?** Use the Vulkan overlay with `vulkan-compile` and the same unified-memory cap:
+
+```bash
+KOMPILE_LOCAL_BACKEND=vulkan-compile \
+  docker compose -f compose.yml -f compose.vulkan.yml --profile bootstrap run --rm local-runtime-init
+
+docker compose -f compose.yml -f compose.vulkan.yml up -d --build
+```
+
+### NVIDIA Discrete Workstation GPUs (`compose.rtx-workstation.yml`)
+
+- **Target hardware:** NVIDIA RTX 5090 (Blackwell `sm_120`, 32 GB), RTX 4090 (Ada `sm_89`, 24 GB), RTX 3090 / A6000, or multi-GPU workstations (`linux/amd64`)
+- **Local runtime:** `cuda-13.1` default (recommended for RTX 5090 / Blackwell) or `KOMPILE_LOCAL_BACKEND=cuda-12.9` for CUDA 12.9 hosts
+- **Container tuning:** `shm_size: 8g`, `ulimits.memlock: -1`, optional `KOMPILE_MAX_DEVICE_BYTES` to preserve 1–2 GB desktop display headroom (for example `22548578304` on a 24 GB RTX 4090 or `30064771072` on a 32 GB RTX 5090)
+
+```bash
+cd deploy/docker-compose
+
+# 1. Install cuda-13.1 (RTX 5090) or cuda-12.9 (RTX 4090 / CUDA 12.9 host)
+KOMPILE_LOCAL_BACKEND=cuda-13.1 \
+  docker compose -f compose.yml -f compose.rtx-workstation.yml --profile bootstrap run --rm local-runtime-init
+
+# 2. Start Web Harness (:8081)
+docker compose -f compose.yml -f compose.rtx-workstation.yml up -d
+
+# 3. Recommended KV-cache config for 24-32 GB VRAM
+docker compose -f compose.yml -f compose.rtx-workstation.yml exec kompile \
+  kompile local-models config <model-id> \
+  --max-prefill 16k --max-kv-cache 32k --kv-quant FP8 --persistent-prefix-cache on
+```
+
+---
+
+## 4. Mobile Phone Harnesses (Android & iOS)
 
 Kompile ships **two layers of native mobile harnesses** on **[GitHub Releases](https://github.com/GetKompile/kompile/releases)** — zero cloud inference required, with full `.kgraph` knowledge graph reasoning and on-device acceleration:
 
