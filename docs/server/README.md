@@ -9,6 +9,16 @@ Kompile separates its core CLI and Web Harness (`:8081`) from optional browser c
 - **Coding Tools (`:8084`)**: Dedicated diff review, staged Drafts, Code Index, and Test Milestone browser UI.
 - **Model Staging (`:8090`)**: Local model import, optimization, fine-tuning, and OpenAI-compatible serving.
 
+### Visual tour of companion sub-applications
+
+| Sub-Application | Default Port | Visual Guide |
+|---|---|---|
+| **Web Harness & Chat** | **`:8081`** | **[The Web Harness](../concepts/web-harness.md)** (14 screenshots across all 10 tabs & embedded terminal) |
+| **Contextual Intelligence** | **`:8083`** | **[Contextual Intelligence Walkthrough](../getting-started/contextual-intelligence-walkthrough.md)** (Graph Explorer, `.kgraph`, Ontology, Reasoning, Ask & QA, Fact Sheets) |
+| **Coding Tools** | **`:8084`** | **[Coding Tools Overview](../coding/README.md)** (Pull Requests & Reviews, Code Explorer, Test Milestones) |
+| **Model Staging** | **`:8090`** | **[Model Staging Walkthrough](../getting-started/model-staging-walkthrough.md)** (Dashboard, Model Catalog, Model Converter) |
+| **All Sub-Applications Together** | **`:8080`–`:8090`** | **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** · **[Docker Compose Stack](../getting-started/docker.md#running-all-kompile-sub-applications-compose-companions-yml)** |
+
 > [!NOTE]
 > **Working solo or only need one companion?** You do **not** need the full multi-user stack:
 > - The base CLI & Web Harness (`kompile chat` / `kompile chat --web` on `:8081`) already gives you local persistence, memory, peer sync, and a browser workspace.

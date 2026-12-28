@@ -493,6 +493,36 @@ Instead, every capability ships as an independent **companion add-on** that you 
 
 ---
 
+## Visual overview of Kompile sub-applications
+
+Each Kompile sub-application runs as an independent, strictly isolated browser surface — and every app automatically discovers and links to sibling sub-applications in its header bar (**Start Graphs**, **Start Code**, **Start Models**).
+
+### Web Harness & Chat (`:8081`)
+
+![Kompile Web Harness multi-project workspace](/images/web-harness/workspace-landing.png)
+
+*Multi-project chat workspace, bidirectional third-party CLI sessions, embedded PTY terminal, Dashboard & Cost, Processes & Subagents, Logs, Sources & Peers, Integrations, Channels, Built-In Evals, Models & Post-Training Studio, and Storage — see **[The Web Harness](../concepts/web-harness.md)** for all 14 step-by-step screenshots.*
+
+### Contextual Intelligence (`:8083`)
+
+![Kompile Contextual Intelligence Graph Explorer](/images/sub-apps/ci-explore.png)
+
+*Interactive Knowledge Graph Explorer (`Explore`, `.kgraph`, `Ask & QA`, `Build`, `Ontology`, `Reasoning`, `Audit`, `Fact Sheets`) with node-type legends, live SSE refresh dock, and one-click companion launchers — see **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)**.*
+
+### Coding Tools (`:8084`)
+
+![Kompile Coding Tools Pull Requests and Conversation Reviews](/images/sub-apps/coding-tools-reviews.png)
+
+*Dedicated engineering review surface for **Pull Requests**, **GitHub PRs**, **Drafts**, **Diff Index**, **Builds**, **Test Milestones**, **Script Runs**, **File Context**, **Git History**, and **Code Explorer** — see **[Coding Tools Overview](../coding/README.md)**.*
+
+### Model Staging (`:8090`)
+
+![Kompile Model Staging Dashboard](/images/sub-apps/staging-dashboard.png)
+
+*Standalone model lifecycle manager for **Model Catalog**, **Download Model**, **Convert Model** (`ONNX` / `TensorFlow` / `Keras` / `GGUF` → `.sdz`), **Staging**, **Registry**, **Export/Import**, **Archives** (`.karch`), and **Experiments** — see **[Walkthrough: Model Staging (`:8090`)](./model-staging-walkthrough.md)**.*
+
+---
+
 ## Quickstart 1: Contextual Intelligence (`:8083`)
 
 Use **Contextual Intelligence** when you want a dedicated browser workspace and reasoning service for knowledge graphs, Fact Sheets, GraphRAG QA, OWL RL ontology entailment traces, entity extraction controls, and simulation — without running the full `:8080` admin console.
@@ -597,7 +627,24 @@ bin/kompile-model-staging
 kompile-model-staging list
 ```
 
-See the full **[Model Staging Guide](/model-staging/)** for conversion pipelines, REST endpoints, and UI workflows.
+See the full **[Model Staging Guide](/model-staging/)** and **[Walkthrough: Model Staging (`:8090`)](./model-staging-walkthrough.md)** for conversion pipelines, REST endpoints, and UI workflows.
+
+![Kompile Model Staging Model Catalog](/images/sub-apps/staging-catalog.png)
+
+*Model Staging Catalog (`:8090`): browse encoders, rerankers, VLMs, and LLMs with one-click **Stage**, **Auto-Promote**, and **Auto-Optimization**.*
+
+### Coding Tools (`:8084`)
+
+Use **Coding Tools** when you want a fast, dedicated browser review workspace over agent-attributed diffs, staged drafts, structural code search, build provenance, and test milestones — without opening the chat workspace or full server.
+
+```bash
+kompile install coding-tools
+kompile web --app coding-tools
+```
+
+![Kompile Coding Tools Code Explorer and Impact Analysis](/images/sub-apps/coding-tools-code-explorer.png)
+
+*Coding Tools (`:8084`): structural SQLite + FTS5 **Code Explorer**, **Pull Requests**, **Drafts**, **Diff Index**, and **Test Milestones**.*
 
 ### Pipeline Serving (`pipeline-serving`)
 
@@ -1149,6 +1196,24 @@ Kompile never treats edits as opaque shell side effects. Every code modification
 - **Verification tied to changes (`lsp action=check` & `test_milestone`)**:
   - Touched files (or staged draft overlays) pass fail-closed `lsp action=check` before full builds.
   - When tests run via `build`, `process`, or `bash`, Kompile automatically captures real pass/fail counts alongside the Git `HEAD` revision (`source=harness`), inspectable via `/test-milestones`.
+
+---
+
+## Coding Tools Browser UI (`:8084`)
+
+Install the standalone **Coding Tools** companion (`kompile install coding-tools && kompile web --app coding-tools`) for a dedicated browser review workspace across **Pull Requests**, **GitHub PRs**, **Drafts**, **Diff Index**, **Builds**, **Test Milestones**, **Script Runs**, **File Context**, **Git History**, and **Code Explorer**:
+
+![Kompile Coding Tools Pull Requests and Conversation Reviews](/images/sub-apps/coding-tools-reviews.png)
+
+*Pull Requests & Conversation Reviews (`/#/reviews`): filter agent-attributed diffs and version-controlled drafts by project, agent, source, model, or approval status.*
+
+![Kompile Coding Tools Code Explorer and Impact Analysis](/images/sub-apps/coding-tools-code-explorer.png)
+
+*Code Explorer & Impact Analysis: query the offline SQLite + FTS5 structural code index for symbols, outlines, and reverse-dependency blast radius.*
+
+![Kompile Coding Tools Test Milestones](/images/sub-apps/coding-tools-test-milestones.png)
+
+*Test Milestones: track automatic pass/fail test runs across projects, modules, commits, and agent conversations (`Flat`, `By Module`, `By Conversation`, `By Outcome`, `By Project`, and `Transcript Context`).*
 
 ---
 

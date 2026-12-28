@@ -92,6 +92,10 @@ In Contextual Intelligence, a **Fact Sheet** is a named workspace for one domain
    - As the job runs, you will see the **Live Refresh Dock** in the bottom-right corner flash and update its counts (`1 sheets · 1 .kgraph`).
    - Once finished, the **Linked `.kgraph` Artifact Bar** turns active — your messy text is now a queryable, portable graph on disk.
 
+![Kompile Contextual Intelligence Fact Sheets workspace](/images/sub-apps/ci-fact-sheets.png)
+
+*Fact Sheets (`/#/fact-sheets`): add sources via Upload Files, Plain Text / Markdown, Local Path, Web URL, or live Connectors (`MCP Harness Ready`), then crawl directly into a portable `.kgraph`.*
+
 ---
 
 ### Step 3: Look at what Kompile built — and clean up messy types (`/#/explore`, `/#/kgraph`, `/#/ontology`)
@@ -100,23 +104,41 @@ Before letting an agent query the graph, spend 60 seconds inspecting what was ex
 
 1. **See the graph visually (`/#/explore`):**
    - Click **Explore Graph**. You can click `HolidayBox-12` and visually trace the hops out to `SKU-4410`, `AlpineFoods`, and `WH-NE-02`, and click any edge to see the exact excerpt it came from.
+
+![Kompile Contextual Intelligence Graph Explorer](/images/sub-apps/ci-explore.png)
+
+*Graph Explorer (`/#/explore`): switch between Visualizer, Hierarchy, Overview, and Communities views with node-type filtering and the KB Context / Details / Relations / Reasoning inspector.*
+
 2. **Spot ambiguous and conflicting records (`/#/kgraph`):**
    - Click **`.kgraph`** in the top bar and select your active archive (if you ever switch to another `.kgraph`, click **Use Across All Pages** — or switch anytime using the **Active Graph** dropdown at the top).
    - Toggle **`Fuzzy / Multi-Type`**: you immediately see `SKU-4410` carrying a crisp `SKU` type alongside a soft/fuzzy `ColdChainEligible` score (e.g., `0.88`) instead of being forced into one rigid bucket.
    - Toggle **`Conflicted`**: Kompile highlights where your sources disagree (`StandardShip` from the legacy feed vs. cold-chain from the supplier sheet).
+
+![Kompile Contextual Intelligence Portable Knowledge Graphs (.kgraph)](/images/sub-apps/ci-kgraph.png)
+
+*Portable Knowledge Graphs (`/#/kgraph`): discover or open any `.kgraph` archive directly to inspect topology, fuzzy type memberships, Subjective Logic opinions, and reasoning artifacts.*
+
 3. **Merge duplicate names & tighten rules (`/#/ontology`):**
    - If `"Cab Sauv 750ml"` and `"SKU-4410"` were extracted as two separate items across different sheets, open **`/#/ontology`** → tab **`5. Merge & Deduplicate`** to unify them into one canonical entity while keeping both source references.
    - Use **`2. Type Builder`** if you want to explicitly declare class rules (for example, `SKU` and `Bundle` inherit from `Product`, and `ColdChainEligible` is disjoint from `AmbientOnly`) and **`1. Setup & Verify`** to check conformance.
+
+![Kompile Contextual Intelligence Ontology and Type Schema Builder](/images/sub-apps/ci-ontology.png)
+
+*Ontology & Type Schemas (`/#/ontology`): auto-detect or build a type schema (`1. Setup & Verify` → `2. Type Builder` → `3. Type Explorer` → `4. Categories` → `5. Merge & Deduplicate`) and run Type Check & Auto-Classify.*
 
 *(Need to fix a single wrong node or edge manually? Open **`/#/build`** → **Data Patch** to edit it directly without re-crawling.)*
 
 ---
 
-### Step 4: Inspect and set logic & facts directly in the app (`/#/reasoning`)
+### Step 4: Inspect and set logic & facts directly in the app (`/#/reasoning` & `/#/ask`)
 
 This is what separates a knowledge graph from a black-box vector database: you can **see the exact facts and logical rules**, and **assert new operational facts yourself** in seconds.
 
 Open **`http://localhost:8083/#/reasoning`**:
+
+![Kompile Contextual Intelligence Grounding Console and Hybrid Reasoning](/images/sub-apps/ci-reasoning.png)
+
+*Reasoning & Grounding Console (`/#/reasoning`): explore Grounding, Live Reasoning, Causal & Fuzzy Logic, Simulator, Rules, FOL Rules, Rule & Link Weights, Belief & Uncertainty, Confidence Tiers, Causal Analysis, and Event Observation.*
 
 1. **See what came from files vs. what was inferred (`Facts by Tier`):**
    - **Tier 0** lists base facts observed directly from your sources or manually asserted by you.
@@ -131,9 +153,13 @@ Open **`http://localhost:8083/#/reasoning`**:
      portDelayAffected(AlpineFoods, Q4-2026)
      ```
    - It immediately enters **Tier 0** with your assertion as provenance.
-4. **Test a multi-hop question yourself (`Grounding Console` → `Query` & `Explain`):**
+4. **Test a multi-hop question yourself (`Grounding Console` → `Query` & `Explain`, or `/#/ask`):**
    - Switch to **`Query`**, enter conjunct rows connecting `containsSku(?bundle, ?sku)`, `storedAt(?sku, ?wh)`, and `AmbientOnly(?wh)`, and run it — Kompile immediately binds `?bundle = HolidayBox-12`, `?sku = SKU-4410`, `?wh = WH-NE-02`.
-   - Switch to **`Explain`** on the derived claim to inspect the interactive proof tree right in the browser.
+   - Switch to **`Explain`** on the derived claim to inspect the interactive proof tree right in the browser, or open **`/#/ask`** (**Ask & Logic QA**) for natural-language Hybrid Multi-hop PPR, Causal, and Probabilistic / PSL queries.
+
+![Kompile Contextual Intelligence Ask & Logic QA](/images/sub-apps/ci-ask-qa.png)
+
+*Ask & Logic QA (`/#/ask`): ask natural-language questions over MCP-built graphs with selectable strategies (`Hybrid (Multi-hop PPR)`, `Local`, `Causal`, `Probabilistic`), verify logical claims, or open a one-off Harness Chat.*
 
 ---
 

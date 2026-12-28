@@ -75,7 +75,19 @@ kompile-model-staging list
 
 Open **`http://localhost:8090`** in your browser to access the Model Staging web UI.
 
+![Kompile Model Staging Dashboard](/images/sub-apps/staging-dashboard.png)
+
+*Model Staging Dashboard (`/dashboard`): track total staged models, encoders, cross-encoders, and active role assignments (Embedding & Retrieval, Sparse Retrieval, Reranking, OCR Detection/Recognition, Table Extraction, Layout Analysis, and Document Classification).*
+
 ### Step 3: Download, convert, and list a model
+
+![Kompile Model Staging Model Catalog](/images/sub-apps/staging-catalog.png)
+
+*Model Catalog (`/catalog`): browse curated HuggingFace and GitHub encoders, rerankers, VLMs, and LLMs with one-click **Stage**, **Auto-Promote**, and **Auto-Optimization**.*
+
+![Kompile Model Staging Model Converter](/images/sub-apps/staging-convert.png)
+
+*Model Converter (`/convert`): convert ONNX, TensorFlow, or Keras models from a local path, file upload, staged model, or models directory into portable SameDiff (`.sdz`) bundles with conversion history tracking.*
 
 ```bash
 # 1. Download an embedding model from HuggingFace

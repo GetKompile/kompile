@@ -62,6 +62,24 @@ Kompile never treats edits as opaque shell side effects. Every code modification
 
 ---
 
+## Coding Tools Browser UI (`:8084`)
+
+Install the standalone **Coding Tools** companion (`kompile install coding-tools && kompile web --app coding-tools`) for a dedicated browser review workspace across **Pull Requests**, **GitHub PRs**, **Drafts**, **Diff Index**, **Builds**, **Test Milestones**, **Script Runs**, **File Context**, **Git History**, and **Code Explorer**:
+
+![Kompile Coding Tools Pull Requests and Conversation Reviews](/images/sub-apps/coding-tools-reviews.png)
+
+*Pull Requests & Conversation Reviews (`/#/reviews`): filter agent-attributed diffs and version-controlled drafts by project, agent, source, model, or approval status.*
+
+![Kompile Coding Tools Code Explorer and Impact Analysis](/images/sub-apps/coding-tools-code-explorer.png)
+
+*Code Explorer & Impact Analysis: query the offline SQLite + FTS5 structural code index for symbols, outlines, and reverse-dependency blast radius.*
+
+![Kompile Coding Tools Test Milestones](/images/sub-apps/coding-tools-test-milestones.png)
+
+*Test Milestones: track automatic pass/fail test runs across projects, modules, commits, and agent conversations (`Flat`, `By Module`, `By Conversation`, `By Outcome`, `By Project`, and `Transcript Context`).*
+
+---
+
 ## When to use which tool
 
 | Need | Best Tool | Why |
