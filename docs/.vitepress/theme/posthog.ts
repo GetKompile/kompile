@@ -157,7 +157,7 @@ export function initDocsPostHog(router: Router, site = 'kompile_docs'): void {
   if (!apiKey) return
 
   const region = import.meta.env.VITE_POSTHOG_REGION === 'eu' ? 'eu' : 'us'
-  const apiHost = (import.meta.env.VITE_POSTHOG_HOST || 'https://getkompile.com/ph-k').trim()
+  const apiHost = (import.meta.env.VITE_POSTHOG_HOST || 'https://www.getkompile.com/ph-k').trim()
   const uiHost = region === 'eu' ? 'https://eu.posthog.com' : 'https://us.posthog.com'
   const bootstrap = readHashBootstrap()
 

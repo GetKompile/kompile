@@ -56,7 +56,7 @@ Go to **Admin → Customize → Themes → active theme → Edit CSS/HTML → `<
 <script>
 (function () {
   var API_KEY = 'phc_kYQfMGiQZfTCdEWA3LCcdjmxho9Z7JfErsSmYZ4KUAYc';
-  var API_HOST = 'https://konduit.ai/ph-k';
+  var API_HOST = 'https://www.getkompile.com/ph-k';
   var UI_HOST = 'https://us.posthog.com';
   var CROSS_APEX = {
     'getkompile.com': 1, 'www.getkompile.com': 1,
