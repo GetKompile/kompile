@@ -119,6 +119,12 @@ export interface SdxWasmModule {
   default: (moduleOrPath?: string | URL | Response | BufferSource | WebAssembly.Module) => Promise<unknown>;
   SdxWebRunner: {
     from_sdz_bytes(bytes: Uint8Array, planEntry: string): Promise<SdxWasmRunnerHandle>;
+    from_sdz_range_reader?: (
+      totalLen: number,
+      readRange: (offset: number, length: number) => Promise<Uint8Array>,
+      planEntry: string,
+      progressCb?: ((pct: number, detail: string) => void) | null
+    ) => Promise<SdxWasmRunnerHandle>;
   };
   SdxWebTokenizer?: new (
     tokenizerJson: string,
@@ -352,14 +358,7 @@ export class BrowserWebGpuChatService {
 
       const mod = await this.ensureWasmModule();
       const modelUrl = `${WEB_RUNNER_BASE}/model?modelId=${encodeURIComponent(readyModelId)}`;
-      this.patchState({ progress: 15, detail: `Fetching ${readyModelId} (.sdz)…` });
-      const sdzBytes = await this.fetchBytesWithProgress(modelUrl, pct => {
-        const mapped = 15 + Math.round(pct * 0.65);
-        this.patchState({ progress: mapped, detail: `Downloading ${readyModelId} (${pct}%)…` });
-      });
-
-      this.patchState({ progress: 85, detail: 'Compiling WebGPU shaders & uploading weights…' });
-      const runner = await mod.SdxWebRunner.from_sdz_bytes(sdzBytes, planEntry);
+      const runner = await this.openRunnerFromUrl(mod, modelUrl, readyModelId, planEntry);
       const summary = JSON.parse(runner.plan_summary_json()) as BrowserWebGpuPlanSummary;
       this.runner = runner;
 
@@ -418,9 +417,27 @@ export class BrowserWebGpuChatService {
     });
     try {
       const mod = await this.ensureWasmModule();
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      this.patchState({ progress: 70, detail: 'Compiling WebGPU shaders & uploading weights…' });
-      const runner = await mod.SdxWebRunner.from_sdz_bytes(bytes, planEntry);
+      let runner: SdxWasmRunnerHandle;
+      if (typeof mod.SdxWebRunner.from_sdz_range_reader === 'function' && file.size > 0) {
+        this.patchState({ progress: 15, detail: `Streaming ${label} into WebGPU…` });
+        const readRange = async (offset: number, length: number): Promise<Uint8Array> => {
+          const buf = await file.slice(offset, offset + length).arrayBuffer();
+          return new Uint8Array(buf);
+        };
+        runner = await mod.SdxWebRunner.from_sdz_range_reader(
+          file.size,
+          readRange,
+          planEntry,
+          (pct: number, detail: string) => {
+            const mapped = 15 + Math.round(Math.max(0, Math.min(100, pct)) * 0.78);
+            this.patchState({ progress: mapped, detail: detail || `Streaming ${label} (${pct}%)…` });
+          }
+        );
+      } else {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        this.patchState({ progress: 70, detail: 'Compiling WebGPU shaders & uploading weights…' });
+        runner = await mod.SdxWebRunner.from_sdz_bytes(bytes, planEntry);
+      }
       const summary = JSON.parse(runner.plan_summary_json()) as BrowserWebGpuPlanSummary;
       this.runner = runner;
       this.tokenizer = await this.loadTokenizerForModel(mod, runner, null);
@@ -682,6 +699,62 @@ export class BrowserWebGpuChatService {
         this.patchState({ status: 'ready' });
       }
     }
+  }
+
+  private async openRunnerFromUrl(
+    mod: SdxWasmModule,
+    modelUrl: string,
+    readyModelId: string,
+    planEntry: string
+  ): Promise<SdxWasmRunnerHandle> {
+    // Prefer bounded HTTP Range streaming (<= 16 MiB peak RAM) so multi-GB .sdz models
+    // (e.g. 2.6 GB+ LLMs) never hit V8's ~2 GiB ArrayBuffer allocation limit or WASM32 OOM.
+    if (typeof mod.SdxWebRunner.from_sdz_range_reader === 'function') {
+      let totalLen = 0;
+      let supportsRanges = false;
+      try {
+        const head = await this.fetchImpl(modelUrl, { method: 'HEAD' });
+        if (head.ok) {
+          totalLen = Number(head.headers.get('content-length') || '0');
+          const acceptRanges = (head.headers.get('accept-ranges') || '').toLowerCase();
+          supportsRanges = totalLen > 0 && (!acceptRanges || acceptRanges.includes('bytes'));
+        }
+      } catch {
+        supportsRanges = false;
+      }
+
+      if (supportsRanges && totalLen > 0) {
+        const mb = (totalLen / (1024 * 1024)).toFixed(0);
+        this.patchState({ progress: 15, detail: `Streaming ${readyModelId} (${mb} MB) into WebGPU…` });
+        const readRange = async (offset: number, length: number): Promise<Uint8Array> => {
+          const end = offset + length - 1;
+          const resp = await this.fetchImpl(modelUrl, {
+            headers: { Range: `bytes=${offset}-${end}` }
+          });
+          if (resp.status !== 206 && !(resp.status === 200 && offset === 0 && length === totalLen)) {
+            throw new Error(`HTTP ${resp.status} reading byte range ${offset}-${end} from ${readyModelId}`);
+          }
+          return new Uint8Array(await resp.arrayBuffer());
+        };
+        return mod.SdxWebRunner.from_sdz_range_reader(
+          totalLen,
+          readRange,
+          planEntry,
+          (pct: number, detail: string) => {
+            const mapped = 15 + Math.round(Math.max(0, Math.min(100, pct)) * 0.78);
+            this.patchState({ progress: mapped, detail: detail || `Streaming ${readyModelId} (${pct}%)…` });
+          }
+        );
+      }
+    }
+
+    this.patchState({ progress: 15, detail: `Fetching ${readyModelId} (.sdz)…` });
+    const sdzBytes = await this.fetchBytesWithProgress(modelUrl, pct => {
+      const mapped = 15 + Math.round(pct * 0.65);
+      this.patchState({ progress: mapped, detail: `Downloading ${readyModelId} (${pct}%)…` });
+    });
+    this.patchState({ progress: 85, detail: 'Compiling WebGPU shaders & uploading weights…' });
+    return mod.SdxWebRunner.from_sdz_bytes(sdzBytes, planEntry);
   }
 
   private async ensureModelPrepared(modelId: string): Promise<string> {

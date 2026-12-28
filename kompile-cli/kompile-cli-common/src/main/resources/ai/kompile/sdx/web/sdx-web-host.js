@@ -84,7 +84,42 @@ async function loadFromBytes(bytes, label = 'model.sdz', planEntry = 'plan.bin')
   return summary;
 }
 
+async function loadFromRangeReader(totalLen, readRange, label = 'model.sdz', planEntry = 'plan.bin') {
+  setStatus(`Streaming ${label} (${(totalLen / (1024 * 1024)).toFixed(1)} MB) into WebGPU...`);
+  runBtn.disabled = true;
+  await ensureInit();
+  const t0 = performance.now();
+  runner = await SdxWebRunner.from_sdz_range_reader(totalLen, readRange, planEntry, (pct, detail) => {
+    setStatus(`${detail} (${pct}%)`);
+  });
+  const t1 = performance.now();
+  summary = JSON.parse(runner.plan_summary_json());
+  log(`Initialized WebGPU session in ${(t1 - t0).toFixed(1)} ms`);
+  log(JSON.stringify(summary, null, 2));
+  runBtn.disabled = false;
+  return summary;
+}
+
 async function loadFromUrl(url, planEntry = 'plan.bin') {
+  setStatus(`Probing ${url}...`);
+  if (typeof SdxWebRunner.from_sdz_range_reader === 'function') {
+    const head = await fetch(url, { method: 'HEAD' });
+    if (head.ok) {
+      const totalLen = Number(head.headers.get('content-length') || '0');
+      const acceptRanges = (head.headers.get('accept-ranges') || '').toLowerCase();
+      if (totalLen > 0 && (!acceptRanges || acceptRanges.includes('bytes'))) {
+        const readRange = async (offset, length) => {
+          const end = offset + length - 1;
+          const resp = await fetch(url, { headers: { Range: `bytes=${offset}-${end}` } });
+          if (resp.status !== 206 && !(resp.status === 200 && offset === 0 && length === totalLen)) {
+            throw new Error(`HTTP ${resp.status} fetching range ${offset}-${end} from ${url}`);
+          }
+          return new Uint8Array(await resp.arrayBuffer());
+        };
+        return loadFromRangeReader(totalLen, readRange, url, planEntry);
+      }
+    }
+  }
   setStatus(`Fetching ${url}...`);
   const resp = await fetch(url);
   if (!resp.ok) {
@@ -166,8 +201,16 @@ fileInput.addEventListener('change', async () => {
   const file = fileInput.files?.[0];
   if (!file) return;
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    await loadFromBytes(bytes, file.name);
+    if (typeof SdxWebRunner.from_sdz_range_reader === 'function' && file.size > 0) {
+      await loadFromRangeReader(
+        file.size,
+        async (offset, length) => new Uint8Array(await file.slice(offset, offset + length).arrayBuffer()),
+        file.name
+      );
+    } else {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await loadFromBytes(bytes, file.name);
+    }
   } catch (err) {
     api.lastError = String(err);
     log(`ERROR: ${err}`);

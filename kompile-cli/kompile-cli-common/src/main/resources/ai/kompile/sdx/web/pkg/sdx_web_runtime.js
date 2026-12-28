@@ -16,7 +16,7 @@ export class SdxWebRunner {
         wasm.__wbg_sdxwebrunner_free(ptr, 0);
     }
     /**
-     * Instantiate a WebGPU session from an `.sdz` archive byte buffer.
+     * Instantiate a WebGPU session from an `.sdz` archive byte buffer (suitable for small models).
      * @param {Uint8Array | number[]} sdz_bytes
      * @param {string} plan_entry
      * @returns {Promise<SdxWebRunner>}
@@ -34,6 +34,24 @@ export class SdxWebRunner {
             throw e;
         }
         const ret = wasm.sdxwebrunner_from_sdz_bytes(ptr0, len0, ptr1, len1);
+        return ret;
+    }
+    /**
+     * Instantiate a WebGPU session by streaming an `.sdz` archive via an async byte-range callback
+     * `(offset: number, length: number) => Promise<Uint8Array>`.
+     * Supports multi-GB models (2.6 GB+ LLMs) without allocating a single monolithic ArrayBuffer
+     * or exceeding 32-bit WASM linear memory.
+     * @param {number} total_len
+     * @param {Function} read_range_fn
+     * @param {string} plan_entry
+     * @param {Function | null} [progress_cb]
+     * @returns {Promise<SdxWebRunner>}
+     */
+    static from_sdz_range_reader(total_len, read_range_fn, plan_entry, progress_cb) {
+        const val2 = +total_len;
+        const ptr0 = passStringToWasm0(plan_entry, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.sdxwebrunner_from_sdz_range_reader(val2, read_range_fn, ptr0, len0, isLikeNone(progress_cb) ? 0 : addToExternrefTable0(progress_cb));
         return ret;
     }
     /**
@@ -473,6 +491,10 @@ function __wbg_get_imports() {
             const ret = arg0.byteLength;
             return ret;
         },
+        __wbg_call_1ed2cbd31c4fe009: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            const ret = arg0.call(arg1, arg2, arg3);
+            return ret;
+        }, arguments); },
         __wbg_call_a3262fb19e5defc3: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = arg0.call(arg1, arg2);
             return ret;
@@ -566,6 +588,16 @@ function __wbg_get_imports() {
             let result;
             try {
                 result = arg0 instanceof WebAssembly.Memory;
+            } catch (_) {
+                result = false;
+            }
+            const ret = result;
+            return ret;
+        },
+        __wbg_instanceof_Promise_ae604348054a7a8a: function(arg0) {
+            let result;
+            try {
+                result = arg0 instanceof Promise;
             } catch (_) {
                 result = false;
             }
@@ -995,12 +1027,12 @@ function __wbg_get_imports() {
             arg0.writeBuffer(arg1, arg2, arg3, arg4, arg5);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 202, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 224, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 230, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 252, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h9a7296ae360459e4);
             return ret;
         },
