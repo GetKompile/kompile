@@ -20,12 +20,14 @@
   <a href="https://github.com/GetKompile/kompile/actions/workflows/pages.yml"><img src="https://github.com/GetKompile/kompile/actions/workflows/pages.yml/badge.svg" alt="Docs" /></a>
   <a href="https://github.com/GetKompile/kompile/actions/workflows/release-contracts.yml"><img src="https://github.com/GetKompile/kompile/actions/workflows/release-contracts.yml/badge.svg" alt="Release Contracts" /></a>
   <a href="https://github.com/GetKompile/kompile/releases"><img src="https://img.shields.io/github/v/release/GetKompile/kompile?include_prereleases&label=release" alt="Latest Release" /></a>
+  <a href="https://discord.gg/wjbxqVZFdF"><img src="https://img.shields.io/badge/Discord-Join%20Kompile-5865F2?logo=discord&logoColor=white" alt="Join Kompile Discord" /></a>
   <a href="https://www.apache.org/licenses/LICENSE-2.0"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="Apache-2.0 License" /></a>
 </p>
 
 <p align="center">
-  <a href="https://getkompile.github.io/kompile/"><strong>Get Started (Docs)</strong></a> ·
-  <a href="https://getkompile.github.io/kompile/concepts/memory-layer-for-other-harnesses">Peer-Synced Recall &amp; Search</a> ·
+  <a href="https://docs.getkompile.com/"><strong>Get Started (Docs)</strong></a> ·
+  <a href="https://discord.gg/wjbxqVZFdF"><strong>Discord</strong></a> ·
+  <a href="https://docs.getkompile.com/concepts/memory-layer-for-other-harnesses">Peer-Synced Recall &amp; Search</a> ·
   <a href="https://getkompile.github.io/kompile/krucible/">Krucible (Decision Support)</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics">Messy Data &amp; Catalogs</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/software-factories">24/7 Software Factories</a> ·

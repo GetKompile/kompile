@@ -106,7 +106,9 @@ export default defineConfig({
       }
     ],
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/GetKompile/kompile' }
+      { icon: 'github', link: 'https://github.com/GetKompile/kompile' },
+      { icon: 'discord', link: 'https://discord.gg/wjbxqVZFdF' },
+      { icon: 'linkedin', link: 'https://www.linkedin.com/company/getkompile/' }
     ]
   }
 })
