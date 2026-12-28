@@ -471,6 +471,30 @@ public final class WebPlanCompileSubprocessMain {
                         0L,
                         null,
                         true);
+                // GGUF in-graph dot_product_attention_v2 updates the [B, maxKvLen, H, D] KV cache
+                // in-place at cache_position, so the attention score width is maxKvLen (not maxKvLen + seqLen).
+                String causalMaskName = ioConfig.getCausalMaskName();
+                if (causalMaskName != null
+                        && scoring.containsKey(causalMaskName)
+                        && !ModelIOConfig.isOnnxMhaInPlaceKvCache(sd)) {
+                    INDArray oldMask = scoring.get(causalMaskName);
+                    if (oldMask != null && oldMask.rank() == 4 && oldMask.size(3) != maxKvLen) {
+                        INDArray fixedMask = Nd4j.valueArrayOf(
+                                new long[]{1, 1, seqLen, maxKvLen},
+                                (double) ModelIOConfig.MASK_FILL,
+                                DataType.FLOAT);
+                        for (int q = 0; q < seqLen; q++) {
+                            for (int k = 0; k <= q && k < maxKvLen; k++) {
+                                fixedMask.putScalar(new long[]{0, 0, q, k}, 0.0f);
+                            }
+                        }
+                        scoring.put(causalMaskName, fixedMask);
+                        try {
+                            oldMask.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
                 // Populate any recurrent state inputs (past_conv_state.*, past_gdn_state.*) alongside static KV.
                 for (String inName : sd.inputs()) {
                     if (scoring.containsKey(inName)) {
