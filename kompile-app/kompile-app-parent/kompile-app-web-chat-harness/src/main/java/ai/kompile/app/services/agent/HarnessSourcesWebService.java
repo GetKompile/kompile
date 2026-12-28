@@ -124,6 +124,7 @@ public class HarnessSourcesWebService {
     private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
     private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
     @Autowired(required = false) private HarnessAuthWebService authWorker;
+    @Autowired(required = false) private KompileCliHarnessClient harnessClient;
 
     @Autowired
     public HarnessSourcesWebService() {
@@ -2088,6 +2089,75 @@ public class HarnessSourcesWebService {
             String enableRuntimeLoraHooks,
             String idleUnloadMinutes,
             String maxResidentServers) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth,
+                pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
+                enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
+                activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                idleUnloadMinutes, maxResidentServers, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks,
+            String idleUnloadMinutes,
+            String maxResidentServers,
+            String maxNewTokens) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth,
+                pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
+                enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
+                activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                idleUnloadMinutes, maxResidentServers, maxNewTokens,
+                null, null, null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks,
+            String idleUnloadMinutes,
+            String maxResidentServers,
+            String maxNewTokens,
+            String speculativeDrafter,
+            String maxSpeculativeTokens,
+            String draftModelPath,
+            String decodeStrategy) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -2171,9 +2241,51 @@ public class HarnessSourcesWebService {
                 args.add("--max-resident-servers");
                 args.add(cleanPositiveOrAuto(maxResidentServers, "maxResidentServers"));
             }
+            if (maxNewTokens != null && !maxNewTokens.isBlank()) {
+                args.add("--max-output-tokens");
+                args.add(cleanTokenLimit(maxNewTokens, "maxNewTokens"));
+            }
+            if (speculativeDrafter != null && !speculativeDrafter.isBlank()) {
+                args.add("--speculative-drafter");
+                args.add(cleanSpeculativeDrafter(speculativeDrafter));
+            }
+            if (maxSpeculativeTokens != null && !maxSpeculativeTokens.isBlank()) {
+                args.add("--max-speculative-tokens");
+                args.add(cleanTokenLimit(maxSpeculativeTokens, "maxSpeculativeTokens"));
+            }
+            if (draftModelPath != null && !draftModelPath.isBlank()) {
+                args.add("--draft-model");
+                args.add(cleanValue(draftModelPath, "draftModelPath"));
+            }
+            if (decodeStrategy != null && !decodeStrategy.isBlank()) {
+                args.add("--decode-strategy");
+                args.add(cleanDecodeStrategy(decodeStrategy));
+            }
         }
         args.add("--json");
-        return runJson(args);
+        ObjectNode result = runJson(args);
+        if (harnessClient != null) {
+            harnessClient.invalidateAllCaches();
+        }
+        return result;
+    }
+
+    private static String cleanSpeculativeDrafter(String raw) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(default|auto|mtp_auto|mtp|ngram|draft|none|off|disabled)")) {
+            throw new IllegalArgumentException(
+                    "speculativeDrafter must be default, AUTO, MTP_AUTO, MTP, NGRAM, DRAFT, or NONE");
+        }
+        return trimmed;
+    }
+
+    private static String cleanDecodeStrategy(String raw) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(default|auto|greedy|sample|speculative)")) {
+            throw new IllegalArgumentException(
+                    "decodeStrategy must be default, AUTO, GREEDY, SAMPLE, or SPECULATIVE");
+        }
+        return trimmed;
     }
 
     private static String cleanKvQuantFormatOrAuto(String raw, String field) {

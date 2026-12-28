@@ -1,0 +1,44 @@
+# Kompile
+
+> Open-source (Apache-2.0), local-first harness to standardize operating AI agent fleets at scale across grounded knowledge work & research (knowledge graphs, ontologies, hybrid reasoning, reasoning traces), data collection & ingestion, coding & software delivery, and local model execution.
+
+## Machine-Readable Exports & Agent Files
+
+- [Full Documentation Export (llms-full.txt)](https://docs.getkompile.com/llms-full.txt): Single-file Markdown export of Kompile's core quickstarts, harness guides, hybrid reasoning, reasoning traces, graph benchmarks, and spin docs.
+- [Agent Skill (SKILL.md)](https://docs.getkompile.com/SKILL.md): Concise operating contract for AI agents using Kompile.
+- [MCP Manifest (.well-known/mcp.json)](https://docs.getkompile.com/.well-known/mcp.json): Machine-readable discovery manifest for Kompile's MCP server.
+- [Krucible Docs (llms.txt)](https://krucible.getkompile.com/llms.txt): Dedicated messy-data & catalog decision workbench spin.
+
+## Start Here & Ecosystem
+
+- [Kompile Home](https://docs.getkompile.com/): Standardize how you operate AI agent fleets at scale across grounded knowledge work & research, data collection, coding, and local model execution.
+- [Quick Start](https://docs.getkompile.com/getting-started/): Two-folder mental model (~/.kompile and <project>/.kompile), install, onboard, and first session in under 5 minutes.
+- [Quickstarts by Audience](https://docs.getkompile.com/getting-started/quickstarts): Setup guides for Codex, Claude Code, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, and Local Models.
+- [Modular Companion Apps](https://docs.getkompile.com/getting-started/companion-modules): Install local-runtime, Coding Tools (:8084), Contextual Intelligence (:8083), Crawl Manager (:8082), and Model Staging (:8090).
+- [Why Kompile (vs. Alternatives)](https://docs.getkompile.com/concepts/why-kompile): Comparison against standalone CLIs, hosted memory SaaS, cloud factories, and IT MCP gateways.
+- [Changelog](https://docs.getkompile.com/changelog): Dated release notes and major platform/benchmark milestones.
+
+## Harness, Coding Workbench, Guardrails & Peers
+
+- [Harness Overview](https://docs.getkompile.com/concepts/harness): CLI, Web Harness (:8081), Enforcer, Judge, subagent budgets, and peer sync.
+- [Computer Use (Desktop, Browser & Phone)](https://docs.getkompile.com/concepts/computer-use): Permission-gated desktop, browser, Android phone, and paired remote PC control with live Web viewing, standardized v1 replays, and built-in grounding & safety evals.
+- [Coding Tools (:8084)](https://docs.getkompile.com/coding/): Dedicated PR/diff, staged-draft, Code Index, and Test Milestone review UI.
+- [Peer-Synced Recall & Local Search](https://docs.getkompile.com/concepts/memory-layer-for-other-harnesses): Local hybrid recall synced across machines over pinned mTLS or S3/R2.
+- [MCP Tools & Integration](https://docs.getkompile.com/mcp/): Model Context Protocol stdio and local HTTP server exposing Kompile tools to external agents.
+- [CLI & Slash Commands](https://docs.getkompile.com/cli/): Kompile CLI reference and interactive slash commands.
+
+## Hybrid Reasoning, Reasoning Traces, Graphs & Spins (Krucible · Kronicle)
+
+- [End-to-End: Small Local Model + Knowledge Graph + Hybrid Reasoning](https://docs.getkompile.com/getting-started/small-model-local-reasoning): Complete local pipeline pairing a small open-weight model via local-runtime with document/table crawling, .kgraph construction, hybrid reasoning, proof traces, and decision support.
+- [Hybrid Reasoning](https://docs.getkompile.com/concepts/hybrid-reasoning): Neuro-symbolic verification loop uniting deductive logic, OWL-RL ontologies, fuzzy types, PSL/HL-MRF, MEBN/Bayes, Subjective Logic fusion, QBAF dialectical adjudication, and quantitative models via MCP tools.
+- [Reasoning Traces & Explainability](https://docs.getkompile.com/concepts/reasoning-traces): Unified proof-tree model, 11 step kinds, PSL rule forces, QBAF rebuttals, deterministic gap analysis, W3C PROV lineage, and MCP inspection tools.
+- [Knowledge Graphs & Grounded Reasoning](https://docs.getkompile.com/concepts/graphs-and-reasoning): Portable .kgraph containers, five-step golden path, ontologies & fuzzy types, deployment tiers, and 118-suite benchmark highlights.
+- [Ontologies, Type Schemas & Fuzzy Types](https://docs.getkompile.com/concepts/ontologies-and-type-schemas): Declarative type schemas, OWL-RL axioms, crisp vs. graded fuzzy memberships, monotonic inheritance, and conformance audits.
+- [Running Evaluations (kompile eval)](https://docs.getkompile.com/concepts/running-evals): How to run Kompile native evaluations across CLI (kompile eval), chat (/eval), MCP (builtin_eval / eval), and Web UI (/#/evals), how paired arms & scoring work, and full 11-family suite coverage.
+- [Graph & Grounded RAG Benchmarks (118 Suites)](https://docs.getkompile.com/concepts/graph-benchmarks): Full 118-suite scoreboard (112 RAG/Graph/OfficeQA + 6 Memory), 11-domain findings, and mode-selection playbook.
+- [Large-Scale Data Wrangling & Catalogs](https://docs.getkompile.com/getting-started/data-wrangling-and-logistics): Organizing high-volume SKUs, parts, supplier spreadsheets, PDFs, invoices, and ERP exports.
+- [Krucible (Messy Catalogs & Ops Data)](https://docs.getkompile.com/krucible/): Plain-English analyst workbench for product catalogs, parts/SKUs, Excel, PDFs, and 11 read-only ERPs.
+- [Kronicle (Personal Brain & Knowledge Recorder)](https://docs.getkompile.com/kronicle/): Local-first voice memos, notes, clippings, and emergent personal graphs.
+- [Local Models & local-runtime](https://docs.getkompile.com/local-models/): Zero-server local embeddings, OCR/VLM, and open-weight model serving.
+- [Underneath the Hood: How the Engine Works](https://docs.getkompile.com/under-the-hood/): Underlying infrastructure: local runtime architecture, DSP compilation & backends, MCP server architecture, embeddable AOT mobile harness, app persona boundaries, distributed crawls, and .kgraph portability.
+- [Embeddable AOT Mobile Harness (Android & iOS)](https://docs.getkompile.com/concepts/mobile-embeddable-harness): Embed Kompile ahead-of-time compiled native harness (Android .so and iOS XCFramework) in your own apps via the 14-function kmh_* C ABI and poll-based hostTools bridge.

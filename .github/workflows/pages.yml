@@ -44,7 +44,12 @@ jobs:
       - name: Build VitePress site
         working-directory: docs
         env:
-          DOCS_BASE: /kompile/
+          DOCS_BASE: /
+          DOCS_SITE_URL: https://docs.getkompile.com
+          DOCS_SITE_ORIGIN: https://docs.getkompile.com
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.VITE_POSTHOG_HOST }}
+          VITE_POSTHOG_REGION: ${{ vars.VITE_POSTHOG_REGION }}
         run: npm run build
 
       - name: Upload Pages artifact

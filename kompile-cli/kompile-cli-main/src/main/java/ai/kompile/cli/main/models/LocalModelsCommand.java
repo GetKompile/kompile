@@ -148,6 +148,26 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: maximum local models kept loaded concurrently before auto-evicting the oldest (default: 1, or 'auto').")
     private String maxResidentServers;
 
+    @CommandLine.Option(names = {"--max-output-tokens", "--max-new-tokens"},
+            description = "For config: default max output tokens per turn (e.g. 8192, 16k, or 'auto').")
+    private String maxNewTokens;
+
+    @CommandLine.Option(names = "--speculative-drafter",
+            description = "For config: speculative decoding drafter (AUTO | MTP_AUTO | MTP | NGRAM | DRAFT | NONE | default).")
+    private String speculativeDrafter;
+
+    @CommandLine.Option(names = "--max-speculative-tokens",
+            description = "For config: speculative draft window width K (0..16, or 'auto'/'default').")
+    private String maxSpeculativeTokens;
+
+    @CommandLine.Option(names = "--draft-model",
+            description = "For config: local model ID or path to draft decoder for DRAFT/AUTO speculation (or 'none').")
+    private String draftModelPath;
+
+    @CommandLine.Option(names = "--decode-strategy",
+            description = "For config: decode strategy override (AUTO | GREEDY | SAMPLE | SPECULATIVE | default).")
+    private String decodeStrategy;
+
     @CommandLine.Option(names = "--adapter-id",
             description = "For adapters: runtime LoRA adapter identifier to hot-load.")
     private String adapterId;
@@ -306,6 +326,34 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For training/abliteration: max sequence length.")
     private Integer maxSeqLength;
 
+    @CommandLine.Option(names = {"--max-tokens", "--max-tokens-per-batch"},
+            description = "For training/alignment/distillation/pretrain: token budget cap per batch (0 = auto batchSize * maxSeqLength).")
+    private Integer maxTokensPerBatch;
+
+    @CommandLine.Option(names = "--dsp", negatable = true,
+            description = "For training/alignment/distillation/pretrain: enable or disable DynamicShapePlan (DSP) training execution (default: true).")
+    private Boolean dspEnabled;
+
+    @CommandLine.Option(names = "--dsp-mode",
+            description = "For training: DSP GraphExecutionMode (AUTO | SLOT_BY_SLOT | CUDA_GRAPHS | TRITON | VULKAN | METAL | ONEDNN | PORTABLE_REPLAY).")
+    private String dspExecutionMode;
+
+    @CommandLine.Option(names = "--bucket-strategy",
+            description = "For training: sequence length bucketing across batches (BUCKETED | FIXED | DYNAMIC).")
+    private String bucketStrategy;
+
+    @CommandLine.Option(names = "--seq-bucket-size",
+            description = "For training: sequence length bucket stride in tokens when --bucket-strategy=BUCKETED (default: 64).")
+    private Integer seqBucketSize;
+
+    @CommandLine.Option(names = "--plan-management",
+            description = "For training: DSP plan management policy across batch shapes (BUCKET_GROUPED | STRICT_SINGLE_PLAN | AUTO).")
+    private String dspPlanManagement;
+
+    @CommandLine.Option(names = "--max-cached-plans",
+            description = "For training: max resident DSP shape plans before resetting on shape transitions (default: 3).")
+    private Integer maxCachedPlans;
+
     @CommandLine.Option(names = "--method",
             description = "For abliterate: PROJECTED | DIFF_IN_MEANS | PCA.")
     private String abliterationMethod;
@@ -401,6 +449,14 @@ public final class LocalModelsCommand implements Callable<Integer> {
     @CommandLine.Option(names = "--placement",
             description = "For workflows: compute placement override (e.g. gpu, cpu, gpu:0).")
     private String placement;
+
+    @CommandLine.Option(names = "--post-train-json",
+            description = "For workflows/datasets/pipeline: inline JSON object or @/path/to/spec.json with post-training options.")
+    private String postTrainJson;
+
+    @CommandLine.Option(names = "--chat-template",
+            description = "For inspect-dataset/curate-dataset/workflows: AUTO | CHATML | QWEN | LLAMA3 | MISTRAL | ALPACA | RAW.")
+    private String chatTemplate;
 
     @CommandLine.Option(names = "--mode", defaultValue = "auto",
             description = "For audio: execution mode (auto | local | peer | staging). Default: ${DEFAULT-VALUE}")
@@ -607,6 +663,79 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             baseModelId, workflowTag, adapterOnly, tags);
                 }
                 case "workflows", "workflow-catalog" -> ModelWorkflowService.catalog(home, installRoot);
+                case "datasets", "list-datasets" -> PostTrainDatasetService.listDatasets(home);
+                case "inspect-dataset" -> {
+                    String dsTarget = (target != null && !target.isBlank()) ? target.trim()
+                            : (datasetPath != null && !datasetPath.isBlank() ? datasetPath.trim() : null);
+                    if (dsTarget == null) {
+                        throw new IllegalArgumentException("Usage: kompile local-models inspect-dataset <path-or-dataset-id> [--chat-template CHATML] [--limit 5]");
+                    }
+                    yield PostTrainDatasetService.inspectDataset(home, dsTarget, chatTemplate, limit > 0 ? Math.min(limit, 20) : 5);
+                }
+                case "curate-dataset" -> {
+                    JsonNode spec = parseJsonOrFile(postTrainJson);
+                    PostTrainDatasetService.CurateRequest creq = new PostTrainDatasetService.CurateRequest(
+                            spec != null && spec.has("name") ? spec.path("name").asText() : (target != null ? target.trim() : outputModelId),
+                            spec != null && spec.has("sourcePath") ? spec.path("sourcePath").asText(null) : datasetPath,
+                            spec != null && spec.has("fromSessions") ? spec.path("fromSessions").asText(null) : fromSessions,
+                            spec != null && spec.has("chatTemplate") ? spec.path("chatTemplate").asText(null) : chatTemplate,
+                            spec != null && spec.has("deduplicate") ? spec.get("deduplicate").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("includeToolCalls") ? spec.get("includeToolCalls").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("includeThinking") ? spec.get("includeThinking").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("requireAssistant") ? spec.get("requireAssistant").asBoolean() : Boolean.TRUE,
+                            spec != null && spec.has("minChars") ? spec.get("minChars").asInt() : null,
+                            spec != null && spec.has("maxChars") ? spec.get("maxChars").asInt() : null,
+                            spec != null && spec.has("valSplitRatio") ? spec.get("valSplitRatio").asDouble() : 0.1,
+                            spec != null && spec.has("seed") ? spec.get("seed").asLong() : 42L,
+                            tags
+                    );
+                    yield PostTrainDatasetService.curateDataset(home, creq);
+                }
+                case "pipeline", "run-pipeline" -> {
+                    JsonNode spec = parseJsonOrFile(postTrainJson != null ? postTrainJson : target);
+                    if (spec == null) {
+                        throw new IllegalArgumentException("Usage: kompile local-models pipeline --post-train-json <json-or-@file>");
+                    }
+                    yield ModelWorkflowService.startPipeline(home, installRoot, spec);
+                }
+                case "compare-jobs" -> {
+                    String rawIds = target != null && !target.isBlank() ? target.trim() : "";
+                    java.util.List<String> ids = new java.util.ArrayList<>();
+                    for (String part : rawIds.split(",")) {
+                        if (!part.isBlank()) ids.add(part.trim());
+                    }
+                    if (secondTarget != null && !secondTarget.isBlank()) ids.add(secondTarget.trim());
+                    yield ModelWorkflowService.compareJobs(home, ids);
+                }
+                case "environments", "list-environments" -> ModelWorkflowService.listEnvironments(home);
+                case "save-environment" -> {
+                    JsonNode spec = parseJsonOrFile(postTrainJson != null ? postTrainJson : target);
+                    if (spec == null) {
+                        throw new IllegalArgumentException("Usage: kompile local-models save-environment --post-train-json <json-or-@file>");
+                    }
+                    yield ModelWorkflowService.saveEnvironment(home, spec);
+                }
+                case "delete-environment" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models delete-environment <env-id>");
+                    }
+                    yield ModelWorkflowService.deleteEnvironment(home, target.trim());
+                }
+                case "test-environment" -> {
+                    JsonNode req = parseJsonOrFile(postTrainJson);
+                    if (req == null) {
+                        com.fasterxml.jackson.databind.node.ObjectNode obj = ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode();
+                        if (target != null && !target.isBlank()) obj.put("envId", target.trim());
+                        req = obj;
+                    }
+                    yield ModelWorkflowService.testEnvironment(home, req);
+                }
+                case "trajectories", "job-trajectories" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models trajectories <job-id>");
+                    }
+                    yield ModelWorkflowService.getJobTrajectories(home, target.trim());
+                }
                 case "finetune", "fine-tune", "sft",
                      "abliterate", "abliteration",
                      "align", "alignment",
@@ -733,6 +862,31 @@ public final class LocalModelsCommand implements Callable<Integer> {
             throw new IllegalArgumentException("Usage: kompile local-models " + act + " <model-id> [options]");
         }
         boolean effMerge = !adapterOnly && mergeAdapter;
+        java.util.Map<String, Object> ptOpts = new java.util.LinkedHashMap<>(parseJsonMapOrFile(postTrainJson));
+        if (chatTemplate != null && !chatTemplate.isBlank()) {
+            ptOpts.putIfAbsent("chatTemplate", chatTemplate);
+        }
+        if (maxTokensPerBatch != null && maxTokensPerBatch >= 0) {
+            ptOpts.put("maxTokensPerBatch", maxTokensPerBatch);
+        }
+        if (dspEnabled != null) {
+            ptOpts.put("dspEnabled", dspEnabled);
+        }
+        if (dspExecutionMode != null && !dspExecutionMode.isBlank()) {
+            ptOpts.put("dspExecutionMode", dspExecutionMode.trim());
+        }
+        if (bucketStrategy != null && !bucketStrategy.isBlank()) {
+            ptOpts.put("bucketStrategy", bucketStrategy.trim());
+        }
+        if (seqBucketSize != null && seqBucketSize > 0) {
+            ptOpts.put("seqBucketSize", seqBucketSize);
+        }
+        if (dspPlanManagement != null && !dspPlanManagement.isBlank()) {
+            ptOpts.put("dspPlanManagement", dspPlanManagement.trim());
+        }
+        if (maxCachedPlans != null && maxCachedPlans > 0) {
+            ptOpts.put("maxCachedPlans", maxCachedPlans);
+        }
         ModelWorkflowService.WorkflowRequest req = new ModelWorkflowService.WorkflowRequest(
                 act,
                 modelTarget,
@@ -777,7 +931,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 heapSize,
                 null,
                 placement,
-                null
+                null,
+                ptOpts.isEmpty() ? null : ptOpts
         );
         if (progressJsonl) {
             var mapper = JsonUtils.standardMapper();
@@ -793,6 +948,24 @@ public final class LocalModelsCommand implements Callable<Integer> {
             return res;
         }
         return ModelWorkflowService.startWorkflow(home, installRoot, req, null);
+    }
+
+    private static JsonNode parseJsonOrFile(String raw) throws java.io.IOException {
+        if (raw == null || raw.isBlank()) return null;
+        String trimmed = raw.trim();
+        var mapper = JsonUtils.standardMapper();
+        if (trimmed.startsWith("@")) {
+            Path p = Path.of(trimmed.substring(1));
+            return mapper.readTree(p.toFile());
+        }
+        return mapper.readTree(trimmed);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<String, Object> parseJsonMapOrFile(String raw) throws java.io.IOException {
+        JsonNode node = parseJsonOrFile(raw);
+        if (node == null || !node.isObject()) return java.util.Collections.emptyMap();
+        return JsonUtils.standardMapper().convertValue(node, java.util.LinkedHashMap.class);
     }
 
     private ObjectNode handleAudioAction(Path home, Path installRoot) throws Exception {
@@ -892,7 +1065,12 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || asyncDetokenization != null
                 || runtimeLoraHooks != null
                 || idleUnloadMinutes != null
-                || maxResidentServers != null;
+                || maxResidentServers != null
+                || maxNewTokens != null
+                || speculativeDrafter != null
+                || maxSpeculativeTokens != null
+                || draftModelPath != null
+                || decodeStrategy != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -934,6 +1112,19 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     ? LocalModelRuntimeConfig.parseTokenSetting(idleUnloadMinutes) : null;
             Integer reqMaxResidentServers = maxResidentServers != null
                     ? LocalModelRuntimeConfig.parsePositiveIntSetting(maxResidentServers, "maxResidentServers") : null;
+            Integer reqMaxNewTokens = maxNewTokens != null
+                    ? LocalModelRuntimeConfig.parseTokenSetting(maxNewTokens) : null;
+            if (reqMaxNewTokens != null && reqMaxNewTokens <= 0) {
+                throw new IllegalArgumentException("maxNewTokens must be > 0 or 'auto'");
+            }
+            String reqSpecDrafter = speculativeDrafter != null
+                    ? LocalModelRuntimeConfig.parseSpeculativeDrafterSetting(speculativeDrafter) : null;
+            Integer reqSpecTokens = maxSpeculativeTokens != null
+                    ? LocalModelRuntimeConfig.parseMaxSpeculativeTokensSetting(maxSpeculativeTokens) : null;
+            String reqDraftModel = draftModelPath != null
+                    ? LocalModelRuntimeConfig.parseDraftModelPathSetting(draftModelPath) : null;
+            String reqDecodeStrategy = decodeStrategy != null
+                    ? LocalModelRuntimeConfig.parseDecodeStrategySetting(decodeStrategy) : null;
             updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
                     new LocalModelRuntimeConfig.RuntimePatch(
                             reqPrefill, maxPrefill != null,
@@ -954,7 +1145,12 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqAsyncDetok, asyncDetokenization != null,
                             reqRuntimeLora, runtimeLoraHooks != null,
                             reqIdleUnloadMinutes, idleUnloadMinutes != null,
-                            reqMaxResidentServers, maxResidentServers != null));
+                            reqMaxResidentServers, maxResidentServers != null,
+                            reqMaxNewTokens, maxNewTokens != null,
+                            reqSpecDrafter, speculativeDrafter != null,
+                            reqSpecTokens, maxSpeculativeTokens != null,
+                            reqDraftModel, draftModelPath != null,
+                            reqDecodeStrategy, decodeStrategy != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);

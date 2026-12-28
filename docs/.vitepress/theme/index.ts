@@ -5,6 +5,7 @@ import InstallWidget from './components/InstallWidget.vue'
 import CommunityCtaNav from './components/CommunityCtaNav.vue'
 import CommunityCtaBanner from './components/CommunityCtaBanner.vue'
 import DocsVersionMeta from './components/DocsVersionMeta.vue'
+import { initDocsPostHog } from './posthog'
 import './custom.css'
 import './cta.css'
 
@@ -17,7 +18,8 @@ export default {
       'doc-after': () => h(CommunityCtaBanner)
     })
   },
-  enhanceApp({ app }) {
+  enhanceApp({ app, router }) {
     app.component('InstallWidget', InstallWidget)
+    initDocsPostHog(router, 'kompile_docs')
   }
 } satisfies Theme

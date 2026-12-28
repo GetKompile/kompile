@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitepress'
 
-const base = process.env.LIBRARY_DOCS_BASE || '/kompile-library/'
+const base = process.env.LIBRARY_DOCS_BASE || '/'
+const siteOrigin = (process.env.LIBRARY_DOCS_ORIGIN || 'https://library.getkompile.com').replace(/\/+$/, '')
 
 export default defineConfig({
   lang: 'en-US',
@@ -11,6 +12,9 @@ export default defineConfig({
   cleanUrls: true,
   lastUpdated: true,
   ignoreDeadLinks: true,
+  sitemap: {
+    hostname: `${siteOrigin}${base}`
+  },
 
   rewrites: {
     ':dir/README.md': ':dir/index.md',

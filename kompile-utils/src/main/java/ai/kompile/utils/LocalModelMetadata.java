@@ -54,6 +54,12 @@ public final class LocalModelMetadata {
             "model_max_length",
             "context_length");
 
+    private static final List<String> MTP_LAYER_CONFIG_KEYS = List.of(
+            "mtp_num_hidden_layers",
+            "num_nextn_predict_layers",
+            "num_mtp_layers",
+            "nextn_predict_layers");
+
     private static final Map<String, CachedControls> TEMPLATE_CACHE = new ConcurrentHashMap<>();
 
     private LocalModelMetadata() {
@@ -82,15 +88,15 @@ public final class LocalModelMetadata {
         public boolean defaultThinkingEnabled() {
             if (ENABLED.equals(defaultValue)) return true;
             if (DISABLED.equals(defaultValue) || defaultValue.isEmpty()) return false;
-            String lower = defaultValue.toLowerCase(Locale.ROOT);
-            return !"none".equals(lower) && !"off".equals(lower) && !"false".equals(lower);
+            return !isOffLevel(defaultValue);
         }
 
         /** Selectable values: thinking off plus each level, or on/off for a bare switch. */
         public List<String> values() {
             List<String> values = new ArrayList<>();
             if (!efforts.isEmpty()) {
-                if (toggleArgument != null) values.add(DISABLED);
+                boolean hasOffEffort = efforts.stream().anyMatch(ThinkingControls::isOffLevel);
+                if (toggleArgument != null && !hasOffEffort) values.add(DISABLED);
                 values.addAll(efforts);
             } else if (toggleArgument != null) {
                 values.add(ENABLED);
@@ -129,11 +135,21 @@ public final class LocalModelMetadata {
             Map<String, Object> arguments = new LinkedHashMap<>();
             if (ENABLED.equals(matched) || DISABLED.equals(matched)) {
                 arguments.put(toggleArgument, ENABLED.equals(matched));
+            } else if (isOffLevel(matched)) {
+                if (toggleArgument != null) arguments.put(toggleArgument, false);
+                arguments.put(effortArgument, matched);
             } else {
                 if (toggleArgument != null) arguments.put(toggleArgument, true);
                 arguments.put(effortArgument, matched);
             }
             return Map.copyOf(arguments);
+        }
+
+        private static boolean isOffLevel(String level) {
+            if (level == null) return false;
+            String lower = level.trim().toLowerCase(Locale.ROOT);
+            return "none".equals(lower) || "off".equals(lower)
+                    || "disabled".equals(lower) || "false".equals(lower);
         }
 
         /**
@@ -166,25 +182,37 @@ public final class LocalModelMetadata {
     public record ModelInfo(
             ThinkingControls thinking,
             int contextLength,
-            Boolean supportsImageInput) {
-        public static final ModelInfo EMPTY = new ModelInfo(ThinkingControls.NONE, 0, null);
+            Boolean supportsImageInput,
+            int mtpPredictorLayers) {
+        public static final ModelInfo EMPTY = new ModelInfo(ThinkingControls.NONE, 0, null, 0);
+
+        public ModelInfo(ThinkingControls thinking, int contextLength, Boolean supportsImageInput) {
+            this(thinking, contextLength, supportsImageInput, 0);
+        }
 
         public ModelInfo {
             thinking = thinking == null ? ThinkingControls.NONE : thinking;
             contextLength = Math.max(0, contextLength);
+            mtpPredictorLayers = Math.max(0, mtpPredictorLayers);
+        }
+
+        /** Whether this local model artifact declares or contains bundled NextN/MTP speculative layers. */
+        public boolean hasBundledMtp() {
+            return mtpPredictorLayers > 0;
         }
     }
 
     private record CachedControls(long modified, long size, ThinkingControls controls) {
     }
 
-    /** Inspect a local model file or directory for thinking controls, context length, and vision assets. */
+    /** Inspect a local model file or directory for thinking controls, context length, vision assets, and MTP layers. */
     public static ModelInfo inspectLocation(Path location) {
         if (location == null) return ModelInfo.EMPTY;
         ThinkingControls controls = thinkingForLocation(location);
         int contextLength = readContextLength(location);
         Boolean imageInput = detectImageInputSupport(location);
-        return new ModelInfo(controls, contextLength, imageInput);
+        int mtpLayers = detectBundledMtpLayers(location);
+        return new ModelInfo(controls, contextLength, imageInput, mtpLayers);
     }
 
     /** Thinking controls declared by the chat template kept with {@code location}, cached per file. */
@@ -315,6 +343,92 @@ public final class LocalModelMetadata {
             // Unknown
         }
         return null;
+    }
+
+    /**
+     * Detects bundled NextN/MTP speculative predictor layer count from a GGUF header/tensors,
+     * HuggingFace {@code config.json} ({@code mtp_num_hidden_layers} / {@code num_nextn_predict_layers}),
+     * or {@code model.safetensors.index.json}. Returns {@code 0} when no MTP layers are detected.
+     */
+    public static int detectBundledMtpLayers(Path location) {
+        if (location == null) return 0;
+        if (Files.isRegularFile(location) && isGguf(location)) {
+            int fromGguf = readMtpLayersFromGguf(location);
+            if (fromGguf > 0) return fromGguf;
+        }
+        Path directory = Files.isDirectory(location) ? location : location.toAbsolutePath().getParent();
+        if (directory == null || !Files.isDirectory(directory)) return 0;
+        Path configJson = directory.resolve("config.json");
+        if (Files.isRegularFile(configJson)) {
+            try {
+                int fromConfig = extractMtpLayersFromConfigJson(Files.readString(configJson));
+                if (fromConfig > 0) return fromConfig;
+            } catch (IOException ignored) {
+                // Best effort
+            }
+        }
+        Path gguf = findGgufInDirectory(directory);
+        if (gguf != null) {
+            int fromGguf = readMtpLayersFromGguf(gguf);
+            if (fromGguf > 0) return fromGguf;
+        }
+        Path stIndex = directory.resolve("model.safetensors.index.json");
+        if (Files.isRegularFile(stIndex)) {
+            try {
+                String indexContent = Files.readString(stIndex);
+                if (indexContent.contains("\"mtp.") || indexContent.contains(".nextn.")
+                        || indexContent.contains("\"model.mtp.")) {
+                    return 1;
+                }
+            } catch (IOException ignored) {
+                // Best effort
+            }
+        }
+        return 0;
+    }
+
+    private static int readMtpLayersFromGguf(Path gguf) {
+        Optional<GgufMetadataReader.GgufTypeInfo> infoOpt = GgufMetadataReader.inspect(gguf);
+        if (infoOpt.isEmpty()) return 0;
+        GgufMetadataReader.GgufTypeInfo info = infoOpt.get();
+        if (info.nextnPredictLayers() != null && info.nextnPredictLayers() > 0) {
+            return info.nextnPredictLayers();
+        }
+        return info.hasNextnTensors() ? 1 : 0;
+    }
+
+    static int extractMtpLayersFromConfigJson(String json) {
+        if (json == null || json.isBlank()) return 0;
+        int textConfigKey = findJsonKey(json, "text_config", 0);
+        if (textConfigKey >= 0) {
+            int colon = skipWhitespace(json, textConfigKey);
+            if (colon < json.length() && json.charAt(colon) == ':') {
+                int objStart = skipWhitespace(json, colon + 1);
+                if (objStart < json.length() && json.charAt(objStart) == '{') {
+                    int objEnd = findMatchingDelimiter(json, objStart, '{', '}');
+                    if (objEnd > objStart) {
+                        int nested = extractFirstSmallPositiveInt(json.substring(objStart, objEnd + 1), MTP_LAYER_CONFIG_KEYS);
+                        if (nested > 0) return nested;
+                    }
+                }
+            }
+        }
+        return extractFirstSmallPositiveInt(json, MTP_LAYER_CONFIG_KEYS);
+    }
+
+    private static int extractFirstSmallPositiveInt(String json, List<String> keys) {
+        for (String key : keys) {
+            Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*([0-9]{1,3})\\b").matcher(json);
+            if (m.find()) {
+                try {
+                    int parsed = Integer.parseInt(m.group(1));
+                    if (parsed > 0) return parsed;
+                } catch (NumberFormatException ignored) {
+                    // Try next key
+                }
+            }
+        }
+        return 0;
     }
 
     /** Parse thinking controls declared by one Jinja chat template string. */
@@ -583,29 +697,51 @@ public final class LocalModelMetadata {
                 || Pattern.compile(variable + "\\s*\\|\\s*default\\b").matcher(jinja).find();
     }
 
-    /** Literal level strings the template compares {@code name} against, in template order. */
-    private static List<String> comparedLevels(String jinja, String name) {
-        String variable = variable(name);
-        Set<String> levels = new LinkedHashSet<>();
-        Matcher equal = Pattern.compile(variable + "\\s*(?:==|!=)\\s*(['\"])" + LEVEL + "\\1").matcher(jinja);
-        while (equal.find()) levels.add(equal.group(2));
-        Matcher membership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s*[\\[(]([^\\])]+)[\\])]").matcher(jinja);
-        while (membership.find()) {
-            Matcher item = Pattern.compile("(['\"])" + LEVEL + "\\1").matcher(membership.group(1));
-            while (item.find()) levels.add(item.group(2));
+    /** Local template variables assigned directly from caller argument {@code name}. */
+    private static List<String> derivedVariables(String jinja, String name) {
+        Set<String> names = new LinkedHashSet<>();
+        names.add(name);
+        Matcher alias = Pattern.compile("\\bset\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*" + variable(name))
+                .matcher(jinja);
+        while (alias.find()) {
+            names.add(alias.group(1));
         }
-        // Handle dict-map lookup tables such as Muse Glimmer's:
-        // set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
-        // if reasoning_effort in reasoning_effort_map
-        Matcher mapMembership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s+([A-Za-z_][A-Za-z0-9_]*)").matcher(jinja);
-        while (mapMembership.find()) {
-            String mapName = mapMembership.group(1);
-            Matcher mapDef = Pattern.compile("\\bset\\s+" + Pattern.quote(mapName) + "\\s*=\\s*\\{([^}]+)}")
-                    .matcher(jinja);
-            while (mapDef.find()) {
-                Matcher key = Pattern.compile("(['\"])" + LEVEL + "\\1\\s*:").matcher(mapDef.group(1));
-                while (key.find()) levels.add(key.group(2));
+        return List.copyOf(names);
+    }
+
+    /** Literal level strings the template compares {@code name} (or its aliases) against, in template order. */
+    private static List<String> comparedLevels(String jinja, String name) {
+        List<String> targets = derivedVariables(jinja, name);
+        Set<String> enumLevels = new LinkedHashSet<>();
+        for (String target : targets) {
+            String variable = variable(target);
+            Matcher membership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s*[\\[(]([^\\])]+)[\\])]").matcher(jinja);
+            while (membership.find()) {
+                Matcher item = Pattern.compile("(['\"])" + LEVEL + "\\1").matcher(membership.group(1));
+                while (item.find()) enumLevels.add(item.group(2));
             }
+            // Handle dict-map lookup tables such as Muse Glimmer's:
+            // set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
+            // if reasoning_effort in reasoning_effort_map
+            Matcher mapMembership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s+([A-Za-z_][A-Za-z0-9_]*)").matcher(jinja);
+            while (mapMembership.find()) {
+                String mapName = mapMembership.group(1);
+                Matcher mapDef = Pattern.compile("\\bset\\s+" + Pattern.quote(mapName) + "\\s*=\\s*\\{([^}]+)}")
+                        .matcher(jinja);
+                while (mapDef.find()) {
+                    Matcher key = Pattern.compile("(['\"])" + LEVEL + "\\1\\s*:").matcher(mapDef.group(1));
+                    while (key.find()) enumLevels.add(key.group(2));
+                }
+            }
+        }
+        if (enumLevels.size() >= 2) {
+            return List.copyOf(enumLevels);
+        }
+        Set<String> levels = new LinkedHashSet<>(enumLevels);
+        for (String target : targets) {
+            String variable = variable(target);
+            Matcher equal = Pattern.compile(variable + "\\s*(?:==|!=)\\s*(['\"])" + LEVEL + "\\1").matcher(jinja);
+            while (equal.find()) levels.add(equal.group(2));
         }
         return List.copyOf(levels);
     }
@@ -615,6 +751,7 @@ public final class LocalModelMetadata {
         String variable = variable(name);
         List<Pattern> patterns = List.of(
                 Pattern.compile(variable + "\\s*\\|\\s*default\\(\\s*(['\"])" + LEVEL + "\\1"),
+                Pattern.compile(variable + "\\s+if\\s+" + name + "\\s+is\\s+not\\s+none\\s+else\\s*(['\"])" + LEVEL + "\\1"),
                 Pattern.compile("\\bset\\s+" + name + "\\s*=\\s*" + name + "\\s+if\\s+" + name
                         + "\\s+is\\s+defined\\s+else\\s*(['\"])" + LEVEL + "\\1"),
                 Pattern.compile("\\bset\\s+" + name + "\\s*=\\s*(['\"])" + LEVEL + "\\1"));

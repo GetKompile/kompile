@@ -105,12 +105,17 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   localRuntimeStreamsInput = 'auto';
   localRuntimeIdleUnloadInput = 'auto';
   localRuntimeMaxResidentInput = 'auto';
+  localRuntimeMaxNewTokensInput = 'auto';
   localRuntimePagedBlockInput = 'auto';
   localRuntimeDecodeDepthInput = 'auto';
   localRuntimeFailClosedInput = 'auto';
   localRuntimePagedKvInput = 'auto';
   localRuntimeMaxQueueInput = 'auto';
   localRuntimeNgramSpecInput = 'auto';
+  localRuntimeSpecDrafterInput = 'default';
+  localRuntimeSpecTokensInput = 'auto';
+  localRuntimeDraftModelInput = 'none';
+  localRuntimeDecodeStrategyInput = 'default';
   localRuntimeKvPreemptInput = 'auto';
   localRuntimeKvHostSwapInput = 'auto';
   localRuntimePersistPrefixInput = 'auto';
@@ -315,6 +320,59 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       ? `Multi-stream ${active}/${maxS}`
       : (active > 0 ? 'Busy (1/1)' : 'Idle (1 stream)');
     return queued > 0 ? `${base} · +${queued} queued` : base;
+  }
+
+  isSpeculativeActive(srv: LocalModelServerInfo): boolean {
+    const mode = (srv.activeDecodeMode || '').toUpperCase();
+    return mode.startsWith('SPECULATIVE_')
+      || (!!srv.activeSpeculativeDrafter && srv.activeSpeculativeDrafter.toUpperCase() !== 'NONE');
+  }
+
+  decodingBadgeLabel(srv: LocalModelServerInfo): string {
+    const mode = (srv.activeDecodeMode || '').toUpperCase();
+    const drafter = (srv.activeSpeculativeDrafter || '').toUpperCase();
+    if (!mode && !drafter) return '';
+    let label = 'Scalar';
+    if (mode === 'SPECULATIVE_MTP' || drafter === 'MTP') label = 'MTP';
+    else if (mode === 'SPECULATIVE_DRAFT' || drafter === 'DRAFT') label = 'DRAFT';
+    else if (mode === 'SPECULATIVE_NGRAM' || drafter === 'NGRAM') label = 'N-gram';
+    else if (mode === 'SCALAR_GREEDY') label = 'Scalar greedy';
+    else if (mode === 'SCALAR_SAMPLE') label = 'Scalar sample';
+    else if (mode) label = mode.toLowerCase().replace(/_/g, ' ');
+
+    const isSpec = label === 'MTP' || label === 'DRAFT' || label === 'N-gram';
+    if (isSpec) {
+      const parts = [label];
+      if (srv.maxSpeculativeTokens && srv.maxSpeculativeTokens > 0) {
+        parts.push(`K=${srv.maxSpeculativeTokens}`);
+      }
+      if (srv.speculativeProposedTokens && srv.speculativeProposedTokens > 0
+        && typeof srv.speculativeAcceptanceRate === 'number') {
+        parts.push(`${Math.round(srv.speculativeAcceptanceRate * 100)}% acc`);
+      }
+      return parts.join(' · ');
+    }
+    return label;
+  }
+
+  decodingBadgeTooltip(srv: LocalModelServerInfo): string {
+    const parts: string[] = [];
+    if (srv.activeDecodeMode) parts.push(`Mode: ${srv.activeDecodeMode}`);
+    if (srv.configuredSpeculativeDrafter) parts.push(`Configured drafter: ${srv.configuredSpeculativeDrafter}`);
+    if (srv.configuredDecodeStrategy) parts.push(`Decode strategy: ${srv.configuredDecodeStrategy}`);
+    if (srv.draftModelPath) parts.push(`Draft model: ${srv.draftModelPath}`);
+    if (srv.speculativeProposedTokens && srv.speculativeProposedTokens > 0) {
+      const pct = Math.round((srv.speculativeAcceptanceRate || 0) * 100);
+      const mean = (srv.meanTokensPerStep || 1).toFixed(2);
+      parts.push(`Speculative: ${srv.speculativeAcceptedTokens || 0}/${srv.speculativeProposedTokens} (${pct}% acc, ${mean} tok/step)`);
+    }
+    if (srv.bundledMtpDetected && !srv.bundledMtpActive && srv.bundledMtpDisabledReason) {
+      parts.push(`Bundled MTP disabled: ${srv.bundledMtpDisabledReason}`);
+    }
+    if (srv.speculativeSupported === false && srv.speculativeDisabledReason) {
+      parts.push(`Speculation unsupported: ${srv.speculativeDisabledReason}`);
+    }
+    return parts.join(' · ');
   }
 
   idleUnloadLabel(srv: LocalModelServerInfo): string {
@@ -823,12 +881,17 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     this.localRuntimeStreamsInput = overrides?.maxStreams == null ? 'auto' : String(overrides.maxStreams);
     this.localRuntimeIdleUnloadInput = overrides?.idleUnloadMinutes == null ? 'auto' : String(overrides.idleUnloadMinutes);
     this.localRuntimeMaxResidentInput = overrides?.maxResidentServers == null ? 'auto' : String(overrides.maxResidentServers);
+    this.localRuntimeMaxNewTokensInput = overrides?.maxNewTokens == null ? 'auto' : String(overrides.maxNewTokens);
     this.localRuntimePagedBlockInput = overrides?.pagedKvBlockSize == null ? 'auto' : String(overrides.pagedKvBlockSize);
     this.localRuntimeDecodeDepthInput = overrides?.decodePipelineDepth == null ? 'auto' : String(overrides.decodePipelineDepth);
     this.localRuntimeFailClosedInput = overrides?.failClosedMemoryAdmission == null ? 'auto' : (overrides.failClosedMemoryAdmission ? 'on' : 'off');
     this.localRuntimePagedKvInput = overrides?.pagedKvAttention == null ? 'auto' : (overrides.pagedKvAttention ? 'on' : 'off');
     this.localRuntimeMaxQueueInput = overrides?.maxQueueDepth == null ? 'auto' : String(overrides.maxQueueDepth);
     this.localRuntimeNgramSpecInput = overrides?.enableNgramSpeculation == null ? 'auto' : (overrides.enableNgramSpeculation ? 'on' : 'off');
+    this.localRuntimeSpecDrafterInput = overrides?.speculativeDrafter || 'default';
+    this.localRuntimeSpecTokensInput = overrides?.maxSpeculativeTokens == null ? 'auto' : String(overrides.maxSpeculativeTokens);
+    this.localRuntimeDraftModelInput = overrides?.draftModelPath || 'none';
+    this.localRuntimeDecodeStrategyInput = overrides?.decodeStrategy || 'default';
     this.localRuntimeKvPreemptInput = overrides?.enableKvPreemption == null ? 'auto' : (overrides.enableKvPreemption ? 'on' : 'off');
     this.localRuntimeKvHostSwapInput = overrides?.enableKvHostSwap == null ? 'auto' : (overrides.enableKvHostSwap ? 'on' : 'off');
     this.localRuntimePersistPrefixInput = overrides?.enablePersistentPrefixCache == null ? 'auto' : (overrides.enablePersistentPrefixCache ? 'on' : 'off');
@@ -852,12 +915,17 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
           maxStreams: this.localRuntimeStreamsInput.trim() || 'auto',
           idleUnloadMinutes: this.localRuntimeIdleUnloadInput.trim() || 'auto',
           maxResidentServers: !modelId ? (this.localRuntimeMaxResidentInput.trim() || 'auto') : undefined,
+          maxNewTokens: this.localRuntimeMaxNewTokensInput.trim() || 'auto',
           pagedKvBlockSize: this.localRuntimePagedBlockInput.trim() || 'auto',
           decodePipelineDepth: this.localRuntimeDecodeDepthInput.trim() || 'auto',
           failClosedMemoryAdmission: this.localRuntimeFailClosedInput || 'auto',
           pagedKvAttention: this.localRuntimePagedKvInput || 'auto',
           maxQueueDepth: this.localRuntimeMaxQueueInput.trim() || 'auto',
           enableNgramSpeculation: this.localRuntimeNgramSpecInput || 'auto',
+          speculativeDrafter: this.localRuntimeSpecDrafterInput || 'default',
+          maxSpeculativeTokens: this.localRuntimeSpecTokensInput.trim() || 'auto',
+          draftModelPath: this.localRuntimeDraftModelInput.trim() || 'none',
+          decodeStrategy: this.localRuntimeDecodeStrategyInput || 'default',
           enableKvPreemption: this.localRuntimeKvPreemptInput || 'auto',
           enableKvHostSwap: this.localRuntimeKvHostSwapInput || 'auto',
           enablePersistentPrefixCache: this.localRuntimePersistPrefixInput || 'auto',

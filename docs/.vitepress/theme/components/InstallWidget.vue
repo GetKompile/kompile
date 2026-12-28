@@ -35,6 +35,15 @@ const releaseUrl = computed(() =>
 async function copyCommand() {
   try {
     await navigator.clipboard.writeText(command.value)
+    if (typeof window !== 'undefined' && (window as any).posthog?.capture) {
+      ;(window as any).posthog.capture('install_cmd_copied', {
+        site: 'kompile_docs',
+        product: 'kompile',
+        platform: platform.value,
+        channel: channel.value,
+        surface: 'install_widget'
+      })
+    }
     copied.value = true
     window.setTimeout(() => {
       copied.value = false

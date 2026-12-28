@@ -1266,6 +1266,19 @@ public final class LocalModelManagerService {
                     if (declared > 0) sb.append(", declared=").append(declared);
                     if (!sizingMode.isBlank()) sb.append(", sizing=").append(sizingMode);
                 }
+                String decodeMode = s.path("activeDecodeMode").asText("");
+                if (!decodeMode.isBlank()) {
+                    sb.append(", decode=").append(decodeMode);
+                    int specK = s.path("maxSpeculativeTokens").asInt(0);
+                    if (specK > 0 && decodeMode.startsWith("SPECULATIVE")) {
+                        sb.append("(K=").append(specK);
+                        if (s.path("speculativeProposedTokens").asLong(0L) > 0L) {
+                            sb.append(String.format(Locale.ROOT, ", %.0f%% acc",
+                                    s.path("speculativeAcceptanceRate").asDouble(0.0) * 100.0));
+                        }
+                        sb.append(")");
+                    }
+                }
                 sb.append(")\n");
             }
         }
@@ -1846,6 +1859,49 @@ public final class LocalModelManagerService {
                         if (live.idleShutdownMs() > 0 && live.idleRemainingMs() >= 0) {
                             target.put("idleRemainingMs", live.idleRemainingMs());
                         }
+                    }
+                    if (!live.activeDecodeMode().isBlank()) {
+                        target.put("activeDecodeMode", live.activeDecodeMode());
+                    }
+                    if (!live.activeSpeculativeDrafter().isBlank()) {
+                        target.put("activeSpeculativeDrafter", live.activeSpeculativeDrafter());
+                    }
+                    if (!live.configuredSpeculativeDrafter().isBlank()) {
+                        target.put("configuredSpeculativeDrafter", live.configuredSpeculativeDrafter());
+                    }
+                    if (!live.configuredDecodeStrategy().isBlank()) {
+                        target.put("configuredDecodeStrategy", live.configuredDecodeStrategy());
+                    }
+                    if (live.maxSpeculativeTokens() > 0) {
+                        target.put("maxSpeculativeTokens", live.maxSpeculativeTokens());
+                    }
+                    if (live.bundledMtpDetected() != null) {
+                        target.put("bundledMtpDetected", live.bundledMtpDetected());
+                    }
+                    if (live.bundledMtpActive() != null) {
+                        target.put("bundledMtpActive", live.bundledMtpActive());
+                    }
+                    if (!live.bundledMtpDisabledReason().isBlank()) {
+                        target.put("bundledMtpDisabledReason", live.bundledMtpDisabledReason());
+                    }
+                    if (live.speculativeSupported() != null) {
+                        target.put("speculativeSupported", live.speculativeSupported());
+                    }
+                    if (!live.speculativeDisabledReason().isBlank()) {
+                        target.put("speculativeDisabledReason", live.speculativeDisabledReason());
+                    }
+                    if (live.draftModelLoaded() != null) {
+                        target.put("draftModelLoaded", live.draftModelLoaded());
+                    }
+                    if (!live.draftModelPath().isBlank()) {
+                        target.put("draftModelPath", live.draftModelPath());
+                    }
+                    if (live.speculativeSteps() > 0L || live.speculativeProposedTokens() > 0L) {
+                        target.put("speculativeProposedTokens", live.speculativeProposedTokens());
+                        target.put("speculativeAcceptedTokens", live.speculativeAcceptedTokens());
+                        target.put("speculativeSteps", live.speculativeSteps());
+                        target.put("speculativeAcceptanceRate", live.speculativeAcceptanceRate());
+                        target.put("meanTokensPerStep", live.meanTokensPerStep());
                     }
                 });
     }
@@ -2442,6 +2498,10 @@ public final class LocalModelManagerService {
         }
         if (contextWindow > 0) {
             node.put("contextWindow", contextWindow);
+        }
+        if (info.hasBundledMtp()) {
+            node.put("bundledMtpDetected", true);
+            node.put("mtpPredictorLayers", info.mtpPredictorLayers());
         }
         if (!variants.isEmpty()) {
             ArrayNode varArr = node.putArray("thinkingVariants");

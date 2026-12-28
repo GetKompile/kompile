@@ -1,10 +1,10 @@
 ---
 spec: devrel.md/0.2
 product: Kompile
-url: https://getkompile.github.io/kompile/
+url: https://docs.getkompile.com/
 repo: https://github.com/GetKompile/kompile
 stage: unknown
-updated: 2026-12-17
+updated: 2026-12-28
 ---
 
 # DEVREL.md — Kompile
@@ -13,7 +13,7 @@ updated: 2026-12-17
 - **Name:** Kompile (`GetKompile/kompile`)
 - **License:** Apache-2.0 open source
 - **Category:** Local-first coding-agent workbench, peer-synced memory/search layer, and grounded knowledge-graph runtime
-- **Surfaces:** Slim CLI & Web Harness (`:8081`), Coding Tools (`:8084`), Local Runtime (`local-runtime`), Model Staging (`:8090`), plus dedicated spins ([Krucible](https://getkompile.github.io/Krucible/) for messy operational data/catalogs, [Kronicle](https://github.com/GetKompile/Kronicle) for personal knowledge, and [Elthoria](https://elthoria-ai.github.io/elthoria-harness/) for interactive worlds).
+- **Surfaces:** Slim CLI & Web Harness (`:8081`), Coding Tools (`:8084`), Local Runtime (`local-runtime`), Model Staging (`:8090`), plus dedicated spins ([Krucible](https://krucible.getkompile.com/) for messy operational data/catalogs, [Kronicle](https://github.com/GetKompile/Kronicle) for personal knowledge, and [Elthoria](https://elthoria.getkompile.com/) for interactive worlds).
 
 ## Value proposition
 Kompile lets engineers running Claude Code, Codex, OpenCode, Hermes, or local models keep their existing agents while gaining peer-synced local recall, deterministic guardrails, staged drafts, and grounded `.kgraph` verification on their own hardware — in under 5 minutes without a cloud database.
@@ -63,12 +63,16 @@ Kompile lets engineers running Claude Code, Codex, OpenCode, Hermes, or local mo
 | Monetization | Open-source Apache-2.0 core | `n/a` | `n/a` |
 
 ## Docs map
-- **Docs home:** https://getkompile.github.io/kompile/
-- **Quick Start:** https://getkompile.github.io/kompile/getting-started/
+- **Marketing site:** https://getkompile.com/
+- **Docs home:** https://docs.getkompile.com/
+- **Quick Start:** https://docs.getkompile.com/getting-started/
 - **Agent discovery:** `llms.txt`, `llms-full.txt`, `SKILL.md`, `openapi.json`, `robots.txt`, `sitemap.xml`
-- **Benchmarks (37 suites):** https://getkompile.github.io/kompile/concepts/graph-benchmarks
-- **Changelog:** https://getkompile.github.io/kompile/changelog
-- **Krucible spin overview:** https://getkompile.github.io/kompile/krucible/
+- **Benchmarks (118 suites):** https://docs.getkompile.com/concepts/graph-benchmarks
+- **Changelog:** https://docs.getkompile.com/changelog
+- **Krucible spin docs:** https://krucible.getkompile.com/
+- **Elthoria spin docs:** https://elthoria.getkompile.com/
+- **Library Development docs:** https://library.getkompile.com/
+- **Cross-portfolio funnel telemetry (PostHog + read-only MCP):** `docs/plans/portfolio-analytics-funnel.md`
 
 ## Voice and guardrails
 - **No preemptive low-level technology jargon on landing pages or quickstarts:** Keep Java/JVM/JDK/JBang, GPU drivers, CUDA/ZLUDA/ROCm classifiers, and internal framework names (`ND4J`, `DL4J`, `Spring Boot`) out of landing pages and quickstarts — keep them on `/local-models/`, `/architecture/`, and `/development/`.

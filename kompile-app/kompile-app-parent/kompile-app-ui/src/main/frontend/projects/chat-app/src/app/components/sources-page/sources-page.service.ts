@@ -391,6 +391,11 @@ export interface LocalModelRuntimeOverrides {
   enableRuntimeLoraHooks?: boolean | null;
   idleUnloadMinutes?: number | null;
   maxResidentServers?: number | null;
+  maxNewTokens?: number | null;
+  speculativeDrafter?: string | null;
+  maxSpeculativeTokens?: number | null;
+  draftModelPath?: string | null;
+  decodeStrategy?: string | null;
 }
 
 export interface LocalModelRuntimeConfigPayload {
@@ -428,6 +433,23 @@ export interface LocalModelServerInfo {
   sdzBytes?: number;
   activeDiagnosticsSignature?: string;
   diagnosticsDrift?: boolean;
+  activeDecodeMode?: string;
+  activeSpeculativeDrafter?: string;
+  configuredSpeculativeDrafter?: string;
+  configuredDecodeStrategy?: string;
+  maxSpeculativeTokens?: number;
+  bundledMtpDetected?: boolean;
+  bundledMtpActive?: boolean;
+  bundledMtpDisabledReason?: string;
+  speculativeSupported?: boolean;
+  speculativeDisabledReason?: string;
+  draftModelLoaded?: boolean;
+  draftModelPath?: string;
+  speculativeProposedTokens?: number;
+  speculativeAcceptedTokens?: number;
+  speculativeSteps?: number;
+  speculativeAcceptanceRate?: number;
+  meanTokensPerStep?: number;
 }
 
 export interface LocalModelsStatusResponse {
@@ -474,6 +496,8 @@ export interface LocalModelEntry {
   logFile?: string;
   logId?: string;
   contextWindow?: number;
+  bundledMtpDetected?: boolean;
+  mtpPredictorLayers?: number;
   declaredContextLength?: number;
   maxPrefillLength?: number;
   maxKvCacheLength?: number;
@@ -1065,6 +1089,11 @@ export class HarnessSourcesService {
     enableRuntimeLoraHooks?: string;
     idleUnloadMinutes?: string;
     maxResidentServers?: string;
+    maxNewTokens?: string;
+    speculativeDrafter?: string;
+    maxSpeculativeTokens?: string;
+    draftModelPath?: string;
+    decodeStrategy?: string;
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);

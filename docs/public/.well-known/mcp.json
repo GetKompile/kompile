@@ -4,11 +4,11 @@
   "displayName": "Kompile MCP Server",
   "version": "0.1.0-rc.3",
   "description": "Local-first MCP server providing managed file I/O, local code index/graph, fail-closed LSP checks, persistent memory, cross-CLI transcript search, staged drafts, background process management, and grounded .kgraph knowledge graph reasoning.",
-  "homepage": "https://getkompile.github.io/kompile/mcp/",
-  "documentation": "https://getkompile.github.io/kompile/mcp/index.md",
-  "toolReference": "https://getkompile.github.io/kompile/mcp/tools.md",
-  "agentSkill": "https://getkompile.github.io/kompile/SKILL.md",
-  "llmsTxt": "https://getkompile.github.io/kompile/llms.txt",
+  "homepage": "https://docs.getkompile.com/mcp/",
+  "documentation": "https://docs.getkompile.com/mcp/index.md",
+  "toolReference": "https://docs.getkompile.com/mcp/tools.md",
+  "agentSkill": "https://docs.getkompile.com/SKILL.md",
+  "llmsTxt": "https://docs.getkompile.com/llms.txt",
   "transports": [
     {
       "type": "stdio",

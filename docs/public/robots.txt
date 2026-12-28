@@ -38,4 +38,4 @@ Allow: /
 User-agent: CCBot
 Allow: /
 
-Sitemap: https://getkompile.github.io/kompile/sitemap.xml
+Sitemap: https://docs.getkompile.com/sitemap.xml

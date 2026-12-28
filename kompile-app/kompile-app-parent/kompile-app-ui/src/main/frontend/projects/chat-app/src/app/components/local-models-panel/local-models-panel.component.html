@@ -107,6 +107,20 @@
             <span class="badge stream-badge" data-testid="serving-streams-badge">
               {{ streamSummaryLabel(srv) }}
             </span>
+            <span class="badge"
+                  *ngIf="decodingBadgeLabel(srv) as decLabel"
+                  [class.ok-badge]="isSpeculativeActive(srv)"
+                  [class.muted-badge]="!isSpeculativeActive(srv)"
+                  [title]="decodingBadgeTooltip(srv)"
+                  data-testid="serving-decoder-badge">
+              {{ decLabel }}
+            </span>
+            <span class="badge muted-badge"
+                  *ngIf="srv.bundledMtpDetected && !srv.bundledMtpActive"
+                  [title]="srv.bundledMtpDisabledReason ? ('Bundled MTP detected but inactive: ' + srv.bundledMtpDisabledReason) : 'Bundled MTP predictor detected on model'"
+                  data-testid="serving-mtp-inactive-badge">
+              MTP inactive
+            </span>
             <span class="badge muted-badge" *ngIf="idleUnloadLabel(srv) as idleText" data-testid="serving-idle-badge">
               {{ idleText }}
             </span>
@@ -264,6 +278,12 @@
             <span class="badge muted-badge" *ngIf="!m.sdzCached && m.staged">staged</span>
             <span class="badge muted-badge" *ngIf="m.declaredContextLength || m.contextWindow">
               ctx {{ formatTokenCount(m.declaredContextLength || m.contextWindow) }}
+            </span>
+            <span class="badge ok-badge"
+                  *ngIf="m.bundledMtpDetected"
+                  [title]="'Bundled NextN/MTP speculative predictor detected (' + (m.mtpPredictorLayers || 1) + ' layer' + ((m.mtpPredictorLayers || 1) === 1 ? '' : 's') + ')'"
+                  data-testid="installed-model-mtp-badge">
+              MTP<ng-container *ngIf="m.mtpPredictorLayers && m.mtpPredictorLayers > 1"> ×{{ m.mtpPredictorLayers }}</ng-container>
             </span>
             <span class="badge" *ngIf="m.serving && (m.maxPrefillLength || m.maxKvCacheLength)">
               prefill {{ formatTokenCount(m.maxPrefillLength) }} / kv {{ formatTokenCount(m.maxKvCacheLength) }}
@@ -693,6 +713,16 @@
         </mat-select>
       </mat-form-field>
       <mat-form-field appearance="outline" style="width: 155px;">
+        <mat-label>Max Context (KV)</mat-label>
+        <input matInput [(ngModel)]="localRuntimeKvInput" placeholder="auto (e.g. 32k)"
+               data-testid="runtime-max-kv-input">
+      </mat-form-field>
+      <mat-form-field appearance="outline" style="width: 155px;">
+        <mat-label>Max Output Tokens</mat-label>
+        <input matInput [(ngModel)]="localRuntimeMaxNewTokensInput" placeholder="auto (8192)"
+               data-testid="runtime-max-output-tokens-input">
+      </mat-form-field>
+      <mat-form-field appearance="outline" style="width: 155px;">
         <mat-label>Max Streams</mat-label>
         <input matInput [(ngModel)]="localRuntimeStreamsInput" placeholder="auto (4)"
                data-testid="runtime-max-streams-input">
@@ -761,6 +791,39 @@
               <mat-option value="auto">Auto</mat-option>
               <mat-option value="on">On</mat-option>
               <mat-option value="off">Off</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" style="width: 175px;">
+            <mat-label>Speculative Drafter</mat-label>
+            <mat-select [(ngModel)]="localRuntimeSpecDrafterInput" data-testid="runtime-spec-drafter-select">
+              <mat-option value="default">Default (MTP auto)</mat-option>
+              <mat-option value="AUTO">Auto (Draft → MTP → N-gram)</mat-option>
+              <mat-option value="MTP_AUTO">MTP Auto (if bundled)</mat-option>
+              <mat-option value="MTP">MTP (require bundled)</mat-option>
+              <mat-option value="DRAFT">Draft model</mat-option>
+              <mat-option value="NGRAM">N-gram lookup</mat-option>
+              <mat-option value="NONE">Off (scalar)</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" style="width: 120px;">
+            <mat-label>Spec Tokens (K)</mat-label>
+            <input matInput [(ngModel)]="localRuntimeSpecTokensInput" placeholder="auto (4)" data-testid="runtime-spec-tokens-input">
+          </mat-form-field>
+          <mat-form-field appearance="outline" style="width: 210px;">
+            <mat-label>Draft Model</mat-label>
+            <mat-select [(ngModel)]="localRuntimeDraftModelInput" data-testid="runtime-draft-model-select">
+              <mat-option value="none">None</mat-option>
+              <mat-option *ngFor="let lm of localModels" [value]="lm.id">{{ lm.id }}</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" style="width: 155px;">
+            <mat-label>Decode Strategy</mat-label>
+            <mat-select [(ngModel)]="localRuntimeDecodeStrategyInput" data-testid="runtime-decode-strategy-select">
+              <mat-option value="default">Default</mat-option>
+              <mat-option value="AUTO">Auto</mat-option>
+              <mat-option value="GREEDY">Greedy (scalar)</mat-option>
+              <mat-option value="SAMPLE">Sample</mat-option>
+              <mat-option value="SPECULATIVE">Speculative</mat-option>
             </mat-select>
           </mat-form-field>
           <mat-form-field appearance="outline" style="width: 145px;">

@@ -2,8 +2,8 @@ import { defineConfig } from 'vitepress'
 import { mcpToolLinksPlugin } from './mcpToolLinks'
 import { emitRawMarkdownPages, markdownAlternateUrl } from './agentReadiness'
 
-const base = process.env.DOCS_BASE || '/kompile/'
-const siteOrigin = 'https://getkompile.github.io'
+const base = process.env.DOCS_BASE || '/'
+const siteOrigin = (process.env.DOCS_SITE_ORIGIN || 'https://docs.getkompile.com').replace(/\/+$/, '')
 const siteUrl = `${siteOrigin}${base}`
 
 export default defineConfig({
@@ -497,7 +497,7 @@ export default defineConfig({
     },
 
     footer: {
-      message: 'Released under the Apache-2.0 License. <a href="/kompile/changelog">Changelog</a> · <a href="/kompile/llms.txt">llms.txt</a> · <a href="/kompile/.well-known/mcp.json">MCP</a> · <a href="/kompile/SKILL.md">SKILL.md</a>',
+      message: `Released under the Apache-2.0 License. <a href="${base}changelog">Changelog</a> · <a href="${base}llms.txt">llms.txt</a> · <a href="${base}.well-known/mcp.json">MCP</a> · <a href="${base}SKILL.md">SKILL.md</a>`,
       copyright: 'Copyright © 2025–2026 Kompile Inc.'
     }
   }

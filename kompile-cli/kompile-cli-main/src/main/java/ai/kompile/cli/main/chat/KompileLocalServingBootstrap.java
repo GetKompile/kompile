@@ -1618,7 +1618,7 @@ public final class KompileLocalServingBootstrap {
                 integerOption(options, "offHeapCriticalPercent", 90));
         root.put("offHeapKillThresholdPercent",
                 integerOption(options, "offHeapKillThresholdPercent", 95));
-        root.put("maxNewTokens", integerOption(options, "maxNewTokens", 1024));
+        root.put("maxNewTokens", integerOption(options, "maxNewTokens", 8192));
         putOptionalDouble(root, options, "temperature");
         putOptionalInteger(root, options, "topK");
         putOptionalBoolean(root, options, "dspEnabled");
@@ -1652,6 +1652,10 @@ public final class KompileLocalServingBootstrap {
         putOptionalString(root, options, "activeKvQuantFormat");
         putOptionalBoolean(root, options, "enableAsyncDetokenization");
         putOptionalBoolean(root, options, "enableRuntimeLoraHooks");
+        putOptionalString(root, options, "speculativeDrafter");
+        putOptionalInteger(root, options, "maxSpeculativeTokens");
+        putOptionalString(root, options, "draftModelPath");
+        putOptionalString(root, options, "decodeStrategy");
         JsonNode deviceLimits = MAPPER.valueToTree(options.get("deviceMemoryLimitsBytes"));
         if (!deviceLimits.isNull()) {
             if (!deviceLimits.isArray() || deviceLimits.isEmpty()) {

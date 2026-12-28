@@ -745,7 +745,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             }
             SamplingConfig.DecodeStrategy sourceStrategy = source.getDecodeStrategy();
             if (!effectiveDoSample && sourceStrategy == SamplingConfig.DecodeStrategy.SAMPLE) {
-                builder.decodeStrategy(SamplingConfig.DecodeStrategy.GREEDY);
+                // Route greedy requests to AUTO (not explicit GREEDY) so lossless greedy speculative
+                // decoding (MTP / DRAFT / NGRAM) activates whenever configured on the pipeline.
+                builder.decodeStrategy(SamplingConfig.DecodeStrategy.AUTO);
             } else if (effectiveDoSample && sourceStrategy == SamplingConfig.DecodeStrategy.GREEDY) {
                 builder.decodeStrategy(SamplingConfig.DecodeStrategy.SAMPLE);
             }
@@ -1492,6 +1494,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         return 1;
     }
 
+    /** Live decoding strategy, MTP/draft capability, and cumulative speculative acceptance diagnostics. */
+    public Map<String, Object> getDecodingDiagnostics() {
+        LoadedModel current = this.loaded;
+        if (current != null && current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+            return pipelineBackend.decodingDiagnostics();
+        }
+        return Collections.emptyMap();
+    }
+
     // ==================== DSP diagnostics polling ====================
 
     private void pollDspPhase() {
@@ -1829,15 +1840,32 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             boolean pagedKvAttention,
             int pagedKvBlockSize,
             AtomicReference<GGMLMetadata> capturedMetadata) {
-        if (!isDirectGgufDecoder(modelFile)) {
+        return directGgufModelLoader(modelFile, null, executionDevice, pagedKvAttention, pagedKvBlockSize, capturedMetadata);
+    }
+
+    private static GenerationPipeline.ModelLoader directGgufModelLoader(
+            Path modelFile,
+            Path draftModelFile,
+            int executionDevice,
+            boolean pagedKvAttention,
+            int pagedKvBlockSize,
+            AtomicReference<GGMLMetadata> capturedMetadata) {
+        if (!isDirectGgufDecoder(modelFile) && !isDirectGgufDecoder(draftModelFile)) {
             return null;
         }
+        Path normalizedTarget = modelFile != null ? modelFile.toAbsolutePath().normalize() : null;
         Map<String, GenerationPipeline.ModelMetadata> metadataByPath =
                 new ConcurrentHashMap<>();
         return new GenerationPipeline.ModelLoader() {
             @Override
             public SameDiff load(String path) throws IOException {
                 try {
+                    Path loadPath = Path.of(path).toAbsolutePath().normalize();
+                    if (!isDirectGgufDecoder(loadPath)) {
+                        return SameDiff.load(loadPath.toFile(), false);
+                    }
+                    boolean isTargetModel = normalizedTarget != null && normalizedTarget.equals(loadPath);
+                    boolean usePagedKv = isTargetModel && pagedKvAttention;
                     ConversionOptions base = ConversionOptions.forInference();
                     org.nd4j.linalg.api.buffer.DataType targetDtype = base.getTargetDataType();
                     if (base.isRuntimeQuantizedMatmul()
@@ -1850,20 +1878,20 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .embeddingDataType(base.getEmbeddingDataType())
                             .preserveTokenizerInfo(base.isPreserveTokenizerInfo())
                             .useMemoryMapping(base.isUseMemoryMapping())
-                            .pagedKvAttention(pagedKvAttention)
+                            .pagedKvAttention(usePagedKv)
                             .pagedKvBlockSize(pagedKvBlockSize > 0 ? pagedKvBlockSize : 64)
                             .build();
                     GGMLModelImport.ImportedModel imported =
                             GGMLModelImport.importModelWithMetadata(
-                                    Path.of(path).toFile(),
+                                    loadPath.toFile(),
                                     options,
                                     Nd4j.getAffinityManager().getDeviceDescriptor(executionDevice));
-                    if (capturedMetadata != null) {
+                    if (isTargetModel && capturedMetadata != null) {
                         capturedMetadata.set(imported.getMetadata());
                     }
                     long modelBytes = 0L;
                     try {
-                        modelBytes = Files.size(Path.of(path));
+                        modelBytes = Files.size(loadPath);
                     } catch (IOException ignored) {
                         // optional size metadata
                     }
@@ -2039,11 +2067,50 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 } catch (IOException ignored) {
                     // best effort
                 }
+                String rawSpeculativeDrafter = stringOpt(opts, "speculativeDrafter",
+                        System.getProperty("kompile.local.serving.speculativeDrafter", ""));
+                boolean enableNgramSpeculationOpt = booleanOpt(opts, "enableNgramSpeculation",
+                        Boolean.getBoolean("kompile.local.serving.speculativeNgram"));
+                String rawDraftModelPath = stringOpt(opts, "draftModelPath",
+                        System.getProperty("kompile.local.serving.draftModelPath", ""));
+                String rawDecodeStrategy = stringOpt(opts, "decodeStrategy",
+                        System.getProperty("kompile.local.serving.decodeStrategy", ""));
+                SamplingConfig.DecodeStrategy explicitDecodeStrategy = parseDecodeStrategy(rawDecodeStrategy);
+                if (explicitDecodeStrategy != null) {
+                    samplingBuilder.decodeStrategy(explicitDecodeStrategy);
+                }
                 int maxSpeculativeTokens = Math.max(0, intOpt(opts, "maxSpeculativeTokens",
                         Integer.getInteger("kompile.local.serving.maxSpeculativeTokens", 4)));
-                SpeculativeDrafter speculativeDrafter = parseSpeculativeDrafter(
-                        stringOpt(opts, "speculativeDrafter",
-                                System.getProperty("kompile.local.serving.speculativeDrafter", "MTP_AUTO")));
+                boolean speculationExplicitlyDisabled = "NONE".equalsIgnoreCase(rawSpeculativeDrafter.trim())
+                        || "OFF".equalsIgnoreCase(rawSpeculativeDrafter.trim());
+                Path resolvedDraftFile = (!speculationExplicitlyDisabled && !rawDraftModelPath.isBlank())
+                        ? resolveDraftModelFile(rawDraftModelPath) : null;
+                SpeculativeDrafter speculativeDrafter;
+                if (speculationExplicitlyDisabled) {
+                    maxSpeculativeTokens = 0;
+                    speculativeDrafter = SpeculativeDrafter.MTP_AUTO;
+                } else if (resolvedDraftFile != null) {
+                    if (rawSpeculativeDrafter.isBlank() || "MTP_AUTO".equalsIgnoreCase(rawSpeculativeDrafter.trim())) {
+                        speculativeDrafter = SpeculativeDrafter.DRAFT;
+                    } else {
+                        speculativeDrafter = parseSpeculativeDrafter(rawSpeculativeDrafter);
+                    }
+                    if (maxSpeculativeTokens <= 0) {
+                        maxSpeculativeTokens = 4;
+                    }
+                } else if (rawSpeculativeDrafter.isBlank() && enableNgramSpeculationOpt) {
+                    speculativeDrafter = SpeculativeDrafter.AUTO;
+                    if (maxSpeculativeTokens <= 0) {
+                        maxSpeculativeTokens = 4;
+                    }
+                } else {
+                    speculativeDrafter = parseSpeculativeDrafter(rawSpeculativeDrafter);
+                }
+                boolean draftSpeculationRequested = resolvedDraftFile != null
+                        && maxSpeculativeTokens > 0
+                        && (speculativeDrafter == SpeculativeDrafter.DRAFT
+                        || speculativeDrafter == SpeculativeDrafter.AUTO);
+                boolean targetPagedKvAttention = pagedKvAttention && !(draftSpeculationRequested && !explicitMaxStreams);
                 GenerationPipelineConfig.GenerationPipelineConfigBuilder pipelineConfigBuilder =
                         GenerationPipelineConfig.builder()
                                 .decoderPath(modelFile.toString())
@@ -2073,11 +2140,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 .dspEnabled(booleanOpt(opts, "dspEnabled", true))
                                 .prefillLastPositionLogitsEnabled(prefillLastPositionLogitsEnabled(opts))
                                 .modelLoader(directGgufModelLoader(
-                                        modelFile, executionDevice, pagedKvAttention,
+                                        modelFile, resolvedDraftFile, executionDevice, targetPagedKvAttention,
                                         pagedKvBlockSize, capturedGgmlMetadata))
                                 .chatTemplate(effectiveChatTemplate)
                                 .toolDefinitionFormat(toolDefinitionFormatOpt(opts))
                                 .toolCallFormat(toolCallFormatOpt(opts));
+                if (draftSpeculationRequested) {
+                    pipelineConfigBuilder.draftModelPath(resolvedDraftFile.toString());
+                    logger.info("Configured draft speculative decoder for '{}': draftPath={}, drafter={}, K={}",
+                            modelId, resolvedDraftFile, speculativeDrafter, maxSpeculativeTokens);
+                }
                 if (declaredContextHint > 0 || fileBytesHint > 0) {
                     pipelineConfigBuilder.modelMetadata(
                             GenerationPipeline.ModelMetadata.empty().withGeometry(
@@ -2165,10 +2237,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     int batchPrefillChunk = effectivePrefillChunk > 0 ? effectivePrefillChunk : 512;
                     int maxQueueDepth = Math.max(0, intOpt(opts, "maxQueueDepth",
                             Integer.getInteger("kompile.local.serving.maxQueueDepth", 0)));
-                    boolean enableNgramSpeculation = booleanOpt(opts, "enableNgramSpeculation",
-                            Boolean.getBoolean("kompile.local.serving.speculativeNgram"));
+                    boolean enableNgramSpeculation = enableNgramSpeculationOpt
+                            || (maxSpeculativeTokens > 0
+                            && (speculativeDrafter == SpeculativeDrafter.NGRAM
+                            || speculativeDrafter == SpeculativeDrafter.AUTO));
                     int speculativeNgramSize = Math.max(1, intOpt(opts, "speculativeNgramSize", 3));
-                    int speculativeDraftTokens = Math.max(1, intOpt(opts, "speculativeDraftTokens", 4));
+                    int speculativeDraftTokens = Math.max(1, intOpt(opts, "speculativeDraftTokens",
+                            maxSpeculativeTokens > 0 ? maxSpeculativeTokens : 4));
                     boolean enableKvPreemption = booleanOpt(opts, "enableKvPreemption", true);
                     boolean enableKvHostSwap = booleanOpt(opts, "enableKvHostSwap", true);
                     boolean enablePersistentPrefixCache = booleanOpt(opts, "enablePersistentPrefixCache", true);
@@ -2179,6 +2254,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     QuantizedPagedKVCache.QuantFormat activeKvQuantFormat = parseKvCacheQuantFormat(
                             stringOpt(opts, "activeKvQuantFormat",
                                     System.getProperty("kompile.local.serving.activeKvQuantFormat", "")));
+                    boolean prefixSharingRequested = booleanOpt(opts, "prefixCacheEnabled", false);
                     ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
                             .maxStreams(maxStreams)
                             .maxContextLength(batchContextLen)
@@ -2186,7 +2262,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .prefillChunkSize(batchPrefillChunk)
                             .maxQueueDepth(maxQueueDepth)
                             .decodePipelineDepth(decodePipelineDepth)
-                            .enablePrefixSharing(prefixCache.enabled() || kvCacheStrategy == KvCacheStrategy.PAGED)
+                            .enablePrefixSharing(prefixCache.enabled() || prefixSharingRequested
+                                    || enablePersistentPrefixCache || kvCacheStrategy == KvCacheStrategy.PAGED)
                             .enablePersistentPrefixCache(enablePersistentPrefixCache)
                             .kvCacheQuantFormat(kvCacheQuantFormat)
                             .activeKvQuantFormat(activeKvQuantFormat)
@@ -2200,13 +2277,22 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .build();
                     boolean enableRuntimeLoraHooks = booleanOpt(opts, "enableRuntimeLoraHooks",
                             Boolean.getBoolean("kompile.local.serving.enableRuntimeLoraHooks"));
+                    boolean singleStreamSpeculationPreferred = !explicitMaxStreams
+                            && (pipeline.hasDraftDecoder()
+                            || (pipeline.hasBundledMtpPredictor()
+                                    && maxSpeculativeTokens > 0
+                                    && speculativeDrafter != SpeculativeDrafter.NGRAM));
                     try {
-                        ContinuousBatchEngine batchEngine = pagedKvAttention
+                        ContinuousBatchEngine batchEngine = (targetPagedKvAttention && !singleStreamSpeculationPreferred)
                                 ? ContinuousBatchDriver.tryCreatePagedEngine(
                                         pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize,
                                         enableRuntimeLoraHooks)
                                 : null;
-                        if (batchEngine == null && explicitMaxStreams) {
+                        if (singleStreamSpeculationPreferred) {
+                            logger.info("Auto-enabled continuous batching skipped for '{}': active speculative drafter {} "
+                                            + "runs on single-stream native speculative loop (K={})",
+                                    modelId, pipeline.getActiveSpeculativeDrafterName(), maxSpeculativeTokens);
+                        } else if (batchEngine == null && explicitMaxStreams) {
                             batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
                         } else if (batchEngine == null) {
                             logger.info("Auto-enabled continuous batching (maxStreams={}) skipped for '{}': "
@@ -2660,12 +2746,72 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return SpeculativeDrafter.MTP_AUTO;
         }
         String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if ("NONE".equals(normalized) || "OFF".equals(normalized)) {
+            return SpeculativeDrafter.MTP_AUTO;
+        }
         try {
             return SpeculativeDrafter.valueOf(normalized);
         } catch (IllegalArgumentException e) {
             logger.warn("Ignoring unsupported speculativeDrafter '{}'; defaulting to MTP_AUTO", raw);
             return SpeculativeDrafter.MTP_AUTO;
         }
+    }
+
+    private static SamplingConfig.DecodeStrategy parseDecodeStrategy(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if ("DEFAULT".equals(normalized)) {
+            return null;
+        }
+        try {
+            return SamplingConfig.DecodeStrategy.valueOf(normalized);
+        } catch (IllegalArgumentException e) {
+            logger.warn("Ignoring unsupported decodeStrategy '{}'; keeping model default", raw);
+            return null;
+        }
+    }
+
+    /**
+     * Resolves {@code draftModelPath} from an explicit model file path, a directory containing
+     * a GGUF/SDZ decoder, or a local installed pipeline model ID under {@code ~/.kompile/models/pipelines/<id>}.
+     */
+    static Path resolveDraftModelFile(String rawDraftPath) {
+        if (rawDraftPath == null || rawDraftPath.isBlank()) {
+            return null;
+        }
+        String trimmed = rawDraftPath.trim();
+        Path direct = Path.of(trimmed);
+        if (Files.isRegularFile(direct)) {
+            return direct.toAbsolutePath().normalize();
+        }
+        Path candidateDir = Files.isDirectory(direct)
+                ? direct
+                : ai.kompile.cli.common.KompileHome.modelsDirectory().toPath()
+                        .resolve("pipelines").resolve(trimmed);
+        if (!Files.isDirectory(candidateDir)) {
+            logger.warn("Draft model '{}' does not exist as a file or local pipeline model directory", trimmed);
+            return null;
+        }
+        try (java.util.stream.Stream<Path> entries = Files.list(candidateDir)) {
+            List<Path> files = entries.filter(Files::isRegularFile).sorted().toList();
+            for (Path f : files) {
+                String lower = f.getFileName().toString().toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".gguf") && !lower.contains("mmproj") && !lower.startsWith("mtp")) {
+                    return f.toAbsolutePath().normalize();
+                }
+            }
+            for (Path f : files) {
+                String lower = f.getFileName().toString().toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".sdz") || lower.endsWith(".sdnb")) {
+                    return f.toAbsolutePath().normalize();
+                }
+            }
+        } catch (IOException e) {
+            logger.warn("Failed to inspect draft model directory '{}': {}", candidateDir, e.getMessage());
+        }
+        return null;
     }
 
     private static QuantizedPagedKVCache.QuantFormat parseKvCacheQuantFormat(String raw) {
@@ -2956,7 +3102,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         }
     }
 
-    private static final class GenerationPipelineBackend
+    static final class GenerationPipelineBackend
             implements StructuredChatInferenceBackend {
         private final GenerationPipeline pipeline;
         private final Tokenizer tokenizer;
@@ -3078,6 +3224,25 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return Map.of("enabled", false, "maxStreams", 1);
         }
 
+        Map<String, Object> decodingDiagnostics() {
+            Map<String, Object> diag = new LinkedHashMap<>();
+            if (pipeline != null) {
+                diag.putAll(pipeline.getDecodingDiagnostics());
+            }
+            if (continuousBatchDriver != null) {
+                diag.put("continuousBatchActive", true);
+                Map<String, Object> batchStats = continuousBatchDriver.toStatsMap();
+                Object batchNgram = batchStats.get("ngramSpeculationEnabled");
+                if (Boolean.TRUE.equals(batchNgram)) {
+                    diag.put("activeSpeculativeDrafter", "NGRAM");
+                    diag.put("activeDecodeMode", "SPECULATIVE_NGRAM");
+                }
+            } else {
+                diag.put("continuousBatchActive", false);
+            }
+            return diag;
+        }
+
         boolean cancelRequest(String requestId) {
             return continuousBatchDriver != null && continuousBatchDriver.cancel(requestId);
         }
@@ -3143,20 +3308,62 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 BatchRequestOptions batchOptions,
                 Consumer<String> deltaCallback) throws Exception {
             requireOpen();
+            String prompt = tokenizer.applyChatTemplate(request, chatTemplate);
+            int effectiveMaxNewTokens = validateAndClampEncodedPrompt(prompt, requestedMaxNewTokens);
             SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                     ? thinkingSampling : pipeline.getSamplingConfig();
             SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
-                    ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                    ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                     : baseSampling;
             BatchRequestOptions effectiveOpts = mergeStopSequences(batchOptions, overrides);
-            String prompt = tokenizer.applyChatTemplate(request, chatTemplate);
             ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
-                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
+                    requestId, prompt, effectiveMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
             GenerationResult result = submission.future().get();
             validateGenerationResult(result);
             this.lastMetrics = LastGenerationMetrics.from(result);
             String rawText = result.getText() == null ? "" : result.getText();
             return pipeline.parseChatOutput(request, rawText);
+        }
+
+        private int validateAndClampChatRequest(ChatTemplate.Request request, int requestedMaxNewTokens) {
+            int maxContext = contextWindow();
+            if (maxContext <= 0 || tokenizer == null || request == null) {
+                return requestedMaxNewTokens;
+            }
+            String rendered = tokenizer.applyChatTemplate(request, chatTemplate);
+            return validateAndClampEncodedPrompt(rendered, requestedMaxNewTokens);
+        }
+
+        private int validateAndClampRawPrompt(String prompt, int requestedMaxNewTokens) {
+            int maxContext = contextWindow();
+            if (maxContext <= 0 || tokenizer == null || prompt == null || prompt.isBlank()) {
+                return requestedMaxNewTokens;
+            }
+            int[] tokenIds = tokenizer.encodePrompt(prompt, chatTemplate).getIds();
+            int promptTokens = tokenIds == null ? 0 : tokenIds.length;
+            return enforceContextBudget(promptTokens, maxContext, requestedMaxNewTokens);
+        }
+
+        private int validateAndClampEncodedPrompt(String renderedPrompt, int requestedMaxNewTokens) {
+            int maxContext = contextWindow();
+            if (maxContext <= 0 || tokenizer == null || renderedPrompt == null || renderedPrompt.isEmpty()) {
+                return requestedMaxNewTokens;
+            }
+            int[] tokenIds = tokenizer.encode(renderedPrompt, true).getIds();
+            int promptTokens = tokenIds == null ? 0 : tokenIds.length;
+            return enforceContextBudget(promptTokens, maxContext, requestedMaxNewTokens);
+        }
+
+        static int enforceContextBudget(int promptTokens, int maxContext, int requestedMaxNewTokens) {
+            if (maxContext <= 0) {
+                return requestedMaxNewTokens;
+            }
+            if (promptTokens >= maxContext) {
+                throw new StructuredChatLanguageModel.ContextLengthExceededException(
+                        null, promptTokens, maxContext);
+            }
+            int remaining = maxContext - promptTokens;
+            return Math.min(requestedMaxNewTokens, Math.max(1, remaining));
         }
 
         private static BatchRequestOptions mergeStopSequences(
@@ -3226,24 +3433,25 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
+            int effectiveMaxNewTokens = validateAndClampRawPrompt(prompt, requestedMaxNewTokens);
             cancelRequested.set(false);
             SamplingConfig previousSampling = pipeline.getSamplingConfig();
             boolean overridden = overrides != null && overrides.hasSamplingOverrides();
             SamplingConfig effectiveSampling = overridden
-                    ? overrides.applyTo(previousSampling, requestedMaxNewTokens)
+                    ? overrides.applyTo(previousSampling, effectiveMaxNewTokens)
                     : previousSampling;
             if (overridden) {
                 pipeline.setSamplingConfig(effectiveSampling);
             }
             try {
                 if (continuationEnabled
-                        && requestedMaxNewTokens > continuationChunkTokens) {
-                    return generateWithContinuation(prompt, requestedMaxNewTokens);
+                        && effectiveMaxNewTokens > continuationChunkTokens) {
+                    return generateWithContinuation(prompt, effectiveMaxNewTokens);
                 }
 
                 GenerationResult result = overridden
-                        ? pipeline.generate(prompt, requestedMaxNewTokens, effectiveSampling)
-                        : pipeline.generate(prompt, requestedMaxNewTokens);
+                        ? pipeline.generate(prompt, effectiveMaxNewTokens, effectiveSampling)
+                        : pipeline.generate(prompt, effectiveMaxNewTokens);
                 validateGenerationResult(result);
                 this.lastMetrics = LastGenerationMetrics.from(result);
                 return result.getText();
@@ -3276,15 +3484,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
+            int effectiveMaxNewTokens = validateAndClampChatRequest(request, requestedMaxNewTokens);
             cancelRequested.set(false);
             try {
                 SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                         ? thinkingSampling : pipeline.getSamplingConfig();
                 SamplingConfig requestSampling = overrides != null && overrides.hasSamplingOverrides()
-                        ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                        ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                         : baseSampling;
                 ChatGenerationResult result = pipeline.generateChat(
-                        request, requestedMaxNewTokens, requestSampling);
+                        request, effectiveMaxNewTokens, requestSampling);
                 this.lastMetrics = result == null ? null : LastGenerationMetrics.from(result.getGeneration());
                 return result;
             } finally {
@@ -3303,16 +3512,17 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
+            int effectiveMaxNewTokens = validateAndClampChatRequest(request, requestedMaxNewTokens);
             cancelRequested.set(false);
             try {
                 SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                         ? thinkingSampling : pipeline.getSamplingConfig();
                 SamplingConfig requestSampling = overrides != null && overrides.hasSamplingOverrides()
-                        ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                        ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                         : baseSampling;
                 BooleanSupplier cancelled = cancelRequested::get;
                 ChatGenerationResult result = pipeline.generateChatStream(
-                        request, requestedMaxNewTokens, requestSampling, deltaCallback, cancelled);
+                        request, effectiveMaxNewTokens, requestSampling, deltaCallback, cancelled);
                 this.lastMetrics = result == null ? null : LastGenerationMetrics.from(result.getGeneration());
                 return result;
             } finally {
@@ -3472,7 +3682,24 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                                    List<BufferedImage> images,
                                                    int maxNewTokens) {
             requireOpen();
-            GenerationResult result = model.generateChat(messages, images, sampling(maxNewTokens));
+            int effectiveMaxNewTokens = maxNewTokens;
+            int maxContext = contextWindow();
+            if (maxContext > 0 && messages != null && model.getTokenizer() != null) {
+                StringBuilder combined = new StringBuilder();
+                for (ChatTemplate.Message msg : messages) {
+                    if (msg != null && msg.getContent() != null && !msg.getContent().isEmpty()) {
+                        if (combined.length() > 0) combined.append('\n');
+                        combined.append(msg.getContent());
+                    }
+                }
+                if (combined.length() > 0) {
+                    int[] ids = model.getTokenizer().encodePrompt(combined.toString()).getIds();
+                    int textTokens = ids == null ? 0 : ids.length;
+                    effectiveMaxNewTokens = GenerationPipelineBackend.enforceContextBudget(
+                            textTokens, maxContext, maxNewTokens);
+                }
+            }
+            GenerationResult result = model.generateChat(messages, images, sampling(effectiveMaxNewTokens));
             this.lastMetrics = LastGenerationMetrics.from(result);
             return result;
         }

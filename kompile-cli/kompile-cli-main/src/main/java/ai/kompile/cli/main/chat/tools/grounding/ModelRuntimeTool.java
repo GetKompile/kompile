@@ -10,6 +10,7 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.models.LocalModelBootstrapService;
 import ai.kompile.cli.main.project.LocalProjectModelAcquisition;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -28,7 +29,7 @@ import java.util.Set;
  * Folder-local model lifecycle surface for stdio MCP agents.
  */
 public final class ModelRuntimeTool implements CliTool {
-    private static final Set<String> ACTIONS = Set.of("status", "bootstrap", "import", "convert", "optimize");
+    private static final Set<String> ACTIONS = Set.of("status", "configure", "bootstrap", "import", "convert", "optimize");
     private static final String[] OPTION_FIELDS = {
             "forceBootstrap", "localPath", "source", "repository",
             "revision", "format", "type",
@@ -84,7 +85,15 @@ public final class ModelRuntimeTool implements CliTool {
         ACTIONS.stream().sorted().forEach(actions::add);
 
         properties.putObject("modelId").put("type", "string")
-                .put("description", "Manifest, catalog, or registry model id; omitted selects the project's LLM default.");
+                .put("description", "Manifest, catalog, or registry model id, or HuggingFace owner/model.");
+        properties.putObject("slot").put("type", "string")
+                .put("description", "Optional workspace preset slot name (e.g. embeddingEnglish, speech, reranker, visionOcr) for action=bootstrap.");
+        properties.putObject("all").put("type", "boolean").put("default", false)
+                .put("description", "For slot-based action=bootstrap: include optional preset slots.");
+        properties.putObject("scope").put("type", "string").put("default", "shared")
+                .put("description", "For slot-based action=bootstrap: shared (default) or workspace.");
+        properties.putObject("convert").put("type", "boolean").put("default", true)
+                .put("description", "For slot-based action=bootstrap: auto-convert ONNX/SafeTensors when local-runtime is installed.");
         properties.putObject("forceBootstrap").put("type", "boolean").put("default", false);
         properties.putObject("localPath").put("type", "string")
                 .put("description", "Existing local model file or directory. With import, this is consumed as the "
@@ -133,6 +142,16 @@ public final class ModelRuntimeTool implements CliTool {
         properties.putObject("timeoutMinutes").put("type", "integer").put("default", 60);
         properties.putObject("environment").put("type", "object")
                 .put("description", "Environment overrides applied only to the request-scoped child process.");
+        properties.putObject("speculativeDrafter").put("type", "string")
+                .put("description", "For action=configure: speculative drafter mode (AUTO, MTP_AUTO, MTP, NGRAM, DRAFT, NONE, or default).");
+        properties.putObject("maxSpeculativeTokens").put("type", "integer")
+                .put("description", "For action=configure: speculative draft window width K (0..16; 0 disables speculation).");
+        properties.putObject("draftModelPath").put("type", "string")
+                .put("description", "For action=configure: local model ID or path to a draft decoder for DRAFT/AUTO speculation (or 'none').");
+        properties.putObject("decodeStrategy").put("type", "string")
+                .put("description", "For action=configure: decode strategy override (AUTO, GREEDY, SAMPLE, SPECULATIVE, or default).");
+        properties.putObject("enableNgramSpeculation").put("type", "boolean")
+                .put("description", "For action=configure: enable or disable zero-VRAM N-gram speculative drafting.");
         return schema;
     }
 
@@ -188,8 +207,69 @@ public final class ModelRuntimeTool implements CliTool {
                         ai.kompile.cli.main.chat.config.KompileLocalModels.discover().stream()
                                 .map(ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model::id)
                                 .toList()));
+                response.set("slotBootstrap", new LocalModelBootstrapService().status(projectRoot, null));
+                try {
+                    Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+                    ObjectNode localStatus = ai.kompile.cli.main.models.LocalModelManagerService.status(
+                            kompileHome, projectRoot);
+                    response.set("localServing", localStatus);
+                } catch (Exception ignored) {
+                    // Best-effort live serving / decoding status
+                }
                 return ToolResult.success("model_runtime status", response.toPrettyString(),
                         Map.of("action", action, "projectRoot", projectRoot.toString()));
+            }
+            if ("configure".equals(action)) {
+                Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+                String targetModel = text(params, "modelId");
+                boolean setSpecDrafter = params.has("speculativeDrafter");
+                String reqSpecDrafter = setSpecDrafter
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseSpeculativeDrafterSetting(
+                                params.path("speculativeDrafter").asText(""))
+                        : null;
+                boolean setSpecTokens = params.has("maxSpeculativeTokens");
+                Integer reqSpecTokens = null;
+                if (setSpecTokens && !params.get("maxSpeculativeTokens").isNull()) {
+                    reqSpecTokens = ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseMaxSpeculativeTokensSetting(
+                            params.get("maxSpeculativeTokens").asText());
+                }
+                boolean setDraftModel = params.has("draftModelPath");
+                String reqDraftModel = setDraftModel
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseDraftModelPathSetting(
+                                params.path("draftModelPath").asText(""))
+                        : null;
+                boolean setDecodeStrategy = params.has("decodeStrategy");
+                String reqDecodeStrategy = setDecodeStrategy
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseDecodeStrategySetting(
+                                params.path("decodeStrategy").asText(""))
+                        : null;
+                boolean setNgram = params.has("enableNgramSpeculation");
+                Boolean reqNgram = (setNgram && !params.get("enableNgramSpeculation").isNull())
+                        ? ai.kompile.cli.main.models.LocalModelRuntimeConfig.parseBooleanSetting(
+                                params.get("enableNgramSpeculation").asText(), "enableNgramSpeculation")
+                        : null;
+                ai.kompile.cli.main.models.LocalModelRuntimeConfig updated =
+                        ai.kompile.cli.main.models.LocalModelRuntimeConfig.applyPatch(
+                                kompileHome,
+                                targetModel,
+                                new ai.kompile.cli.main.models.LocalModelRuntimeConfig.RuntimePatch(
+                                        null, false, null, false, null, false,
+                                        null, false, null, false, null, false, null, false, null, false,
+                                        null, false, reqNgram, setNgram, null, false, null, false, null, false,
+                                        null, false, null, false, null, false, null, false,
+                                        null, false, null, false, null, false,
+                                        reqSpecDrafter, setSpecDrafter,
+                                        reqSpecTokens, setSpecTokens,
+                                        reqDraftModel, setDraftModel,
+                                        reqDecodeStrategy, setDecodeStrategy));
+                int recycled = ai.kompile.cli.main.models.LocalModelManagerService.recycleServersForConfigChange(
+                        kompileHome, targetModel);
+                response.put("scope", targetModel == null ? "global" : targetModel);
+                response.put("recycledServers", recycled);
+                response.set("runtimeConfig", updated.toJson());
+                return ToolResult.success("model_runtime configure", response.toPrettyString(),
+                        Map.of("action", action, "projectRoot", projectRoot.toString(),
+                                "recycledServers", String.valueOf(recycled)));
             }
 
             Map<String, Object> options = runtimeOptions(params);
@@ -249,6 +329,26 @@ public final class ModelRuntimeTool implements CliTool {
             }
 
             String modelId = text(params, "modelId");
+            String slot = text(params, "slot");
+            boolean bootstrapAllSlots = params.path("all").asBoolean(false);
+            if ("bootstrap".equals(action) && modelId == null && (slot != null || bootstrapAllSlots)) {
+                java.util.List<String> requestedSlots = slot != null ? java.util.List.of(slot) : java.util.List.of();
+                ObjectNode slotResult = new LocalModelBootstrapService().bootstrap(
+                        new LocalModelBootstrapService.BootstrapRequest(
+                                projectRoot,
+                                null,
+                                LocalModelBootstrapService.Scope.parse(text(params, "scope")),
+                                requestedSlots,
+                                bootstrapAllSlots,
+                                params.path("dryRun").asBoolean(false),
+                                forceAcquisition,
+                                params.path("convert").asBoolean(true),
+                                null));
+                response.set("slotBootstrap", slotResult);
+                return ToolResult.success("model_runtime bootstrap", response.toPrettyString(),
+                        Map.of("action", action, "projectRoot", projectRoot.toString(),
+                                "slot", slot == null ? "all" : slot));
+            }
             LocalProjectModelAcquisition.Result resolved = LocalProjectModelAcquisition.acquire(
                     projectRoot, modelId, options, forceAcquisition,
                     params.path("dryRun").asBoolean(false));

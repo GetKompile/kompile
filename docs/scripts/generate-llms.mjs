@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const docsRoot = path.resolve(__dirname, '..')
 const publicDir = path.join(docsRoot, 'public')
-const baseUrl = (process.env.DOCS_SITE_URL || 'https://getkompile.github.io/kompile').replace(/\/+$/, '')
+const baseUrl = (process.env.DOCS_SITE_URL || 'https://docs.getkompile.com').replace(/\/+$/, '')
 
 const curatedSections = [
   {
@@ -72,7 +72,7 @@ const llmsLines = [
   `- [Full Documentation Export (llms-full.txt)](${baseUrl}/llms-full.txt): Single-file Markdown export of Kompile's core quickstarts, harness guides, hybrid reasoning, reasoning traces, graph benchmarks, and spin docs.`,
   `- [Agent Skill (SKILL.md)](${baseUrl}/SKILL.md): Concise operating contract for AI agents using Kompile.`,
   `- [MCP Manifest (.well-known/mcp.json)](${baseUrl}/.well-known/mcp.json): Machine-readable discovery manifest for Kompile's MCP server.`,
-  `- [Krucible Docs (llms.txt)](https://getkompile.github.io/Krucible/llms.txt): Dedicated messy-data & catalog decision workbench spin.`,
+  `- [Krucible Docs (llms.txt)](https://krucible.getkompile.com/llms.txt): Dedicated messy-data & catalog decision workbench spin.`,
   ''
 ]
 

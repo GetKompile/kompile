@@ -936,6 +936,18 @@ public class ServingSubprocessMain {
         if (args.enableRuntimeLoraHooks() != null) {
             opts.put("enableRuntimeLoraHooks", args.enableRuntimeLoraHooks());
         }
+        if (args.speculativeDrafter() != null && !args.speculativeDrafter().isBlank()) {
+            opts.put("speculativeDrafter", args.speculativeDrafter());
+        }
+        if (args.maxSpeculativeTokens() != null) {
+            opts.put("maxSpeculativeTokens", args.maxSpeculativeTokens());
+        }
+        if (args.draftModelPath() != null && !args.draftModelPath().isBlank()) {
+            opts.put("draftModelPath", args.draftModelPath());
+        }
+        if (args.decodeStrategy() != null && !args.decodeStrategy().isBlank()) {
+            opts.put("decodeStrategy", args.decodeStrategy());
+        }
 
         logger.info("Pre-loading model: {} from {}", args.modelId(), modelPath);
         try {

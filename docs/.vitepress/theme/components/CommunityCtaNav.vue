@@ -27,6 +27,15 @@ function formatStars(count: number): string {
 async function copyText(text: string, key: string) {
   try {
     await navigator.clipboard.writeText(text)
+    if (typeof window !== 'undefined' && (window as any).posthog?.capture) {
+      ;(window as any).posthog.capture('install_cmd_copied', {
+        site: 'kompile_docs',
+        product: 'kompile',
+        platform: osTab.value,
+        command_key: key,
+        surface: 'navbar_modal'
+      })
+    }
     copiedKey.value = key
     window.setTimeout(() => {
       if (copiedKey.value === key) copiedKey.value = null
