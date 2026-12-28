@@ -89,6 +89,8 @@ public class BrowserTool implements CliTool {
     /** Pluggable CDP transport (default: {@link JdkCdpClient}; injectable in unit tests). */
     public interface CdpClient {
         String httpGet(String url) throws IOException;
+        /** Chrome 111+ requires HTTP PUT for {@code /json/new}; defaults to {@link #httpGet} for mocks. */
+        default String httpPut(String url) throws IOException { return httpGet(url); }
         JsonNode sendCommand(int port, String targetId, String method, JsonNode params) throws IOException;
         default void close() {}
     }
@@ -342,7 +344,12 @@ public class BrowserTool implements CliTool {
                 return evaluateJs(cdpPort,
                         "(() => { const el = document.querySelector('" + escapeJs(selector) + "'); "
                                 + "if (!el) return 'Element not found: " + escapeJs(selector) + "'; "
-                                + "el.focus(); el.value = '" + escapeJs(text) + "'; "
+                                + "el.focus(); "
+                                + "const val = '" + escapeJs(text) + "'; "
+                                + "if (el.isContentEditable) { document.execCommand('selectAll', false, null); document.execCommand('insertText', false, val); } "
+                                + "else { const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; "
+                                + "  const desc = Object.getOwnPropertyDescriptor(proto, 'value'); "
+                                + "  if (desc && desc.set) desc.set.call(el, val); else el.value = val; } "
                                 + "el.dispatchEvent(new Event('input', {bubbles: true})); "
                                 + "el.dispatchEvent(new Event('change', {bubbles: true})); "
                                 + "return 'typed'; })()");
@@ -706,7 +713,7 @@ public class BrowserTool implements CliTool {
     private ToolResult openNewTab(int port, String url) {
         try {
             String targetUrl = (url == null || url.isBlank()) ? "about:blank" : url.trim();
-            String resp = cdp.httpGet("http://localhost:" + port + "/json/new?"
+            String resp = cdp.httpPut("http://localhost:" + port + "/json/new?"
                     + URLEncoder.encode(targetUrl, StandardCharsets.UTF_8));
             JsonNode created = MAPPER.readTree(resp);
             String id = created.path("id").asText("");
@@ -738,7 +745,7 @@ public class BrowserTool implements CliTool {
         try {
             String targetId = firstPageTargetId(port);
             if (targetId == null) {
-                cdp.httpGet("http://localhost:" + port + "/json/new?" + URLEncoder.encode(url, StandardCharsets.UTF_8));
+                cdp.httpPut("http://localhost:" + port + "/json/new?" + URLEncoder.encode(url, StandardCharsets.UTF_8));
                 return ToolResult.success("browser: opened", "Opened new tab: " + url);
             }
             ObjectNode params = MAPPER.createObjectNode().put("url", url);
@@ -1053,9 +1060,34 @@ public class BrowserTool implements CliTool {
 
         @Override
         public String httpGet(String url) throws IOException {
+            return sendHttp(url, "GET");
+        }
+
+        @Override
+        public String httpPut(String url) throws IOException {
             HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                     .timeout(Duration.ofMillis(HTTP_TIMEOUT_MS))
-                    .GET()
+                    .PUT(HttpRequest.BodyPublishers.noBody())
+                    .build();
+            try {
+                HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (resp.statusCode() == 405) {
+                    return httpGet(url);
+                }
+                if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                    throw new IOException("CDP HTTP " + resp.statusCode() + " from " + url);
+                }
+                return resp.body();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted calling " + url, e);
+            }
+        }
+
+        private String sendHttp(String url, String method) throws IOException {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofMillis(HTTP_TIMEOUT_MS))
+                    .method(method, HttpRequest.BodyPublishers.noBody())
                     .build();
             try {
                 HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
