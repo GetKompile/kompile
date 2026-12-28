@@ -602,39 +602,55 @@ export class BrowserWebGpuChatService {
         );
       }
 
+      // Reset persistent KV cache and recurrent conv/GDN state buffers before each new turn.
+      for (const st of binding.resettableStateInputs) {
+        if (st.byteSize > 0) {
+          runner.write_input_by_index_bytes(st.idx, new Uint8Array(st.byteSize));
+        }
+      }
+
+      const singleTokenStep = binding.fixedSeqLen === 1;
+      const effectivePromptIds =
+        singleTokenStep && binding.maxKvLen > 0 && promptIds.length >= binding.maxKvLen
+          ? promptIds.slice(promptIds.length - Math.max(1, binding.maxKvLen - 1))
+          : promptIds;
+      const effectiveMaxTokens =
+        singleTokenStep && binding.maxKvLen > 0
+          ? Math.max(1, Math.min(maxTokens, binding.maxKvLen - effectivePromptIds.length))
+          : maxTokens;
+
       const generatedIds: number[] = [];
-      let allIds = [...promptIds];
+      let allIds = [...effectivePromptIds];
       let emittedText = '';
       let stoppedReason: BrowserWebGpuGenerateStats['stoppedReason'] = 'max_tokens';
       const decodeStartMs = performance.now();
 
       // If the plan uses a 1-token KV-cache step (seqLen === 1) with multiple prompt tokens,
       // step through the prompt prefix first before sampling new tokens.
-      const singleTokenStep = binding.fixedSeqLen === 1;
-      if (singleTokenStep && promptIds.length > 1) {
-        for (let p = 0; p < promptIds.length - 1; p++) {
+      if (singleTokenStep && effectivePromptIds.length > 1) {
+        for (let p = 0; p < effectivePromptIds.length - 1; p++) {
           if (signal.aborted) {
             stoppedReason = 'aborted';
             break;
           }
-          this.writeStepInputs(runner, binding, [promptIds[p]], p);
+          this.writeStepInputs(runner, binding, [effectivePromptIds[p]], p);
           await runner.run();
           await this.loopbackKvCache(runner, binding);
-          if (p === 0 || (p + 1) % 4 === 0 || p + 1 === promptIds.length - 1) {
+          if (p === 0 || (p + 1) % 4 === 0 || p + 1 === effectivePromptIds.length - 1) {
             this.patchState({
-              detail: `Prefilling prompt (${p + 1}/${promptIds.length} tokens)…`
+              detail: `Prefilling prompt (${p + 1}/${effectivePromptIds.length} tokens)…`
             });
             await new Promise<void>(resolve => setTimeout(resolve, 0));
           }
         }
       }
 
-      for (let step = 0; step < maxTokens; step++) {
+      for (let step = 0; step < effectiveMaxTokens; step++) {
         if (signal.aborted) {
           stoppedReason = 'aborted';
           break;
         }
-        const seqPos = singleTokenStep ? (promptIds.length - 1 + step) : 0;
+        const seqPos = singleTokenStep ? (effectivePromptIds.length - 1 + step) : 0;
         const stepTokens = singleTokenStep
           ? [allIds[allIds.length - 1]]
           : this.windowTokens(allIds, binding.fixedSeqLen);
@@ -1049,20 +1065,26 @@ export class BrowserWebGpuChatService {
     tokenInputIdx: number;
     tokenInputIsI64: boolean;
     fixedSeqLen: number;
+    maxKvLen: number;
     posInputs: Array<{ idx: number; isI64: boolean; elemCount: number }>;
     seqLenInputs: Array<{ idx: number; isI64: boolean }>;
     maskInputIdx: number;
     maskInputIsI64: boolean;
+    causalMaskInput: { idx: number; totalLen: number } | null;
+    resettableStateInputs: Array<{ idx: number; byteSize: number }>;
     logitsOutputIdx: number;
     kvPairs: Array<{ inIdx: number; outIdx: number }>;
   } {
     let tokenInputIdx = -1;
     let maskInputIdx = -1;
+    let causalMaskInput: { idx: number; totalLen: number } | null = null;
     const posInputIndices: number[] = [];
     const seqLenInputIndices: number[] = [];
+    const resettableStateInputs: Array<{ idx: number; byteSize: number }> = [];
 
     summary.inputs.forEach((inp, idx) => {
       const n = (inp.name || '').toLowerCase();
+      const dt = (inp.dtype || '').toUpperCase();
       if (n.includes('input_ids') || n.includes('token_ids') || n === 'tokens' || n === 'ids') {
         tokenInputIdx = idx;
       } else if (
@@ -1074,8 +1096,18 @@ export class BrowserWebGpuChatService {
         seqLenInputIndices.push(idx);
       } else if (n.includes('position') || n === 'pos' || n === 'step') {
         posInputIndices.push(idx);
+      } else if (n.includes('causal_mask') && (dt.includes('FLOAT') || dt.includes('F32'))) {
+        const totalLen = Math.max(1, Math.floor(inp.byteSize / 4));
+        causalMaskInput = { idx, totalLen };
       } else if (n.includes('attention_mask') || n === 'mask') {
         maskInputIdx = idx;
+      } else if (
+        n.includes('past_key_values') ||
+        n.includes('past_conv_state') ||
+        n.includes('past_gdn_state') ||
+        n.includes('recurrent_state')
+      ) {
+        resettableStateInputs.push({ idx, byteSize: inp.byteSize });
       }
     });
 
@@ -1149,11 +1181,16 @@ export class BrowserWebGpuChatService {
     };
 
     const fixedSeqLen = tokenInputIdx >= 0 ? elemCountOf(tokenInputIdx) : 1;
+    let maxKvLen = 0;
+    if (causalMaskInput && (causalMaskInput as { idx: number; totalLen: number }).totalLen > fixedSeqLen) {
+      maxKvLen = (causalMaskInput as { idx: number; totalLen: number }).totalLen - fixedSeqLen;
+    }
 
     return {
       tokenInputIdx,
       tokenInputIsI64: isI64(tokenInputIdx),
       fixedSeqLen,
+      maxKvLen,
       posInputs: posInputIndices.map(idx => ({
         idx,
         isI64: isI64(idx),
@@ -1165,6 +1202,8 @@ export class BrowserWebGpuChatService {
       })),
       maskInputIdx,
       maskInputIsI64: isI64(maskInputIdx),
+      causalMaskInput,
+      resettableStateInputs,
       logitsOutputIdx,
       kvPairs
     };
@@ -1212,6 +1251,18 @@ export class BrowserWebGpuChatService {
       } else {
         runner.write_input_by_index_i32(pos.idx, posArr);
       }
+    }
+    if (binding.causalMaskInput) {
+      // Static KV causal mask [1, 1, 1, maxKvLen + 1]:
+      // 0.0 for valid cached positions [0..basePos], -65504.0 (ModelIOConfig.MASK_FILL) for unused slots.
+      const totalLen = binding.causalMaskInput.totalLen;
+      const maskF32 = new Float32Array(totalLen);
+      maskF32.fill(-65504.0);
+      const visibleEnd = Math.min(totalLen - 1, Math.max(0, basePos));
+      for (let i = 0; i <= visibleEnd; i++) {
+        maskF32[i] = 0.0;
+      }
+      runner.write_input_by_index_f32(binding.causalMaskInput.idx, maskF32);
     }
     if (binding.maskInputIdx >= 0) {
       const maskArr = new Int32Array(tokens.length).fill(1);

@@ -227,13 +227,16 @@ public final class WebPlanCompileSubprocessMain {
         }
     }
 
+    private static final int DEFAULT_MAX_KV_LEN = 512;
+
     public record CompileOptions(
             Path sourceSdz,
             Path outputSdz,
             String readyModelId,
             boolean allowF16,
             boolean allowSubgroups,
-            int seqLen) {
+            int seqLen,
+            int maxKvLen) {
     }
 
     @FunctionalInterface
@@ -254,6 +257,7 @@ public final class WebPlanCompileSubprocessMain {
         boolean allowF16 = false;
         boolean allowSubgroups = false;
         int seqLen = 1;
+        int maxKvLen = DEFAULT_MAX_KV_LEN;
         if (args != null) {
             for (int i = 0; i < args.length; i++) {
                 String arg = args[i];
@@ -280,6 +284,11 @@ public final class WebPlanCompileSubprocessMain {
                             seqLen = Math.max(1, Integer.parseInt(args[++i].trim()));
                         }
                     }
+                    case "--max-kv-len" -> {
+                        if (i + 1 < args.length) {
+                            maxKvLen = Math.max(0, Integer.parseInt(args[++i].trim()));
+                        }
+                    }
                     default -> {
                         if (!arg.startsWith("-") && source == null) {
                             source = Path.of(arg).toAbsolutePath().normalize();
@@ -302,7 +311,7 @@ public final class WebPlanCompileSubprocessMain {
                     ? source.getParent().resolve(stem + "-web.sdz")
                     : Path.of(stem + "-web.sdz").toAbsolutePath().normalize();
         }
-        return new CompileOptions(source, output, readyModelId, allowF16, allowSubgroups, seqLen);
+        return new CompileOptions(source, output, readyModelId, allowF16, allowSubgroups, seqLen, maxKvLen);
     }
 
     public static ObjectNode compile(CompileOptions opts, EventSink sink) throws Exception {
@@ -323,7 +332,7 @@ public final class WebPlanCompileSubprocessMain {
         }
 
         emitProgress(sink, "loading_graph", 20, "Reading SameDiff graph metadata & input signatures…");
-        GraphMetadata meta = inspectSameDiffMetadata(opts.sourceSdz(), opts.seqLen());
+        GraphMetadata meta = inspectSameDiffMetadata(opts.sourceSdz(), opts.seqLen(), opts.maxKvLen());
         emitProgress(sink, "initializing_vulkan", 35,
                 "Initializing Vulkan + MLIR WebGPU compiler (" + meta.inputs().size() + " inputs)…");
 
@@ -356,7 +365,7 @@ public final class WebPlanCompileSubprocessMain {
         }
     }
 
-    private static GraphMetadata inspectSameDiffMetadata(Path sourceSdz, int seqLen) {
+    private static GraphMetadata inspectSameDiffMetadata(Path sourceSdz, int seqLen, int maxKvLen) {
         Map<String, InputSpec> inputs = new LinkedHashMap<>();
         List<String> outputs = new ArrayList<>();
         int effectiveSeqLen = Math.max(1, seqLen);
@@ -365,8 +374,8 @@ public final class WebPlanCompileSubprocessMain {
             // For decoder / hybrid LLM graphs (KV cache, causal_conv1d, GDN, scalar controls
             // like actual_sequence_length / cache_position / recurrent_state_commit), derive the
             // exact input ranks, shapes, dtypes, and warmup values via DecoderInputBuilder so
-            // rank-0 scalars and recurrent state shapes match the op contracts verbatim.
-            populateDecoderScoringInputs(sd, effectiveSeqLen, inputs);
+            // static KV caches, rank-0 scalars, and recurrent state shapes match the op contracts verbatim.
+            populateDecoderScoringInputs(sd, effectiveSeqLen, maxKvLen, inputs);
 
             for (String inName : sd.inputs()) {
                 if (inputs.containsKey(inName)) {
@@ -400,7 +409,8 @@ public final class WebPlanCompileSubprocessMain {
         return new GraphMetadata(inputs, outputs);
     }
 
-    private static void populateDecoderScoringInputs(SameDiff sd, int seqLen, Map<String, InputSpec> out) {
+    private static void populateDecoderScoringInputs(
+            SameDiff sd, int seqLen, int maxKvLen, Map<String, InputSpec> out) {
         ModelIOConfig ioConfig;
         try {
             ioConfig = ModelIOConfig.discover(sd);
@@ -416,10 +426,66 @@ public final class WebPlanCompileSubprocessMain {
                 ? idsVar.dataType()
                 : DataType.INT64;
         INDArray inputIds = null;
+        Map<String, INDArray> staticKvBuffers = new LinkedHashMap<>();
         Map<String, INDArray> scoring = null;
         try {
             inputIds = Nd4j.ones(idsType, 1, seqLen);
-            scoring = DecoderInputBuilder.buildScoringInputMap(sd, inputIds);
+            ModelIOConfig.KVCacheNames kvInputs = ModelIOConfig.findKVCacheInputNames(sd);
+            boolean hasInPlaceKvCache = maxKvLen > 0
+                    && kvInputs != null
+                    && !kvInputs.keyNames.isEmpty()
+                    && ioConfig.getCachePositionName() != null
+                    && sd.hasVariable(ioConfig.getCachePositionName());
+            if (hasInPlaceKvCache) {
+                for (int i = 0; i < kvInputs.keyNames.size(); i++) {
+                    String keyName = kvInputs.keyNames.get(i);
+                    String valName = kvInputs.valueNames.get(i);
+                    INDArray keyBuf = allocateStaticKvBuffer(sd, keyName, maxKvLen);
+                    INDArray valBuf = allocateStaticKvBuffer(sd, valName, maxKvLen);
+                    if (keyBuf != null && valBuf != null) {
+                        staticKvBuffers.put(keyName, keyBuf);
+                        staticKvBuffers.put(valName, valBuf);
+                    } else {
+                        if (keyBuf != null) keyBuf.close();
+                        if (valBuf != null) valBuf.close();
+                        staticKvBuffers.values().forEach(INDArray::close);
+                        staticKvBuffers.clear();
+                        break;
+                    }
+                }
+            }
+
+            if (!staticKvBuffers.isEmpty()) {
+                scoring = DecoderInputBuilder.buildDecoderInputMap(
+                        ioConfig,
+                        sd.inputs(),
+                        sd,
+                        null,
+                        inputIds,
+                        0L,
+                        seqLen,
+                        staticKvBuffers,
+                        maxKvLen,
+                        0L,
+                        true,
+                        0L,
+                        null,
+                        true);
+                // Populate any recurrent state inputs (past_conv_state.*, past_gdn_state.*) alongside static KV.
+                for (String inName : sd.inputs()) {
+                    if (scoring.containsKey(inName)) {
+                        continue;
+                    }
+                    long[] derived = GenerationPipeline.deriveRecurrentStateShape(sd, inName);
+                    if (derived != null && derived.length > 0) {
+                        SDVariable v = sd.getVariable(inName);
+                        DataType dt = v != null && v.dataType() != null ? v.dataType() : DataType.FLOAT;
+                        scoring.put(inName, Nd4j.zeros(dt, derived));
+                    }
+                }
+            } else {
+                scoring = DecoderInputBuilder.buildScoringInputMap(sd, inputIds);
+            }
             if (scoring == null || scoring.isEmpty()) {
                 return;
             }
@@ -439,11 +505,19 @@ public final class WebPlanCompileSubprocessMain {
         } finally {
             if (scoring != null) {
                 for (INDArray arr : scoring.values()) {
-                    if (arr != null && arr != inputIds) {
+                    if (arr != null && arr != inputIds && !staticKvBuffers.containsValue(arr)) {
                         try {
                             arr.close();
                         } catch (Exception ignored) {
                         }
+                    }
+                }
+            }
+            for (INDArray kv : staticKvBuffers.values()) {
+                if (kv != null) {
+                    try {
+                        kv.close();
+                    } catch (Exception ignored) {
                     }
                 }
             }
@@ -454,6 +528,31 @@ public final class WebPlanCompileSubprocessMain {
                 }
             }
         }
+    }
+
+    private static INDArray allocateStaticKvBuffer(SameDiff sd, String inputName, int maxKvLen) {
+        SDVariable var = sd.getVariable(inputName);
+        if (var == null) {
+            return null;
+        }
+        DataType dt = var.dataType() != null ? var.dataType() : DataType.HALF;
+        long[] shape = var.getShape();
+        if (shape == null || shape.length != 4) {
+            return null;
+        }
+        long batch = shape[0] > 0 ? shape[0] : 1L;
+        if (shape[2] > 0 && shape[3] > 0 && shape[1] <= 0) {
+            // BSHD: [batch, maxKvLen, kvHeads, headDim] (GGUF in-graph KV cache layout)
+            return Nd4j.zeros(dt, batch, maxKvLen, shape[2], shape[3]);
+        }
+        if (shape[1] > 0 && shape[3] > 0 && shape[2] <= 0) {
+            // BHSD: [batch, kvHeads, maxKvLen, headDim] (ONNX MHA layout)
+            return Nd4j.zeros(dt, batch, shape[1], maxKvLen, shape[3]);
+        }
+        if (shape[1] > 0 && shape[2] > 0 && shape[3] > 0) {
+            return Nd4j.zeros(dt, batch, shape[1], shape[2], shape[3]);
+        }
+        return null;
     }
 
     private static byte[] extractContiguousHostBytes(INDArray arr) {
