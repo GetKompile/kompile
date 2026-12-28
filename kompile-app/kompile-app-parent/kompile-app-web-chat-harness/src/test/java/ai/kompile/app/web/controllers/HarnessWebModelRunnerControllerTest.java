@@ -12,13 +12,13 @@ package ai.kompile.app.web.controllers;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.core.io.Resource;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -138,7 +138,7 @@ class HarnessWebModelRunnerControllerTest {
         assertEquals("web/demo-web", status.path("models").get(0).path("id").asText());
 
         // 4. HEAD probe returns Content-Length without reading body, and Range streaming works
-        ResponseEntity<StreamingResponseBody> head = controller.serveModel("web/demo-web", null, HttpMethod.HEAD);
+        ResponseEntity<Resource> head = controller.serveModel("web/demo-web", null, HttpMethod.HEAD);
         assertEquals(HttpStatus.OK, head.getStatusCode());
         assertEquals("same-origin", head.getHeaders().getFirst("Cross-Origin-Resource-Policy"));
         assertNull(head.getHeaders().getFirst("Cross-Origin-Opener-Policy"));
@@ -147,12 +147,14 @@ class HarnessWebModelRunnerControllerTest {
         assertTrue(head.getHeaders().getContentLength() > 16);
         assertEquals("bytes", head.getHeaders().getFirst("Accept-Ranges"));
 
-        ResponseEntity<StreamingResponseBody> partial = controller.serveModel("web/demo-web", "bytes=0-15", HttpMethod.GET);
+        ResponseEntity<Resource> partial = controller.serveModel("web/demo-web", "bytes=0-15", HttpMethod.GET);
         assertEquals(HttpStatus.PARTIAL_CONTENT, partial.getStatusCode());
         assertNotNull(partial.getBody());
-        ByteArrayOutputStream sliceBuf = new ByteArrayOutputStream();
-        partial.getBody().writeTo(sliceBuf);
-        assertEquals(16, sliceBuf.size());
+        byte[] sliceBytes;
+        try (InputStream in = partial.getBody().getInputStream()) {
+            sliceBytes = in.readAllBytes();
+        }
+        assertEquals(16, sliceBytes.length);
         assertTrue(partial.getHeaders().getFirst("Content-Range").startsWith("bytes 0-15/"));
 
         // 5. Cataloged model ID in models/catalog.json resolves even when nested in a custom directory
@@ -164,7 +166,7 @@ class HarnessWebModelRunnerControllerTest {
                 + customDir.toString().replace("\\", "\\\\") + "\"}]";
         Files.writeString(tempHome.resolve("models/catalog.json"), catalogJson, StandardCharsets.UTF_8);
 
-        ResponseEntity<StreamingResponseBody> catalogHead = controller.serveModel("qwen-custom", null, HttpMethod.HEAD);
+        ResponseEntity<Resource> catalogHead = controller.serveModel("qwen-custom", null, HttpMethod.HEAD);
         assertEquals(HttpStatus.OK, catalogHead.getStatusCode());
         assertEquals(Files.size(catalogSdz), catalogHead.getHeaders().getContentLength());
 

@@ -19,6 +19,8 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.io.InputStreamResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -35,12 +37,11 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -191,7 +192,7 @@ public class HarnessWebModelRunnerController {
     }
 
     @RequestMapping(value = "/model", method = {RequestMethod.GET, RequestMethod.HEAD})
-    public ResponseEntity<StreamingResponseBody> serveModel(
+    public ResponseEntity<Resource> serveModel(
             @RequestParam("modelId") String modelId,
             @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader,
             HttpMethod method) {
@@ -243,7 +244,13 @@ public class HarnessWebModelRunnerController {
             final Path targetFile = modelPath;
             final long sliceStart = start;
             final long sliceLength = length;
-            StreamingResponseBody body = outputStream -> streamFileRange(targetFile, sliceStart, sliceLength, outputStream);
+            InputStream sliceStream = new FileRangeInputStream(targetFile, sliceStart, sliceLength);
+            Resource body = new InputStreamResource(sliceStream) {
+                @Override
+                public long contentLength() {
+                    return sliceLength;
+                }
+            };
             return new ResponseEntity<>(body, headers, status);
         } catch (IOException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), e);
@@ -1036,28 +1043,47 @@ public class HarnessWebModelRunnerController {
         }
     }
 
-    private static void streamFileRange(Path file, long start, long length, OutputStream out) throws IOException {
-        if (length <= 0L) {
-            return;
-        }
-        byte[] chunk = new byte[(int) Math.min(length, 262_144L)];
-        ByteBuffer buf = ByteBuffer.wrap(chunk);
-        long remaining = length;
-        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ)) {
-            ch.position(start);
-            while (remaining > 0L) {
-                int toRead = (int) Math.min(remaining, chunk.length);
-                buf.clear();
-                buf.limit(toRead);
-                int read = ch.read(buf);
-                if (read < 0) {
-                    break;
-                }
-                if (read > 0) {
-                    out.write(chunk, 0, read);
-                    remaining -= read;
-                }
+    private static final class FileRangeInputStream extends InputStream {
+        private final FileChannel channel;
+        private long remaining;
+
+        FileRangeInputStream(Path file, long start, long length) throws IOException {
+            this.channel = FileChannel.open(file, StandardOpenOption.READ);
+            try {
+                this.channel.position(start);
+            } catch (IOException e) {
+                this.channel.close();
+                throw e;
             }
+            this.remaining = Math.max(0L, length);
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] one = new byte[1];
+            int n = read(one, 0, 1);
+            return n < 0 ? -1 : (one[0] & 0xFF);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (remaining <= 0L) {
+                return -1;
+            }
+            int toRead = (int) Math.min(len, remaining);
+            if (toRead <= 0) {
+                return 0;
+            }
+            int n = channel.read(ByteBuffer.wrap(b, off, toRead));
+            if (n > 0) {
+                remaining -= n;
+            }
+            return n;
+        }
+
+        @Override
+        public void close() throws IOException {
+            channel.close();
         }
     }
 }

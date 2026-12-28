@@ -734,13 +734,25 @@ export class BrowserWebGpuChatService {
         this.patchState({ progress: 15, detail: `Streaming ${readyModelId} (${mb} MB) into WebGPU…` });
         const readRange = async (offset: number, length: number): Promise<Uint8Array> => {
           const end = offset + length - 1;
-          const resp = await this.fetchImpl(modelUrl, {
-            headers: { Range: `bytes=${offset}-${end}` }
-          });
-          if (resp.status !== 206 && !(resp.status === 200 && offset === 0 && length === totalLen)) {
-            throw new Error(`HTTP ${resp.status} reading byte range ${offset}-${end} from ${readyModelId}`);
+          let lastErr: unknown = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              const resp = await this.fetchImpl(modelUrl, {
+                headers: { Range: `bytes=${offset}-${end}` },
+                cache: 'no-store'
+              });
+              if (resp.status !== 206 && !(resp.status === 200 && offset === 0 && length === totalLen)) {
+                throw new Error(`HTTP ${resp.status} reading byte range ${offset}-${end} from ${readyModelId}`);
+              }
+              return new Uint8Array(await resp.arrayBuffer());
+            } catch (err) {
+              lastErr = err;
+              if (attempt < 2) {
+                await new Promise<void>(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+              }
+            }
           }
-          return new Uint8Array(await resp.arrayBuffer());
+          throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
         };
         return mod.SdxWebRunner.from_sdz_range_reader(
           totalLen,
