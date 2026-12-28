@@ -13,23 +13,30 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.common.web.SdxWebModelRunner;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import org.bytedeco.javacpp.BytePointer;
-import org.bytedeco.javacpp.Pointer;
+import com.sun.jna.Library;
+import com.sun.jna.Memory;
+import com.sun.jna.Native;
+import com.sun.jna.Pointer;
+import com.sun.jna.StringArray;
+import com.sun.jna.Structure;
+import com.sun.jna.ptr.PointerByReference;
+import org.bytedeco.javacpp.Loader;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
-import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,9 +51,9 @@ import java.util.stream.Stream;
  * {@code .sdnb} weight shards + companion tokenizer assets), streaming structured NDJSON
  * progress frames to stdout for the Kompile CLI and Web Harness SSE pipeline.
  *
- * <p>Uses {@code org.nd4j.dsp.runtime.SdxRuntime} dynamically when available on the Vulkan
- * subprocess classpath so the slim harness remains ML-free and non-Vulkan builds fail with
- * a clear, actionable diagnostic.</p>
+ * <p>Binds directly to {@code libnd4jvulkan} via JNA after JavaCPP loads {@code Nd4jVulkan}
+ * so compilation works directly on any host with {@code nd4j-vulkan} available, without
+ * requiring a separately packaged {@code jnisdx} JNI classifier jar.</p>
  */
 public final class WebPlanCompileSubprocessMain {
 
@@ -59,6 +66,11 @@ public final class WebPlanCompileSubprocessMain {
             "special_tokens_map.json",
             "chat_template.jinja"
     );
+
+    private static final int SDX_STATUS_OK = 0;
+    private static final int SDX_BACKEND_VULKAN = 11;
+    private static final int SDX_GPU_TARGET_VULKAN = 3;
+    private static final int SDX_DEVICE_HOST = 0;
 
     // Matches sd::DataType / SDX C ABI dtype enum values in dsp_runtime_c.h
     private static final int SDX_DTYPE_BOOL = 1;
@@ -76,6 +88,111 @@ public final class WebPlanCompileSubprocessMain {
     private static final int SDX_DTYPE_BFLOAT16 = 17;
 
     private WebPlanCompileSubprocessMain() {
+    }
+
+    public interface SdxWebCApi extends Library {
+        int sdxCreateRuntime(RuntimeOptions options, PointerByReference outRuntime);
+
+        void sdxDestroyRuntime(Pointer runtime);
+
+        int sdxLoadBundle(Pointer runtime, String bundlePath, ModelOptions options, PointerByReference outModel);
+
+        void sdxUnloadModel(Pointer model);
+
+        int sdxCreateContextWithOptions(
+                Pointer model,
+                StringArray requestedOutputs,
+                int numRequestedOutputs,
+                ContextOptions options,
+                PointerByReference outContext);
+
+        void sdxDestroyContext(Pointer context);
+
+        int sdxGetNumInputs(Pointer context);
+
+        Pointer sdxGetInputName(Pointer context, int inputIndex);
+
+        int sdxRunAllocating(Pointer context, TensorView[] inputs, int numInputs, RunOptions options);
+
+        int sdxExportWebPlan(Pointer context, String outputDir, int allowF16, int allowSubgroups);
+
+        Pointer sdxGetLastError(Pointer runtime);
+    }
+
+    public static class RuntimeOptions extends Structure {
+        public int struct_size;
+
+        public RuntimeOptions() {
+            struct_size = size();
+        }
+
+        @Override
+        protected List<String> getFieldOrder() {
+            return Collections.singletonList("struct_size");
+        }
+    }
+
+    public static class ModelOptions extends Structure {
+        public int struct_size;
+        public int backend;
+        public int strict_backend;
+        public int allow_runtime_jit;
+        public int gpu_target;
+
+        public ModelOptions() {
+            struct_size = size();
+        }
+
+        @Override
+        protected List<String> getFieldOrder() {
+            return Arrays.asList("struct_size", "backend", "strict_backend", "allow_runtime_jit", "gpu_target");
+        }
+    }
+
+    public static class ContextOptions extends Structure {
+        public int struct_size;
+        public int bind_model_parameters;
+
+        public ContextOptions() {
+            struct_size = size();
+        }
+
+        @Override
+        protected List<String> getFieldOrder() {
+            return Arrays.asList("struct_size", "bind_model_parameters");
+        }
+    }
+
+    public static class RunOptions extends Structure {
+        public int struct_size;
+        public int backend;
+        public int strict_signature;
+        public int gpu_target;
+
+        public RunOptions() {
+            struct_size = size();
+            strict_signature = 1;
+        }
+
+        @Override
+        protected List<String> getFieldOrder() {
+            return Arrays.asList("struct_size", "backend", "strict_signature", "gpu_target");
+        }
+    }
+
+    public static class TensorView extends Structure {
+        public Pointer data;
+        public Pointer shape;
+        public int rank;
+        public int dtype;
+        public long bytes;
+        public int device_type;
+        public int device_id;
+
+        @Override
+        protected List<String> getFieldOrder() {
+            return Arrays.asList("data", "shape", "rank", "dtype", "bytes", "device_type", "device_id");
+        }
     }
 
     public static void main(String[] args) {
@@ -209,7 +326,7 @@ public final class WebPlanCompileSubprocessMain {
         Files.createDirectories(exportDir);
         Path stagedSdz = tempRoot.resolve("staged-web.sdz");
         try {
-            exportWithSdxRuntime(opts, meta, exportDir, sink);
+            exportWithVulkanJna(opts, meta, exportDir, sink);
 
             emitProgress(sink, "packaging_sdz", 86,
                     "Packaging WebGPU plan.bin + SPIR-V shaders with zero-copy .sdnb weights…");
@@ -258,86 +375,175 @@ public final class WebPlanCompileSubprocessMain {
         return new GraphMetadata(inputs, outputs);
     }
 
-    private static void exportWithSdxRuntime(
+    private static SdxWebCApi loadVulkanSdxApi() throws Exception {
+        try {
+            Class<?> vulkanBindings = Class.forName("org.nd4j.linalg.vulkan.bindings.Nd4jVulkan");
+            Loader.load(vulkanBindings);
+        } catch (ClassNotFoundException e) {
+            throw new IllegalStateException(
+                    "WebGPU/WASM compilation requires the Vulkan backend (nd4j-vulkan). "
+                            + "Install the Vulkan backend overlay (e.g. place nd4j-vulkan jars in lib/backends/vulkan).", e);
+        }
+
+        String libPath = resolveVulkanNativeLibrary();
+        if (libPath == null) {
+            throw new IllegalStateException(
+                    "Could not locate libnd4jvulkan shared library in JavaCPP cache. "
+                            + "Ensure nd4j-vulkan-<platform>.jar is on the compiler classpath.");
+        }
+        return Native.load(libPath, SdxWebCApi.class);
+    }
+
+    private static String resolveVulkanNativeLibrary() {
+        List<String> names = List.of("libnd4jvulkan.so", "libnd4jvulkan.dylib", "nd4jvulkan.dll");
+        try {
+            File cacheDir = Loader.getCacheDir();
+            if (cacheDir != null && cacheDir.isDirectory()) {
+                try (Stream<Path> walk = Files.walk(cacheDir.toPath())) {
+                    Path hit = walk.filter(Files::isRegularFile)
+                            .filter(p -> names.contains(p.getFileName().toString()))
+                            .max(Comparator.comparingLong(p -> {
+                                try {
+                                    return Files.getLastModifiedTime(p).toMillis();
+                                } catch (IOException e) {
+                                    return 0L;
+                                }
+                            }))
+                            .orElse(null);
+                    if (hit != null) {
+                        return hit.toAbsolutePath().toString();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static void exportWithVulkanJna(
             CompileOptions opts,
             GraphMetadata meta,
             Path exportDir,
             EventSink sink) throws Exception {
-        Class<?> sdxRuntimeClass;
-        try {
-            sdxRuntimeClass = Class.forName("org.nd4j.dsp.runtime.SdxRuntime");
-        } catch (ClassNotFoundException e) {
-            throw new IllegalStateException(
-                    "WebGPU/WASM compilation requires the Vulkan + SDX runtime (org.nd4j.dsp.runtime.SdxRuntime "
-                            + "and nd4j-vulkan). Install the Vulkan backend overlay (e.g. ./redeploy.sh vulkan or "
-                            + "place nd4j-vulkan + nd4j-sdx in lib/backends/vulkan).", e);
+        SdxWebCApi api = loadVulkanSdxApi();
+
+        PointerByReference rtRef = new PointerByReference();
+        int rtStatus = api.sdxCreateRuntime(new RuntimeOptions(), rtRef);
+        if (rtStatus != SDX_STATUS_OK || rtRef.getValue() == null) {
+            throw new IllegalStateException("sdxCreateRuntime failed with status " + rtStatus);
         }
+        Pointer runtime = rtRef.getValue();
+        Pointer model = null;
+        Pointer ctx = null;
+        List<Memory> ownedMemory = new ArrayList<>();
+        try {
+            ModelOptions mOpts = new ModelOptions();
+            mOpts.backend = SDX_BACKEND_VULKAN;
+            mOpts.strict_backend = 1;
+            mOpts.allow_runtime_jit = 1;
+            mOpts.gpu_target = SDX_GPU_TARGET_VULKAN;
 
-        Class<?> modelOptionsClass = Class.forName("org.nd4j.dsp.runtime.SdxRuntime$ModelOptions");
-        Class<?> runOptionsClass = Class.forName("org.nd4j.dsp.runtime.SdxRuntime$RunOptions");
-        Class<?> tensorViewClass = Class.forName("org.nd4j.dsp.runtime.SdxRuntime$TensorView");
+            PointerByReference modelRef = new PointerByReference();
+            int loadStatus = api.sdxLoadBundle(runtime, opts.sourceSdz().toString(), mOpts, modelRef);
+            if (loadStatus != SDX_STATUS_OK || modelRef.getValue() == null) {
+                throw new IllegalStateException("sdxLoadBundle failed: " + lastError(api, runtime, loadStatus));
+            }
+            model = modelRef.getValue();
 
-        int sdxBackendVulkan = sdxRuntimeClass.getField("SDX_BACKEND_VULKAN").getInt(null);
-        int sdxGpuTargetVulkan = sdxRuntimeClass.getField("SDX_GPU_TARGET_VULKAN").getInt(null);
+            ContextOptions cOpts = new ContextOptions();
+            cOpts.bind_model_parameters = 1;
+            String[] reqOutputs = meta.outputs().isEmpty()
+                    ? null
+                    : meta.outputs().toArray(new String[0]);
+            StringArray reqOutputsArr = reqOutputs != null ? new StringArray(reqOutputs) : null;
+            int numOutputs = reqOutputs != null ? reqOutputs.length : 0;
 
-        Object modelOptions = modelOptionsClass.getDeclaredConstructor().newInstance();
-        modelOptionsClass.getMethod("backend", int.class).invoke(modelOptions, sdxBackendVulkan);
-        modelOptionsClass.getMethod("gpuTarget", int.class).invoke(modelOptions, sdxGpuTargetVulkan);
-        modelOptionsClass.getMethod("strictBackend", boolean.class).invoke(modelOptions, true);
-        modelOptionsClass.getMethod("allowRuntimeJit", boolean.class).invoke(modelOptions, true);
+            PointerByReference ctxRef = new PointerByReference();
+            int ctxStatus = api.sdxCreateContextWithOptions(model, reqOutputsArr, numOutputs, cOpts, ctxRef);
+            if (ctxStatus != SDX_STATUS_OK || ctxRef.getValue() == null) {
+                throw new IllegalStateException("sdxCreateContextWithOptions failed: "
+                        + lastError(api, runtime, ctxStatus));
+            }
+            ctx = ctxRef.getValue();
 
-        Object runOptions = runOptionsClass.getMethod("mobileVulkan").invoke(null);
+            emitProgress(sink, "shaping_warmup", 52,
+                    "Running Vulkan DSP warmup pass to freeze shapes & plan buffers…");
+            int numInputs = Math.max(0, api.sdxGetNumInputs(ctx));
+            TensorView[] inputs = numInputs > 0
+                    ? (TensorView[]) new TensorView().toArray(numInputs)
+                    : new TensorView[0];
+            for (int i = 0; i < numInputs; i++) {
+                Pointer namePtr = api.sdxGetInputName(ctx, i);
+                String inName = namePtr != null ? namePtr.getString(0) : ("input_" + i);
+                InputSpec spec = meta.inputs().get(inName);
+                DataType dt = spec != null ? spec.dataType() : inferFallbackDtype(inName);
+                long[] concreteShape = concretizeShape(inName, spec != null ? spec.shape() : null, opts.seqLen());
+                byte[] hostBytes = buildWarmupHostBytes(inName, dt, concreteShape);
 
-        AutoCloseable runtime = (AutoCloseable) sdxRuntimeClass.getMethod("create").invoke(null);
-        List<BytePointer> ownedBuffers = new ArrayList<>();
-        try (runtime) {
-            Method loadModel = sdxRuntimeClass.getMethod("loadModel", String.class, modelOptionsClass);
-            AutoCloseable model = (AutoCloseable) loadModel.invoke(runtime, opts.sourceSdz().toString(), modelOptions);
-            try (model) {
-                String[] reqOutputs = meta.outputs().isEmpty()
-                        ? new String[0]
-                        : meta.outputs().toArray(new String[0]);
-                Method createCtx = model.getClass().getMethod("createInferenceContext", String[].class);
-                AutoCloseable ctx = (AutoCloseable) createCtx.invoke(model, (Object) reqOutputs);
-                try (ctx) {
-                    emitProgress(sink, "shaping_warmup", 52,
-                            "Running Vulkan DSP warmup pass to freeze shapes & plan buffers…");
-                    String[] ctxInputs = (String[]) ctx.getClass().getMethod("inputNames").invoke(ctx);
-                    Object tensorArray = Array.newInstance(tensorViewClass, ctxInputs.length);
-                    Method hostTensor = tensorViewClass.getMethod(
-                            "hostTensor", Pointer.class, long[].class, int.class, long.class);
-
-                    for (int i = 0; i < ctxInputs.length; i++) {
-                        String inName = ctxInputs[i];
-                        InputSpec spec = meta.inputs().get(inName);
-                        DataType dt = spec != null ? spec.dataType() : inferFallbackDtype(inName);
-                        long[] concreteShape = concretizeShape(inName, spec != null ? spec.shape() : null, opts.seqLen());
-                        BytePointer dataPtr = allocateWarmupBuffer(inName, dt, concreteShape);
-                        ownedBuffers.add(dataPtr);
-                        long byteLen = dataPtr.capacity();
-                        Object view = hostTensor.invoke(null, dataPtr, concreteShape, toSdxDtype(dt), byteLen);
-                        Array.set(tensorArray, i, view);
-                    }
-
-                    Method runAllocating = ctx.getClass().getMethod(
-                            "runAllocating", tensorArray.getClass(), runOptionsClass);
-                    runAllocating.invoke(ctx, tensorArray, runOptions);
-
-                    emitProgress(sink, "lowering_spirv", 70,
-                            "Lowering MLIR KernelSpec stages to WebGPU SPIR-V & SDWP plan.bin…");
-                    Method exportWebPlan = ctx.getClass().getMethod(
-                            "exportWebPlan", String.class, boolean.class, boolean.class);
-                    exportWebPlan.invoke(ctx, exportDir.toString(), opts.allowF16(), opts.allowSubgroups());
+                Memory dataMem = new Memory(Math.max(1L, hostBytes.length));
+                if (hostBytes.length > 0) {
+                    dataMem.write(0, hostBytes, 0, hostBytes.length);
                 }
+                ownedMemory.add(dataMem);
+
+                Memory shapeMem = new Memory(Math.max(1, concreteShape.length) * 8L);
+                for (int d = 0; d < concreteShape.length; d++) {
+                    shapeMem.setLong(d * 8L, concreteShape[d]);
+                }
+                ownedMemory.add(shapeMem);
+
+                inputs[i].data = dataMem;
+                inputs[i].shape = shapeMem;
+                inputs[i].rank = concreteShape.length;
+                inputs[i].dtype = toSdxDtype(dt);
+                inputs[i].bytes = hostBytes.length;
+                inputs[i].device_type = SDX_DEVICE_HOST;
+                inputs[i].device_id = 0;
+            }
+
+            RunOptions rOpts = new RunOptions();
+            rOpts.backend = SDX_BACKEND_VULKAN;
+            rOpts.gpu_target = SDX_GPU_TARGET_VULKAN;
+            rOpts.strict_signature = 1;
+
+            int runStatus = api.sdxRunAllocating(ctx, inputs, numInputs, rOpts);
+            if (runStatus != SDX_STATUS_OK) {
+                throw new IllegalStateException("sdxRunAllocating warmup failed: "
+                        + lastError(api, runtime, runStatus));
+            }
+
+            emitProgress(sink, "lowering_spirv", 70,
+                    "Lowering MLIR KernelSpec stages to WebGPU SPIR-V & SDWP plan.bin…");
+            int expStatus = api.sdxExportWebPlan(
+                    ctx,
+                    exportDir.toString(),
+                    opts.allowF16() ? 1 : 0,
+                    opts.allowSubgroups() ? 1 : 0);
+            if (expStatus != SDX_STATUS_OK) {
+                throw new IllegalStateException("sdxExportWebPlan failed: " + lastError(api, runtime, expStatus));
             }
         } finally {
-            for (BytePointer bp : ownedBuffers) {
-                try {
-                    bp.close();
-                } catch (Exception ignored) {
-                }
+            if (ctx != null) {
+                api.sdxDestroyContext(ctx);
             }
+            if (model != null) {
+                api.sdxUnloadModel(model);
+            }
+            api.sdxDestroyRuntime(runtime);
+            ownedMemory.clear();
         }
+    }
+
+    private static String lastError(SdxWebCApi api, Pointer runtime, int status) {
+        try {
+            Pointer p = api.sdxGetLastError(runtime);
+            String msg = p != null ? p.getString(0) : "";
+            if (msg != null && !msg.isBlank()) {
+                return msg;
+            }
+        } catch (Exception ignored) {
+        }
+        return "status=" + status;
     }
 
     private static DataType inferFallbackDtype(String inputName) {
@@ -370,7 +576,7 @@ public final class WebPlanCompileSubprocessMain {
         return out;
     }
 
-    private static BytePointer allocateWarmupBuffer(String inputName, DataType dt, long[] shape) {
+    private static byte[] buildWarmupHostBytes(String inputName, DataType dt, long[] shape) {
         long elems = 1L;
         for (long d : shape) {
             elems = Math.multiplyExact(elems, Math.max(1L, d));
@@ -381,11 +587,11 @@ public final class WebPlanCompileSubprocessMain {
         String lower = inputName == null ? "" : inputName.toLowerCase(Locale.ROOT);
         if (lower.contains("mask") || lower.contains("input_id") || lower.contains("token")) {
             ByteBuffer bb = ByteBuffer.wrap(host).order(ByteOrder.LITTLE_ENDIAN);
-            if (dt == DataType.INT64) {
+            if (dt == DataType.LONG) {
                 for (long i = 0; i < elems && bb.remaining() >= 8; i++) {
                     bb.putLong(1L);
                 }
-            } else if (dt == DataType.INT32) {
+            } else if (dt == DataType.INT) {
                 for (long i = 0; i < elems && bb.remaining() >= 4; i++) {
                     bb.putInt(1);
                 }
@@ -395,9 +601,7 @@ public final class WebPlanCompileSubprocessMain {
                 }
             }
         }
-        BytePointer ptr = new BytePointer(host.length);
-        ptr.put(host);
-        return ptr;
+        return host;
     }
 
     private static int toSdxDtype(DataType dt) {

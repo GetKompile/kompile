@@ -356,15 +356,14 @@ public final class LocalWebModelService {
             addFileIfExists(root.resolve("lib").resolve("kompile-local-runtime-vulkan.jar"), entries);
         }
 
-        // 2. Developer/local Maven ~/.m2 Vulkan + SDX snapshots (lets CUDA-lane installs compile
-        //    WebGPU plans seamlessly when nd4j-vulkan + nd4j-sdx were built locally).
-        Path m2Dl4j = Path.of(System.getProperty("user.home", "."),
-                ".m2", "repository", "org", "eclipse", "deeplearning4j");
+        // 2. Developer/local Maven ~/.m2 Vulkan + subprocess-serving snapshots (lets CUDA-lane
+        //    installs compile WebGPU plans directly with libnd4jvulkan and latest compiler classes).
+        Path m2Repo = Path.of(System.getProperty("user.home", "."), ".m2", "repository");
+        Path m2Kompile = m2Repo.resolve("ai").resolve("kompile");
+        addLatestArtifactJars(m2Kompile.resolve("kompile-app-subprocess-serving"), entries);
+        Path m2Dl4j = m2Repo.resolve("org").resolve("eclipse").resolve("deeplearning4j");
         addLatestArtifactJars(m2Dl4j.resolve("nd4j-vulkan"), entries);
         addLatestArtifactJars(m2Dl4j.resolve("nd4j-vulkan-preset"), entries);
-        addLatestArtifactJars(m2Dl4j.resolve("nd4j-sdx"), entries);
-        addLatestArtifactJars(m2Dl4j.resolve("nd4j-sdx-preset"), entries);
-        addLatestArtifactJars(m2Dl4j.resolve("nd4j-sdx-model"), entries);
 
         // 3. Installed runtime & CLI jars (contains WebPlanCompileSubprocessMain, SameDiff, SdxWebModelRunner).
         for (Path root : roots) {

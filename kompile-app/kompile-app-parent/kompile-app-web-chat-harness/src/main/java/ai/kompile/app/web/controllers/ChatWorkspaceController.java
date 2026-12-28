@@ -17,6 +17,7 @@ import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
+import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
@@ -2005,8 +2006,31 @@ public class ChatWorkspaceController {
             }
             String resolved = "";
             try {
-                var status = sourcesWebService.status();
-                resolved = status.path("defaultWriteTargets").path("transcripts").asText("").trim();
+                JsonNode root = JsonUtils.standardMapper().readTree(sourcesConfig.toFile());
+                JsonNode sourcesNode = root.path("sources");
+                if (sourcesNode.isObject()) {
+                    var fields = sourcesNode.fields();
+                    while (fields.hasNext()) {
+                        var entry = fields.next();
+                        JsonNode src = entry.getValue();
+                        if (!src.path("enabled").asBoolean(true)) {
+                            continue;
+                        }
+                        JsonNode defaultWriteFor = src.path("defaultWriteFor");
+                        if (defaultWriteFor.isArray()) {
+                            for (JsonNode comp : defaultWriteFor) {
+                                String c = comp.asText("").trim().toLowerCase(Locale.ROOT);
+                                if ("transcripts".equals(c) || "all".equals(c) || "*".equals(c)) {
+                                    resolved = entry.getKey();
+                                    break;
+                                }
+                            }
+                        }
+                        if (!resolved.isEmpty()) {
+                            break;
+                        }
+                    }
+                }
             } catch (Exception ignored) {
                 resolved = "";
             }

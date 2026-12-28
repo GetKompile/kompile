@@ -24,12 +24,32 @@ async function ensureInit() {
   if (!navigator.gpu) {
     gpuBadge.textContent = 'WebGPU unavailable';
     gpuBadge.className = 'badge err';
-    throw new Error('WebGPU (navigator.gpu) is not available in this browser');
+    if (window.isSecureContext === false) {
+      const origin = window.location?.origin || 'this page';
+      throw new Error(
+        `WebGPU requires a secure context (HTTPS or http://localhost). ${origin} is plain HTTP — `
+        + `use HTTPS (e.g. Tailscale Serve), open http://localhost, or allow ${origin} in `
+        + `chrome://flags/#unsafely-treat-insecure-origin-as-secure.`
+      );
+    }
+    throw new Error(
+      'WebGPU (navigator.gpu) is disabled in this browser. On Linux / AMD APUs, enable '
+      + 'chrome://flags/#enable-unsafe-webgpu and chrome://flags/#enable-vulkan (check chrome://gpu) and relaunch.'
+    );
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    gpuBadge.textContent = 'No WebGPU adapter';
+    gpuBadge.className = 'badge err';
+    throw new Error(
+      'navigator.gpu is available, but requestAdapter() returned null (check chrome://gpu; on Linux AMD APUs '
+      + 'ensure Mesa RADV Vulkan is installed and chrome://flags/#enable-vulkan + #enable-unsafe-webgpu are enabled).'
+    );
   }
   gpuBadge.textContent = 'WebGPU available';
   gpuBadge.className = 'badge ok';
   if (!wasmInitialized) {
-    await init();
+    await init({ module_or_path: new URL('./pkg/sdx_web_runtime_bg.wasm', import.meta.url) });
     wasmInitialized = true;
   }
 }

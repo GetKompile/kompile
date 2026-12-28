@@ -183,6 +183,42 @@ export class BrowserWebGpuChatService {
     return typeof navigator !== 'undefined' && typeof (navigator as Navigator & { gpu?: unknown }).gpu !== 'undefined';
   }
 
+  /**
+   * Explain precisely why WebGPU is unavailable (insecure HTTP origin vs disabled Chrome/Linux
+   * Vulkan flag vs missing GPU adapter) instead of blaming browser version.
+   */
+  private async diagnoseWebGpuUnavailable(): Promise<string> {
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      const origin = window.location?.origin || 'this origin';
+      return `WebGPU is hidden by the browser because ${origin} is not a secure context (plain HTTP). `
+        + `Open over https:// (e.g. Tailscale Serve) or http://localhost, or allow ${origin} in `
+        + `chrome://flags/#unsafely-treat-insecure-origin-as-secure and relaunch Chrome.`;
+    }
+    const gpu = typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { gpu?: { requestAdapter?: (opts?: unknown) => Promise<unknown> } }).gpu
+      : undefined;
+    if (!gpu) {
+      return 'WebGPU (navigator.gpu) is disabled in this browser. On Linux (including AMD APUs / Mesa RADV), '
+        + 'enable chrome://flags/#enable-unsafe-webgpu and chrome://flags/#enable-vulkan, verify chrome://gpu, '
+        + 'and relaunch Chrome.';
+    }
+    if (typeof gpu.requestAdapter === 'function') {
+      try {
+        const adapter = await gpu.requestAdapter();
+        if (!adapter) {
+          return 'navigator.gpu is present, but no WebGPU GPU adapter was returned (common on Linux AMD APUs '
+            + 'if Vulkan/RADV is disabled or blocklisted in Chrome). Check chrome://gpu and enable '
+            + 'chrome://flags/#enable-unsafe-webgpu + chrome://flags/#enable-vulkan (or launch with '
+            + '--enable-features=Vulkan).';
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return `WebGPU adapter request failed: ${msg}`;
+      }
+    }
+    return '';
+  }
+
   private patchState(patch: Partial<BrowserWebGpuState>): void {
     this.stateSubject.next({ ...this.stateSubject.value, ...patch });
   }
@@ -218,10 +254,12 @@ export class BrowserWebGpuChatService {
     }
 
     this.unloadModel();
-    if (!this.wasmModuleLoader && !this.detectWebGpuSupport()) {
-      const msg = 'WebGPU (navigator.gpu) is not available in this browser. Use Chrome/Edge 113+ or Safari 18+ with WebGPU enabled.';
-      this.patchState({ status: 'error', modelId: cleanId, error: msg, detail: msg });
-      throw new Error(msg);
+    if (!this.wasmModuleLoader) {
+      const diag = await this.diagnoseWebGpuUnavailable();
+      if (diag) {
+        this.patchState({ status: 'error', modelId: cleanId, error: diag, detail: diag });
+        throw new Error(diag);
+      }
     }
 
     this.patchState({

@@ -1257,11 +1257,6 @@
         <p>Loading conversation transcript…</p>
       </div>
 
-      <!-- Loading workspace transcript -->
-      <div *ngIf="messages.length === 0 && workspaceTranscriptLoading" class="welcome-message" role="status" data-testid="workspace-transcript-loading">
-        <p>Loading conversation transcript…</p>
-      </div>
-
       <!-- Welcome message -->
       <div *ngIf="messages.length === 0 && !workspaceTranscriptLoading" class="welcome-message" data-testid="welcome-message">
         <h3>💬 {{ externalNativeSourceLabel ? (externalNativeSourceLabel + ' Chat') : 'Chat' }}</h3>
@@ -2467,6 +2462,13 @@
           <span class="local-model-meta" *ngIf="browserWebGpuState?.status === 'error'">
             {{ browserWebGpuState?.error }}
           </span>
+          <button type="button" class="local-pill-btn"
+                  *ngIf="browserWebGpuState?.status === 'error'"
+                  (click)="activateBrowserWebGpuModel(browserWebGpuModelId, true)"
+                  data-testid="chat-browser-webgpu-retry-btn"
+                  title="Retry compiling/loading this model in WebGPU">
+            Retry
+          </button>
           <a class="local-pill-btn"
              *ngIf="browserWebGpuState?.status !== 'compiling'"
              [href]="browserWebGpuRunnerUrl(browserWebGpuState?.resolvedModelId || browserWebGpuModelId)"

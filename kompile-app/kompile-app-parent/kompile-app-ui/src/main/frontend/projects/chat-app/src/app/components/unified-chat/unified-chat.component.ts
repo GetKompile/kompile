@@ -536,14 +536,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
-  activateBrowserWebGpuModel(modelId: string): void {
+  activateBrowserWebGpuModel(modelId: string, forceRetry = false): void {
     const target = (modelId || '').trim();
     if (!target) return;
-    const alreadyActive = this.browserWebGpuModelId === target
-      && (this.browserWebGpuState?.status === 'compiling'
-        || this.browserWebGpuState?.status === 'loading'
-        || this.browserWebGpuState?.status === 'ready'
-        || this.browserWebGpuState?.status === 'generating');
+    const status = this.browserWebGpuState?.status;
+    const alreadyActive = !forceRetry
+      && this.browserWebGpuModelId === target
+      && (status === 'compiling'
+        || status === 'loading'
+        || status === 'ready'
+        || status === 'generating'
+        || status === 'error');
     this.browserWebGpuModelId = target;
     this.selectedRouteState = {
       vendor: 'browser-webgpu',
