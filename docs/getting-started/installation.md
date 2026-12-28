@@ -262,17 +262,26 @@ kompile install graalvm
 kompile install python
 ```
 
-## Docker
+## Docker (GitHub Container Registry)
+
+Multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry at **`ghcr.io/getkompile/kompile`**:
 
 ```bash
 # Run CLI in container
-docker run --rm -it konduitai/kompile
+docker run --rm -it ghcr.io/getkompile/kompile:latest --version
 
-# Run interactively with mounted volume
-docker run --ulimit nofile=98304:98304 \
-  --rm -it \
-  -v $(pwd):/mnt/:Z \
-  --entrypoint /bin/bash konduitai/kompile
+# Mount your project workspace & persist Kompile state (~/.kompile)
+docker run --rm -it \
+  -v "$(pwd)":/workspace \
+  -v kompile-home:/home/kompile/.kompile \
+  ghcr.io/getkompile/kompile:latest chat
+
+# Run the browser Web Harness on port 8081
+docker run --rm -it \
+  -p 8081:8081 \
+  -v "$(pwd)":/workspace \
+  -v kompile-home:/home/kompile/.kompile \
+  ghcr.io/getkompile/kompile:latest chat --web
 ```
 
 ## First-time configuration

@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1.7
+###############################################################################
+# build-scripts/Dockerfile.release
+#
+# Multi-arch (linux/amd64, linux/arm64) runtime image for Kompile packaged from
+# canonical GitHub Release artifacts (cli-harness-any portable JVM distribution).
+#
+# Published to: ghcr.io/getkompile/kompile
+#
+# Local build example:
+#   docker build -f build-scripts/Dockerfile.release \
+#     --build-arg KOMPILE_VERSION=0.1.0-rc.3 \
+#     -t ghcr.io/getkompile/kompile:0.1.0-rc.3 .
+###############################################################################
+FROM eclipse-temurin:21-jre-jammy
+
+ARG KOMPILE_VERSION=0.1.0-rc.3
+ARG KOMPILE_RELEASE_REPO=GetKompile/kompile
+
+LABEL org.opencontainers.image.title="Kompile" \
+      org.opencontainers.image.description="Open-core federated agent runtime for 24/7 software factories, reasoning knowledge graphs, and grounded support channels." \
+      org.opencontainers.image.url="https://www.getkompile.com" \
+      org.opencontainers.image.documentation="https://docs.getkompile.com" \
+      org.opencontainers.image.source="https://github.com/GetKompile/kompile" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${KOMPILE_VERSION}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    jq \
+    tar \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user and install/workspace directories
+RUN groupadd --gid 1000 kompile \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash kompile \
+    && mkdir -p /opt/kompile /workspace /home/kompile/.kompile \
+    && chown -R kompile:kompile /opt/kompile /workspace /home/kompile
+
+COPY --chown=kompile:kompile install.sh /tmp/install.sh
+
+USER kompile
+ENV HOME=/home/kompile
+ENV KOMPILE_INSTALL_DIR=/opt/kompile
+ENV PATH="/opt/kompile/bin:${PATH}"
+
+# Install verified canonical release archive via official install.sh
+RUN chmod +x /tmp/install.sh \
+    && bash /tmp/install.sh \
+        --version "${KOMPILE_VERSION}" \
+        --url "https://github.com/${KOMPILE_RELEASE_REPO}/releases/download/v${KOMPILE_VERSION}" \
+        --jvm \
+        --no-modify-path \
+        --dir /opt/kompile \
+    && rm -f /tmp/install.sh \
+    && kompile --version
+
+WORKDIR /workspace
+EXPOSE 8081
+
+ENTRYPOINT ["kompile"]
+CMD ["--help"]
