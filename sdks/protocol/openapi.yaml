@@ -1,0 +1,580 @@
+openapi: 3.1.0
+info:
+  title: Kompile Harness Runtime API
+  version: 1.0.0
+  description: |
+    Canonical REST + Server-Sent Events (SSE) protocol for scripting the Kompile Harness
+    from any language (Java, TypeScript, Python, Go, Rust). Served alongside MCP on
+    `kompile serve --port <port>` under `/v1/**`.
+  license:
+    name: Apache-2.0
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local Kompile Harness server (`kompile serve --port 8787`)
+security:
+  - bearerAuth: []
+  - {}
+paths:
+  /v1/health:
+    get:
+      summary: Health & runtime capabilities
+      operationId: getHealth
+      responses:
+        "200":
+          description: Server status and supported capabilities
+  /v1/agents:
+    get:
+      summary: List built-in and registered runtime agents
+      operationId: listAgents
+      responses:
+        "200":
+          description: Agent list
+    post:
+      summary: Register or update a code-first agent (with optional host tools/hooks)
+      operationId: registerAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentSpec"
+      responses:
+        "201":
+          description: Registered agent
+  /v1/agents/{id}:
+    get:
+      summary: Get an agent by ID
+      operationId: getAgent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Agent definition }
+        "404": { description: Not found }
+    delete:
+      summary: Delete a non-builtin runtime agent
+      operationId: deleteAgent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Deleted }
+  /v1/agents/{id}/generate:
+    post:
+      summary: Run an agent synchronously (supports outputSchema validation & auto-repair)
+      operationId: generateAgent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentRunRequest"
+      responses:
+        "200":
+          description: Completed run result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentRunResult"
+  /v1/agents/{id}/stream:
+    post:
+      summary: Stream an agent run via SSE (supports bidirectional host_tool_call & hook_call callbacks)
+      operationId: streamAgent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentRunRequest"
+      responses:
+        "200":
+          description: SSE event stream (`session`, `text`, `thinking`, `tool_start`, `host_tool_call`, `hook_call`, `tool_end`, `usage`, `result`, `error`, `cancelled`)
+          content:
+            text/event-stream:
+              schema: { type: string }
+  /v1/runs/{runId}:
+    get:
+      summary: Inspect current or completed agent run snapshot
+      operationId: getRun
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Run snapshot }
+  /v1/runs/{runId}/cancel:
+    post:
+      summary: Cancel an active agent run
+      operationId: cancelRun
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Cancelled }
+  /v1/runs/{runId}/tool-results:
+    post:
+      summary: Submit the result of a host-language callback tool (`host_tool_call`)
+      operationId: submitToolResult
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToolResultSubmission"
+      responses:
+        "202": { description: Accepted }
+  /v1/runs/{runId}/hook-results:
+    post:
+      summary: Submit the decision of a host-language hook callback (`hook_call`)
+      operationId: submitHookResult
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HookResultSubmission"
+      responses:
+        "202": { description: Accepted }
+  /v1/tools:
+    get:
+      summary: List available built-in and MCP tools
+      operationId: listTools
+      responses:
+        "200": { description: Tool list }
+  /v1/tools/{name}/call:
+    post:
+      summary: Directly invoke a built-in Kompile tool
+      operationId: callTool
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                args: { type: object }
+                sessionId: { type: string }
+      responses:
+        "200": { description: Tool execution result }
+  /v1/workflows:
+    get:
+      summary: List registered declarative server-side workflows
+      operationId: listWorkflows
+      responses:
+        "200": { description: Workflow list }
+    post:
+      summary: Register a declarative server-side workflow DAG
+      operationId: registerWorkflow
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WorkflowSpec"
+      responses:
+        "201": { description: Registered workflow }
+  /v1/workflows/{id}/runs:
+    post:
+      summary: Start a declarative server-side workflow run
+      operationId: startDeclarativeWorkflowRun
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                input: {}
+      responses:
+        "201":
+          description: Workflow run snapshot (completed, suspended, or failed)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowRunSnapshot"
+  /v1/workflows/runs:
+    get:
+      summary: List durable workflow runs (declarative and hybrid)
+      operationId: listWorkflowRuns
+      parameters:
+        - name: workflowId
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: Run list }
+  /v1/workflows/runs/hybrid:
+    post:
+      summary: Start a hybrid client-driven durable workflow run
+      operationId: startHybridWorkflowRun
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workflowId]
+              properties:
+                workflowId: { type: string }
+                input: {}
+      responses:
+        "201": { description: Initial hybrid workflow run snapshot }
+  /v1/workflows/runs/{runId}:
+    get:
+      summary: Get a durable workflow run snapshot
+      operationId: getWorkflowRun
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Workflow run snapshot }
+  /v1/workflows/runs/{runId}/checkpoint:
+    post:
+      summary: Durably persist a completed hybrid workflow step output
+      operationId: checkpointHybridStep
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Updated workflow run snapshot }
+  /v1/workflows/runs/{runId}/suspend:
+    post:
+      summary: Durably suspend a hybrid workflow run with a payload
+      operationId: suspendHybridRun
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Suspended workflow run snapshot }
+  /v1/workflows/runs/{runId}/resume:
+    post:
+      summary: Resume a suspended workflow run (declarative or hybrid)
+      operationId: resumeWorkflowRun
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                resumeData: {}
+      responses:
+        "200": { description: Resumed or completed workflow run snapshot }
+  /v1/workflows/runs/{runId}/complete:
+    post:
+      summary: Mark a hybrid workflow run completed or failed
+      operationId: completeHybridRun
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Terminal workflow run snapshot }
+  /v1/memory:
+    get:
+      summary: List persistent memories
+      operationId: listMemories
+      responses:
+        "200": { description: Memory listing }
+  /v1/memory/recall:
+    post:
+      summary: Recall relevant persistent memories (optionally across harnesses & peers)
+      operationId: recallMemory
+      responses:
+        "200": { description: Recall result }
+  /v1/memory/save:
+    post:
+      summary: Save a typed persistent memory
+      operationId: saveMemory
+      responses:
+        "200": { description: Save result }
+  /v1/memory/search:
+    post:
+      summary: Search memories by query
+      operationId: searchMemory
+      responses:
+        "200": { description: Search result }
+  /v1/graph/verify:
+    post:
+      summary: Verify a logical claim against the local .kgraph
+      operationId: verifyGraphClaim
+      responses:
+        "200": { description: Verification verdict }
+  /v1/graph/query:
+    post:
+      summary: Execute a conjunctive pattern query over the .kgraph
+      operationId: queryGraph
+      responses:
+        "200": { description: Query bindings }
+  /v1/graph/explain:
+    post:
+      summary: Explain the derivation trail for a fact
+      operationId: explainGraphFact
+      responses:
+        "200": { description: Derivation tree }
+  /v1/rag/search:
+    post:
+      summary: Hybrid BM25 + dense RAG search
+      operationId: searchRag
+      responses:
+        "200": { description: Search results }
+  /v1/sessions:
+    get:
+      summary: List persisted chat sessions
+      operationId: listSessions
+      responses:
+        "200": { description: Session summaries }
+  /v1/sessions/{id}:
+    get:
+      summary: Read turns of a persisted session
+      operationId: getSession
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Session turns }
+    delete:
+      summary: Delete a persisted session
+      operationId: deleteSession
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Deletion status }
+  /v1/guardrails:
+    get:
+      summary: Get global guardrail policy
+      operationId: getGuardrails
+      responses:
+        "200": { description: Guardrail policy }
+    put:
+      summary: Update global guardrail policy
+      operationId: setGuardrails
+      responses:
+        "200": { description: Updated guardrail policy }
+  /v1/evals/score:
+    post:
+      summary: Score an output using deterministic or LLM judge scorers
+      operationId: scoreEval
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EvalScoreRequest"
+      responses:
+        "200":
+          description: Score result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvalScoreResult"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    HostToolSpec:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        description: { type: string }
+        inputSchema: { type: object }
+    HostHooksSpec:
+      type: object
+      properties:
+        preToolUse: { type: boolean }
+        postToolUse: { type: boolean }
+    GuardrailPolicy:
+      type: object
+      properties:
+        mode: { type: string, enum: [off, advisory, strict] }
+        deniedTools: { type: array, items: { type: string } }
+        allowedTools: { type: array, items: { type: string } }
+        maxSteps: { type: integer }
+        maxCostUsd: { type: number }
+        maxTokens: { type: integer }
+    MemoryOptions:
+      type: object
+      properties:
+        threadId: { type: string }
+        resourceId: { type: string }
+        recall: { type: boolean }
+        save: { type: boolean }
+        topK: { type: integer }
+        includeHarnesses: { type: boolean }
+        includePeers: { type: boolean }
+    AgentSpec:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        instructions: { type: string }
+        provider: { type: string }
+        model: { type: string }
+        thinking: { type: string }
+        tools: { type: array, items: { type: string } }
+        deniedTools: { type: array, items: { type: string } }
+        hostTools: { type: array, items: { $ref: "#/components/schemas/HostToolSpec" } }
+        hostHooks: { $ref: "#/components/schemas/HostHooksSpec" }
+        guardrails: { $ref: "#/components/schemas/GuardrailPolicy" }
+        memory: { $ref: "#/components/schemas/MemoryOptions" }
+    AgentRunRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt: { type: string }
+        sessionId: { type: string }
+        threadId: { type: string }
+        resourceId: { type: string }
+        instructions: { type: string }
+        provider: { type: string }
+        model: { type: string }
+        thinking: { type: string }
+        tools: { type: array, items: { type: string } }
+        hostTools: { type: array, items: { $ref: "#/components/schemas/HostToolSpec" } }
+        hostHooks: { $ref: "#/components/schemas/HostHooksSpec" }
+        outputSchema: { type: object }
+        guardrails: { $ref: "#/components/schemas/GuardrailPolicy" }
+        memory: { $ref: "#/components/schemas/MemoryOptions" }
+        maxSteps: { type: integer }
+    AgentRunResult:
+      type: object
+      properties:
+        runId: { type: string }
+        agentId: { type: string }
+        sessionId: { type: string }
+        status: { type: string, enum: [running, completed, failed, cancelled] }
+        text: { type: string }
+        output: {}
+        error: { type: string }
+        toolCalls: { type: array, items: { type: object } }
+        usage:
+          type: object
+          description: Unmeasured fields are omitted rather than fabricated as zero.
+          properties:
+            inputTokens: { type: integer }
+            outputTokens: { type: integer }
+            cacheReadTokens: { type: integer }
+            cacheCreationTokens: { type: integer }
+            costUsd: { type: number }
+            durationMs: { type: integer }
+        steps: { type: integer }
+    ToolResultSubmission:
+      type: object
+      required: [callId]
+      properties:
+        callId: { type: string }
+        output: { type: string }
+        data: {}
+        isError: { type: boolean }
+        error: { type: string }
+    HookResultSubmission:
+      type: object
+      required: [hookCallId, action]
+      properties:
+        hookCallId: { type: string }
+        action: { type: string, enum: [allow, deny, rewrite] }
+        reason: { type: string }
+        rewrittenArgs: { type: object }
+        rewrittenOutput: { type: string }
+    WorkflowSpec:
+      type: object
+      required: [id, steps]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        inputSchema: { type: object }
+        outputSchema: { type: object }
+        steps: { type: array, items: { type: object } }
+    WorkflowRunSnapshot:
+      type: object
+      properties:
+        runId: { type: string }
+        workflowId: { type: string }
+        mode: { type: string, enum: [declarative, hybrid] }
+        status: { type: string, enum: [running, suspended, completed, failed, cancelled] }
+        input: {}
+        steps: { type: object }
+        suspendedStepId: { type: string }
+        suspendPayload: {}
+        resumeData: {}
+        output: {}
+        error: { type: string }
+    EvalScoreRequest:
+      type: object
+      required: [scorer]
+      properties:
+        scorer: { type: string, enum: [exact, contains, not_contains, regex, json_schema, llm_judge] }
+        input: { type: string }
+        output: { type: string }
+        expected: { type: string }
+        schema: { type: object }
+        rubric: { type: string }
+        model: { type: string }
+        provider: { type: string }
+    EvalScoreResult:
+      type: object
+      properties:
+        scorer: { type: string }
+        score: { type: number }
+        passed: { type: boolean }
+        reason: { type: string }
