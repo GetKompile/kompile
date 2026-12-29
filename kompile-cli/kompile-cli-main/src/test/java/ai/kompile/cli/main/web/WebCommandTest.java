@@ -9,6 +9,7 @@
  */
 package ai.kompile.cli.main.web;
 
+import ai.kompile.cli.common.web.WebTlsKeystoreManager.TlsMode;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.web.WebCommand.WebAppTarget;
 import org.junit.jupiter.api.Test;
@@ -314,12 +315,34 @@ class WebCommandTest {
         }
 
         WebCommand acmeRoot = new WebCommand();
-        new CommandLine(acmeRoot).parseArgs("--acme-domain", "spark.example.com", "--acme-dns", "cloudflare", "--acme-staging");
+        new CommandLine(acmeRoot).parseArgs(
+                "--acme-domain", "spark.example.com",
+                "--acme-dns", "cloudflare",
+                "--acme-staging",
+                "--port", "443",
+                "--http-redirect-port", "80");
         assertTrue(acmeRoot.isHttps());
 
         WebCommand.StartCommand acmeStart = new WebCommand.StartCommand();
-        new CommandLine(acmeStart).parseArgs("--acme-domain", "spark.example.com", "--acme-dns-cmd", "/usr/local/bin/dns-hook");
+        new CommandLine(acmeStart).parseArgs(
+                "--acme-domain", "spark.example.com",
+                "--acme-dns-cmd", "/usr/local/bin/dns-hook",
+                "--http-redirect-port", "80");
         assertTrue(acmeStart.isHttps());
+
+        WebCommand.WebTlsConfig acmeTls = new WebCommand.WebTlsConfig(
+                tempHome.resolve("acme.p12"),
+                "pw",
+                "kompile-web",
+                "spark.example.com",
+                false,
+                TlsMode.ACME_LETS_ENCRYPT,
+                null,
+                null);
+        List<String> acmeArgs = WebCommand.buildTlsAppArgs(acmeTls, 10443, 80);
+        assertTrue(acmeArgs.contains("--kompile.web.http-redirect-port=80"));
+        assertTrue(acmeArgs.contains("--kompile.web.hsts-enabled=true"));
+        assertTrue(acmeArgs.contains("--kompile.web.loopback-http-port=10443"));
 
         var target = WebCommand.ConnectCommand.resolveTarget(tempHome, "192.168.1.174:8081", 8081);
         assertNotNull(target);

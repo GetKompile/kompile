@@ -245,6 +245,9 @@ public final class WebTlsKeystoreManager {
     }
 
     public static final String LOOPBACK_HTTP_PORT_PROPERTY = "kompile.web.loopback-http-port";
+    public static final String HTTP_REDIRECT_PORT_PROPERTY = "kompile.web.http-redirect-port";
+    public static final String HSTS_ENABLED_PROPERTY = "kompile.web.hsts-enabled";
+    public static final String AUTO_REDIRECT_HTTP_ON_TLS_PROPERTY = "kompile.web.auto-redirect-http-on-tls";
     public static final String COMPANION_HTTPS_PORT_PROPERTY = "kompile.web.https-port";
     public static final String COMPANION_HTTPS_KEYSTORE_PROPERTY = "kompile.web.ssl.key-store";
     public static final String COMPANION_HTTPS_PASSWORD_PROPERTY = "kompile.web.ssl.key-store-password";

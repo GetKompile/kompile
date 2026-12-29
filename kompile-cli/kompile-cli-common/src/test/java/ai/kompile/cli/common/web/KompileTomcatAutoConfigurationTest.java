@@ -17,6 +17,7 @@
 package ai.kompile.cli.common.web;
 
 import ai.kompile.cli.common.web.KompileTomcatAutoConfiguration.KompileTomcatLifecycleManager;
+import ai.kompile.cli.common.web.WebTlsKeystoreManager.WebTlsConfig;
 import jakarta.annotation.PreDestroy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -29,13 +30,21 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpClient.Redirect;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -241,5 +250,116 @@ class KompileTomcatAutoConfigurationTest {
 
         assertTrue(PreDestroyOrderWebApp.ownedDirAlreadyDeletedInPreDestroy.get(),
                 "SmartLifecycle.stop() must delete Tomcat dir before @PreDestroy (Nd4jCleanupAndExitHandler.halt) runs");
+    }
+
+    @Test
+    void plainHttpToHttpsPortAndRedirectPortAutoUpgradeWith308AndServeHsts() throws Exception {
+        Path homeDir = tempDir.resolve("kompile-home-tls");
+        Path tomcatRoot = tempDir.resolve("kompile-tomcat-tls");
+        WebTlsConfig tls = WebTlsKeystoreManager.ensureWebTlsKeystore(homeDir, false);
+        int httpRedirectPort;
+        try (ServerSocket ss = new ServerSocket(0)) {
+            httpRedirectPort = ss.getLocalPort();
+        }
+
+        ConfigurableApplicationContext context = startApp(
+                MinimalWebApp.class,
+                "--server.port=0",
+                "--server.address=127.0.0.1",
+                "--server.ssl.enabled=true",
+                "--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath(),
+                "--server.ssl.key-store-type=PKCS12",
+                "--server.ssl.key-store-password=" + tls.password(),
+                "--server.ssl.key-alias=" + tls.alias(),
+                "--" + KompileTomcatAutoConfiguration.HTTP_REDIRECT_PORT_PROPERTY + "=" + httpRedirectPort,
+                "--" + KompileTomcatAutoConfiguration.HSTS_ENABLED_PROPERTY + "=true",
+                "--spring.application.name=test-https-autoredirect",
+                "--" + KompileTomcatAutoConfiguration.TOMCAT_TMP_ROOT_PROPERTY + "=" + tomcatRoot);
+
+        try {
+            int httpsPort = ((ServletWebServerApplicationContext) context).getWebServer().getPort();
+            HttpClient plainClient = HttpClient.newBuilder()
+                    .followRedirects(Redirect.NEVER)
+                    .build();
+
+            // 1. Plain HTTP directly hitting the HTTPS port must 308-redirect (never Tomcat 400).
+            HttpResponse<String> samePortResp = plainClient.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + httpsPort + "/ping?x=1"))
+                            .GET()
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(308, samePortResp.statusCode(),
+                    "Plain HTTP hitting HTTPS port must return 308 instead of Tomcat 400; body=" + samePortResp.body());
+            assertEquals("https://127.0.0.1:" + httpsPort + "/ping?x=1",
+                    samePortResp.headers().firstValue("Location").orElse(""));
+
+            // 2. Plain HTTP hitting the companion HTTP redirect port must also 308-redirect to HTTPS.
+            HttpResponse<String> redirectPortResp = plainClient.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + httpRedirectPort + "/ping?from=http"))
+                            .GET()
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(308, redirectPortResp.statusCode());
+            assertEquals("https://127.0.0.1:" + httpsPort + "/ping?from=http",
+                    redirectPortResp.headers().firstValue("Location").orElse(""));
+
+            // 3. Real HTTPS request on the same port must succeed normally and emit HSTS header.
+            HttpClient tlsClient = HttpClient.newBuilder()
+                    .sslContext(trustAllSslContextForTest())
+                    .followRedirects(Redirect.NEVER)
+                    .build();
+            HttpResponse<String> httpsResp = tlsClient.send(
+                    HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + httpsPort + "/ping"))
+                            .GET()
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, httpsResp.statusCode());
+            assertEquals("pong", httpsResp.body());
+            assertTrue(httpsResp.headers().firstValue("Strict-Transport-Security").orElse("")
+                    .contains("max-age=31536000"));
+        } finally {
+            context.close();
+        }
+    }
+
+    @Test
+    void buildHttpsRedirectResponseFormatsHostPortAndSanitizesTarget() {
+        byte[] standard443 = ("GET /chat?id=7 HTTP/1.1\r\nHost: fedora.example.com:443\r\n\r\n")
+                .getBytes(StandardCharsets.ISO_8859_1);
+        String resp443 = new String(
+                AutoRedirectHttp11NioProtocol.buildHttpsRedirectResponse(standard443, standard443.length, 443, "127.0.0.1"),
+                StandardCharsets.UTF_8);
+        assertTrue(resp443.startsWith("HTTP/1.1 308 Permanent Redirect\r\n"));
+        assertTrue(resp443.contains("Location: https://fedora.example.com/chat?id=7\r\n"), resp443);
+
+        byte[] openRedirectAttempt = ("GET //evil.example/phish HTTP/1.1\r\nHost: 192.168.1.194\r\n\r\n")
+                .getBytes(StandardCharsets.ISO_8859_1);
+        String respSanitized = new String(
+                AutoRedirectHttp11NioProtocol.buildHttpsRedirectResponse(
+                        openRedirectAttempt, openRedirectAttempt.length, 8081, "127.0.0.1"),
+                StandardCharsets.UTF_8);
+        assertTrue(respSanitized.contains("Location: https://192.168.1.194:8081/evil.example/phish\r\n"), respSanitized);
+    }
+
+    private static SSLContext trustAllSslContextForTest() throws Exception {
+        TrustManager[] trustAll = new TrustManager[]{
+                new X509TrustManager() {
+                    @Override
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                    }
+
+                    @Override
+                    public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                    }
+
+                    @Override
+                    public X509Certificate[] getAcceptedIssuers() {
+                        return new X509Certificate[0];
+                    }
+                }
+        };
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, trustAll, new SecureRandom());
+        return ctx;
     }
 }

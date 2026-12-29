@@ -327,6 +327,10 @@ public class WebCommand implements Callable<Integer> {
             defaultValue = "false")
     private boolean noHttps;
 
+    @Option(names = {"--http-redirect-port"},
+            description = "Optional plain-HTTP port that 308-redirects all requests to HTTPS (auto-defaults to 80 when --port=443 with TLS).")
+    private Integer httpRedirectPort;
+
     @Option(names = {"--acme-domain"},
             description = "Obtain/renew a real browser-trusted Let's Encrypt certificate via ACME DNS-01 for this domain (works with private LAN/Tailscale IPs; implies --https).")
     private String acmeDomain;
@@ -1035,13 +1039,15 @@ public class WebCommand implements Callable<Integer> {
                 throw new IOException("Both --tls-cert and --tls-key must be specified together (or KOMPILE_WEB_TLS_CERT and KOMPILE_WEB_TLS_KEY).");
             }
             int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
+            int redirectPort = resolveEffectiveHttpRedirectPort(port);
             WebTlsConfig tls = WebTlsConfig.from(
                     WebTlsKeystoreManager.importCustomCertificate(homeDir.toPath(), customCert, customKey));
-            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
+            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort, redirectPort));
             return tls;
         }
         if (acmeDomain != null && !acmeDomain.isBlank()) {
             int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
+            int redirectPort = resolveEffectiveHttpRedirectPort(port);
             AcmeDns01CertificateManager.AcmeRequest req = new AcmeDns01CertificateManager.AcmeRequest(
                     acmeDomain.trim(),
                     acmeEmail,
@@ -1053,13 +1059,14 @@ public class WebCommand implements Callable<Integer> {
                     15);
             WebTlsConfig tls = WebTlsConfig.from(
                     AcmeDns01CertificateManager.ensureAcmeCertificate(homeDir.toPath(), req, false));
-            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
+            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort, redirectPort));
             return tls;
         }
         if (https) {
             int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
+            int redirectPort = resolveEffectiveHttpRedirectPort(port);
             WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
-            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
+            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort, redirectPort));
             return tls;
         }
         if (noHttps) {
@@ -1106,13 +1113,19 @@ public class WebCommand implements Callable<Integer> {
         }
         if (isHttps()) {
             int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
-            System.out.println("  TLS:     enabled (primary HTTPS) — " + trustLabel);
+            System.out.println("  TLS:     enabled (primary HTTPS + same-port HTTP->HTTPS 308 auto-redirect) — " + trustLabel);
             if (loopbackHttpPort > 0) {
                 System.out.println("  Local:   http://localhost:" + loopbackHttpPort + "  (zero-warning localhost SecureContext)");
             }
-            System.out.println("  HTTPS:   https://localhost:" + port);
+            String portSuffix = (port == 443) ? "" : (":" + port);
+            System.out.println("  HTTPS:   https://localhost" + portSuffix);
             if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
-                System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + port + "  (SecureContext for browser WebGPU)");
+                System.out.println("  Remote:  https://" + tls.primaryHost() + portSuffix + "  (SecureContext for browser WebGPU)");
+            }
+            int redirectPort = resolveEffectiveHttpRedirectPort(port);
+            if (redirectPort > 0) {
+                System.out.println("  HTTP->S: port " + redirectPort + " auto-redirects (308) -> https://"
+                        + (tls.primaryHost() != null && !tls.primaryHost().isBlank() ? tls.primaryHost() : "<host>") + portSuffix);
             }
         } else {
             int companionHttpsPort = WebTlsKeystoreManager.defaultCompanionHttpsPort(port);
@@ -1130,11 +1143,23 @@ public class WebCommand implements Callable<Integer> {
         }
     }
 
+    private int resolveEffectiveHttpRedirectPort(int httpsPort) {
+        if (httpRedirectPort != null) {
+            return (httpRedirectPort > 0 && httpRedirectPort <= 65_535 && httpRedirectPort != httpsPort)
+                    ? httpRedirectPort : 0;
+        }
+        return httpsPort == 443 ? 80 : 0;
+    }
+
     static List<String> buildTlsAppArgs(WebTlsConfig tls) {
-        return buildTlsAppArgs(tls, 0);
+        return buildTlsAppArgs(tls, 0, 0);
     }
 
     static List<String> buildTlsAppArgs(WebTlsConfig tls, int loopbackHttpPort) {
+        return buildTlsAppArgs(tls, loopbackHttpPort, 0);
+    }
+
+    static List<String> buildTlsAppArgs(WebTlsConfig tls, int loopbackHttpPort, int httpRedirectPort) {
         List<String> args = new ArrayList<>();
         args.add("--server.ssl.enabled=true");
         args.add("--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath());
@@ -1143,6 +1168,13 @@ public class WebCommand implements Callable<Integer> {
         args.add("--server.ssl.key-alias=" + tls.alias());
         if (loopbackHttpPort > 0 && loopbackHttpPort <= 65_535) {
             args.add("--" + WebTlsKeystoreManager.LOOPBACK_HTTP_PORT_PROPERTY + "=" + loopbackHttpPort);
+        }
+        if (httpRedirectPort > 0 && httpRedirectPort <= 65_535) {
+            args.add("--" + WebTlsKeystoreManager.HTTP_REDIRECT_PORT_PROPERTY + "=" + httpRedirectPort);
+        }
+        if (tls.mode() == WebTlsKeystoreManager.TlsMode.ACME_LETS_ENCRYPT
+                || tls.mode() == WebTlsKeystoreManager.TlsMode.TAILSCALE_LETS_ENCRYPT) {
+            args.add("--" + WebTlsKeystoreManager.HSTS_ENABLED_PROPERTY + "=true");
         }
         return List.copyOf(args);
     }
@@ -1671,6 +1703,10 @@ public class WebCommand implements Callable<Integer> {
                 defaultValue = "false")
         private boolean noHttps;
 
+        @Option(names = {"--http-redirect-port"},
+                description = "Optional plain-HTTP port that 308-redirects all requests to HTTPS (auto-defaults to 80 when --port=443 with TLS).")
+        private Integer httpRedirectPort;
+
         @Option(names = {"--acme-domain"},
                 description = "Obtain/renew a real browser-trusted Let's Encrypt certificate via ACME DNS-01 for this domain (works with private LAN/Tailscale IPs; implies --https).")
         private String acmeDomain;
@@ -1736,6 +1772,7 @@ public class WebCommand implements Callable<Integer> {
             delegate.daemon = this.daemon;
             delegate.https = this.https;
             delegate.noHttps = this.noHttps;
+            delegate.httpRedirectPort = this.httpRedirectPort;
             delegate.acmeDomain = this.acmeDomain;
             delegate.acmeEmail = this.acmeEmail;
             delegate.acmeDnsProvider = this.acmeDnsProvider;

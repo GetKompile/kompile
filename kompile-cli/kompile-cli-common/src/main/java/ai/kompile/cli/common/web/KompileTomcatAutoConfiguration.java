@@ -51,6 +51,7 @@ import java.nio.file.Path;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntSupplier;
 
 /**
  * Keeps embedded Tomcat's {@code basedir} and {@code docBase} out of the OS temp directory
@@ -101,12 +102,53 @@ public class KompileTomcatAutoConfiguration {
      * as a WebGPU Secure Context with zero TLS certificate warnings while remote LAN/Tailscale
      * clients use the primary HTTPS port.
      */
-    public static final String LOOPBACK_HTTP_PORT_PROPERTY = "kompile.web.loopback-http-port";
+    public static final String LOOPBACK_HTTP_PORT_PROPERTY = WebTlsKeystoreManager.LOOPBACK_HTTP_PORT_PROPERTY;
+
+    /**
+     * Optional public HTTP redirect port (e.g. {@code 80}) when {@code server.ssl.enabled=true}.
+     * Every plain-HTTP request on this port receives a {@code 308 Permanent Redirect} to the
+     * primary HTTPS port so users can type a bare hostname with no scheme or port.
+     */
+    public static final String HTTP_REDIRECT_PORT_PROPERTY = WebTlsKeystoreManager.HTTP_REDIRECT_PORT_PROPERTY;
+
+    /** Enables {@code Strict-Transport-Security} on HTTPS responses (enabled for browser-trusted certs). */
+    public static final String HSTS_ENABLED_PROPERTY = WebTlsKeystoreManager.HSTS_ENABLED_PROPERTY;
 
     @Bean
     @ConditionalOnMissingBean
     public KompileTomcatLifecycleManager kompileTomcatLifecycleManager(Environment environment) {
         return new KompileTomcatLifecycleManager(environment);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(name = "kompileHttpRedirectAndHstsFilter")
+    public FilterRegistrationBean<Filter> kompileHttpRedirectAndHstsFilter(
+            Environment environment,
+            KompileTomcatLifecycleManager lifecycleManager) {
+        boolean primarySsl = Boolean.parseBoolean(environment.getProperty("server.ssl.enabled", "false"));
+        int configuredHttpsPort = environment.getProperty("server.port", Integer.class, 8080);
+        int httpRedirectPort = resolveHttpRedirectPort(environment, primarySsl, configuredHttpsPort);
+        boolean hstsEnabled = Boolean.parseBoolean(environment.getProperty(HSTS_ENABLED_PROPERTY, "false"));
+        FilterRegistrationBean<Filter> reg = new FilterRegistrationBean<>();
+        reg.setFilter(new HttpRedirectAndHstsFilter(
+                httpRedirectPort,
+                () -> lifecycleManager.resolvePrimaryPort(configuredHttpsPort),
+                hstsEnabled));
+        reg.addUrlPatterns("/*");
+        reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 4);
+        reg.setEnabled(primarySsl && (httpRedirectPort > 0 || hstsEnabled));
+        return reg;
+    }
+
+    static int resolveHttpRedirectPort(Environment environment, boolean primarySsl, int httpsPort) {
+        if (!primarySsl) {
+            return 0;
+        }
+        Integer configured = environment.getProperty(HTTP_REDIRECT_PORT_PROPERTY, Integer.class);
+        if (configured != null) {
+            return (configured > 0 && configured <= 65_535 && configured != httpsPort) ? configured : 0;
+        }
+        return httpsPort == 443 ? 80 : 0;
     }
 
     @Bean
@@ -197,7 +239,7 @@ public class KompileTomcatAutoConfiguration {
             return host != null && !host.isBlank() && !isLoopbackHost(host);
         }
 
-        private static String extractRequestHost(HttpServletRequest req) {
+        static String extractRequestHost(HttpServletRequest req) {
             String hostHeader = req.getHeader("Host");
             if (hostHeader != null && !hostHeader.isBlank()) {
                 String trimmed = hostHeader.trim();
@@ -226,6 +268,69 @@ public class KompileTomcatAutoConfiguration {
         }
     }
 
+    /**
+     * Redirects plain-HTTP traffic arriving on the configured HTTP redirect port (for example port
+     * {@code 80}) to the primary HTTPS port using {@code 308 Permanent Redirect}, and adds
+     * {@code Strict-Transport-Security} to HTTPS responses when enabled for browser-trusted certs.
+     */
+    static final class HttpRedirectAndHstsFilter implements Filter {
+        private static final int SC_PERMANENT_REDIRECT = 308;
+        private static final String HSTS_VALUE = "max-age=31536000";
+
+        private final int httpRedirectPort;
+        private final IntSupplier httpsPortSupplier;
+        private final boolean hstsEnabled;
+
+        HttpRedirectAndHstsFilter(int httpRedirectPort, IntSupplier httpsPortSupplier, boolean hstsEnabled) {
+            this.httpRedirectPort = httpRedirectPort;
+            this.httpsPortSupplier = httpsPortSupplier;
+            this.hstsEnabled = hstsEnabled;
+        }
+
+        @Override
+        public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+                throws IOException, ServletException {
+            if (!(request instanceof HttpServletRequest req) || !(response instanceof HttpServletResponse res)) {
+                chain.doFilter(request, response);
+                return;
+            }
+            boolean secure = req.isSecure()
+                    || "https".equalsIgnoreCase(req.getScheme())
+                    || isForwardedHttps(req);
+            if (!secure && httpRedirectPort > 0 && req.getLocalPort() == httpRedirectPort) {
+                String host = RemoteHttpsRedirectFilter.extractRequestHost(req);
+                if (host != null && !host.isBlank()) {
+                    String formattedHost = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+                    int targetHttpsPort = httpsPortSupplier.getAsInt();
+                    StringBuilder target = new StringBuilder();
+                    target.append("https://").append(formattedHost);
+                    if (targetHttpsPort > 0 && targetHttpsPort != 443) {
+                        target.append(':').append(targetHttpsPort);
+                    }
+                    String uri = req.getRequestURI();
+                    target.append(uri == null || uri.isEmpty() ? "/" : uri);
+                    String query = req.getQueryString();
+                    if (query != null && !query.isEmpty()) {
+                        target.append('?').append(query);
+                    }
+                    res.setStatus(SC_PERMANENT_REDIRECT);
+                    res.setHeader("Location", target.toString());
+                    res.setHeader("Cache-Control", "no-store");
+                    return;
+                }
+            }
+            if (secure && hstsEnabled) {
+                res.setHeader("Strict-Transport-Security", HSTS_VALUE);
+            }
+            chain.doFilter(request, response);
+        }
+
+        private static boolean isForwardedHttps(HttpServletRequest req) {
+            String forwardedProto = req.getHeader("X-Forwarded-Proto");
+            return forwardedProto != null && forwardedProto.toLowerCase(Locale.ROOT).startsWith("https");
+        }
+    }
+
     public static final class KompileTomcatLifecycleManager
             implements WebServerFactoryCustomizer<TomcatServletWebServerFactory>,
             Ordered, SmartLifecycle, DisposableBean {
@@ -234,10 +339,26 @@ public class KompileTomcatAutoConfiguration {
 
         private final Environment environment;
         private final AtomicReference<Path> ownedDir = new AtomicReference<>();
+        private final AtomicReference<Connector> primaryConnector = new AtomicReference<>();
         private final AtomicBoolean running = new AtomicBoolean(false);
 
         public KompileTomcatLifecycleManager(Environment environment) {
             this.environment = environment;
+        }
+
+        int resolvePrimaryPort(int configuredFallback) {
+            Connector connector = primaryConnector.get();
+            if (connector != null) {
+                int local = connector.getLocalPort();
+                if (local > 0) {
+                    return local;
+                }
+                int port = connector.getPort();
+                if (port > 0) {
+                    return port;
+                }
+            }
+            return configuredFallback;
         }
 
         @Override
@@ -283,8 +404,64 @@ public class KompileTomcatAutoConfiguration {
                         tomcatRoot, e.getMessage());
             }
 
+            factory.addConnectorCustomizers(primaryConnector::set);
+            configurePrimaryTlsAutoRedirect(factory);
             configureOptionalLoopbackHttpConnector(factory);
+            configureOptionalHttpRedirectConnector(factory);
             configureOptionalCompanionHttpsConnector(factory);
+        }
+
+        private void configurePrimaryTlsAutoRedirect(TomcatServletWebServerFactory factory) {
+            boolean sslEnabled = Boolean.parseBoolean(environment.getProperty("server.ssl.enabled", "false"));
+            if (!sslEnabled) {
+                return;
+            }
+            boolean autoRedirect = Boolean.parseBoolean(
+                    environment.getProperty(WebTlsKeystoreManager.AUTO_REDIRECT_HTTP_ON_TLS_PROPERTY, "true"));
+            if (!autoRedirect) {
+                return;
+            }
+            factory.setProtocol(AutoRedirectHttp11NioProtocol.class.getName());
+            log.debug("Enabled same-port HTTP->HTTPS 308 auto-redirect on primary TLS connector");
+        }
+
+        private void configureOptionalHttpRedirectConnector(TomcatServletWebServerFactory factory) {
+            boolean sslEnabled = Boolean.parseBoolean(environment.getProperty("server.ssl.enabled", "false"));
+            int configuredHttpsPort = environment.getProperty("server.port", Integer.class, 8080);
+            int redirectPort = resolveHttpRedirectPort(environment, sslEnabled, configuredHttpsPort);
+            if (redirectPort <= 0 || redirectPort > 65_535) {
+                return;
+            }
+            String serverAddr = environment.getProperty("server.address", "").trim();
+            if (!isAddressPortAvailable(serverAddr, redirectPort)) {
+                log.warn("HTTP redirect port {} is already in use or requires elevated privileges; continuing with HTTPS only.",
+                        redirectPort);
+                return;
+            }
+            Connector connector = new Connector(TomcatServletWebServerFactory.DEFAULT_PROTOCOL);
+            connector.setScheme("http");
+            connector.setSecure(false);
+            connector.setPort(redirectPort);
+            if (!serverAddr.isEmpty()) {
+                connector.setProperty("address", serverAddr);
+            }
+            factory.addAdditionalTomcatConnectors(connector);
+            log.info("Enabled automatic HTTP->HTTPS 308 redirect connector on port {} -> HTTPS port {}",
+                    redirectPort, configuredHttpsPort);
+        }
+
+        private static boolean isAddressPortAvailable(String address, int port) {
+            try (ServerSocket socket = new ServerSocket()) {
+                socket.setReuseAddress(true);
+                if (address == null || address.isBlank()) {
+                    socket.bind(new InetSocketAddress(port));
+                } else {
+                    socket.bind(new InetSocketAddress(InetAddress.getByName(address), port));
+                }
+                return true;
+            } catch (IOException ignored) {
+                return false;
+            }
         }
 
         private void configureOptionalCompanionHttpsConnector(TomcatServletWebServerFactory factory) {
@@ -318,7 +495,7 @@ public class KompileTomcatAutoConfiguration {
                     WebTlsKeystoreManager.COMPANION_HTTPS_ALIAS_PROPERTY,
                     WebTlsKeystoreManager.WEB_TLS_KEY_ALIAS);
             try {
-                Connector connector = new Connector(TomcatServletWebServerFactory.DEFAULT_PROTOCOL);
+                Connector connector = new Connector(AutoRedirectHttp11NioProtocol.class.getName());
                 connector.setScheme("https");
                 connector.setSecure(true);
                 connector.setPort(httpsPort);
