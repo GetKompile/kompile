@@ -244,6 +244,11 @@ public final class WebTlsKeystoreManager {
     }
 
     public static final String LOOPBACK_HTTP_PORT_PROPERTY = "kompile.web.loopback-http-port";
+    public static final String COMPANION_HTTPS_PORT_PROPERTY = "kompile.web.https-port";
+    public static final String COMPANION_HTTPS_KEYSTORE_PROPERTY = "kompile.web.ssl.key-store";
+    public static final String COMPANION_HTTPS_PASSWORD_PROPERTY = "kompile.web.ssl.key-store-password";
+    public static final String COMPANION_HTTPS_ALIAS_PROPERTY = "kompile.web.ssl.key-alias";
+    public static final String COMPANION_HTTPS_REDIRECT_PROPERTY = "kompile.web.https-redirect-remote";
 
     /**
      * Returns the default loopback-only HTTP companion port for a given HTTPS port
@@ -255,6 +260,32 @@ public final class WebTlsKeystoreManager {
         }
         int candidate = httpsPort + 10_000;
         return candidate <= 65_535 ? candidate : 0;
+    }
+
+    /**
+     * Returns the deterministic companion HTTPS port for a given HTTP port
+     * ({@code 8081 -> 8443}, {@code 8082 -> 8444}, {@code 8085 -> 8447}, {@code 8080 -> 8442}),
+     * ensuring zero port collisions across all Kompile web apps.
+     */
+    public static int defaultCompanionHttpsPort(int httpPort) {
+        if (httpPort <= 0) {
+            return 0;
+        }
+        int candidate = httpPort + 362;
+        return candidate <= 65_535 ? candidate : 0;
+    }
+
+    public static List<String> buildCompanionHttpsAppArgs(WebTlsConfig tls, int httpsPort) {
+        Objects.requireNonNull(tls, "tls");
+        if (httpsPort <= 0 || httpsPort > 65_535) {
+            return List.of();
+        }
+        return List.of(
+                "--" + COMPANION_HTTPS_PORT_PROPERTY + "=" + httpsPort,
+                "--" + COMPANION_HTTPS_KEYSTORE_PROPERTY + "=" + tls.keystorePath().toAbsolutePath(),
+                "--" + COMPANION_HTTPS_PASSWORD_PROPERTY + "=" + tls.password(),
+                "--" + COMPANION_HTTPS_ALIAS_PROPERTY + "=" + tls.alias(),
+                "--" + COMPANION_HTTPS_REDIRECT_PROPERTY + "=true");
     }
 
     public static List<String> buildTlsAppArgs(WebTlsConfig tls) {

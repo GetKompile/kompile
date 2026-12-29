@@ -80,6 +80,11 @@ class WebTlsKeystoreManagerTest {
         assertTrue(status.trustCommands().containsKey("chrome_manual"));
         assertNotNull(WebTlsKeystoreManager.createLocalWebSslContext(tempHome));
         assertEquals(18081, WebTlsKeystoreManager.defaultLoopbackHttpPort(8081));
+        assertEquals(8443, WebTlsKeystoreManager.defaultCompanionHttpsPort(8081));
+        assertEquals(8447, WebTlsKeystoreManager.defaultCompanionHttpsPort(8085));
+        List<String> companionArgs = WebTlsKeystoreManager.buildCompanionHttpsAppArgs(tls, 8443);
+        assertTrue(companionArgs.contains("--kompile.web.https-port=8443"));
+        assertTrue(companionArgs.contains("--kompile.web.https-redirect-remote=true"));
 
         byte[] der = WebTlsKeystoreManager.buildDerCertificate(caCert);
         assertTrue(der.length > 256);

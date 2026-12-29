@@ -17,7 +17,16 @@
 package ai.kompile.cli.common.web;
 
 import ai.kompile.cli.common.gc.SessionTmpPaths;
+import jakarta.servlet.Filter;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.apache.catalina.connector.Connector;
+import org.apache.tomcat.util.net.SSLHostConfig;
+import org.apache.tomcat.util.net.SSLHostConfigCertificate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -27,6 +36,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.web.embedded.tomcat.TomcatServletWebServerFactory;
 import org.springframework.boot.web.server.WebServerFactoryCustomizer;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
@@ -38,6 +48,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -98,6 +109,123 @@ public class KompileTomcatAutoConfiguration {
         return new KompileTomcatLifecycleManager(environment);
     }
 
+    @Bean
+    @ConditionalOnMissingBean(name = "kompileRemoteHttpsRedirectFilter")
+    public FilterRegistrationBean<Filter> kompileRemoteHttpsRedirectFilter(Environment environment) {
+        boolean primarySsl = Boolean.parseBoolean(environment.getProperty("server.ssl.enabled", "false"));
+        int companionHttpsPort = environment.getProperty(
+                WebTlsKeystoreManager.COMPANION_HTTPS_PORT_PROPERTY, Integer.class, 0);
+        boolean redirectEnabled = Boolean.parseBoolean(
+                environment.getProperty(WebTlsKeystoreManager.COMPANION_HTTPS_REDIRECT_PROPERTY, "false"));
+        boolean productMode = Boolean.parseBoolean(
+                environment.getProperty("kompile.product-chat.enabled", "false"));
+        FilterRegistrationBean<Filter> reg = new FilterRegistrationBean<>();
+        reg.setFilter(new RemoteHttpsRedirectFilter(companionHttpsPort));
+        reg.addUrlPatterns("/*");
+        reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 5);
+        reg.setEnabled(!primarySsl && !productMode && redirectEnabled && companionHttpsPort > 0 && companionHttpsPort <= 65_535);
+        return reg;
+    }
+
+    /**
+     * Redirects remote (non-loopback) plain-HTTP {@code GET}/{@code HEAD} browser requests to the
+     * companion HTTPS port so LAN/Tailscale clients automatically land on a WebGPU Secure Context,
+     * while local {@code http://localhost:<port>} requests stay zero-warning plain HTTP and
+     * {@code /tls/*} CA installer downloads remain reachable over HTTP for bootstrap scripts.
+     */
+    static final class RemoteHttpsRedirectFilter implements Filter {
+        private static final String TLS_PATH_PREFIX = "/api/agents/chat/sources/local-models/web-runner/tls/";
+        private final int httpsPort;
+
+        RemoteHttpsRedirectFilter(int httpsPort) {
+            this.httpsPort = httpsPort;
+        }
+
+        @Override
+        public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+                throws IOException, ServletException {
+            if (!(request instanceof HttpServletRequest req) || !(response instanceof HttpServletResponse res)) {
+                chain.doFilter(request, response);
+                return;
+            }
+            if (shouldRedirectToHttps(req)) {
+                String host = extractRequestHost(req);
+                if (host != null && !host.isBlank()) {
+                    String formattedHost = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+                    StringBuilder target = new StringBuilder();
+                    target.append("https://").append(formattedHost);
+                    if (httpsPort != 443) {
+                        target.append(':').append(httpsPort);
+                    }
+                    String uri = req.getRequestURI();
+                    target.append(uri == null || uri.isEmpty() ? "/" : uri);
+                    String query = req.getQueryString();
+                    if (query != null && !query.isEmpty()) {
+                        target.append('?').append(query);
+                    }
+                    res.setStatus(HttpServletResponse.SC_TEMPORARY_REDIRECT);
+                    res.setHeader("Location", target.toString());
+                    res.setHeader("Cache-Control", "no-store");
+                    return;
+                }
+            }
+            chain.doFilter(request, response);
+        }
+
+        boolean shouldRedirectToHttps(HttpServletRequest req) {
+            if (httpsPort <= 0 || httpsPort > 65_535) {
+                return false;
+            }
+            if (req.isSecure() || "https".equalsIgnoreCase(req.getScheme())) {
+                return false;
+            }
+            String forwardedProto = req.getHeader("X-Forwarded-Proto");
+            if (forwardedProto != null && forwardedProto.toLowerCase(Locale.ROOT).startsWith("https")) {
+                return false;
+            }
+            String method = req.getMethod();
+            if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
+                return false;
+            }
+            String uri = req.getRequestURI();
+            if (uri != null && (uri.startsWith(TLS_PATH_PREFIX)
+                    || "/actuator/health".equals(uri)
+                    || "/api/setup/status".equals(uri))) {
+                return false;
+            }
+            String host = extractRequestHost(req);
+            return host != null && !host.isBlank() && !isLoopbackHost(host);
+        }
+
+        private static String extractRequestHost(HttpServletRequest req) {
+            String hostHeader = req.getHeader("Host");
+            if (hostHeader != null && !hostHeader.isBlank()) {
+                String trimmed = hostHeader.trim();
+                if (trimmed.startsWith("[")) {
+                    int end = trimmed.indexOf(']');
+                    if (end > 0) {
+                        return trimmed.substring(1, end);
+                    }
+                }
+                int colon = trimmed.indexOf(':');
+                return colon >= 0 ? trimmed.substring(0, colon) : trimmed;
+            }
+            return req.getServerName();
+        }
+
+        private static boolean isLoopbackHost(String host) {
+            String lower = host.trim().toLowerCase(Locale.ROOT);
+            if (lower.startsWith("[") && lower.endsWith("]")) {
+                lower = lower.substring(1, lower.length() - 1);
+            }
+            return "localhost".equals(lower)
+                    || lower.endsWith(".localhost")
+                    || "127.0.0.1".equals(lower)
+                    || "::1".equals(lower)
+                    || "0:0:0:0:0:0:0:1".equals(lower);
+        }
+    }
+
     public static final class KompileTomcatLifecycleManager
             implements WebServerFactoryCustomizer<TomcatServletWebServerFactory>,
             Ordered, SmartLifecycle, DisposableBean {
@@ -156,6 +284,69 @@ public class KompileTomcatAutoConfiguration {
             }
 
             configureOptionalLoopbackHttpConnector(factory);
+            configureOptionalCompanionHttpsConnector(factory);
+        }
+
+        private void configureOptionalCompanionHttpsConnector(TomcatServletWebServerFactory factory) {
+            boolean primarySsl = Boolean.parseBoolean(environment.getProperty("server.ssl.enabled", "false"));
+            if (primarySsl) {
+                return;
+            }
+            boolean productMode = Boolean.parseBoolean(environment.getProperty("kompile.product-chat.enabled", "false"));
+            String serverAddr = environment.getProperty("server.address", "");
+            if (productMode || "127.0.0.1".equals(serverAddr.trim()) || "localhost".equalsIgnoreCase(serverAddr.trim())) {
+                return;
+            }
+            int httpsPort = environment.getProperty(
+                    WebTlsKeystoreManager.COMPANION_HTTPS_PORT_PROPERTY, Integer.class, 0);
+            if (httpsPort <= 0 || httpsPort > 65_535) {
+                return;
+            }
+            String keystoreFile = environment.getProperty(WebTlsKeystoreManager.COMPANION_HTTPS_KEYSTORE_PROPERTY, "");
+            if (keystoreFile.isBlank() || !Files.isRegularFile(Path.of(keystoreFile))) {
+                log.warn("Companion HTTPS keystore not found ({}); continuing with HTTP only.", keystoreFile);
+                return;
+            }
+            if (!isAnyPortAvailable(httpsPort)) {
+                log.warn("Companion HTTPS port {} is already in use; continuing with HTTP only.", httpsPort);
+                return;
+            }
+            String password = environment.getProperty(
+                    WebTlsKeystoreManager.COMPANION_HTTPS_PASSWORD_PROPERTY,
+                    WebTlsKeystoreManager.WEB_TLS_KEYSTORE_PASSWORD);
+            String alias = environment.getProperty(
+                    WebTlsKeystoreManager.COMPANION_HTTPS_ALIAS_PROPERTY,
+                    WebTlsKeystoreManager.WEB_TLS_KEY_ALIAS);
+            try {
+                Connector connector = new Connector(TomcatServletWebServerFactory.DEFAULT_PROTOCOL);
+                connector.setScheme("https");
+                connector.setSecure(true);
+                connector.setPort(httpsPort);
+                connector.setProperty("SSLEnabled", "true");
+                SSLHostConfig sslHostConfig = new SSLHostConfig();
+                SSLHostConfigCertificate cert = new SSLHostConfigCertificate(
+                        sslHostConfig, SSLHostConfigCertificate.Type.RSA);
+                cert.setCertificateKeystoreFile(Path.of(keystoreFile).toAbsolutePath().toString());
+                cert.setCertificateKeystoreType("PKCS12");
+                cert.setCertificateKeystorePassword(password);
+                cert.setCertificateKeyAlias(alias);
+                sslHostConfig.addCertificate(cert);
+                connector.addSslHostConfig(sslHostConfig);
+                factory.addAdditionalTomcatConnectors(connector);
+                log.info("Enabled automatic companion HTTPS connector on port {} (keystore {})", httpsPort, keystoreFile);
+            } catch (Exception e) {
+                log.warn("Failed to configure companion HTTPS connector on port {}: {}", httpsPort, e.getMessage());
+            }
+        }
+
+        private static boolean isAnyPortAvailable(int port) {
+            try (ServerSocket socket = new ServerSocket()) {
+                socket.setReuseAddress(true);
+                socket.bind(new InetSocketAddress(port));
+                return true;
+            } catch (IOException ignored) {
+                return false;
+            }
         }
 
         private void configureOptionalLoopbackHttpConnector(TomcatServletWebServerFactory factory) {

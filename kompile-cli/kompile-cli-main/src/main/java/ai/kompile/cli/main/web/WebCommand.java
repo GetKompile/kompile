@@ -307,10 +307,15 @@ public class WebCommand implements Callable<Integer> {
     private boolean daemon;
 
     @Option(names = {"--https", "--tls"},
-            description = "Serve over HTTPS (required by browsers to expose WebGPU navigator.gpu on non-localhost Tailscale/LAN URLs). " +
-                    "Uses `tailscale cert` when available, otherwise generates a local PKCS12 certificate at ~/.kompile/certs/kompile-web.p12.",
+            description = "Serve HTTPS directly on the primary port (plus a zero-warning loopback HTTP companion port). " +
+                    "By default without --https, Kompile already runs dual-stack: zero-warning HTTP locally + automatic HTTPS on <port+362> (e.g., :8443 for :8081) with auto-redirect for remote LAN/Tailscale browsers.",
             defaultValue = "false")
     private boolean https;
+
+    @Option(names = {"--no-https"},
+            description = "Disable automatic companion HTTPS listener (HTTP only).",
+            defaultValue = "false")
+    private boolean noHttps;
 
     @Option(names = {"--tls-cert"},
             description = "Path to a custom PEM certificate/fullchain file (implies --https; pair with --tls-key or KOMPILE_WEB_TLS_KEY).")
@@ -988,27 +993,54 @@ public class WebCommand implements Callable<Integer> {
     }
 
     private WebTlsConfig applyHttpsIfRequested(File homeDir, int port, List<String> appArgs) throws IOException {
-        int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
         Path customCert = resolveCustomTlsCertPath();
         Path customKey = resolveCustomTlsKeyPath();
         if (customCert != null || customKey != null) {
             if (customCert == null || customKey == null) {
                 throw new IOException("Both --tls-cert and --tls-key must be specified together (or KOMPILE_WEB_TLS_CERT and KOMPILE_WEB_TLS_KEY).");
             }
+            int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
             WebTlsConfig tls = WebTlsConfig.from(
                     WebTlsKeystoreManager.importCustomCertificate(homeDir.toPath(), customCert, customKey));
             appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
             return tls;
         }
-        if (!https) {
+        if (https) {
+            int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
+            WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
+            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
+            return tls;
+        }
+        if (noHttps) {
             return null;
         }
-        WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
-        appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
-        return tls;
+        // Default dual-stack mode: keep primary port zero-warning HTTP locally AND bind an automatic
+        // companion HTTPS connector on <port+362> (e.g. :8443 for :8081) with remote HTTP->HTTPS redirect.
+        int companionHttpsPort = WebTlsKeystoreManager.defaultCompanionHttpsPort(port);
+        if (companionHttpsPort <= 0) {
+            return null;
+        }
+        try {
+            WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
+            appArgs.addAll(WebTlsKeystoreManager.buildCompanionHttpsAppArgs(
+                    new WebTlsKeystoreManager.WebTlsConfig(
+                            tls.keystorePath(),
+                            tls.password(),
+                            tls.alias(),
+                            tls.primaryHost(),
+                            tls.tailscaleTrusted(),
+                            tls.mode(),
+                            tls.caCertPath(),
+                            tls.tailscaleHint()),
+                    companionHttpsPort));
+            return tls;
+        } catch (IOException e) {
+            System.err.println("  ⚠ Companion HTTPS setup skipped (" + e.getMessage() + "); continuing with HTTP only.");
+            return null;
+        }
     }
 
-    private static void printTlsSummary(WebTlsConfig tls, int port) {
+    private void printTlsSummary(WebTlsConfig tls, int port) {
         if (tls == null) {
             return;
         }
@@ -1020,14 +1052,26 @@ public class WebCommand implements Callable<Integer> {
         } else {
             trustLabel = "Kompile Local Root CA cert (" + tls.keystorePath() + ")";
         }
-        int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
-        System.out.println("  TLS:     enabled — " + trustLabel);
-        if (loopbackHttpPort > 0) {
-            System.out.println("  Local:   http://localhost:" + loopbackHttpPort + "  (zero-warning localhost SecureContext)");
-        }
-        System.out.println("  HTTPS:   https://localhost:" + port);
-        if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
-            System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + port + "  (SecureContext for browser WebGPU)");
+        if (isHttps()) {
+            int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
+            System.out.println("  TLS:     enabled (primary HTTPS) — " + trustLabel);
+            if (loopbackHttpPort > 0) {
+                System.out.println("  Local:   http://localhost:" + loopbackHttpPort + "  (zero-warning localhost SecureContext)");
+            }
+            System.out.println("  HTTPS:   https://localhost:" + port);
+            if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
+                System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + port + "  (SecureContext for browser WebGPU)");
+            }
+        } else {
+            int companionHttpsPort = WebTlsKeystoreManager.defaultCompanionHttpsPort(port);
+            System.out.println("  TLS:     dual-stack (auto HTTPS on :" + companionHttpsPort + ") — " + trustLabel);
+            System.out.println("  Local:   http://localhost:" + port + "  (zero-warning localhost SecureContext)");
+            if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
+                System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + companionHttpsPort
+                        + "  (auto-redirected from http://<host>:" + port + " for browser WebGPU)");
+            } else {
+                System.out.println("  HTTPS:   https://localhost:" + companionHttpsPort);
+            }
         }
         if (!tls.tailscaleTrusted() && tls.mode() != WebTlsKeystoreManager.TlsMode.CUSTOM_CERT) {
             if (tls.caCertPath() != null) {
@@ -1570,10 +1614,15 @@ public class WebCommand implements Callable<Integer> {
         private boolean daemon;
 
         @Option(names = {"--https", "--tls"},
-                description = "Serve over HTTPS (required by browsers to expose WebGPU navigator.gpu on non-localhost Tailscale/LAN URLs). " +
-                        "Uses `tailscale cert` when available, otherwise generates a local PKCS12 certificate at ~/.kompile/certs/kompile-web.p12.",
+                description = "Serve HTTPS directly on the primary port (plus a zero-warning loopback HTTP companion port). " +
+                        "By default without --https, Kompile already runs dual-stack: zero-warning HTTP locally + automatic HTTPS on <port+362> (e.g., :8443 for :8081) with auto-redirect for remote LAN/Tailscale browsers.",
                 defaultValue = "false")
         private boolean https;
+
+        @Option(names = {"--no-https"},
+                description = "Disable automatic companion HTTPS listener (HTTP only).",
+                defaultValue = "false")
+        private boolean noHttps;
 
         @Option(names = {"--tls-cert"},
                 description = "Path to a custom PEM certificate/fullchain file (implies --https; pair with --tls-key or KOMPILE_WEB_TLS_KEY).")
@@ -1617,6 +1666,7 @@ public class WebCommand implements Callable<Integer> {
             delegate.noOpenBrowser = this.noOpenBrowser;
             delegate.daemon = this.daemon;
             delegate.https = this.https;
+            delegate.noHttps = this.noHttps;
             delegate.tlsCert = this.tlsCert;
             delegate.tlsKey = this.tlsKey;
             delegate.jvmArgs = this.jvmArgs;
