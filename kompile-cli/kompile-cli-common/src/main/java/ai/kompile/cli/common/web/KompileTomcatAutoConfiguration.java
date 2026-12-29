@@ -129,13 +129,11 @@ public class KompileTomcatAutoConfiguration {
         int configuredHttpsPort = environment.getProperty("server.port", Integer.class, 8080);
         int httpRedirectPort = resolveHttpRedirectPort(environment, primarySsl, configuredHttpsPort);
         boolean hstsEnabled = Boolean.parseBoolean(environment.getProperty(HSTS_ENABLED_PROPERTY, "false"));
-        String canonicalHost = environment.getProperty(WebTlsKeystoreManager.CANONICAL_HTTPS_HOST_PROPERTY, "").trim();
         FilterRegistrationBean<Filter> reg = new FilterRegistrationBean<>();
         reg.setFilter(new HttpRedirectAndHstsFilter(
                 httpRedirectPort,
                 () -> lifecycleManager.resolvePrimaryPort(configuredHttpsPort),
-                hstsEnabled,
-                canonicalHost));
+                hstsEnabled));
         reg.addUrlPatterns("/*");
         reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 4);
         reg.setEnabled(primarySsl && (httpRedirectPort > 0 || hstsEnabled));
@@ -163,9 +161,8 @@ public class KompileTomcatAutoConfiguration {
                 environment.getProperty(WebTlsKeystoreManager.COMPANION_HTTPS_REDIRECT_PROPERTY, "false"));
         boolean productMode = Boolean.parseBoolean(
                 environment.getProperty("kompile.product-chat.enabled", "false"));
-        String canonicalHost = environment.getProperty(WebTlsKeystoreManager.CANONICAL_HTTPS_HOST_PROPERTY, "").trim();
         FilterRegistrationBean<Filter> reg = new FilterRegistrationBean<>();
-        reg.setFilter(new RemoteHttpsRedirectFilter(companionHttpsPort, canonicalHost));
+        reg.setFilter(new RemoteHttpsRedirectFilter(companionHttpsPort));
         reg.addUrlPatterns("/*");
         reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 5);
         reg.setEnabled(!primarySsl && !productMode && redirectEnabled && companionHttpsPort > 0 && companionHttpsPort <= 65_535);
@@ -181,15 +178,9 @@ public class KompileTomcatAutoConfiguration {
     static final class RemoteHttpsRedirectFilter implements Filter {
         private static final String TLS_PATH_PREFIX = "/api/agents/chat/sources/local-models/web-runner/tls/";
         private final int httpsPort;
-        private final String canonicalHttpsHost;
 
         RemoteHttpsRedirectFilter(int httpsPort) {
-            this(httpsPort, "");
-        }
-
-        RemoteHttpsRedirectFilter(int httpsPort, String canonicalHttpsHost) {
             this.httpsPort = httpsPort;
-            this.canonicalHttpsHost = canonicalHttpsHost == null ? "" : canonicalHttpsHost.trim();
         }
 
         @Override
@@ -202,9 +193,6 @@ public class KompileTomcatAutoConfiguration {
             if (shouldRedirectToHttps(req)) {
                 String host = extractRequestHost(req);
                 if (host != null && !host.isBlank()) {
-                    if (!canonicalHttpsHost.isEmpty() && AutoRedirectHttp11NioProtocol.isNonLoopbackIpLiteral(host)) {
-                        host = canonicalHttpsHost;
-                    }
                     String formattedHost = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
                     StringBuilder target = new StringBuilder();
                     target.append("https://").append(formattedHost);
@@ -292,17 +280,11 @@ public class KompileTomcatAutoConfiguration {
         private final int httpRedirectPort;
         private final IntSupplier httpsPortSupplier;
         private final boolean hstsEnabled;
-        private final String canonicalHttpsHost;
 
-        HttpRedirectAndHstsFilter(
-                int httpRedirectPort,
-                IntSupplier httpsPortSupplier,
-                boolean hstsEnabled,
-                String canonicalHttpsHost) {
+        HttpRedirectAndHstsFilter(int httpRedirectPort, IntSupplier httpsPortSupplier, boolean hstsEnabled) {
             this.httpRedirectPort = httpRedirectPort;
             this.httpsPortSupplier = httpsPortSupplier;
             this.hstsEnabled = hstsEnabled;
-            this.canonicalHttpsHost = canonicalHttpsHost == null ? "" : canonicalHttpsHost.trim();
         }
 
         @Override
@@ -318,9 +300,6 @@ public class KompileTomcatAutoConfiguration {
             if (!secure && httpRedirectPort > 0 && req.getLocalPort() == httpRedirectPort) {
                 String host = RemoteHttpsRedirectFilter.extractRequestHost(req);
                 if (host != null && !host.isBlank()) {
-                    if (!canonicalHttpsHost.isEmpty() && AutoRedirectHttp11NioProtocol.isNonLoopbackIpLiteral(host)) {
-                        host = canonicalHttpsHost;
-                    }
                     String formattedHost = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
                     int targetHttpsPort = httpsPortSupplier.getAsInt();
                     StringBuilder target = new StringBuilder();
@@ -443,16 +422,7 @@ public class KompileTomcatAutoConfiguration {
                 return;
             }
             factory.setProtocol(AutoRedirectHttp11NioProtocol.class.getName());
-            String canonicalHost = environment.getProperty(WebTlsKeystoreManager.CANONICAL_HTTPS_HOST_PROPERTY, "").trim();
-            if (!canonicalHost.isEmpty()) {
-                factory.addConnectorCustomizers(connector -> {
-                    if (connector.getProtocolHandler() instanceof AutoRedirectHttp11NioProtocol proto) {
-                        proto.setCanonicalHttpsHost(canonicalHost);
-                    }
-                });
-            }
-            log.debug("Enabled same-port HTTP->HTTPS 308 auto-redirect on primary TLS connector (canonicalHost={})",
-                    canonicalHost);
+            log.debug("Enabled same-port HTTP->HTTPS 308 auto-redirect on primary TLS connector");
         }
 
         private void configureOptionalHttpRedirectConnector(TomcatServletWebServerFactory factory) {
@@ -526,10 +496,6 @@ public class KompileTomcatAutoConfiguration {
                     WebTlsKeystoreManager.WEB_TLS_KEY_ALIAS);
             try {
                 Connector connector = new Connector(AutoRedirectHttp11NioProtocol.class.getName());
-                String canonicalHost = environment.getProperty(WebTlsKeystoreManager.CANONICAL_HTTPS_HOST_PROPERTY, "").trim();
-                if (!canonicalHost.isEmpty() && connector.getProtocolHandler() instanceof AutoRedirectHttp11NioProtocol proto) {
-                    proto.setCanonicalHttpsHost(canonicalHost);
-                }
                 connector.setScheme("https");
                 connector.setSecure(true);
                 connector.setPort(httpsPort);

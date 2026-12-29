@@ -1202,12 +1202,6 @@ public class WebCommand implements Callable<Integer> {
         if (tls.mode() == WebTlsKeystoreManager.TlsMode.ACME_LETS_ENCRYPT
                 || tls.mode() == WebTlsKeystoreManager.TlsMode.TAILSCALE_LETS_ENCRYPT) {
             args.add("--" + WebTlsKeystoreManager.HSTS_ENABLED_PROPERTY + "=true");
-            if (tls.primaryHost() != null
-                    && !tls.primaryHost().isBlank()
-                    && tls.primaryHost().contains(".")
-                    && !tls.primaryHost().startsWith("*.")) {
-                args.add("--" + WebTlsKeystoreManager.CANONICAL_HTTPS_HOST_PROPERTY + "=" + tls.primaryHost().trim());
-            }
         }
         return List.copyOf(args);
     }

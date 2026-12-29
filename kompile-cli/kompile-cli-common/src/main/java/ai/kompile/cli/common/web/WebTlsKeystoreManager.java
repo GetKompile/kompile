@@ -247,7 +247,6 @@ public final class WebTlsKeystoreManager {
     public static final String LOOPBACK_HTTP_PORT_PROPERTY = "kompile.web.loopback-http-port";
     public static final String HTTP_REDIRECT_PORT_PROPERTY = "kompile.web.http-redirect-port";
     public static final String HSTS_ENABLED_PROPERTY = "kompile.web.hsts-enabled";
-    public static final String CANONICAL_HTTPS_HOST_PROPERTY = "kompile.web.canonical-https-host";
     public static final String AUTO_REDIRECT_HTTP_ON_TLS_PROPERTY = "kompile.web.auto-redirect-http-on-tls";
     public static final String COMPANION_HTTPS_PORT_PROPERTY = "kompile.web.https-port";
     public static final String COMPANION_HTTPS_KEYSTORE_PROPERTY = "kompile.web.ssl.key-store";
@@ -285,16 +284,12 @@ public final class WebTlsKeystoreManager {
         if (httpsPort <= 0 || httpsPort > 65_535) {
             return List.of();
         }
-        List<String> args = new ArrayList<>();
-        args.add("--" + COMPANION_HTTPS_PORT_PROPERTY + "=" + httpsPort);
-        args.add("--" + COMPANION_HTTPS_KEYSTORE_PROPERTY + "=" + tls.keystorePath().toAbsolutePath());
-        args.add("--" + COMPANION_HTTPS_PASSWORD_PROPERTY + "=" + tls.password());
-        args.add("--" + COMPANION_HTTPS_ALIAS_PROPERTY + "=" + tls.alias());
-        args.add("--" + COMPANION_HTTPS_REDIRECT_PROPERTY + "=true");
-        if (isCanonicalPublicHost(tls)) {
-            args.add("--" + CANONICAL_HTTPS_HOST_PROPERTY + "=" + tls.primaryHost().trim());
-        }
-        return List.copyOf(args);
+        return List.of(
+                "--" + COMPANION_HTTPS_PORT_PROPERTY + "=" + httpsPort,
+                "--" + COMPANION_HTTPS_KEYSTORE_PROPERTY + "=" + tls.keystorePath().toAbsolutePath(),
+                "--" + COMPANION_HTTPS_PASSWORD_PROPERTY + "=" + tls.password(),
+                "--" + COMPANION_HTTPS_ALIAS_PROPERTY + "=" + tls.alias(),
+                "--" + COMPANION_HTTPS_REDIRECT_PROPERTY + "=true");
     }
 
     public static List<String> buildTlsAppArgs(WebTlsConfig tls) {
@@ -312,21 +307,7 @@ public final class WebTlsKeystoreManager {
         if (loopbackHttpPort > 0 && loopbackHttpPort <= 65_535) {
             args.add("--" + LOOPBACK_HTTP_PORT_PROPERTY + "=" + loopbackHttpPort);
         }
-        if (isCanonicalPublicHost(tls)) {
-            args.add("--" + CANONICAL_HTTPS_HOST_PROPERTY + "=" + tls.primaryHost().trim());
-        }
         return List.copyOf(args);
-    }
-
-    public static boolean isCanonicalPublicHost(WebTlsConfig tls) {
-        if (tls == null || tls.primaryHost() == null || tls.primaryHost().isBlank()) {
-            return false;
-        }
-        if (tls.mode() != TlsMode.ACME_LETS_ENCRYPT && tls.mode() != TlsMode.TAILSCALE_LETS_ENCRYPT) {
-            return false;
-        }
-        String host = tls.primaryHost().trim();
-        return host.contains(".") && !host.startsWith("*.") && !AutoRedirectHttp11NioProtocol.isNonLoopbackIpLiteral(host);
     }
 
     public static WebTlsConfig ensureWebTlsKeystore(Path homeDir, boolean allowTailscale) throws IOException {
