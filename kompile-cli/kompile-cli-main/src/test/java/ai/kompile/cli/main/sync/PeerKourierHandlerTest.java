@@ -10,6 +10,7 @@
 package ai.kompile.cli.main.sync;
 
 import ai.kompile.cli.common.kourier.KourierModels.*;
+import ai.kompile.cli.common.kourier.KourierScheduleRunner;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -17,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -26,40 +28,58 @@ class PeerKourierHandlerTest {
 
     @Test
     void handlesSnapshotScheduleUpsertActionAndInboxAck(@TempDir Path tmp) {
-        PeerKourierHandler handler = new PeerKourierHandler(tmp, null, true);
+        AtomicInteger wakeups = new AtomicInteger();
+        try (KourierScheduleRunner runner = new KourierScheduleRunner(
+                tmp, null, null, null,
+                req -> {
+                    wakeups.incrementAndGet();
+                    return new KourierScheduleRunner.HeadlessTurnResult(true, 0, "Ran on peer", null);
+                })) {
+            PeerKourierHandler handler = new PeerKourierHandler(tmp, null, true, () -> runner);
 
-        ScheduleItem item = new ScheduleItem(
-                null, "Nightly digest", ScheduleKind.RECURRING_TASK, ScheduleType.CRON,
-                null, "0 22 * * *", "UTC", "spark", "/repo/kompile", null,
-                "Summarize builds", ScheduleActionMode.RUN_PROMPT, ScheduleStatus.ACTIVE,
-                null, null, null, null, 0, null, null, null, null);
-        ObjectNode upsertReq = SyncProtocol.request(1, PeerKourierHandler.OP_SCHEDULE_UPSERT);
-        upsertReq.set("schedule", MAPPER.valueToTree(item));
-        ObjectNode upsertRes = handler.handle(upsertReq);
-        assertTrue(upsertRes.path("ok").asBoolean());
-        String id = upsertRes.path("schedule").path("id").asText();
-        assertFalse(id.isBlank());
+            ScheduleItem item = new ScheduleItem(
+                    null, "Nightly digest", ScheduleKind.RECURRING_TASK, ScheduleType.CRON,
+                    null, "0 22 * * *", "UTC", "spark", tmp.toString(), null,
+                    "Summarize builds", ScheduleActionMode.RUN_PROMPT, ScheduleStatus.ACTIVE,
+                    null, null, null, null, 0, null, null, null, null,
+                    "anthropic", "claude-haiku-4-5", "coder", null);
+            ObjectNode upsertReq = SyncProtocol.request(1, PeerKourierHandler.OP_SCHEDULE_UPSERT);
+            upsertReq.set("schedule", MAPPER.valueToTree(item));
+            ObjectNode upsertRes = handler.handle(upsertReq);
+            assertTrue(upsertRes.path("ok").asBoolean());
+            String id = upsertRes.path("schedule").path("id").asText();
+            assertFalse(id.isBlank());
+            assertEquals("local", upsertRes.path("schedule").path("targetPeer").asText());
+            assertEquals("claude-haiku-4-5", upsertRes.path("schedule").path("model").asText());
+            assertTrue(upsertRes.path("schedule").path("targetSessionId").asText().startsWith("kourier-"));
 
-        ObjectNode snapReq = SyncProtocol.request(2, PeerKourierHandler.OP_SNAPSHOT)
-                .put("peerName", "spark").put("limit", 50);
-        ObjectNode snapRes = handler.handle(snapReq);
-        assertTrue(snapRes.path("ok").asBoolean());
-        assertEquals(1, snapRes.path("schedules").size());
+            ObjectNode snapReq = SyncProtocol.request(2, PeerKourierHandler.OP_SNAPSHOT)
+                    .put("peerName", "spark").put("limit", 50);
+            ObjectNode snapRes = handler.handle(snapReq);
+            assertTrue(snapRes.path("ok").asBoolean());
+            assertEquals(1, snapRes.path("schedules").size());
 
-        ObjectNode pauseReq = SyncProtocol.request(3, PeerKourierHandler.OP_SCHEDULE_ACTION)
-                .put("scheduleId", id).put("action", "pause");
-        ObjectNode pauseRes = handler.handle(pauseReq);
-        assertTrue(pauseRes.path("ok").asBoolean());
-        assertEquals("PAUSED", pauseRes.path("schedule").path("status").asText());
+            ObjectNode runNowReq = SyncProtocol.request(6, PeerKourierHandler.OP_SCHEDULE_ACTION)
+                    .put("scheduleId", id).put("action", "run-now");
+            ObjectNode runNowRes = handler.handle(runNowReq);
+            assertTrue(runNowRes.path("ok").asBoolean());
+            assertTrue(runNowRes.path("triggered").asBoolean());
 
-        ObjectNode ackReq = SyncProtocol.request(4, PeerKourierHandler.OP_INBOX_ACK)
-                .put("itemId", "evt:spark:kompile:s1").put("state", "ACKED");
-        ObjectNode ackRes = handler.handle(ackReq);
-        assertTrue(ackRes.path("ok").asBoolean());
-        assertEquals("ACKED", ackRes.path("triage").path("state").asText());
+            ObjectNode pauseReq = SyncProtocol.request(3, PeerKourierHandler.OP_SCHEDULE_ACTION)
+                    .put("scheduleId", id).put("action", "pause");
+            ObjectNode pauseRes = handler.handle(pauseReq);
+            assertTrue(pauseRes.path("ok").asBoolean());
+            assertEquals("PAUSED", pauseRes.path("schedule").path("status").asText());
 
-        ObjectNode delReq = SyncProtocol.request(5, PeerKourierHandler.OP_SCHEDULE_ACTION)
-                .put("scheduleId", id).put("action", "delete");
-        assertTrue(handler.handle(delReq).path("deleted").asBoolean());
+            ObjectNode ackReq = SyncProtocol.request(4, PeerKourierHandler.OP_INBOX_ACK)
+                    .put("itemId", "evt:spark:kompile:s1").put("state", "ACKED");
+            ObjectNode ackRes = handler.handle(ackReq);
+            assertTrue(ackRes.path("ok").asBoolean());
+            assertEquals("ACKED", ackRes.path("triage").path("state").asText());
+
+            ObjectNode delReq = SyncProtocol.request(5, PeerKourierHandler.OP_SCHEDULE_ACTION)
+                    .put("scheduleId", id).put("action", "delete");
+            assertTrue(handler.handle(delReq).path("deleted").asBoolean());
+        }
     }
 }

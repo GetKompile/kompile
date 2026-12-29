@@ -59,7 +59,7 @@ describe('Chat AppComponent harness companion module nav', () => {
     app.ngOnDestroy();
   });
 
-  it('shows Start Graphs and Start Code pills only when installed and stopped, and launches via ConfigService', async () => {
+  it('shows Start Graphs, Start Code, and Start Kourier pills only when installed and stopped, and launches via ConfigService', async () => {
     const configSubject = new BehaviorSubject<AppConfig>({
       appTitle: 'Kompile Chat',
       applicationName: 'kompile-chat-harness',
@@ -67,7 +67,9 @@ describe('Chat AppComponent harness companion module nav', () => {
       contextualIntelligenceInstalled: true,
       contextualIntelligenceRunning: false,
       codingToolsInstalled: true,
-      codingToolsRunning: false
+      codingToolsRunning: false,
+      kourierInstalled: true,
+      kourierRunning: false
     });
     const configLoadedSubject = new ReplaySubject<AppConfig>(1);
     configLoadedSubject.next(configSubject.getValue());
@@ -78,8 +80,16 @@ describe('Chat AppComponent harness companion module nav', () => {
     const configStub: any = {
       config$: configSubject.asObservable(),
       configLoaded$: configLoadedSubject.asObservable(),
-      launchCompanion: (mod: 'contextual-intelligence' | 'coding-tools') => {
+      launchCompanion: (mod: 'contextual-intelligence' | 'coding-tools' | 'kourier') => {
         launchCalls.push(mod);
+        if (mod === 'kourier') {
+          configSubject.next({
+            ...configSubject.getValue(),
+            kourierRunning: true,
+            kourierUrl: 'http://localhost:8085'
+          });
+          return of({ ok: true, started: true, module: mod, url: 'http://localhost:8085' });
+        }
         configSubject.next({
           ...configSubject.getValue(),
           contextualIntelligenceRunning: true,
@@ -95,12 +105,21 @@ describe('Chat AppComponent harness companion module nav', () => {
 
     expect(app.showStartCiPill).toBeTrue();
     expect(app.showStartCodingToolsPill).toBeTrue();
+    expect(app.showStartKourierPill).toBeTrue();
 
     app.startCompanion('contextual-intelligence');
     expect(launchCalls).toEqual(['contextual-intelligence']);
     expect(openSpy).toHaveBeenCalledWith('http://localhost:8083', '_blank', 'noopener');
     expect(app.showStartCiPill).toBeFalse();
     expect(app.showStartCodingToolsPill).toBeTrue();
+    expect(app.showStartKourierPill).toBeTrue();
+
+    app.startCompanion('kourier');
+    expect(launchCalls).toEqual(['contextual-intelligence', 'kourier']);
+    expect(openSpy).toHaveBeenCalledWith('http://localhost:8085', '_blank', 'noopener');
+    expect(app.showStartKourierPill).toBeFalse();
+    const kourierLink = app.visibleNavItems.find(item => item.label === 'Kourier');
+    expect(kourierLink?.externalUrl).toBe('http://localhost:8085');
 
     app.ngOnDestroy();
   });

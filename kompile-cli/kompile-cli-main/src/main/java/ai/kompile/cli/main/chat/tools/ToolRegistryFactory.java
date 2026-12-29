@@ -221,6 +221,7 @@ public class ToolRegistryFactory {
         registry.register(new JudgeControlTool());
         registry.register(new HooksTool());
         registry.register(new PeerTool(coordinationManager));
+        registry.register(new KourierTool(coordinationManager));
         registry.register(new HarnessManagerTool(coordinationManager));
         registry.register(new OnboardingTool(coordinationManager));
         registry.register(new SourcesTool());

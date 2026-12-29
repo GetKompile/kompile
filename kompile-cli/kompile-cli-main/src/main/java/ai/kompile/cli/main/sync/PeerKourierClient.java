@@ -167,20 +167,112 @@ public final class PeerKourierClient {
                 .put("sinceMs", sinceMs)
                 .put("limit", limit);
         try (PeerConnection conn = openPeer(home, peerName)) {
-            JsonNode resp = conn.request(req);
-            if (!resp.path("ok").asBoolean(false)) {
-                return offlinePeerNode(peerName, record, false,
-                        resp.path("error").asText("Kourier snapshot failed"));
+            try {
+                JsonNode resp = conn.request(req);
+                if (resp.path("ok").asBoolean(false)) {
+                    ObjectNode copy = resp.isObject() ? ((ObjectNode) resp).deepCopy() : MAPPER.createObjectNode();
+                    copy.put("peer", peerName);
+                    copy.put("reachable", true);
+                    copy.put("inboundOnly", false);
+                    copy.put("address", record.path("address").asText(""));
+                    copy.put("hostname", record.path("hostname").asText(peerName));
+                    return copy;
+                }
+                String err = resp.path("error").asText("Kourier snapshot failed");
+                if (isUnsupportedOrDisabledKourierError(err)) {
+                    return queryFallbackChatsSnapshot(conn, peerName, record, sinceMs, limit, err);
+                }
+                return offlinePeerNode(peerName, record, false, err);
+            } catch (IOException reqEx) {
+                String err = safeError(reqEx);
+                if (isUnsupportedOrDisabledKourierError(err)) {
+                    return queryFallbackChatsSnapshot(conn, peerName, record, sinceMs, limit, err);
+                }
+                return offlinePeerNode(peerName, record, false, err);
             }
-            ObjectNode copy = resp.isObject() ? ((ObjectNode) resp).deepCopy() : MAPPER.createObjectNode();
-            copy.put("peer", peerName);
-            copy.put("reachable", true);
-            copy.put("inboundOnly", false);
-            copy.put("address", record.path("address").asText(""));
-            copy.put("hostname", record.path("hostname").asText(peerName));
-            return copy;
         } catch (Exception e) {
             return offlinePeerNode(peerName, record, false, safeError(e));
+        }
+    }
+
+    private static boolean isUnsupportedOrDisabledKourierError(String err) {
+        if (err == null) return false;
+        String lower = err.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("unsupported peer operation")
+                || lower.contains("unknown kourier op")
+                || lower.contains("kourier peer operations are disabled");
+    }
+
+    private static ObjectNode queryFallbackChatsSnapshot(
+            PeerConnection conn, String peerName, ObjectNode record, long sinceMs, int limit, String originalErr) {
+        ObjectNode node = MAPPER.createObjectNode();
+        node.put("ok", true);
+        node.put("peer", peerName);
+        node.put("reachable", true);
+        node.put("inboundOnly", false);
+        node.put("address", record.path("address").asText(""));
+        node.put("hostname", record.path("hostname").asText(peerName));
+        node.put("generatedAtMs", System.currentTimeMillis());
+        ArrayNode eventsArr = node.putArray("events");
+        node.putArray("schedules");
+        node.putArray("runs");
+        node.putArray("alerts");
+        node.putArray("coordinationMessages");
+        node.putArray("channelInbox");
+
+        try {
+            ObjectNode chatsReq = SyncProtocol.request(2, PeerChatHandler.OP_CHATS_LIST)
+                    .put("limit", Math.min(Math.max(limit, 20), 200));
+            JsonNode chatsResp = conn.request(chatsReq);
+            if (chatsResp.path("ok").asBoolean(false) && chatsResp.path("chats").isArray()) {
+                long now = System.currentTimeMillis();
+                for (JsonNode chat : chatsResp.path("chats")) {
+                    String sid = chat.path("sessionId").asText("");
+                    if (sid.isBlank()) continue;
+                    long lastMod = chat.path("lastModifiedMillis").asLong(now);
+                    if (sinceMs > 0 && lastMod < sinceMs) continue;
+                    String source = chat.path("source").asText("kompile");
+                    String sourceDisplay = chat.path("sourceDisplayName").asText(source);
+                    String title = chat.path("title").asText(sid);
+                    String wd = chat.path("workingDirectory").asText(null);
+                    String proj = chat.path("projectName").asText(null);
+                    boolean liveActive = chat.path("liveActive").asBoolean(false)
+                            || (lastMod > 0 && (now - lastMod) < 90_000L);
+                    String activeReason = chat.path("activeReason").asText(
+                            liveActive ? ("Active on " + peerName) : null);
+
+                    ObjectNode ev = eventsArr.addObject();
+                    ev.put("eventId", "evt:" + peerName + ":" + source + ":" + sid);
+                    ev.put("peer", peerName);
+                    ev.put("sessionId", sid);
+                    ev.put("source", source);
+                    ev.put("sourceDisplayName", sourceDisplay);
+                    if (wd != null) ev.put("workingDirectory", wd);
+                    if (proj != null) ev.put("projectName", proj);
+                    ev.put("title", title);
+                    ev.put("status", liveActive ? "ACTIVE" : "CONCLUDED");
+                    ev.put("blockedKind", "NONE");
+                    ev.put("summary", liveActive
+                            ? (activeReason != null && !activeReason.isBlank() ? activeReason : "Active session on " + peerName)
+                            : ("Session on " + peerName + " (" + chat.path("messageCount").asInt(0) + " turns)"));
+                    ev.put("lastTurnIndex", chat.path("messageCount").asInt(0));
+                    ev.put("timestampMs", lastMod);
+                    ev.put("blockedSinceMs", 0L);
+                    if (!chat.path("model").asText("").isBlank()) ev.put("model", chat.path("model").asText());
+                    if (!chat.path("agent").asText("").isBlank()) ev.put("agent", chat.path("agent").asText());
+                    ev.put("fingerprint", source + "|" + lastMod + "|" + chat.path("messageCount").asInt(0) + "|" + liveActive);
+                    if (activeReason != null) ev.put("activeReason", activeReason);
+                    ev.put("runningProcesses", 0);
+                }
+                return node;
+            }
+            String chatErr = chatsResp.path("error").asText(originalErr);
+            node.put("error", "Connected — " + chatErr);
+            return node;
+        } catch (Exception e) {
+            String chatErr = safeError(e);
+            node.put("error", "Connected — " + (chatErr != null && !chatErr.isBlank() ? chatErr : originalErr));
+            return node;
         }
     }
 

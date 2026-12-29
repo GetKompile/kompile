@@ -11,6 +11,7 @@ package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
@@ -18,6 +19,9 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -46,17 +50,19 @@ public class CodingToolsServiceEndpointsController {
     @GetMapping
     public ResponseEntity<Map<String, Object>> endpoints() {
         CompanionModuleDetector.Status status = moduleDetector.get();
-        String ciUrl = status.activeContextualIntelligenceUrl();
-        String crawlUrl = status.activeCrawlManagerUrl();
-        String chatUrl = resolveChatUrl();
+        String ciUrl = forCurrentRequest(status.activeContextualIntelligenceUrl());
+        String crawlUrl = forCurrentRequest(status.activeCrawlManagerUrl());
+        String kourierUrl = forCurrentRequest(status.activeKourierUrl());
+        String chatUrl = forCurrentRequest(resolveChatUrl());
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("mode", "coding-tools");
         body.put("adminUrl", "");
-        body.put("chatUrl", chatUrl);
+        body.put("chatUrl", chatUrl != null ? chatUrl : "");
         body.put("crawlUrl", crawlUrl != null ? crawlUrl : "");
         body.put("contextualIntelligenceUrl", ciUrl != null ? ciUrl : "");
         body.put("codingToolsUrl", "");
+        body.put("kourierUrl", kourierUrl != null ? kourierUrl : "");
         body.put("stagingUrl", "");
         body.put("servingUrl", "");
         body.put("routes", Map.of());
@@ -78,7 +84,18 @@ public class CodingToolsServiceEndpointsController {
 
     private static String resolveChatUrl() {
         String live = WebHarnessLauncher.discoverLiveUrl();
-        if (live != null && !live.isBlank()) return live;
-        return "http://localhost:8081";
+        return live != null && !live.isBlank() ? live : "";
+    }
+
+    private static String forCurrentRequest(String url) {
+        if (url == null || url.isBlank()) {
+            return url;
+        }
+        RequestAttributes attrs = RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof ServletRequestAttributes sra) {
+            HttpServletRequest req = sra.getRequest();
+            return WebHarnessLauncher.rewriteLoopbackUrlForRequest(url, req.getScheme(), req.getServerName());
+        }
+        return url;
     }
 }

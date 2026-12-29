@@ -53,7 +53,8 @@ class StagingInteropControllerTest {
         InteropTopology topo = controller.topology().getBody();
         assertNotNull(topo);
         assertEquals("model-staging", topo.selfAppId());
-        assertEquals(5, topo.peers().size());
+        assertEquals(6, topo.peers().size());
+        assertNotNull(topo.peer(KompileAppId.KOURIER));
 
         AppPeerStatus self = topo.peer(KompileAppId.MODEL_STAGING);
         assertNotNull(self);

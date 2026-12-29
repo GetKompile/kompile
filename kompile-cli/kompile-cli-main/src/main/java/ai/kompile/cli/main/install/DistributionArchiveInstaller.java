@@ -90,6 +90,7 @@ public final class DistributionArchiveInstaller {
             "local-runtime",
             "contextual-intelligence",
             "coding-tools",
+            "kourier",
             "crawl-manager",
             "model-staging",
             "pipeline-serving"
@@ -98,7 +99,8 @@ public final class DistributionArchiveInstaller {
     private static final Set<String> PORTABLE_VARIANTS = Set.of(
             "cli-harness",
             "contextual-intelligence",
-            "coding-tools"
+            "coding-tools",
+            "kourier"
     );
 
     private static final Set<String> STATE_OWNED_ROOTS = Set.of(

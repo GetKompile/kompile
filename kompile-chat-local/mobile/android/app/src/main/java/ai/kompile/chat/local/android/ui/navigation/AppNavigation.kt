@@ -17,6 +17,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -29,6 +30,7 @@ import ai.kompile.chat.local.android.ui.screens.ChannelsScreen
 import ai.kompile.chat.local.android.ui.screens.ChatScreen
 import ai.kompile.chat.local.android.ui.screens.InsightsScreen
 import ai.kompile.chat.local.android.ui.screens.IntegrationsScreen
+import ai.kompile.chat.local.android.ui.screens.KourierScreen
 import ai.kompile.chat.local.android.ui.screens.MoreHubScreen
 import ai.kompile.chat.local.android.ui.screens.PeersScreen
 import ai.kompile.chat.local.android.ui.screens.ProcessesAndLogsScreen
@@ -46,6 +48,7 @@ private const val ROUTE_PROVIDERS = "providers"
 private const val ROUTE_PEERS = "peers"
 private const val ROUTE_SOURCES = "sources"
 private const val ROUTE_MORE = "more"
+private const val ROUTE_KOURIER = "kourier"
 private const val ROUTE_INSIGHTS = "insights"
 private const val ROUTE_PROCESSES = "processes"
 private const val ROUTE_REMOTE_TERMINAL = "remote-terminal"
@@ -70,6 +73,7 @@ private val TOP_DESTINATIONS = listOf(
 
 private val MORE_SUBROUTES = setOf(
     ROUTE_MORE,
+    ROUTE_KOURIER,
     ROUTE_INSIGHTS,
     ROUTE_PROCESSES,
     ROUTE_REMOTE_TERMINAL,
@@ -107,6 +111,14 @@ fun AppNavigation(
             when (event) {
                 AppNavigationEvent.OpenChat -> openChat()
             }
+        }
+    }
+
+    val pendingRoute = harnessVm?.pendingNavigationRoute?.collectAsState()?.value
+    LaunchedEffect(pendingRoute) {
+        if (!pendingRoute.isNullOrBlank()) {
+            navigateTo(pendingRoute)
+            harnessVm?.consumePendingNavigationRoute()
         }
     }
 
@@ -165,6 +177,7 @@ fun AppNavigation(
                     PeersScreen(
                         harnessVm = harnessVm,
                         onUsePeerModels = openChat,
+                        onOpenKourier = { navigateTo(ROUTE_KOURIER) },
                     )
                 }
             }
@@ -174,7 +187,10 @@ fun AppNavigation(
                 }
             }
             composable(ROUTE_MORE) {
+                val kourierUnread = harnessVm?.kourierSnapshot?.collectAsState()?.value?.unreadCount ?: 0
                 MoreHubScreen(
+                    onOpenKourier = { navigateTo(ROUTE_KOURIER) },
+                    kourierUnreadCount = kourierUnread,
                     onOpenInsights = { navigateTo(ROUTE_INSIGHTS) },
                     onOpenProcesses = { navigateTo(ROUTE_PROCESSES) },
                     onOpenRemoteTerminal = { navigateTo(ROUTE_REMOTE_TERMINAL) },
@@ -183,6 +199,15 @@ fun AppNavigation(
                     onOpenStorage = { navigateTo(ROUTE_STORAGE) },
                     onOpenLocalModels = { navigateTo(ROUTE_SETTINGS) },
                 )
+            }
+            composable(ROUTE_KOURIER) {
+                if (harnessVm != null) {
+                    KourierScreen(
+                        harnessVm = harnessVm,
+                        onBack = { navController.popBackStack() },
+                        onOpenPeers = { navigateTo(ROUTE_PEERS) },
+                    )
+                }
             }
             composable(ROUTE_INSIGHTS) {
                 if (harnessVm != null) {

@@ -177,10 +177,26 @@ public final class KourierCronSupport {
     }
 
     public static List<Instant> projectOccurrences(ScheduleItem item, Instant from, Instant to, int maxCount) {
+        return projectOccurrences(item, from, to, maxCount, 0);
+    }
+
+    /**
+     * Projects occurrences in {@code [from, to]} with an optional {@code maxPerDay} cap so
+     * high-frequency loops (e.g. every 30m) populate Week/Month/Year calendars cleanly without
+     * exhausting {@code maxCount} on day 1.
+     */
+    public static List<Instant> projectOccurrences(
+            ScheduleItem item, Instant from, Instant to, int maxCount, int maxPerDay) {
         if (item == null || from == null || to == null || to.isBefore(from) || maxCount <= 0) {
             return List.of();
         }
         if (item.status() == ScheduleStatus.PAUSED || item.status() == ScheduleStatus.FAILED) {
+            return List.of();
+        }
+        ZoneId zone = resolveZone(item.timezone());
+        Instant createdAt = parseInstantOrNull(item.createdAt());
+        Instant effectiveFrom = (createdAt != null && createdAt.isAfter(from)) ? createdAt : from;
+        if (effectiveFrom.isAfter(to)) {
             return List.of();
         }
         List<Instant> out = new ArrayList<>();
@@ -196,15 +212,41 @@ public final class KourierCronSupport {
                 if (intervalOpt.isEmpty()) return List.of();
                 long intervalMs = intervalOpt.get();
                 Instant anchor = parseInstantOrNull(item.lastFiredAt());
-                if (anchor == null) anchor = parseInstantOrNull(item.createdAt());
-                if (anchor == null) anchor = from;
+                if (anchor == null) anchor = createdAt;
+                if (anchor == null) anchor = effectiveFrom;
                 Instant cursor = anchor.plusMillis(intervalMs);
-                if (cursor.isBefore(from)) {
-                    long diff = from.toEpochMilli() - anchor.toEpochMilli();
+                if (cursor.isBefore(effectiveFrom)) {
+                    long diff = effectiveFrom.toEpochMilli() - anchor.toEpochMilli();
                     long steps = (diff + intervalMs - 1L) / intervalMs;
                     cursor = anchor.plusMillis(Math.multiplyExact(Math.max(1L, steps), intervalMs));
+                } else if (cursor.isAfter(effectiveFrom) && anchor.isAfter(effectiveFrom)) {
+                    // Step back from anchor to the earliest slot >= effectiveFrom (createdAt)
+                    long diffBack = anchor.toEpochMilli() - effectiveFrom.toEpochMilli();
+                    long stepsBack = diffBack / intervalMs;
+                    cursor = anchor.minusMillis(Math.multiplyExact(stepsBack, intervalMs));
+                    if (cursor.isBefore(effectiveFrom)) {
+                        cursor = cursor.plusMillis(intervalMs);
+                    }
                 }
+                long currentEpochDay = Long.MIN_VALUE;
+                int dayCount = 0;
                 while (!cursor.isAfter(to) && out.size() < maxCount) {
+                    if (maxPerDay > 0) {
+                        long day = cursor.atZone(zone).toLocalDate().toEpochDay();
+                        if (day != currentEpochDay) {
+                            currentEpochDay = day;
+                            dayCount = 0;
+                        }
+                        if (dayCount >= maxPerDay) {
+                            Instant nextDayStart = cursor.atZone(zone).toLocalDate().plusDays(1)
+                                    .atStartOfDay(zone).toInstant();
+                            long diff = nextDayStart.toEpochMilli() - anchor.toEpochMilli();
+                            long steps = Math.max(1L, (diff + intervalMs - 1L) / intervalMs);
+                            cursor = anchor.plusMillis(Math.multiplyExact(steps, intervalMs));
+                            continue;
+                        }
+                        dayCount++;
+                    }
                     out.add(cursor);
                     cursor = cursor.plusMillis(intervalMs);
                 }
@@ -212,15 +254,31 @@ public final class KourierCronSupport {
             case CRON -> {
                 Optional<CronExpression> cronOpt = parseCron(item.schedule());
                 if (cronOpt.isEmpty()) return List.of();
-                ZoneId zone = resolveZone(item.timezone());
-                Instant cursor = from.minusSeconds(1);
+                Instant cursor = effectiveFrom.minusSeconds(1);
+                long currentEpochDay = Long.MIN_VALUE;
+                int dayCount = 0;
                 while (out.size() < maxCount) {
                     Optional<Instant> next = cronOpt.get().nextAfter(cursor, zone);
                     if (next.isEmpty() || next.get().isAfter(to)) {
                         break;
                     }
-                    out.add(next.get());
-                    cursor = next.get();
+                    Instant inst = next.get();
+                    if (maxPerDay > 0) {
+                        long day = inst.atZone(zone).toLocalDate().toEpochDay();
+                        if (day != currentEpochDay) {
+                            currentEpochDay = day;
+                            dayCount = 0;
+                        }
+                        if (dayCount >= maxPerDay) {
+                            Instant nextDayStart = inst.atZone(zone).toLocalDate().plusDays(1)
+                                    .atStartOfDay(zone).toInstant();
+                            cursor = nextDayStart.minusSeconds(1);
+                            continue;
+                        }
+                        dayCount++;
+                    }
+                    out.add(inst);
+                    cursor = inst;
                 }
             }
         }

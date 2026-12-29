@@ -52,7 +52,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -887,6 +891,16 @@ public class CodexAdapter implements ChatSourceAdapter {
             long mtime = ChatAdapterSupport.lastModified(rollout.get());
             boolean recent = mtime > 0L && (System.currentTimeMillis() - mtime) < 15_000L;
             return parseRichRollout(rollout.get(), recent || hasActiveWriterLock(sessionId));
+        }
+        if (Files.isRegularFile(historyFile())) {
+            List<ChatTurn> hist = readHistoryGrouped(historyFile()).getOrDefault(sessionId, Collections.emptyList());
+            if (!hist.isEmpty()) {
+                List<RichTurn> rich = new ArrayList<>(hist.size());
+                for (ChatTurn turn : hist) {
+                    rich.add(RichTurn.fromChatTurn(turn));
+                }
+                return rich;
+            }
         }
         return ChatSourceAdapter.super.readRichTurns(sessionId);
     }
@@ -1764,6 +1778,15 @@ public class CodexAdapter implements ChatSourceAdapter {
     }
 
     private static final class CodexAppServerSession implements AutoCloseable {
+        private static final long REQUEST_TIMEOUT_MS = 4_000L;
+        private static final long FAILURE_COOLDOWN_MS = 60_000L;
+        private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "codex-app-server-watchdog");
+            t.setDaemon(true);
+            return t;
+        });
+        private static volatile long cooldownUntilMs = 0L;
+
         private final Process process;
         private final BufferedWriter writer;
         private final BufferedReader reader;
@@ -1778,6 +1801,9 @@ public class CodexAdapter implements ChatSourceAdapter {
         }
 
         static CodexAppServerSession open() throws IOException {
+            if (System.currentTimeMillis() < cooldownUntilMs) {
+                throw new IOException("Codex app-server temporarily backed off after recent timeout/failure");
+            }
             String executable = System.getProperty("kompile.codex.executable");
             if (executable == null || executable.isBlank()) {
                 executable = System.getenv("CODEX_EXECUTABLE");
@@ -1787,13 +1813,18 @@ public class CodexAdapter implements ChatSourceAdapter {
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();
             CodexAppServerSession session = new CodexAppServerSession(process);
-            Map<String, Object> clientInfo = Map.of(
-                    "name", "kompile_cli",
-                    "title", "Kompile CLI",
-                    "version", "0.1.0");
-            session.request("initialize", Map.of("clientInfo", clientInfo));
-            session.notify("initialized", Map.of());
-            return session;
+            try {
+                Map<String, Object> clientInfo = Map.of(
+                        "name", "kompile_cli",
+                        "title", "Kompile CLI",
+                        "version", "0.1.0");
+                session.request("initialize", Map.of("clientInfo", clientInfo));
+                session.notify("initialized", Map.of());
+                return session;
+            } catch (IOException | RuntimeException e) {
+                session.close();
+                throw e;
+            }
         }
 
         JsonNode request(String method, Map<String, Object> params) throws IOException {
@@ -1802,20 +1833,38 @@ public class CodexAdapter implements ChatSourceAdapter {
             message.put("method", method);
             message.put("id", id);
             message.put("params", params);
-            send(message);
-            String line;
-            while ((line = reader.readLine()) != null) {
-                JsonNode response = ChatAdapterSupport.MAPPER.readTree(line);
-                if (!response.path("id").canConvertToLong()
-                        || response.path("id").asLong() != id) {
-                    continue;
+            AtomicBoolean timedOut = new AtomicBoolean(false);
+            ScheduledFuture<?> killer = WATCHDOG.schedule(() -> {
+                timedOut.set(true);
+                cooldownUntilMs = System.currentTimeMillis() + FAILURE_COOLDOWN_MS;
+                process.destroyForcibly();
+            }, REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            try {
+                send(message);
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    JsonNode response = ChatAdapterSupport.MAPPER.readTree(line);
+                    if (!response.path("id").canConvertToLong()
+                            || response.path("id").asLong() != id) {
+                        continue;
+                    }
+                    if (response.hasNonNull("error")) {
+                        throw new IOException("Codex app-server error: " + response.path("error"));
+                    }
+                    return response.path("result");
                 }
-                if (response.hasNonNull("error")) {
-                    throw new IOException("Codex app-server error: " + response.path("error"));
+                if (timedOut.get()) {
+                    throw new IOException("Codex app-server timed out after " + REQUEST_TIMEOUT_MS + "ms on " + method);
                 }
-                return response.path("result");
+                throw new IOException("Codex app-server closed before responding to " + method);
+            } catch (IOException e) {
+                if (timedOut.get()) {
+                    throw new IOException("Codex app-server timed out after " + REQUEST_TIMEOUT_MS + "ms on " + method, e);
+                }
+                throw e;
+            } finally {
+                killer.cancel(false);
             }
-            throw new IOException("Codex app-server closed before responding to " + method);
         }
 
         void notify(String method, Map<String, Object> params) throws IOException {

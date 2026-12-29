@@ -9,6 +9,7 @@ final class HarnessViewModel: ObservableObject {
     private var activeTurnTask: Task<Void, Never>?
     private var activeTurnId: String?
     private var activeAudioTask: Task<Void, Never>?
+    private var kourierPollTask: Task<Void, Never>?
 
     // MARK: - Core Status
     @Published var isHarnessAvailable: Bool = false
@@ -85,6 +86,12 @@ final class HarnessViewModel: ObservableObject {
     @Published var remoteComputerLoading: Bool = false
     @Published var remoteComputerError: String? = nil
 
+    // MARK: - Embedded Kourier
+    @Published var kourierSnapshot: HarnessKourierSnapshot = HarnessKourierSnapshot()
+    @Published var kourierModels: [HarnessKourierModel] = []
+    @Published var kourierLoading: Bool = false
+    @Published var kourierError: String? = nil
+
     // MARK: - Tasks, Logs, Peer-Delegated Desktop Host Control
     @Published var todos: [HarnessTodoItem] = []
     @Published var progressReports: [HarnessProgressReport] = []
@@ -143,6 +150,7 @@ final class HarnessViewModel: ObservableObject {
         isHarnessAvailable = gateway.isAvailable
         Task {
             await refreshBootstrap()
+            startKourierPolling()
         }
     }
 
@@ -600,9 +608,14 @@ final class HarnessViewModel: ObservableObject {
         }
     }
 
-    func addPeer(name: String, host: String, port: Int) async {
-        handleVoidResult(await gateway.addPeer(name: name, host: host, port: port), successMessage: "Added peer \(name).")
+    func addPeer(name: String, host: String, port: Int, fingerprint: String = "", token: String = "") async {
+        handleVoidResult(
+            await gateway.addPeer(name: name, host: host, port: port, fingerprint: fingerprint, token: token),
+            successMessage: "Paired peer \(name) — syncing Kourier alerts."
+        )
         await refreshPeers()
+        await refreshKourier()
+        await refreshKourierModels()
     }
 
     func removePeer(name: String) async {
@@ -657,9 +670,13 @@ final class HarnessViewModel: ObservableObject {
     }
 
     func openPeerChat(_ chat: HarnessPeerChatSummary, limit: Int = 100) async {
+        await openPeerChatByIds(peer: chat.peer, sessionId: chat.sessionId, source: chat.source, limit: limit)
+    }
+
+    func openPeerChatByIds(peer: String, sessionId: String, source: String = "kompile", limit: Int = 100) async {
         peerChatLoading = true
         peerChatError = nil
-        switch await gateway.readPeerChat(peerName: chat.peer, sessionId: chat.sessionId, source: chat.source, limit: limit, before: nil) {
+        switch await gateway.readPeerChat(peerName: peer, sessionId: sessionId, source: source.isEmpty ? "kompile" : source, limit: limit, before: nil) {
         case .success(let transcript):
             activePeerChat = transcript
         case .failure(let err):
@@ -1034,6 +1051,96 @@ final class HarnessViewModel: ObservableObject {
         _ = await gateway.callRaw(method: "models.web_runner_stop", params: [:])
         self.statusBanner = "Stopped WebGPU model runner"
         _ = await loadWebModelRunnerStatus()
+    }
+
+    // MARK: - Embedded Kourier & Native Peer Notifications
+
+    func startKourierPolling() {
+        kourierPollTask?.cancel()
+        kourierPollTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            while !Task.isCancelled {
+                guard let self else { break }
+                if self.isHarnessAvailable && !self.peers.isEmpty {
+                    await self.pollKourierSilently()
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        }
+    }
+
+    private func pollKourierSilently() async {
+        if case .success(let snap) = await gateway.fetchKourierSnapshot(peer: "all", limit: 120) {
+            self.kourierSnapshot = snap
+            self.kourierError = nil
+            KourierNotificationService.shared.processSnapshot(snap)
+        }
+    }
+
+    func performBackgroundKourierRefresh() async {
+        guard isHarnessAvailable else { return }
+        await pollKourierSilently()
+    }
+
+    func refreshKourier() async {
+        kourierLoading = true
+        switch await gateway.fetchKourierSnapshot(peer: "all", limit: 120) {
+        case .success(let snap):
+            kourierSnapshot = snap
+            kourierError = nil
+            KourierNotificationService.shared.processSnapshot(snap)
+        case .failure(let err):
+            kourierError = err.localizedDescription
+        }
+        kourierLoading = false
+    }
+
+    func refreshKourierModels() async {
+        kourierModels = await gateway.fetchKourierModels(peer: "all")
+    }
+
+    func upsertKourierSchedule(payload: [String: Any], previousPeer: String = "") async {
+        kourierLoading = true
+        handleVoidResult(
+            await gateway.upsertKourierSchedule(payload: payload, previousPeer: previousPeer),
+            successMessage: "Saved Kourier schedule."
+        )
+        await pollKourierSilently()
+        kourierLoading = false
+    }
+
+    func actionKourierSchedule(peer: String, scheduleId: String, action: String) async {
+        kourierLoading = true
+        handleVoidResult(
+            await gateway.actionKourierSchedule(peer: peer, scheduleId: scheduleId, action: action),
+            successMessage: "Updated schedule (\(action))."
+        )
+        await pollKourierSilently()
+        kourierLoading = false
+    }
+
+    func ackKourierInbox(item: HarnessKourierInboxItem, state: String, snoozeUntilMs: Int64 = 0) async {
+        handleVoidResult(
+            await gateway.ackKourierInbox(
+                peer: item.peer,
+                itemId: item.id,
+                messageId: item.messageId,
+                state: state,
+                snoozeUntilMs: snoozeUntilMs
+            ),
+            successMessage: "Marked \(state.lowercased())."
+        )
+        await pollKourierSilently()
+    }
+
+    func replyKourierSession(peer: String, sessionId: String, prompt: String, source: String = "kompile") async {
+        kourierLoading = true
+        handleVoidResult(
+            await gateway.sendKourierSessionPrompt(peer: peer, sessionId: sessionId, prompt: prompt, source: source),
+            successMessage: "Sent reply to \(peer)."
+        )
+        await pollKourierSilently()
+        kourierLoading = false
     }
 
     // MARK: - Private Helpers

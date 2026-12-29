@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.sync;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.kourier.KourierScheduleRunner;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.registry.KompileHomeIdentity;
@@ -39,6 +40,7 @@ public final class PeerService {
     private static final Map<Path, PeerServer> SERVERS = new ConcurrentHashMap<>();
     private static final Map<Path, PeerDiscovery.Broadcaster> BROADCASTERS = new ConcurrentHashMap<>();
     private static final Map<Path, PeerReconnector> RECONNECTORS = new ConcurrentHashMap<>();
+    private static final Map<Path, KourierScheduleRunner> KOURIER_RUNNERS = new ConcurrentHashMap<>();
     private static final Map<Path, ObjectNode> LISTENER_META = new ConcurrentHashMap<>();
     private static final Map<Path, CountDownLatch> LISTENER_LATCHES = new ConcurrentHashMap<>();
     private final Path home;
@@ -101,7 +103,21 @@ public final class PeerService {
                 attachLocalIdentity(result);
                 yield result;
             }
-            case "remove" -> { confirm(args); yield ok().put("removed", peers.deletePeer(required(args, "peer"))); }
+            case "remove" -> {
+                confirm(args);
+                String targetPeer = args.path("peer").asText("").trim();
+                if (targetPeer.isEmpty()) targetPeer = args.path("name").asText("").trim();
+                if (targetPeer.isEmpty()) throw new IllegalArgumentException("Required: peer");
+                yield ok().put("removed", peers.deletePeer(targetPeer));
+            }
+            case "test" -> {
+                ObjectNode statusArgs = args.isObject() ? ((ObjectNode) args).deepCopy() : SyncProtocol.mapper().createObjectNode();
+                statusArgs.put("action", "status");
+                if (!statusArgs.hasNonNull("peer") && statusArgs.hasNonNull("name")) {
+                    statusArgs.put("peer", statusArgs.path("name").asText(""));
+                }
+                yield remote(statusArgs);
+            }
             case "listen" -> listen(args);
             case "stop" -> stopListener(args);
             case "local_status" -> localStatus();
@@ -391,12 +407,74 @@ public final class PeerService {
         return out;
     }
 
+    public static final int DEFAULT_PEER_PORT = 7337;
+
+    /**
+     * Normalizes user-supplied peer addresses (including Tailscale MagicDNS hostnames like
+     * {@code fedora.tail883e56.ts.net} or Tailscale IPs like {@code 100.64.1.2:7337}) into
+     * canonical {@code tls://host:port} form.
+     */
+    public static String normalizePeerAddress(String rawAddress, String fallbackHost, int fallbackPort) {
+        String addr = rawAddress == null ? "" : rawAddress.trim();
+        if (addr.isEmpty() && fallbackHost != null && !fallbackHost.isBlank()) {
+            String host = fallbackHost.trim();
+            int port = fallbackPort > 0 ? fallbackPort : DEFAULT_PEER_PORT;
+            addr = host.contains("://") ? host : (host.contains(":") && !host.startsWith("[") ? host : host + ":" + port);
+        }
+        if (addr.isEmpty()) {
+            return "";
+        }
+        String withoutScheme = addr;
+        if (withoutScheme.startsWith("tls://")) {
+            withoutScheme = withoutScheme.substring("tls://".length());
+        } else if (withoutScheme.startsWith("https://")) {
+            withoutScheme = withoutScheme.substring("https://".length());
+        } else if (withoutScheme.startsWith("http://")) {
+            withoutScheme = withoutScheme.substring("http://".length());
+        }
+        // Strip trailing slash if pasted from a URL
+        while (withoutScheme.endsWith("/")) {
+            withoutScheme = withoutScheme.substring(0, withoutScheme.length() - 1);
+        }
+        if (withoutScheme.isEmpty()) {
+            return "";
+        }
+        // Handle IPv6 bracketed form [addr]:port or [addr]
+        if (withoutScheme.startsWith("[")) {
+            int close = withoutScheme.indexOf(']');
+            if (close > 0 && close + 1 < withoutScheme.length() && withoutScheme.charAt(close + 1) == ':') {
+                return "tls://" + withoutScheme;
+            }
+            return "tls://" + withoutScheme + ":" + (fallbackPort > 0 ? fallbackPort : DEFAULT_PEER_PORT);
+        }
+        int lastColon = withoutScheme.lastIndexOf(':');
+        int firstColon = withoutScheme.indexOf(':');
+        if (lastColon > 0 && lastColon == firstColon) {
+            return "tls://" + withoutScheme;
+        }
+        if (firstColon != lastColon) {
+            // Bare IPv6 address without brackets
+            return "tls://[" + withoutScheme + "]:" + (fallbackPort > 0 ? fallbackPort : DEFAULT_PEER_PORT);
+        }
+        return "tls://" + withoutScheme + ":" + (fallbackPort > 0 ? fallbackPort : DEFAULT_PEER_PORT);
+    }
+
     private ObjectNode add(JsonNode args) throws Exception {
         confirm(args);
-        String name = required(args, "peer");
-        String address = args.path("address").asText("").trim();
+        String name = args.path("peer").asText("").trim();
+        if (name.isEmpty()) {
+            name = args.path("name").asText("").trim();
+        }
+        if (name.isEmpty()) {
+            throw new IllegalArgumentException("Required: peer");
+        }
+        String address = normalizePeerAddress(
+                args.path("address").asText("").trim(),
+                args.path("host").asText("").trim(),
+                args.path("port").asInt(DEFAULT_PEER_PORT));
         String fingerprint = args.path("fingerprint").asText("").trim();
         String tokenFileRaw = args.path("tokenFile").asText("").trim();
+        String rawToken = args.path("token").asText("").trim();
         boolean autoDiscovered = false;
 
         // If address was omitted, try LAN UDP discovery matching the requested peer name/hostname.
@@ -428,7 +506,7 @@ public final class PeerService {
         String discoveredToken = null;
         Path tokenFile;
 
-        if (fingerprint.isBlank() || tokenFileRaw.isBlank()) {
+        if (fingerprint.isBlank() || (tokenFileRaw.isBlank() && rawToken.isBlank())) {
             // Auto-pull fingerprint, connection token, homeId, hostname, and backend metadata over TLS.
             ObjectNode probed = PeerConnection.probeDiscovery(address);
             String probedFp = probed.path("fingerprint").asText("").trim();
@@ -436,19 +514,27 @@ public final class PeerService {
                 throw new IOException("Discovered peer fingerprint does not match the provided --fingerprint.");
             }
             fingerprint = probedFp;
-            discoveredToken = probed.path("token").asText("").trim();
+            discoveredToken = !rawToken.isBlank() ? rawToken : probed.path("token").asText("").trim();
             remoteHomeId = probed.path("homeId").asText("").trim();
             remoteHostname = probed.path("hostname").asText("").trim();
             remoteMetadata = probed;
             autoDiscovered = true;
             tokenFile = null; // Saved only after self/duplicate validation passes.
         } else {
-            tokenFile = Path.of(tokenFileRaw).toAbsolutePath().normalize();
+            String secret;
+            if (!tokenFileRaw.isBlank()) {
+                tokenFile = Path.of(tokenFileRaw).toAbsolutePath().normalize();
+                secret = PeerTls.readSecret(tokenFile);
+            } else {
+                tokenFile = null;
+                discoveredToken = rawToken;
+                secret = rawToken;
+            }
             PeerIdentityGuard.Validation preCheck = PeerIdentityGuard.evaluateRemotePeer(home, fingerprint, null);
             if (!preCheck.valid()) {
                 throw new IOException("Cannot pair peer '" + name + "': " + preCheck.reason());
             }
-            try (PeerConnection conn = new PeerConnection(address, fingerprint, PeerTls.readSecret(tokenFile))) {
+            try (PeerConnection conn = new PeerConnection(address, fingerprint, secret)) {
                 try {
                     JsonNode statusResp = conn.request(SyncProtocol.request(1, "status"));
                     if (statusResp != null && statusResp.path("ok").asBoolean(false)) {
@@ -685,8 +771,12 @@ public final class PeerService {
                     broadcast,
                     discoveryPort);
             RECONNECTORS.put(home, reconnector);
+            KourierScheduleRunner kourierRunner = new KourierScheduleRunner(home);
+            kourierRunner.start();
+            KOURIER_RUNNERS.put(home, kourierRunner);
             final PeerDiscovery.Broadcaster finalBroadcaster = broadcaster;
-            Runnable cleanupAction = () -> shutdownInProcessListener(server, finalBroadcaster, reconnector, exitLatch, selfPid);
+            Runnable cleanupAction = () -> shutdownInProcessListener(
+                    server, finalBroadcaster, reconnector, kourierRunner, exitLatch, selfPid);
             onServerClosed.set(cleanupAction);
             Runtime.getRuntime().addShutdownHook(new Thread(cleanupAction, "peer-shutdown"));
             if (parentPid > 1 && parentPid != selfPid) {
@@ -725,11 +815,16 @@ public final class PeerService {
     private void shutdownInProcessListener(PeerServer expectedServer,
                                            PeerDiscovery.Broadcaster expectedBroadcaster,
                                            PeerReconnector expectedReconnector,
+                                           KourierScheduleRunner expectedKourierRunner,
                                            CountDownLatch expectedLatch,
                                            long selfPid) {
         synchronized (SERVERS) {
             if (SERVERS.remove(home, expectedServer)) {
                 LISTENER_META.remove(home);
+                if (expectedKourierRunner != null) {
+                    KOURIER_RUNNERS.remove(home, expectedKourierRunner);
+                    expectedKourierRunner.close();
+                }
                 if (expectedReconnector != null) {
                     RECONNECTORS.remove(home, expectedReconnector);
                     expectedReconnector.close();
@@ -812,7 +907,11 @@ public final class PeerService {
             PeerServer server = SERVERS.remove(home);
             PeerDiscovery.Broadcaster broadcaster = BROADCASTERS.remove(home);
             PeerReconnector reconnector = RECONNECTORS.remove(home);
+            KourierScheduleRunner kourierRunner = KOURIER_RUNNERS.remove(home);
             CountDownLatch latch = LISTENER_LATCHES.remove(home);
+            if (kourierRunner != null) {
+                kourierRunner.close();
+            }
             if (reconnector != null) {
                 reconnector.close();
             }
@@ -1324,7 +1423,11 @@ public final class PeerService {
                         return chats.handle(request);
                     }
                     if (PeerKourierHandler.isKourierOp(op)) {
-                        if (kourier == null) kourier = new PeerKourierHandler(mounts.scopeRoot(), coordination, true);
+                        if (kourier == null) {
+                            Path scopeRoot = mounts.scopeRoot();
+                            kourier = new PeerKourierHandler(scopeRoot, coordination, true,
+                                    () -> KOURIER_RUNNERS.get(KompileHomeIdentity.canonicalize(scopeRoot)));
+                        }
                         return kourier.handle(request);
                     }
                     if (PeerEvalHandler.isEvalOp(op)) {

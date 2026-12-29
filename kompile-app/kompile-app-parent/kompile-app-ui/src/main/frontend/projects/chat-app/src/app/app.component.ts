@@ -68,8 +68,11 @@ export class AppComponent implements OnInit, OnDestroy {
   contextualIntelligenceUrl: string | null = null;
   codingToolsInstalled = false;
   codingToolsUrl: string | null = null;
+  kourierInstalled = false;
+  kourierUrl: string | null = null;
   launchingCi = false;
   launchingCodingTools = false;
+  launchingKourier = false;
   private configSub?: Subscription;
   constructor(
     private readonly product: ProductChatContextService,
@@ -86,6 +89,10 @@ export class AppComponent implements OnInit, OnDestroy {
     return this.harnessMode && this.codingToolsInstalled && !this.codingToolsUrl;
   }
 
+  get showStartKourierPill(): boolean {
+    return this.harnessMode && this.kourierInstalled && !this.kourierUrl;
+  }
+
   async ngOnInit(): Promise<void> {
     this.embedMode = AppComponent.detectEmbedMode();
     AppComponent.applyInitialEmbedTheme();
@@ -97,6 +104,9 @@ export class AppComponent implements OnInit, OnDestroy {
       codingToolsInstalled?: boolean;
       codingToolsRunning?: boolean;
       codingToolsUrl?: string;
+      kourierInstalled?: boolean;
+      kourierRunning?: boolean;
+      kourierUrl?: string;
     }) => {
       const nextHarness = cfg.mode === 'harness';
       const nextCiInstalled = Boolean(cfg.contextualIntelligenceInstalled);
@@ -107,14 +117,21 @@ export class AppComponent implements OnInit, OnDestroy {
       const nextCt = cfg.codingToolsRunning && cfg.codingToolsUrl
         ? cfg.codingToolsUrl
         : null;
+      const nextKourierInstalled = Boolean(cfg.kourierInstalled);
+      const nextKourier = cfg.kourierRunning && cfg.kourierUrl
+        ? cfg.kourierUrl
+        : null;
       this.contextualIntelligenceInstalled = nextCiInstalled;
       this.codingToolsInstalled = nextCtInstalled;
+      this.kourierInstalled = nextKourierInstalled;
       if (nextHarness !== this.harnessMode
           || nextCi !== this.contextualIntelligenceUrl
-          || nextCt !== this.codingToolsUrl) {
+          || nextCt !== this.codingToolsUrl
+          || nextKourier !== this.kourierUrl) {
         this.harnessMode = nextHarness;
         this.contextualIntelligenceUrl = nextCi;
         this.codingToolsUrl = nextCt;
+        this.kourierUrl = nextKourier;
         this.rebuildNavItems();
       }
     };
@@ -181,18 +198,31 @@ export class AppComponent implements OnInit, OnDestroy {
         externalUrl: this.contextualIntelligenceUrl
       });
     }
+    if (this.kourierUrl) {
+      extras.push({
+        label: 'Kourier',
+        shortLabel: 'Kourier',
+        icon: 'inbox',
+        route: '',
+        externalUrl: this.kourierUrl
+      });
+    }
     this.visibleNavItems = extras.length ? [...base, ...extras] : base;
   }
 
-  startCompanion(module: 'contextual-intelligence' | 'coding-tools'): void {
+  startCompanion(module: 'contextual-intelligence' | 'coding-tools' | 'kourier'): void {
     if (!this.configService) {
       return;
     }
     const isCi = module === 'contextual-intelligence';
-    const label = isCi ? 'Contextual Intelligence' : 'Coding Tools';
+    const isKourier = module === 'kourier';
+    const label = isCi ? 'Contextual Intelligence' : (isKourier ? 'Kourier' : 'Coding Tools');
     if (isCi) {
       if (this.launchingCi) return;
       this.launchingCi = true;
+    } else if (isKourier) {
+      if (this.launchingKourier) return;
+      this.launchingKourier = true;
     } else {
       if (this.launchingCodingTools) return;
       this.launchingCodingTools = true;
@@ -200,6 +230,7 @@ export class AppComponent implements OnInit, OnDestroy {
     this.configService.launchCompanion(module).subscribe({
       next: res => {
         if (isCi) this.launchingCi = false;
+        else if (isKourier) this.launchingKourier = false;
         else this.launchingCodingTools = false;
         if (res?.ok && res.url) {
           this.snackBar?.open(
@@ -216,6 +247,7 @@ export class AppComponent implements OnInit, OnDestroy {
       },
       error: err => {
         if (isCi) this.launchingCi = false;
+        else if (isKourier) this.launchingKourier = false;
         else this.launchingCodingTools = false;
         const msg = err?.error?.error || err?.message || `Could not start ${label}`;
         this.snackBar?.open(msg, 'Dismiss', { duration: 6000 });

@@ -39,7 +39,7 @@ export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 
 // Services
 import { isHarnessBackendMode } from '@shared/services/config.service';
-import { ServiceEndpointRouter } from '@shared/services/service-endpoint-routing';
+import { ServiceEndpointRouter, siblingUrlForBrowser } from '@shared/services/service-endpoint-routing';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
 import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessPromptContext, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
@@ -7847,7 +7847,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   openStagingApp(): void {
     const ctx = this.activeModelContext;
     if (ctx?.staging?.uiUrl) {
-      window.open(ctx.staging.uiUrl, '_blank');
+      window.open(siblingUrlForBrowser(ctx.staging.uiUrl), '_blank', 'noopener');
     }
   }
 

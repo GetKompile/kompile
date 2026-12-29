@@ -11,6 +11,7 @@ package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -20,6 +21,9 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -81,10 +85,12 @@ public class CodingToolsFrontendConfigController {
     @GetMapping
     public ResponseEntity<Map<String, Object>> getConfig() {
         CompanionModuleDetector.Status status = moduleDetector.get();
-        String ciUrl = status.activeContextualIntelligenceUrl();
-        String crawlUrl = status.activeCrawlManagerUrl();
-        String chatUrl = WebHarnessLauncher.normalizeBaseUrl(chatUrlSupplier.get());
-        boolean chatInstalled = chatUrl != null || chatInstalledSupplier.getAsBoolean();
+        String ciUrl = forCurrentRequest(status.activeContextualIntelligenceUrl());
+        String crawlUrl = forCurrentRequest(status.activeCrawlManagerUrl());
+        String kourierUrl = forCurrentRequest(status.activeKourierUrl());
+        String rawChatUrl = WebHarnessLauncher.normalizeBaseUrl(chatUrlSupplier.get());
+        String chatUrl = forCurrentRequest(rawChatUrl);
+        boolean chatInstalled = rawChatUrl != null || chatInstalledSupplier.getAsBoolean();
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("appTitle", appTitle);
@@ -100,6 +106,9 @@ public class CodingToolsFrontendConfigController {
         body.put("chatSourcesUrl", chatUrl != null ? chatUrl + "/#/sources" : "");
         body.put("codingToolsInstalled", true);
         body.put("codingToolsRunning", true);
+        body.put("kourierInstalled", status.kourierInstalled());
+        body.put("kourierRunning", status.kourierRunning());
+        body.put("kourierUrl", kourierUrl != null ? kourierUrl : "");
         body.put("contextualIntelligenceInstalled", status.contextualIntelligenceInstalled());
         body.put("contextualIntelligenceRunning", status.contextualIntelligenceRunning());
         body.put("contextualIntelligenceUrl", ciUrl != null ? ciUrl : "");
@@ -114,18 +123,33 @@ public class CodingToolsFrontendConfigController {
     @PostMapping("/launch-web-harness")
     public ResponseEntity<Map<String, Object>> launchWebHarness() {
         WebHarnessLauncher.LaunchResult result = chatLauncher.get();
+        String chatUrl = result.chatUrl() != null ? forCurrentRequest(result.chatUrl()) : "";
+        String chatSettingsUrl = result.chatSettingsUrl() != null ? forCurrentRequest(result.chatSettingsUrl()) : "";
+        String chatSourcesUrl = result.chatSourcesUrl() != null ? forCurrentRequest(result.chatSourcesUrl()) : "";
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ok", result.ok());
         body.put("started", result.started());
         body.put("chatRunning", result.ok());
-        body.put("chatUrl", result.chatUrl() != null ? result.chatUrl() : "");
-        body.put("chatSettingsUrl", result.chatSettingsUrl() != null ? result.chatSettingsUrl() : "");
-        body.put("chatSourcesUrl", result.chatSourcesUrl() != null ? result.chatSourcesUrl() : "");
+        body.put("chatUrl", chatUrl != null ? chatUrl : "");
+        body.put("chatSettingsUrl", chatSettingsUrl != null ? chatSettingsUrl : "");
+        body.put("chatSourcesUrl", chatSourcesUrl != null ? chatSourcesUrl : "");
         if (result.error() != null && !result.error().isBlank()) {
             body.put("error", result.error());
         }
         return result.ok()
                 ? ResponseEntity.ok(body)
                 : ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
+    }
+
+    private static String forCurrentRequest(String url) {
+        if (url == null || url.isBlank()) {
+            return url;
+        }
+        RequestAttributes attrs = RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof ServletRequestAttributes sra) {
+            HttpServletRequest req = sra.getRequest();
+            return WebHarnessLauncher.rewriteLoopbackUrlForRequest(url, req.getScheme(), req.getServerName());
+        }
+        return url;
     }
 }

@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Card
@@ -44,6 +45,8 @@ private data class HubDestination(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MoreHubScreen(
+    onOpenKourier: () -> Unit = {},
+    kourierUnreadCount: Int = 0,
     onOpenInsights: () -> Unit,
     onOpenProcesses: () -> Unit,
     onOpenRemoteTerminal: () -> Unit,
@@ -52,7 +55,9 @@ fun MoreHubScreen(
     onOpenStorage: () -> Unit,
     onOpenLocalModels: () -> Unit,
 ) {
+    val kourierTitle = if (kourierUnreadCount > 0) "Kourier ($kourierUnreadCount unread)" else "Kourier · Events & Reminders"
     val items = listOf(
+        HubDestination(kourierTitle, "Real-time peer agent feed, native alerts inbox & recurring peer reminders", Icons.Default.NotificationsActive, onOpenKourier),
         HubDestination("Dashboard, Insights & Cost", "Cost breakdowns, /usage quotas, /dashboard topics & metrics", Icons.Default.Insights, onOpenInsights),
         HubDestination("Processes, Tasks & Logs", "Todos, progress reports, timeline, durable subagents, logs & peer host processes", Icons.Default.Build, onOpenProcesses),
         HubDestination("Remote Peer Terminal", "Interactive shell & command sessions on a paired desktop Kompile peer", Icons.Default.Terminal, onOpenRemoteTerminal),

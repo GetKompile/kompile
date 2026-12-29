@@ -9,6 +9,7 @@
  */
 package ai.kompile.cli.common.kourier;
 
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
 import java.util.List;
 
 /**
@@ -87,6 +88,7 @@ public final class KourierModels {
     public enum CalendarEntryKind {
         REMINDER,
         RECURRING_TASK,
+        AGENT_ACTIVE,
         AGENT_CONCLUDED,
         AGENT_BLOCKED,
         SCHEDULE_RUN
@@ -113,7 +115,53 @@ public final class KourierModels {
             long blockedSinceMs,
             String model,
             String agent,
-            String fingerprint
+            String fingerprint,
+            String activeReason,
+            String activeTool,
+            int runningProcesses
+    ) {
+        public AgentEvent(
+                String eventId,
+                String peer,
+                String sessionId,
+                String source,
+                String sourceDisplayName,
+                String workingDirectory,
+                String projectName,
+                String title,
+                AgentStatus status,
+                BlockedKind blockedKind,
+                String blockedReason,
+                String summary,
+                int lastTurnIndex,
+                long timestampMs,
+                long blockedSinceMs,
+                String model,
+                String agent,
+                String fingerprint) {
+            this(eventId, peer, sessionId, source, sourceDisplayName, workingDirectory, projectName, title,
+                    status, blockedKind, blockedReason, summary, lastTurnIndex, timestampMs, blockedSinceMs,
+                    model, agent, fingerprint, null, null, 0);
+        }
+    }
+
+    /**
+     * Real-time live-tail transcript snapshot for a single local or remote peer session.
+     */
+    public record SessionTailSnapshot(
+            String peer,
+            String source,
+            String sourceDisplayName,
+            String sessionId,
+            String title,
+            String workingDirectory,
+            boolean active,
+            String activeReason,
+            String fingerprint,
+            long lastModifiedMs,
+            int totalTurns,
+            List<RichTurn> turns,
+            String error
     ) { }
 
     /**
@@ -141,7 +189,74 @@ public final class KourierModels {
             String lastResultSessionId,
             String lastOutcomeSummary,
             String sourceStore,
-            String loopScope
+            String loopScope,
+            String provider,
+            String model,
+            String agent,
+            String thinking
+    ) {
+        public ScheduleItem(
+                String id,
+                String title,
+                ScheduleKind kind,
+                ScheduleType scheduleType,
+                String dueAt,
+                String schedule,
+                String timezone,
+                String targetPeer,
+                String workingDirectory,
+                String targetSessionId,
+                String prompt,
+                ScheduleActionMode actionMode,
+                ScheduleStatus status,
+                String createdAt,
+                String updatedAt,
+                String lastFiredAt,
+                String nextFireAt,
+                int fireCount,
+                String lastResultSessionId,
+                String lastOutcomeSummary,
+                String sourceStore,
+                String loopScope) {
+            this(id, title, kind, scheduleType, dueAt, schedule, timezone, targetPeer,
+                    workingDirectory, targetSessionId, prompt, actionMode, status,
+                    createdAt, updatedAt, lastFiredAt, nextFireAt, fireCount,
+                    lastResultSessionId, lastOutcomeSummary, sourceStore, loopScope,
+                    null, null, null, null);
+        }
+
+        public ScheduleItem withTargetPeer(String newPeer) {
+            return new ScheduleItem(
+                    id, title, kind, scheduleType, dueAt, schedule, timezone, newPeer,
+                    workingDirectory, targetSessionId, prompt, actionMode, status,
+                    createdAt, updatedAt, lastFiredAt, nextFireAt, fireCount,
+                    lastResultSessionId, lastOutcomeSummary, sourceStore, loopScope,
+                    provider, model, agent, thinking);
+        }
+    }
+
+    /**
+     * Selectable model entry returned by Kourier's model discovery endpoint (local, cloud, or peer-hosted).
+     */
+    public record ModelOption(
+            String id,
+            String label,
+            String provider,
+            String peer,
+            String source,
+            boolean serving
+    ) { }
+
+    /**
+     * Authoritative catalog of models, providers, and agents selectable for scheduled wake-ups.
+     */
+    public record ModelCatalogResponse(
+            String defaultProvider,
+            String defaultModel,
+            String defaultAgent,
+            List<ModelOption> models,
+            List<String> providers,
+            List<String> agents
     ) { }
 
     /**
@@ -254,6 +369,21 @@ public final class KourierModels {
             int unreadInboxCount,
             int scheduleCount,
             String error
+    ) { }
+
+    /**
+     * Compact chat option surfaced by the Kourier chat picker (avoids manual UUID entry).
+     */
+    public record ChatPickerOption(
+            String peer,
+            String sessionId,
+            String source,
+            String sourceDisplayName,
+            String title,
+            String workingDirectory,
+            String projectName,
+            AgentStatus status,
+            long timestampMs
     ) { }
 
     /**

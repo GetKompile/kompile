@@ -23,7 +23,7 @@ import { ModelRegistryService } from './model-registry.service';
 import { ActiveModelContext } from '../models/api-models';
 import { environment } from '../../environments/environment';
 import { SKIP_ERROR_SNACKBAR } from './http-error.interceptor';
-import { CURRENT_SERVICE_PERSONA, RoutedPersona, ServiceEndpointRouter } from './service-endpoint-routing';
+import { CURRENT_SERVICE_PERSONA, RoutedPersona, ServiceEndpointRouter, siblingUrlForBrowser } from './service-endpoint-routing';
 
 /**
  * Service for fetching and caching the active model context.
@@ -86,7 +86,10 @@ export class ModelContextService extends BaseService {
       })
     ).subscribe(ctx => {
       if (ctx) {
-        this.contextSubject.next(ctx);
+        const normalized = ctx.staging?.uiUrl
+          ? { ...ctx, staging: { ...ctx.staging, uiUrl: siblingUrlForBrowser(ctx.staging.uiUrl) } }
+          : ctx;
+        this.contextSubject.next(normalized);
       }
       this.loadingSubject.next(false);
     });
@@ -99,7 +102,7 @@ export class ModelContextService extends BaseService {
   getStagingModelCardUrl(modelId: string): string | null {
     const ctx = this.contextSubject.value;
     if (ctx?.staging?.connected && ctx.staging.uiUrl) {
-      return `${ctx.staging.uiUrl}/#/model/${modelId}`;
+      return `${siblingUrlForBrowser(ctx.staging.uiUrl).replace(/\/+$/, '')}/#/model/${modelId}`;
     }
     return null;
   }

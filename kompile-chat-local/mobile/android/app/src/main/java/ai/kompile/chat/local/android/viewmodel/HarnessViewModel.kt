@@ -50,8 +50,13 @@ import ai.kompile.chat.local.android.harness.HarnessSubagentPolicyUi
 import ai.kompile.chat.local.android.harness.HarnessTodoItemUi
 import ai.kompile.chat.local.android.harness.HarnessUsageUi
 import ai.kompile.chat.local.android.harness.KompileHarnessClient
+import ai.kompile.chat.local.android.harness.HarnessKourierModelUi
+import ai.kompile.chat.local.android.harness.HarnessKourierSnapshotUi
+import ai.kompile.chat.local.android.harness.KourierJsonParser
 import ai.kompile.chat.local.android.harness.MobileAudioStreamPlayer
 import ai.kompile.chat.local.android.harness.MobileHarnessGateway
+import ai.kompile.chat.local.android.notifications.KourierMonitorForegroundService
+import ai.kompile.chat.local.android.notifications.KourierNotificationManager
 import ai.kompile.graph.reasoning.unified.MiniJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -337,11 +342,44 @@ class HarnessViewModel @JvmOverloads constructor(
     val gcConfigJson: StateFlow<String> = _gcConfigJson.asStateFlow()
 
     private var activeTurnId: String? = null
+    private val kourierNotificationManager = KourierNotificationManager(application)
+
+    private val _kourierSnapshot = MutableStateFlow(HarnessKourierSnapshotUi())
+    val kourierSnapshot: StateFlow<HarnessKourierSnapshotUi> = _kourierSnapshot.asStateFlow()
+
+    private val _kourierModels = MutableStateFlow<List<HarnessKourierModelUi>>(emptyList())
+    val kourierModels: StateFlow<List<HarnessKourierModelUi>> = _kourierModels.asStateFlow()
+
+    private val _kourierLoading = MutableStateFlow(false)
+    val kourierLoading: StateFlow<Boolean> = _kourierLoading.asStateFlow()
+
+    private val _kourierError = MutableStateFlow<String?>(null)
+    val kourierError: StateFlow<String?> = _kourierError.asStateFlow()
+
+    private val _kourierNotificationsEnabled = MutableStateFlow(
+        runCatching { kourierNotificationManager.notificationsEnabled }.getOrDefault(true)
+    )
+    val kourierNotificationsEnabled: StateFlow<Boolean> = _kourierNotificationsEnabled.asStateFlow()
+
+    private val _kourierBackgroundMonitorEnabled = MutableStateFlow(
+        runCatching { kourierNotificationManager.backgroundMonitorEnabled }.getOrDefault(false)
+    )
+    val kourierBackgroundMonitorEnabled: StateFlow<Boolean> = _kourierBackgroundMonitorEnabled.asStateFlow()
+
+    private val _pendingNavigationRoute = MutableStateFlow<String?>(null)
+    val pendingNavigationRoute: StateFlow<String?> = _pendingNavigationRoute.asStateFlow()
+
     private var activeChatJob: Job? = null
     private var oauthPollJob: Job? = null
+    private var kourierPollJob: Job? = null
 
     init {
+        runCatching { kourierNotificationManager.ensureChannels() }
         refreshAll()
+        startKourierPolling()
+        if (_kourierBackgroundMonitorEnabled.value) {
+            runCatching { KourierMonitorForegroundService.start(getApplication()) }
+        }
     }
 
     fun clearBanners() {
@@ -664,25 +702,35 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
-    fun addPeer(name: String, address: String, fingerprint: String = "", tokenFile: String = "") {
+    fun addPeer(
+        name: String,
+        address: String,
+        fingerprint: String = "",
+        tokenFile: String = "",
+        token: String = "",
+    ) {
         viewModelScope.launch {
             _busy.value = true
             runCatching {
+                val normalizedAddress = KourierJsonParser.normalizePeerAddress(address)
                 val payload = json(
                     "action" to "add",
                     "peer" to name.trim(),
-                    "address" to address.trim().takeIf(String::isNotBlank),
+                    "address" to normalizedAddress.takeIf(String::isNotBlank),
                     "fingerprint" to fingerprint.trim().takeIf(String::isNotBlank),
                     "tokenFile" to tokenFile.trim().takeIf(String::isNotBlank),
+                    "token" to token.trim().takeIf(String::isNotBlank),
                     "confirmed" to true,
                 )
                 val raw = gateway.callJson("peer.execute", payload)
                 val obj = HarnessJsonParser.parseObject(raw)
                 if (!HarnessJsonParser.bool(obj, "ok")) throw IllegalStateException(HarnessJsonParser.str(obj, "error"))
-                _statusBanner.value = "Paired peer '$name'"
+                _statusBanner.value = "Paired peer '$name' — syncing Kourier events & alerts"
                 _peerOutput.value = raw
                 refreshPeers()
                 refreshProvidersAndConfig()
+                refreshKourier()
+                refreshKourierModels()
             }.onFailure { _errorBanner.value = it.message }
             _busy.value = false
         }
@@ -2391,7 +2439,203 @@ class HarnessViewModel @JvmOverloads constructor(
         viewModelScope.launch { audioPlayer.stop() }
     }
 
+    // ── Embedded Kourier & Native Peer Notifications ──────────────────────────
+
+    private fun startKourierPolling() {
+        kourierPollJob?.cancel()
+        kourierPollJob = viewModelScope.launch {
+            delay(2_000L)
+            while (isActive) {
+                if (_harnessAvailable.value && _peers.value.isNotEmpty()) {
+                    pollKourierSnapshotSilently()
+                }
+                delay(15_000L)
+            }
+        }
+    }
+
+    private suspend fun pollKourierSnapshotSilently() {
+        runCatching {
+            val raw = withContext(Dispatchers.IO) { gateway.callJson("kourier.snapshot", json("limit" to 120)) }
+            val snap = KourierJsonParser.parseSnapshot(raw)
+            _kourierSnapshot.value = snap
+            _kourierError.value = null
+            runCatching { kourierNotificationManager.processSnapshot(snap) }
+        }
+    }
+
+    fun refreshKourier() {
+        viewModelScope.launch {
+            _kourierLoading.value = true
+            runCatching {
+                val raw = withContext(Dispatchers.IO) { gateway.callJson("kourier.snapshot", json("limit" to 120)) }
+                val snap = KourierJsonParser.parseSnapshot(raw)
+                _kourierSnapshot.value = snap
+                _kourierError.value = null
+                runCatching { kourierNotificationManager.processSnapshot(snap) }
+            }.onFailure { err ->
+                _kourierError.value = err.message ?: "Failed to load Kourier snapshot"
+            }
+            _kourierLoading.value = false
+        }
+    }
+
+    fun refreshKourierModels() {
+        viewModelScope.launch {
+            runCatching {
+                val raw = withContext(Dispatchers.IO) { gateway.callJson("kourier.models", "{}") }
+                _kourierModels.value = KourierJsonParser.parseModels(raw)
+            }
+        }
+    }
+
+    fun upsertKourierSchedule(schedulePayload: Map<String, Any?>, previousPeer: String = "") {
+        viewModelScope.launch {
+            _kourierLoading.value = true
+            runCatching {
+                val body = LinkedHashMap<String, Any?>(schedulePayload)
+                if (previousPeer.isNotBlank()) {
+                    body["previousPeer"] = previousPeer
+                }
+                val raw = withContext(Dispatchers.IO) {
+                    gateway.callJson("kourier.schedule_upsert", HarnessJsonParser.writeJson(body))
+                }
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (!HarnessJsonParser.bool(obj, "ok")) {
+                    throw IllegalStateException(HarnessJsonParser.str(obj, "error").ifBlank { "Schedule save failed" })
+                }
+                _statusBanner.value = "Saved Kourier schedule on ${body["targetPeer"] ?: "local"}"
+                pollKourierSnapshotSilently()
+            }.onFailure { err ->
+                _kourierError.value = err.message ?: "Failed to save schedule"
+            }
+            _kourierLoading.value = false
+        }
+    }
+
+    fun actionKourierSchedule(peer: String, scheduleId: String, scheduleAction: String) {
+        viewModelScope.launch {
+            _kourierLoading.value = true
+            runCatching {
+                val raw = withContext(Dispatchers.IO) {
+                    gateway.callJson(
+                        "kourier.schedule_action",
+                        json(
+                            "peer" to peer.ifBlank { "local" },
+                            "scheduleId" to scheduleId,
+                            "scheduleAction" to scheduleAction,
+                        ),
+                    )
+                }
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (!HarnessJsonParser.bool(obj, "ok")) {
+                    throw IllegalStateException(HarnessJsonParser.str(obj, "error").ifBlank { "Schedule action failed" })
+                }
+                _statusBanner.value = "Schedule '$scheduleAction' completed on ${peer.ifBlank { "local" }}"
+                pollKourierSnapshotSilently()
+            }.onFailure { err ->
+                _kourierError.value = err.message ?: "Schedule action failed"
+            }
+            _kourierLoading.value = false
+        }
+    }
+
+    fun ackKourierInbox(
+        peer: String,
+        itemId: String,
+        messageId: String = "",
+        state: String = "ACKED",
+        snoozeUntilMs: Long = 0L,
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    gateway.callJson(
+                        "kourier.inbox_ack",
+                        json(
+                            "peer" to peer,
+                            "itemId" to itemId,
+                            "messageId" to messageId.takeIf(String::isNotBlank),
+                            "state" to state,
+                            "snoozeUntilMs" to snoozeUntilMs,
+                        ),
+                    )
+                }
+                pollKourierSnapshotSilently()
+            }.onFailure { err ->
+                _kourierError.value = err.message ?: "Failed to update inbox item"
+            }
+        }
+    }
+
+    fun replyKourierSession(peer: String, sessionId: String, prompt: String, source: String = "kompile") {
+        viewModelScope.launch {
+            _kourierLoading.value = true
+            runCatching {
+                val raw = withContext(Dispatchers.IO) {
+                    gateway.callJson(
+                        "kourier.session_prompt",
+                        json(
+                            "peer" to peer,
+                            "sessionId" to sessionId,
+                            "prompt" to prompt.trim(),
+                            "source" to source.ifBlank { "kompile" },
+                        ),
+                    )
+                }
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (!HarnessJsonParser.bool(obj, "ok")) {
+                    throw IllegalStateException(HarnessJsonParser.str(obj, "error").ifBlank { "Reply failed" })
+                }
+                _statusBanner.value = "Sent reply to $peer ($sessionId)"
+                pollKourierSnapshotSilently()
+            }.onFailure { err ->
+                _kourierError.value = err.message ?: "Failed to send reply"
+            }
+            _kourierLoading.value = false
+        }
+    }
+
+    fun setKourierNotificationsEnabled(enabled: Boolean) {
+        runCatching {
+            kourierNotificationManager.notificationsEnabled = enabled
+            if (enabled) kourierNotificationManager.ensureChannels()
+        }
+        _kourierNotificationsEnabled.value = enabled
+        _statusBanner.value = if (enabled) "Kourier native notifications enabled" else "Kourier notifications muted"
+    }
+
+    fun setKourierBackgroundMonitorEnabled(enabled: Boolean) {
+        runCatching { kourierNotificationManager.backgroundMonitorEnabled = enabled }
+        _kourierBackgroundMonitorEnabled.value = enabled
+        if (enabled) {
+            setKourierNotificationsEnabled(true)
+            runCatching { KourierMonitorForegroundService.start(getApplication()) }
+            _statusBanner.value = "Background peer monitor started"
+        } else {
+            runCatching { KourierMonitorForegroundService.stop(getApplication()) }
+            _statusBanner.value = "Background peer monitor stopped"
+        }
+    }
+
+    fun handleNotificationDeepLink(route: String, peer: String = "", sessionId: String = "", source: String = "kompile") {
+        if (route.isNotBlank()) {
+            _pendingNavigationRoute.value = route
+        }
+        if (route == "kourier") {
+            refreshKourier()
+            if (peer.isNotBlank() && sessionId.isNotBlank()) {
+                openPeerChat(peer, sessionId, source.ifBlank { "kompile" })
+            }
+        }
+    }
+
+    fun consumePendingNavigationRoute() {
+        _pendingNavigationRoute.value = null
+    }
+
     override fun onCleared() {
+        kourierPollJob?.cancel()
         oauthPollJob?.cancel()
         activeChatJob?.cancel()
         activeAudioJob?.cancel()

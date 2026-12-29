@@ -353,7 +353,8 @@ public final class HarnessChannelService implements AutoCloseable {
                 : request.message();
         ChannelAdapter adapter = channelManager.getConnectionAdapter(connection.name())
                 .orElseThrow(() -> new IllegalStateException("Channel connection is not running: " + connection.name()));
-        ChannelAdapter.DeliveryResult delivery = adapter.send(request.target().trim(), message);
+        ChannelAdapter.DeliveryResult delivery = adapter.send(
+                request.target().trim(), request.subject(), message);
         return new ChannelTestResult(delivery.accepted(), delivery.message());
     }
 

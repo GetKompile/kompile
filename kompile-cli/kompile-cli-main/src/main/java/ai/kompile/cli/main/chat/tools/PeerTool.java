@@ -18,6 +18,7 @@ public final class PeerTool implements CliTool {
     private final Path kompileHomeOverride;
     private static final Set<String> ACTIONS = Set.of("init", "listen", "stop", "add", "list", "remove", "status",
             "local_status", "discover", "reconnect", "artifacts", "models", "logs", "log", "chats", "chat_read", "chat_resume",
+            "kourier_snapshot", "kourier_schedule_upsert", "kourier_schedule_action", "kourier_inbox_ack", "kourier_session_prompt",
             "evals", "eval_categories", "eval_leaderboard", "eval_report", "resources", "schedule",
             "agents", "sync", "search", "read", "send", "inbox", "ack", "judge", "host_computer");
     private static final Set<String> HOST_COMPUTER_SUB_ACTIONS = Set.of("status", "screenshot", "zoom",
@@ -59,9 +60,12 @@ public final class PeerTool implements CliTool {
                 "targetSessionId", "message", "messageId", "replyTo", "prompt", "output", "backend", "fromRepo",
                 "query", "component", "path", "scope", "memoryType", "agent", "project", "since", "until",
                 "logId", "mode", "pattern", "chatSessionId", "source", "projectFilter", "workingDirectory",
+                "scheduleId", "scheduleAction", "itemId", "state", "payload", "sessionId",
                 "text", "key", "category", "taskType", "family", "suite", "model", "provider", "reportId", "sortBy"))
             props.putObject(field).put("type", "string");
+        props.putObject("schedule").put("type", "object");
         for (String field : Set.of("x", "y", "end_x", "end_y", "width", "height", "delta_x", "delta_y",
+                "sinceMs", "snoozeUntilMs",
                 "minScore", "maxCpuLoad", "weightQuality", "weightAvailability", "weightPerformance"))
             props.putObject(field).put("type", "number");
         for (String field : Set.of("minFreeVramMb", "minFreeRamMb"))
@@ -108,6 +112,7 @@ public final class PeerTool implements CliTool {
                 case "boolean" -> value.isBoolean();
                 case "integer" -> value.isIntegralNumber() && value.canConvertToInt();
                 case "number" -> value.isNumber();
+                case "object" -> value.isObject();
                 case "array" -> value.isArray() && ("object".equals(definition.path("items").path("type").asText())
                         ? java.util.stream.StreamSupport.stream(value.spliterator(), false).allMatch(JsonNode::isObject)
                         : java.util.stream.StreamSupport.stream(value.spliterator(), false).allMatch(JsonNode::isTextual));
@@ -133,7 +138,9 @@ public final class PeerTool implements CliTool {
             }
             context.checkPermission("computer", "Peer remote computer " + subAction + " on " + params.path("peer").asText("peer"));
         } else {
-            boolean write = Set.of("init", "listen", "stop", "add", "remove", "ack", "chat_resume").contains(action)
+            boolean write = Set.of("init", "listen", "stop", "add", "remove", "ack", "chat_resume",
+                    "kourier_schedule_upsert", "kourier_schedule_action", "kourier_inbox_ack", "kourier_session_prompt")
+                    .contains(action)
                     || ("sync".equals(action) && !params.path("dryRun").asBoolean(true));
             if (context.isSupervisedChild() && ((write && !"ack".equals(action)) || "judge".equals(action)))
                 return ToolResult.error("Delegated children cannot change peer exposure/profile state or authorize remote judge usage.");

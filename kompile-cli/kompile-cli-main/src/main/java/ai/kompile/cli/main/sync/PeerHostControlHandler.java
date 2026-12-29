@@ -528,7 +528,7 @@ public final class PeerHostControlHandler {
             String normalized = WebHarnessLauncher.normalizeCompanionModule(module);
             if (normalized == null) {
                 throw new IllegalArgumentException(
-                        "Unsupported companion module '" + module + "'. Expected 'contextual-intelligence' or 'coding-tools'.");
+                        "Unsupported companion module '" + module + "'. Expected 'contextual-intelligence', 'coding-tools', or 'kourier'.");
             }
             WebHarnessLauncher.CompanionLaunchResult res = WebHarnessLauncher.launchCompanionIfNeeded(
                     normalized, Duration.ofSeconds(30));
@@ -554,6 +554,9 @@ public final class PeerHostControlHandler {
         response.put("codingToolsInstalled", status.codingToolsInstalled());
         response.put("codingToolsRunning", status.codingToolsRunning());
         response.put("codingToolsUrl", safe(status.activeCodingToolsUrl()));
+        response.put("kourierInstalled", status.kourierInstalled());
+        response.put("kourierRunning", status.kourierRunning());
+        response.put("kourierUrl", safe(status.activeKourierUrl()));
         response.put("localRuntimeInstalled", status.localRuntimeInstalled());
         response.set("installedModules", MAPPER.valueToTree(status.installedModules()));
         return response;

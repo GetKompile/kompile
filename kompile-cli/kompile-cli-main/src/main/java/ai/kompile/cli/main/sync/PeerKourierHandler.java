@@ -18,6 +18,7 @@ import ai.kompile.cli.common.kourier.KourierModels.ScheduleItem;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleRunRecord;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleStatus;
 import ai.kompile.cli.common.kourier.KourierModels.TriageState;
+import ai.kompile.cli.common.kourier.KourierScheduleRunner;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.common.kourier.KourierScheduleStore;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
@@ -33,6 +34,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Server-side mTLS peer RPC handler for Kourier multi-peer scheduling, agent event indexing,
@@ -54,14 +56,24 @@ public final class PeerKourierHandler {
     private final KourierAgentEventIndex eventIndex;
     private final KourierScheduleStore scheduleStore;
     private final KourierInboxStateStore inboxStateStore;
+    private final Supplier<KourierScheduleRunner> scheduleRunnerSupplier;
 
     public PeerKourierHandler(Path kompileHome, CoordinationStateManager coordination, boolean enabled) {
+        this(kompileHome, coordination, enabled, null);
+    }
+
+    public PeerKourierHandler(
+            Path kompileHome,
+            CoordinationStateManager coordination,
+            boolean enabled,
+            Supplier<KourierScheduleRunner> scheduleRunnerSupplier) {
         this.kompileHome = kompileHome.toAbsolutePath().normalize();
         this.coordination = coordination;
         this.enabled = enabled;
         this.eventIndex = new KourierAgentEventIndex(this.kompileHome);
         this.scheduleStore = new KourierScheduleStore(this.kompileHome);
         this.inboxStateStore = new KourierInboxStateStore(this.kompileHome);
+        this.scheduleRunnerSupplier = scheduleRunnerSupplier;
     }
 
     public static boolean isKourierOp(String op) {
@@ -129,7 +141,9 @@ public final class PeerKourierHandler {
             return SyncProtocol.error(id, "schedule object is required.");
         }
         ScheduleItem input = MAPPER.treeToValue(itemNode, ScheduleItem.class);
-        ScheduleItem saved = scheduleStore.upsert(input);
+        // Schedules pushed from another peer run locally on this receiving peer.
+        ScheduleItem normalized = input.withTargetPeer(ai.kompile.cli.common.kourier.KourierModels.LOCAL_PEER);
+        ScheduleItem saved = scheduleStore.upsert(normalized);
         ObjectNode res = SyncProtocol.ok(id);
         res.set("schedule", MAPPER.valueToTree(saved));
         return res;
@@ -159,6 +173,21 @@ public final class PeerKourierHandler {
                 res.set("schedule", MAPPER.valueToTree(updated.get()));
             }
             case "delete", "remove" -> res.put("deleted", scheduleStore.delete(scheduleId));
+            case "run-now", "run_now" -> {
+                KourierScheduleRunner shared = scheduleRunnerSupplier != null ? scheduleRunnerSupplier.get() : null;
+                Optional<ScheduleItem> ran;
+                if (shared != null) {
+                    ran = shared.runNow(scheduleId, true);
+                } else {
+                    try (KourierScheduleRunner ephemeral = new KourierScheduleRunner(
+                            kompileHome, scheduleStore, inboxStateStore, null, null)) {
+                        ran = ephemeral.runNow(scheduleId, false);
+                    }
+                }
+                if (ran.isEmpty()) return SyncProtocol.error(id, "Schedule not found: " + scheduleId);
+                res.put("triggered", true);
+                res.set("schedule", MAPPER.valueToTree(ran.get()));
+            }
             default -> {
                 return SyncProtocol.error(id, "Unsupported schedule action: " + action);
             }

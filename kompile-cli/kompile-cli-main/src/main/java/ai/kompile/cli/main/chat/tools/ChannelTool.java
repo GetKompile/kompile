@@ -6,12 +6,22 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.channel.api.ChannelTestRequest;
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
+import ai.kompile.cli.common.registry.InstanceInfo;
+import ai.kompile.cli.common.registry.InstanceRegistry;
+import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import ai.kompile.cli.main.auth.channel.ChannelControlPlaneClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 
 /** Non-secret harness access to channel discovery, login, status, and allowlisted delivery. */
 public final class ChannelTool implements CliTool {
@@ -56,6 +66,10 @@ public final class ChannelTool implements CliTool {
                 .put("description", "Named channel connection for status/send.");
         properties.putObject("target").put("type", "string")
                 .put("description", "Preconfigured allowlisted target for send.");
+        properties.putObject("subject").put("type", "string")
+                .put("description", "Optional title/subject for email or titled channel deliveries. Auto-derived from Kourier/chat title or heading when omitted.");
+        properties.putObject("title").put("type", "string")
+                .put("description", "Alias for subject.");
         properties.putObject("message").put("type", "string")
                 .put("description", "Message to deliver through the named connection.");
         properties.putObject("confirmed").put("type", "boolean")
@@ -127,9 +141,157 @@ public final class ChannelTool implements CliTool {
             ToolContext context) throws Exception {
         requireConfirmation(params, "external channel delivery");
         context.checkPermission("channel.send", "Send through a preconfigured channel target");
-        return json("Channel delivery", client.deliver(
-                required(params, "name"),
-                new ChannelTestRequest(required(params, "target"), required(params, "message"))));
+        String target = required(params, "target");
+        String rawMessage = required(params, "message");
+        String explicitSubject = firstNonBlank(
+                params.path("subject").asText(null),
+                params.path("title").asText(null));
+        Path kompileHome = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+        ChannelTestRequest enriched = enrichOutboundDelivery(target, explicitSubject, rawMessage, context, kompileHome);
+        return json("Channel delivery", client.deliver(required(params, "name"), enriched));
+    }
+
+    static ChannelTestRequest enrichOutboundDelivery(
+            String target,
+            String explicitSubject,
+            String rawMessage,
+            ToolContext context,
+            Path kompileHome) {
+        String sessionId = context != null ? blankToNull(context.getSessionId()) : null;
+        Path workingDir = context != null ? context.getWorkingDirectory() : null;
+        String peerHost = firstNonBlank(
+                System.getenv("KOMPILE_KOURIER_PEER_HOST"),
+                KompileHomeIdentity.localHostname());
+        String scheduleTitle = blankToNull(System.getenv("KOMPILE_KOURIER_SCHEDULE_TITLE"));
+        String scheduleId = blankToNull(System.getenv("KOMPILE_KOURIER_SCHEDULE_ID"));
+
+        String transcriptTitle = readTranscriptTitle(kompileHome, sessionId);
+        String chatTitle = firstNonBlank(scheduleTitle, transcriptTitle);
+        boolean isKourierSession = (sessionId != null && sessionId.startsWith("kourier-"))
+                || scheduleId != null
+                || scheduleTitle != null;
+
+        // 1. Resolve a meaningful subject/title instead of generic "Kompile message"
+        String baseSubject = firstNonBlank(explicitSubject, chatTitle, extractHeading(rawMessage));
+        String resolvedSubject = baseSubject;
+        if (resolvedSubject != null && isKourierSession) {
+            String lower = resolvedSubject.toLowerCase(java.util.Locale.ROOT);
+            if (!lower.contains("kourier") && peerHost != null && !peerHost.isBlank()) {
+                resolvedSubject = "[Kourier · " + peerHost + "] " + resolvedSubject;
+            }
+        }
+        if (resolvedSubject != null && resolvedSubject.length() > 160) {
+            resolvedSubject = resolvedSubject.substring(0, 157) + "...";
+        }
+
+        // 2. Append peer origin + clickable Web Harness reply link when tied to a chat session
+        String finalMessage = rawMessage;
+        if (sessionId != null && !alreadyHasReplyLink(rawMessage, sessionId)) {
+            String replyUrl = buildWebHarnessReplyUrl(kompileHome, peerHost, sessionId, workingDir, chatTitle);
+            StringBuilder footer = new StringBuilder();
+            footer.append("\n\n---\n");
+            if (peerHost != null && !peerHost.isBlank()) {
+                footer.append("Peer: ").append(peerHost).append("\n");
+            }
+            footer.append("Chat: ");
+            if (chatTitle != null) {
+                footer.append(chatTitle).append(" (").append(sessionId).append(")");
+            } else {
+                footer.append(sessionId);
+            }
+            footer.append("\nReply in Web Harness: ").append(replyUrl);
+            finalMessage = rawMessage.stripTrailing() + footer;
+        }
+
+        return new ChannelTestRequest(target, finalMessage, resolvedSubject);
+    }
+
+    static String buildWebHarnessReplyUrl(
+            Path kompileHome,
+            String peerHost,
+            String sessionId,
+            Path workingDir,
+            String title) {
+        String host = (peerHost != null && !peerHost.isBlank()) ? peerHost.trim() : "localhost";
+        int port = 8081;
+        boolean https = Files.isRegularFile(kompileHome.resolve("certs").resolve("kompile-web.p12"));
+        try {
+            List<InstanceInfo> live = InstanceRegistry.listLive(kompileHome);
+            for (InstanceInfo info : live) {
+                if (info == null) continue;
+                String type = info.getType() == null ? "" : info.getType().toLowerCase(java.util.Locale.ROOT);
+                if (("chat".equals(type) || type.contains("chat-harness")) && info.getPort() > 0) {
+                    port = info.getPort();
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String scheme = https ? "https" : "http";
+        StringBuilder sb = new StringBuilder();
+        sb.append(scheme).append("://").append(host).append(':').append(port)
+                .append("/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=")
+                .append(urlEncode(sessionId));
+        if (workingDir != null) {
+            sb.append("&workingDirectory=").append(urlEncode(workingDir.toAbsolutePath().normalize().toString()));
+        }
+        if (title != null && !title.isBlank()) {
+            sb.append("&title=").append(urlEncode(title));
+        }
+        return sb.toString();
+    }
+
+    private static String readTranscriptTitle(Path kompileHome, String sessionId) {
+        if (kompileHome == null || sessionId == null || sessionId.contains("/") || sessionId.contains("\\") || sessionId.contains("..")) {
+            return null;
+        }
+        Path transcript = kompileHome.resolve("conversations").resolve(sessionId + ".txt");
+        if (!Files.isRegularFile(transcript)) {
+            return null;
+        }
+        try {
+            return blankToNull(KompileTranscriptFormat.readHeader(transcript).title());
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String extractHeading(String text) {
+        if (text == null || text.isBlank()) return null;
+        for (String rawLine : text.split("\\R")) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            if (line.startsWith("#")) {
+                return blankToNull(line.replaceFirst("^#+\\s*", ""));
+            }
+            if (line.startsWith("**") && line.endsWith("**") && line.length() > 4) {
+                return blankToNull(line.substring(2, line.length() - 2));
+            }
+            break;
+        }
+        return null;
+    }
+
+    private static boolean alreadyHasReplyLink(String message, String sessionId) {
+        if (message == null || sessionId == null) return false;
+        return message.contains("#/chat") && message.contains("sessionId=" + sessionId);
+    }
+
+    private static String urlEncode(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+    }
+
+    private static String firstNonBlank(String... values) {
+        if (values == null) return null;
+        for (String v : values) {
+            String clean = blankToNull(v);
+            if (clean != null) return clean;
+        }
+        return null;
+    }
+
+    private static String blankToNull(String s) {
+        return (s == null || s.isBlank()) ? null : s.trim();
     }
 
     private ToolResult json(String title, Object value) throws Exception {

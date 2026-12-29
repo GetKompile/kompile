@@ -96,7 +96,27 @@ describe('InboxPageComponent (Kourier)', () => {
           blockedSinceMs: 0
         }
       ],
-      activeAgents: [],
+      activeAgents: [
+        {
+          eventId: 'evt:local:agy:a-1',
+          peer: 'local',
+          sessionId: 'a-1',
+          source: 'agy',
+          sourceDisplayName: 'Antigravity',
+          workingDirectory: '/repo/kompile',
+          projectName: 'kompile',
+          title: 'Live Refactor Session',
+          status: 'ACTIVE',
+          blockedKind: 'NONE',
+          summary: 'Running mcp_kompile_edit: updating Kourier live tail',
+          lastTurnIndex: 7,
+          timestampMs: now - 1_000,
+          blockedSinceMs: 0,
+          activeReason: 'Updating in Antigravity',
+          activeTool: 'mcp_kompile_edit',
+          runningProcesses: 1
+        }
+      ],
       unreadInboxCount: 2,
       activeScheduleCount: 1
     });
@@ -125,10 +145,34 @@ describe('InboxPageComponent (Kourier)', () => {
 
     fixture.detectChanges();
 
+    const activeCards = fixture.nativeElement.querySelectorAll('[data-testid="active-agent-card"]');
     const blockedCards = fixture.nativeElement.querySelectorAll('[data-testid="blocked-agent-card"]');
     const concludedCards = fixture.nativeElement.querySelectorAll('[data-testid="concluded-agent-card"]');
+    expect(activeCards.length).toBe(1);
     expect(blockedCards.length).toBe(1);
     expect(concludedCards.length).toBe(1);
+
+    const svc = TestBed.inject(KourierService);
+    spyOn(svc, 'streamSessionTail').and.returnValue(of({
+      peer: 'local',
+      source: 'agy',
+      sourceDisplayName: 'Antigravity',
+      sessionId: 'a-1',
+      title: 'Live Refactor Session',
+      workingDirectory: '/repo/kompile',
+      active: true,
+      activeReason: 'Updating in Antigravity',
+      fingerprint: 'fp-1',
+      lastModifiedMs: now,
+      totalTurns: 7,
+      turns: [{ role: 'assistant', content: 'Streaming live output...', inProgress: true }]
+    }));
+    const liveTailBtn = fixture.nativeElement.querySelector('[data-testid="live-tail-btn"]') as HTMLButtonElement;
+    liveTailBtn.click();
+    fixture.detectChanges();
+    const tailPanel = fixture.nativeElement.querySelector('[data-testid="session-live-tail-panel"]');
+    expect(tailPanel).toBeTruthy();
+    expect(tailPanel.textContent).toContain('Streaming live output...');
 
     const unblockBtn = fixture.nativeElement.querySelector('[data-testid="unblock-in-chat-btn"]') as HTMLButtonElement;
     unblockBtn.click();

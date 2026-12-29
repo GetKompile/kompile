@@ -133,6 +133,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
     private final MobileStorageBridge storageBridge;
     private final MobileAudioBridge audioBridge = new MobileAudioBridge();
     private final MobileWebModelRunnerBridge webModelRunnerBridge;
+    private final MobileKourierBridge kourierBridge;
     private final MobileOAuthSessionManager oauthSessions = new MobileOAuthSessionManager();
     private final Map<String, ChatTurnSession> activeTurns = new ConcurrentHashMap<>();
     private final Map<String, DirectLlmClient> sessionClients = new ConcurrentHashMap<>();
@@ -157,6 +158,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
         this.integrationsAndChannelsBridge = new MobileIntegrationsAndChannelsBridge(this.kompileHome);
         this.storageBridge = new MobileStorageBridge(this.kompileHome, this.workDir);
         this.webModelRunnerBridge = new MobileWebModelRunnerBridge(this.kompileHome);
+        this.kourierBridge = new MobileKourierBridge(this.kompileHome);
     }
 
     public Path kompileHome() {
@@ -340,6 +342,13 @@ public final class MobileHarnessEngine implements AutoCloseable {
             case "models.web_runner_serve" -> webModelRunnerBridge.serve(params);
             case "models.web_runner_stop" -> webModelRunnerBridge.stop();
             case "models.web_runner_package" -> webModelRunnerBridge.packageModel(params);
+            // Embedded Kourier (real-time peer events, shared inbox/notifications, schedules)
+            case "kourier.snapshot" -> kourierBridge.snapshot(params);
+            case "kourier.models" -> kourierBridge.models(params);
+            case "kourier.schedule_upsert" -> kourierBridge.scheduleUpsert(params);
+            case "kourier.schedule_action" -> kourierBridge.scheduleAction(params);
+            case "kourier.inbox_ack" -> kourierBridge.inboxAck(params);
+            case "kourier.session_prompt" -> kourierBridge.sessionPrompt(params);
             default -> errorNode("Unknown mobile harness method: " + method);
         };
     }

@@ -31,6 +31,41 @@
     "allDeclaredMethods": true
   },
   {
+    "name": "ai.kompile.cli.mobile.MobileKourierBridge",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "ai.kompile.cli.common.kourier.KourierModels$AgentEvent",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.common.kourier.KourierModels$ScheduleItem",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.common.kourier.KourierModels$ScheduleRunRecord",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.common.kourier.KourierModels$KourierAlert",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.common.kourier.KourierModels$TriageRecord",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
     "name": "ai.kompile.cli.mobile.MobileOAuthSessionManager",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true

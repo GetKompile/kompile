@@ -65,7 +65,22 @@ public final class AppInteropRegistry {
             String source,
             Map<String, String> deepLinks,
             String installHint
-    ) {}
+    ) {
+        /** Returns a copy whose loopback URLs follow the incoming request's scheme and host. */
+        public AppPeerStatus forRequest(String requestScheme, String requestHost) {
+            if (requestHost == null || requestHost.isBlank()) {
+                return this;
+            }
+            String rewrittenUrl = WebHarnessLauncher.rewriteLoopbackUrlForRequest(url, requestScheme, requestHost);
+            Map<String, String> rewrittenLinks = rewriteDeepLinks(deepLinks, requestScheme, requestHost);
+            if (java.util.Objects.equals(rewrittenUrl, url) && rewrittenLinks.equals(deepLinks)) {
+                return this;
+            }
+            return new AppPeerStatus(
+                    appId, displayName, shortLabel, icon, installed, running, self, launchable,
+                    rewrittenUrl, source, rewrittenLinks, installHint);
+        }
+    }
 
     public record InteropTopology(
             String selfAppId,
@@ -83,6 +98,18 @@ public final class AppInteropRegistry {
                 }
             }
             return null;
+        }
+
+        /** Returns a copy whose peer loopback URLs follow the incoming request's scheme and host. */
+        public InteropTopology forRequest(String requestScheme, String requestHost) {
+            if (requestHost == null || requestHost.isBlank() || peers == null || peers.isEmpty()) {
+                return this;
+            }
+            List<AppPeerStatus> rewritten = new ArrayList<>(peers.size());
+            for (AppPeerStatus peer : peers) {
+                rewritten.add(peer != null ? peer.forRequest(requestScheme, requestHost) : null);
+            }
+            return new InteropTopology(selfAppId, harnessMcpAvailable, List.copyOf(rewritten), routes);
         }
     }
 
@@ -109,6 +136,31 @@ public final class AppInteropRegistry {
         public static AppLaunchResult failure(String appId, String error) {
             return new AppLaunchResult(false, false, appId != null ? appId : "", "", Map.of(), error);
         }
+
+        /** Returns a copy whose loopback URLs follow the incoming request's scheme and host. */
+        public AppLaunchResult forRequest(String requestScheme, String requestHost) {
+            if (requestHost == null || requestHost.isBlank() || !ok) {
+                return this;
+            }
+            String rewrittenUrl = WebHarnessLauncher.rewriteLoopbackUrlForRequest(url, requestScheme, requestHost);
+            Map<String, String> rewrittenLinks = rewriteDeepLinks(deepLinks, requestScheme, requestHost);
+            return new AppLaunchResult(ok, started, appId, rewrittenUrl, rewrittenLinks, error);
+        }
+    }
+
+    private static Map<String, String> rewriteDeepLinks(
+            Map<String, String> deepLinks,
+            String requestScheme,
+            String requestHost) {
+        if (deepLinks == null || deepLinks.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> out = new LinkedHashMap<>(deepLinks.size());
+        for (Map.Entry<String, String> entry : deepLinks.entrySet()) {
+            out.put(entry.getKey(),
+                    WebHarnessLauncher.rewriteLoopbackUrlForRequest(entry.getValue(), requestScheme, requestHost));
+        }
+        return Map.copyOf(out);
     }
 
     private final Supplier<CompanionModuleDetector.Status> moduleDetector;

@@ -29,7 +29,7 @@ import { siblingUrlFieldsForBrowser } from './service-endpoint-routing';
  * opened under before anything links to them.
  */
 const SIBLING_URL_FIELDS = [
-  'chatUrl', 'chatSettingsUrl', 'chatSourcesUrl', 'contextualIntelligenceUrl', 'codingToolsUrl', 'kourierUrl', 'url'
+  'chatUrl', 'chatSettingsUrl', 'chatSourcesUrl', 'contextualIntelligenceUrl', 'codingToolsUrl', 'kourierUrl', 'crawlUrl', 'modelStagingUrl', 'url'
 ];
 
 export interface AppConfig {
@@ -59,6 +59,12 @@ export interface AppConfig {
   kourierInstalled?: boolean;
   kourierRunning?: boolean;
   kourierUrl?: string;
+  crawlManagerInstalled?: boolean;
+  crawlManagerRunning?: boolean;
+  crawlUrl?: string;
+  modelStagingInstalled?: boolean;
+  modelStagingRunning?: boolean;
+  modelStagingUrl?: string;
   localRuntimeInstalled?: boolean;
   installedModules?: Record<string, boolean>;
   installHint?: string;
@@ -73,6 +79,7 @@ let _runtimeBackendMode: string | undefined;
 let _runtimeIngestAvailable: boolean | undefined;
 let _runtimeContextualIntelligenceUrl: string | undefined;
 let _runtimeChatUrl: string | undefined;
+let _runtimeKourierUrl: string | undefined;
 
 export function isHarnessBackendMode(): boolean {
   return _runtimeBackendMode === 'harness';
@@ -95,6 +102,10 @@ export function getRuntimeContextualIntelligenceUrl(): string | undefined {
 
 export function getRuntimeChatUrl(): string | undefined {
   return _runtimeChatUrl;
+}
+
+export function getRuntimeKourierUrl(): string | undefined {
+  return _runtimeKourierUrl;
 }
 
 export function setRuntimeBackendModeForTests(mode: string | undefined): void {
@@ -149,6 +160,7 @@ export class ConfigService {
           _runtimeIngestAvailable = merged.ingestAvailable;
           _runtimeContextualIntelligenceUrl = merged.contextualIntelligenceUrl || undefined;
           _runtimeChatUrl = merged.chatRunning && merged.chatUrl ? merged.chatUrl : undefined;
+          _runtimeKourierUrl = merged.kourierRunning && merged.kourierUrl ? merged.kourierUrl : undefined;
           this.configSubject.next(merged);
           this.configLoadedSubject.next(merged);
         }),
@@ -258,10 +270,10 @@ export class ConfigService {
   }
 
   /**
-   * Ensure an installed companion module ('contextual-intelligence' or 'coding-tools') is running
-   * from the Web Harness and immediately update {@link config$} with its active URL.
+   * Ensure an installed companion module ('contextual-intelligence', 'coding-tools', or 'kourier')
+   * is running from the Web Harness and immediately update {@link config$} with its active URL.
    */
-  launchCompanion(module: 'contextual-intelligence' | 'coding-tools'): Observable<{
+  launchCompanion(module: 'contextual-intelligence' | 'coding-tools' | 'kourier'): Observable<{
     ok: boolean;
     started: boolean;
     module: string;
@@ -270,6 +282,8 @@ export class ConfigService {
     contextualIntelligenceUrl?: string;
     codingToolsRunning?: boolean;
     codingToolsUrl?: string;
+    kourierRunning?: boolean;
+    kourierUrl?: string;
     error?: string;
   }> {
     return this.http.post<{
@@ -281,6 +295,8 @@ export class ConfigService {
       contextualIntelligenceUrl?: string;
       codingToolsRunning?: boolean;
       codingToolsUrl?: string;
+      kourierRunning?: boolean;
+      kourierUrl?: string;
       error?: string;
     }>(`${environment.apiUrl}/config/launch-companion/${encodeURIComponent(module)}`, {}).pipe(
       map(res => siblingUrlFieldsForBrowser(res, SIBLING_URL_FIELDS)),
@@ -297,6 +313,15 @@ export class ConfigService {
               installHint: ''
             };
             _runtimeContextualIntelligenceUrl = res.url;
+            this.configSubject.next(merged);
+          } else if (module === 'kourier') {
+            const merged: AppConfig = {
+              ...current,
+              kourierInstalled: true,
+              kourierRunning: true,
+              kourierUrl: res.url
+            };
+            _runtimeKourierUrl = res.url;
             this.configSubject.next(merged);
           } else {
             const merged: AppConfig = {

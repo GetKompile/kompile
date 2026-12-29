@@ -135,16 +135,16 @@ public class DynamicToolManager {
                         "resolve_model", "role_manager", "skill_manager")));
 
         GROUPS.put("workflow", new ToolGroup("workflow",
-                "Todo tracking, questions, hooks, project/enforcer/judge config, evals/benchmarks, cost, and maintenance",
-                Set.of("todowrite", "todoread", "todo_apply_batch", "question",
+                "Todo tracking, questions, hooks, calendar reminders/recurring tasks, project/enforcer/judge config, evals/benchmarks, cost, and maintenance",
+                Set.of("todowrite", "todoread", "todo_apply_batch", "question", "kourier",
                         "project_config", "enforcer_config", "policy_enforce", "judge_control", "hooks",
                         "config_archive", "side_panel", "dictation", "ambient_garden",
                         "test_milestone", "performance_harness", "eval", "builtin_eval",
                         "cost", "gc", "spin", "incident")));
 
         GROUPS.put("integrations", new ToolGroup("integrations",
-                "External integrations, provider accounts, channels, encrypted CLI peers, and harness onboarding",
-                Set.of("integrations", "channel", "peer", "provider_accounts",
+                "External integrations, provider accounts, channels, encrypted CLI peers, Kourier scheduling, and harness onboarding",
+                Set.of("integrations", "channel", "peer", "kourier", "provider_accounts",
                         "harness_manager", "onboarding")));
 
         GROUPS.put("models", new ToolGroup("models",

@@ -11,6 +11,7 @@
 import { Component, OnDestroy, OnInit } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { MatAutocompleteModule } from '@angular/material/autocomplete';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
@@ -21,7 +22,10 @@ import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { Subscription } from 'rxjs';
 import {
+  ChatPickerOption,
   KourierService,
+  ModelCatalogResponse,
+  ModelOption,
   PeerHealthSummary,
   ScheduleActionMode,
   ScheduleItem,
@@ -30,6 +34,7 @@ import {
   ScheduleType
 } from '../../services/kourier.service';
 import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.component';
+import { ChatPickerSelection, ChatSessionPickerComponent } from '../chat-session-picker/chat-session-picker.component';
 
 @Component({
   selector: 'app-kourier-schedules-page',
@@ -37,6 +42,7 @@ import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.compo
   imports: [
     CommonModule,
     FormsModule,
+    MatAutocompleteModule,
     MatButtonModule,
     MatCardModule,
     MatFormFieldModule,
@@ -45,7 +51,8 @@ import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.compo
     MatSelectModule,
     MatSnackBarModule,
     MatTooltipModule,
-    PeerFilterBarComponent
+    PeerFilterBarComponent,
+    ChatSessionPickerComponent
   ],
   template: `
     <app-peer-filter-bar
@@ -69,7 +76,7 @@ import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.compo
           <div class="two-col">
             <mat-form-field appearance="outline">
               <mat-label>Kind</mat-label>
-              <mat-select [(ngModel)]="form.kind">
+              <mat-select [(ngModel)]="form.kind" (selectionChange)="onKindChanged()">
                 <mat-option value="REMINDER">Reminder</mat-option>
                 <mat-option value="RECURRING_TASK">Recurring Task</mat-option>
               </mat-select>
@@ -96,17 +103,51 @@ import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.compo
 
           <div class="two-col">
             <mat-form-field appearance="outline">
-              <mat-label>Target Peer</mat-label>
+              <mat-label>Run on Peer</mat-label>
               <mat-select [(ngModel)]="form.targetPeer">
-                <mat-option value="local">Local</mat-option>
-                <mat-option *ngFor="let p of remotePeers" [value]="p.peer">{{ p.peer }}</mat-option>
+                <mat-option value="local">Local (this host)</mat-option>
+                <mat-option *ngFor="let p of remotePeers" [value]="p.peer">
+                  {{ p.peer }} ({{ p.reachable ? 'online' : 'offline' }})
+                </mat-option>
               </mat-select>
             </mat-form-field>
             <mat-form-field appearance="outline">
               <mat-label>Delivery Mode</mat-label>
               <mat-select [(ngModel)]="form.actionMode">
-                <mat-option value="NOTIFY_INBOX">Notify Shared Inbox</mat-option>
-                <mat-option value="RUN_PROMPT">Send Prompt to Session</mat-option>
+                <mat-option value="RUN_PROMPT">Wake Up &amp; Run Prompt in Chat</mat-option>
+                <mat-option value="NOTIFY_INBOX">Notify Inbox + Log to Chat Only</mat-option>
+              </mat-select>
+            </mat-form-field>
+          </div>
+
+          <mat-form-field appearance="outline" class="full-width">
+            <mat-label>Model (optional — blank uses host default)</mat-label>
+            <input
+              matInput
+              [(ngModel)]="form.model"
+              [matAutocomplete]="schedModelAuto"
+              [placeholder]="modelPlaceholder" />
+            <mat-autocomplete #schedModelAuto="matAutocomplete" (optionSelected)="onModelSelected($event.option.value)">
+              <mat-option value="">Host default ({{ modelCatalog?.defaultModel || 'configured default' }})</mat-option>
+              <mat-option *ngFor="let m of filteredModels(form.model || '')" [value]="m.id">
+                {{ m.label }}
+              </mat-option>
+            </mat-autocomplete>
+          </mat-form-field>
+
+          <div class="two-col">
+            <mat-form-field appearance="outline">
+              <mat-label>Provider</mat-label>
+              <mat-select [(ngModel)]="form.provider">
+                <mat-option value="">Auto ({{ modelCatalog?.defaultProvider || 'host default' }})</mat-option>
+                <mat-option *ngFor="let prov of availableProviders" [value]="prov">{{ prov }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Agent</mat-label>
+              <mat-select [(ngModel)]="form.agent">
+                <mat-option value="">Default ({{ modelCatalog?.defaultAgent || 'coder' }})</mat-option>
+                <mat-option *ngFor="let ag of availableAgents" [value]="ag">{{ ag }}</mat-option>
               </mat-select>
             </mat-form-field>
           </div>
@@ -116,16 +157,17 @@ import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.compo
             <textarea matInput rows="3" [(ngModel)]="form.prompt" placeholder="Message or slash command..."></textarea>
           </mat-form-field>
 
-          <div class="two-col">
-            <mat-form-field appearance="outline">
-              <mat-label>Working Directory (optional)</mat-label>
-              <input matInput [(ngModel)]="form.workingDirectory" placeholder="/path/to/project" />
-            </mat-form-field>
-            <mat-form-field appearance="outline">
-              <mat-label>Target Session ID (optional)</mat-label>
-              <input matInput [(ngModel)]="form.targetSessionId" placeholder="session-id" />
-            </mat-form-field>
-          </div>
+          <app-chat-session-picker
+            [chats]="chats"
+            [selectedSessionId]="form.targetSessionId"
+            [targetPeer]="form.targetPeer"
+            (selectionChange)="onChatPicked($event)">
+          </app-chat-session-picker>
+
+          <mat-form-field appearance="outline" class="full-width">
+            <mat-label>Working Directory (auto-filled from chat, optional)</mat-label>
+            <input matInput [(ngModel)]="form.workingDirectory" placeholder="/path/to/project" />
+          </mat-form-field>
 
           <div class="form-actions">
             <button mat-flat-button color="primary" type="button" [disabled]="saving" (click)="save()">
@@ -152,17 +194,23 @@ import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.compo
               <span class="badge peer">{{ s.targetPeer === 'local' ? 'Local' : s.targetPeer }}</span>
               <span class="badge">{{ s.kind === 'REMINDER' ? 'Reminder' : 'Recurring' }}</span>
               <span class="badge status" [ngClass]="'st-' + (s.status || 'ACTIVE').toLowerCase()">{{ s.status || 'ACTIVE' }}</span>
-              <span class="badge" *ngIf="s.sourceStore === 'scheduled-loop'">CLI /loop</span>
+              <span class="badge" *ngIf="s.sourceStore === 'scheduled-loop'">Project /loop</span>
+              <span class="badge" *ngIf="s.sourceStore === 'session-loop'">Chat /loop</span>
+              <span class="badge" *ngIf="s.sourceStore === 'broadcast-loop'">Broadcast /loop</span>
+              <span class="badge" *ngIf="s.targetSessionId?.startsWith('kourier-')">Dedicated Chat</span>
+              <span class="badge" *ngIf="s.model">{{ s.model }}</span>
+              <span class="badge" *ngIf="!s.model && s.provider">{{ s.provider }}</span>
               <span class="sched-expr">{{ s.scheduleType === 'ONCE' ? formatTime(s.dueAt) : s.schedule }}</span>
             </div>
             <div class="sched-title">{{ s.title }}</div>
             <div class="sched-prompt" *ngIf="s.prompt">{{ s.prompt }}</div>
             <div class="sched-meta">
+              <span *ngIf="chatLabelFor(s)">Chat: {{ chatLabelFor(s) }} · </span>
               <span *ngIf="s.nextFireAt">Next: {{ formatTime(s.nextFireAt) }}</span>
               <span *ngIf="s.lastFiredAt"> · Last: {{ formatTime(s.lastFiredAt) }} ({{ s.fireCount || 0 }} runs)</span>
             </div>
             <div class="sched-actions">
-              <button mat-stroked-button type="button" (click)="runNow(s)" [disabled]="s.targetPeer !== 'local'">
+              <button mat-stroked-button type="button" (click)="runNow(s)">
                 <mat-icon>play_arrow</mat-icon>
                 Run Now
               </button>
@@ -174,13 +222,13 @@ import { PeerFilterBarComponent } from '../peer-filter-bar/peer-filter-bar.compo
                 <mat-icon>play_circle</mat-icon>
                 Resume
               </button>
-              <button mat-stroked-button type="button" *ngIf="s.sourceStore !== 'scheduled-loop'" (click)="edit(s)">
+              <button mat-stroked-button type="button" (click)="edit(s)">
                 <mat-icon>edit</mat-icon>
                 Edit
               </button>
               <button mat-stroked-button color="primary" type="button" *ngIf="s.lastResultSessionId || s.targetSessionId" (click)="openScheduleChat(s)">
                 <mat-icon>chat</mat-icon>
-                Open in Chat
+                Open Chat
               </button>
               <button mat-icon-button color="warn" type="button" matTooltip="Delete" (click)="action(s, 'delete')">
                 <mat-icon>delete</mat-icon>
@@ -277,7 +325,10 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
 
   schedules: ScheduleItem[] = [];
   runs: ScheduleRunRecord[] = [];
+  chats: ChatPickerOption[] = [];
+  modelCatalog: ModelCatalogResponse | null = null;
   editingId: string | null = null;
+  editingOriginalPeer: string | null = null;
   dueLocal = '';
 
   form: ScheduleItem = this.blankForm();
@@ -290,6 +341,63 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
 
   get remotePeers(): PeerHealthSummary[] {
     return this.peers.filter(p => !p.local);
+  }
+
+  get availableProviders(): string[] {
+    return this.modelCatalog?.providers || ['anthropic', 'openai', 'gemini', 'kompile-local', 'peer'];
+  }
+
+  get availableAgents(): string[] {
+    return this.modelCatalog?.agents || ['coder', 'researcher', 'architect', 'reviewer'];
+  }
+
+  get modelPlaceholder(): string {
+    return this.modelCatalog?.defaultModel
+      ? `Host default: ${this.modelCatalog.defaultModel}`
+      : 'e.g. claude-haiku-4-5, gemini-4-neon-high';
+  }
+
+  filteredModels(query: string): ModelOption[] {
+    const all = this.modelCatalog?.models || [];
+    const q = (query || '').trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(m =>
+      m.id.toLowerCase().includes(q)
+      || m.label.toLowerCase().includes(q)
+      || (m.provider || '').toLowerCase().includes(q)
+      || (m.peer || '').toLowerCase().includes(q)
+    );
+  }
+
+  onModelSelected(modelId: string): void {
+    const match = (this.modelCatalog?.models || []).find(m => m.id === modelId);
+    if (match?.provider) {
+      this.form.provider = match.provider;
+    } else if (!modelId) {
+      this.form.provider = '';
+    }
+  }
+
+  onChatPicked(sel: ChatPickerSelection): void {
+    this.form.targetSessionId = sel.sessionId || '';
+    if (sel.workingDirectory) {
+      this.form.workingDirectory = sel.workingDirectory;
+    }
+    if (sel.peer) {
+      this.form.targetPeer = sel.peer;
+    }
+  }
+
+  chatLabelFor(s: ScheduleItem): string {
+    const sid = s.targetSessionId || s.lastResultSessionId;
+    if (!sid) return '';
+    if (sid.startsWith('kourier-')) return `${s.title} (dedicated chat)`;
+    const found = this.chats.find(c => c.sessionId === sid);
+    if (found) return found.title;
+    if (s.lastOutcomeSummary?.startsWith('Chat: ')) {
+      return s.lastOutcomeSummary.slice(6);
+    }
+    return sid.slice(0, 8) + '…';
   }
 
   ngOnInit(): void {
@@ -305,6 +413,10 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
       this.kourier.liveUpdates$.subscribe(() => this.loadAll(false))
     );
     this.kourier.getPeers(false).subscribe(p => this.kourier.updatePeers(p));
+    this.kourier.getModels().subscribe({
+      next: catalog => (this.modelCatalog = catalog),
+      error: () => {}
+    });
   }
 
   ngOnDestroy(): void {
@@ -324,6 +436,7 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
       error: () => (this.loading = false)
     });
     this.kourier.getRuns(this.selectedPeers, 50).subscribe(r => (this.runs = r || []));
+    this.kourier.getChats(this.selectedPeers).subscribe(c => (this.chats = c || []));
   }
 
   save(): void {
@@ -332,13 +445,21 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
       return;
     }
     this.saving = true;
+    const nextPeer = this.form.targetPeer || 'local';
+    const previousPeer = this.editingId && this.editingOriginalPeer && this.editingOriginalPeer !== nextPeer
+      ? this.editingOriginalPeer
+      : null;
     const payload: ScheduleItem = {
       ...this.form,
       id: this.editingId,
+      targetPeer: nextPeer,
       dueAt: this.form.scheduleType === 'ONCE' && this.dueLocal ? new Date(this.dueLocal).toISOString() : null,
-      schedule: this.form.scheduleType !== 'ONCE' ? (this.form.schedule || '').trim() : null
+      schedule: this.form.scheduleType !== 'ONCE' ? (this.form.schedule || '').trim() : null,
+      provider: (this.form.provider || '').trim() || null,
+      model: (this.form.model || '').trim() || null,
+      agent: (this.form.agent || '').trim() || null
     };
-    this.kourier.upsertSchedule(payload).subscribe({
+    this.kourier.upsertSchedule(payload, previousPeer).subscribe({
       next: () => {
         this.saving = false;
         this.snackBar.open('Schedule saved.', 'OK', { duration: 2500 });
@@ -354,7 +475,13 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
 
   edit(s: ScheduleItem): void {
     this.editingId = s.id || null;
-    this.form = { ...s };
+    this.editingOriginalPeer = s.targetPeer || 'local';
+    this.form = {
+      ...s,
+      provider: s.provider || '',
+      model: s.model || '',
+      agent: s.agent || ''
+    };
     this.dueLocal = s.dueAt ? this.toDatetimeLocal(new Date(s.dueAt)) : '';
   }
 
@@ -414,6 +541,16 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
     return ms ? new Date(ms).toLocaleString() : '';
   }
 
+  onKindChanged(): void {
+    if (this.editingId) return;
+    if (this.form.kind === 'RECURRING_TASK') {
+      this.form.actionMode = 'RUN_PROMPT';
+      if (this.form.scheduleType === 'ONCE') {
+        this.form.scheduleType = 'CRON';
+      }
+    }
+  }
+
   private blankForm(): ScheduleItem {
     return {
       title: '',
@@ -424,7 +561,10 @@ export class SchedulesPageComponent implements OnInit, OnDestroy {
       actionMode: 'NOTIFY_INBOX' as ScheduleActionMode,
       prompt: '',
       workingDirectory: '',
-      targetSessionId: ''
+      targetSessionId: '',
+      provider: '',
+      model: '',
+      agent: ''
     };
   }
 

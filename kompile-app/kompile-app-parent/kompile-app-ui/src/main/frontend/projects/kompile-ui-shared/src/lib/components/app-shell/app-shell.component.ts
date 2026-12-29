@@ -28,6 +28,7 @@ import { MatDialog } from '@angular/material/dialog';
 
 import { AppInteropService } from '../../services/app-interop.service';
 import { ConfigService } from '../../services/config.service';
+import { siblingUrlForBrowser } from '../../services/service-endpoint-routing';
 import { FactSheetService } from '../../services/fact-sheet.service';
 import { DocumentService } from '../../services/document.service';
 import { WebSocketService } from '../../services/websocket.service';
@@ -172,8 +173,13 @@ export class AppShellComponent implements OnInit, OnDestroy {
     const merged: ShellNavItem[] = [];
 
     const recordAndPush = (item: ShellNavItem): void => {
-      const labelKey = AppShellComponent.normalizeNavLabel(item.label);
-      const originKey = item.externalUrl ? AppShellComponent.normalizeExternalOrigin(item.externalUrl) : '';
+      const normalizedItem = item.externalUrl
+        ? { ...item, externalUrl: siblingUrlForBrowser(item.externalUrl) }
+        : item;
+      const labelKey = AppShellComponent.normalizeNavLabel(normalizedItem.label);
+      const originKey = normalizedItem.externalUrl
+        ? AppShellComponent.normalizeExternalOrigin(normalizedItem.externalUrl)
+        : '';
       if (labelKey && seenLabels.has(labelKey)) {
         return;
       }
@@ -186,7 +192,7 @@ export class AppShellComponent implements OnInit, OnDestroy {
       if (originKey) {
         seenExternalOrigins.add(originKey);
       }
-      merged.push(item);
+      merged.push(normalizedItem);
     };
 
     for (const item of base) {

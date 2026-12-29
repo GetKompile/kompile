@@ -714,9 +714,59 @@ public final class HarnessChannelAdapters {
 
         @Override
         public DeliveryResult send(String target, String content) {
+            return send(target, null, content);
+        }
+
+        @Override
+        public DeliveryResult send(String target, String subject, String content) {
             if (!running) throw new IllegalStateException("Email connection is not running");
-            client.sendEmail(target, "Kompile message", content);
+            String body = content == null ? "" : content;
+            String resolvedSubject = resolveEmailSubject(subject, body);
+            if ((subject == null || subject.isBlank()) && body.stripLeading().startsWith("Subject:")) {
+                body = stripLeadingSubjectLine(body);
+            }
+            client.sendEmail(target, resolvedSubject, body);
             return DeliveryResult.accepted("Email accepted the message");
+        }
+
+        static String resolveEmailSubject(String explicitSubject, String content) {
+            String clean = sanitizeSubject(explicitSubject);
+            if (!clean.isEmpty()) {
+                return clean;
+            }
+            if (content != null && !content.isBlank()) {
+                for (String rawLine : content.split("\\R")) {
+                    String line = rawLine.trim();
+                    if (line.isEmpty()) continue;
+                    if (line.regionMatches(true, 0, "Subject:", 0, 8)) {
+                        String fromHeader = sanitizeSubject(line.substring(8));
+                        if (!fromHeader.isEmpty()) return fromHeader;
+                    }
+                    if (line.startsWith("#")) {
+                        String heading = sanitizeSubject(line.replaceFirst("^#+\\s*", ""));
+                        if (!heading.isEmpty()) return heading;
+                    }
+                    if (line.startsWith("**") && line.endsWith("**") && line.length() > 4) {
+                        String bold = sanitizeSubject(line.substring(2, line.length() - 2));
+                        if (!bold.isEmpty()) return bold;
+                    }
+                    break;
+                }
+            }
+            return "Kompile message";
+        }
+
+        private static String stripLeadingSubjectLine(String content) {
+            String trimmed = content.stripLeading();
+            int nl = trimmed.indexOf('\n');
+            if (nl < 0) return "";
+            return trimmed.substring(nl + 1).stripLeading();
+        }
+
+        private static String sanitizeSubject(String raw) {
+            if (raw == null) return "";
+            String single = raw.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+            return single.length() <= 160 ? single : single.substring(0, 157) + "...";
         }
 
         @Override

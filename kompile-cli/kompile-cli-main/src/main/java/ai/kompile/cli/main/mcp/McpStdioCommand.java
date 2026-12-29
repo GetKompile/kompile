@@ -2232,6 +2232,7 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new WebSearchTool(), om, wd);
         registerCliTool(tools, new ChannelTool(baseUrl, om), om, wd);
         registerCliTool(tools, new ai.kompile.cli.main.chat.tools.PeerTool(coordinator), om, wd);
+        registerCliTool(tools, new ai.kompile.cli.main.chat.tools.KourierTool(coordinator), om, wd);
         registerCliTool(tools, new ai.kompile.cli.main.chat.tools.HarnessManagerTool(coordinator), om, wd);
         registerCliTool(tools, new ai.kompile.cli.main.chat.tools.OnboardingTool(coordinator), om, wd);
 

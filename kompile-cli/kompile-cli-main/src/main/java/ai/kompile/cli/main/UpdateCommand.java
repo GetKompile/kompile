@@ -77,6 +77,7 @@ public final class UpdateCommand implements Callable<Integer> {
             "local-runtime",
             "contextual-intelligence",
             "coding-tools",
+            "kourier",
             "crawl-manager",
             "model-staging",
             "pipeline-serving");

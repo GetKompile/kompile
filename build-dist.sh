@@ -140,7 +140,7 @@ fi
 if [ -z "${VARIANT}" ]; then
     echo "Usage: $0 <variant> [options]"
     echo ""
-    echo "Variants: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, coding-tools, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+    echo "Variants: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, coding-tools, kourier, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
     exit 1
 fi
 
@@ -176,7 +176,7 @@ esac
 # --jars-only) produces platform-specific GraalVM native images plus JVM JAR fallbacks.
 if [ -n "${PLATFORM_OVERRIDE}" ]; then
     PLATFORM="${PLATFORM_OVERRIDE}"
-elif [ "${VARIANT}" = "contextual-intelligence" ] || [ "${VARIANT}" = "coding-tools" ]; then
+elif [ "${VARIANT}" = "contextual-intelligence" ] || [ "${VARIANT}" = "coding-tools" ] || [ "${VARIANT}" = "kourier" ]; then
     PLATFORM="any"
 elif [ "${VARIANT}" = "cli-harness" ] && [ "${JARS_ONLY}" = true ]; then
     PLATFORM="any"
@@ -218,6 +218,7 @@ CHAT_HARNESS_NATIVE=false  # bin/kompile-chat GraalVM native image from kompile-
 LOCAL_RUNTIME_COMPANION=false # lib/kompile-local-runtime.jar companion overlay archive
 CONTEXTUAL_INTELLIGENCE_COMPANION=false # lib/kompile-contextual-intelligence.jar companion overlay archive
 CODING_TOOLS_COMPANION=false            # lib/kompile-coding-tools.jar companion overlay archive
+KOURIER_COMPANION=false                 # lib/kompile-kourier.jar companion overlay archive
 CRAWL_MANAGER_COMPANION=false # lib/kompile-crawl-manager.jar companion overlay archive
 MODEL_STAGING_COMPANION=false # lib/kompile-model-staging.jar companion overlay archive
 PIPELINE_SERVING_COMPANION=false # lib/kompile-pipeline-serving.jar companion overlay archive
@@ -315,6 +316,21 @@ case "${VARIANT}" in
         INCLUDE_PRODUCT_EXTRAS=false
         CHAT_JAR=false
         CODING_TOOLS_COMPANION=true
+        COMPANION_OVERLAY=true
+        ;;
+    kourier)
+        # Downloadable backend-agnostic Kourier companion overlay (:8085) alongside the slim
+        # web harness: supplies lib/kompile-kourier.jar + bin/kompile-kourier
+        # (multi-peer scheduling, calendar reminders, agent event cards, shared inbox).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        KOURIER_COMPANION=true
         COMPANION_OVERLAY=true
         ;;
     crawl-manager)
@@ -447,7 +463,7 @@ case "${VARIANT}" in
         ;;
     *)
         echo "Unknown variant: ${VARIANT}" >&2
-        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, coding-tools, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
+        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, coding-tools, kourier, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
         exit 1
         ;;
 esac
@@ -693,6 +709,12 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
         coding-tools)
             # Backend-agnostic Coding Tools companion webapp (:8084).
             JAVA_BUILD_MODULES=":kompile-app-coding-tools"
+            JAVA_BUILD_ALSO_MAKE=true
+            BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true")
+            ;;
+        kourier)
+            # Backend-agnostic Kourier companion webapp (:8085).
+            JAVA_BUILD_MODULES=":kompile-app-kourier"
             JAVA_BUILD_ALSO_MAKE=true
             BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true")
             ;;
@@ -1465,6 +1487,51 @@ if not defined KOMPILE_DIST_HOME set "KOMPILE_DIST_HOME=%INSTALL_DIR%"
 "%JAVA_BIN%" %KOMPILE_CODING_TOOLS_JVM_OPTS% -jar "%APP_JAR%" %*
 CTCMDEOF
     echo "  bin/kompile-coding-tools + .cmd"
+fi
+if [ "${KOURIER_COMPANION}" = true ]; then
+    KR_EXEC_JAR="kompile-app/kompile-app-parent/kompile-app-kourier/target/kompile-app-kourier-${VERSION}-exec.jar"
+    if [ ! -f "${KR_EXEC_JAR}" ]; then
+        KR_EXEC_JAR=$(find kompile-app/kompile-app-parent/kompile-app-kourier/target -maxdepth 1 \
+            -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${KR_EXEC_JAR}" ] && [ -f "${KR_EXEC_JAR}" ]; then
+        cp "${KR_EXEC_JAR}" "${DIST_DIR}/lib/kompile-kourier.jar"
+        echo "  lib/kompile-kourier.jar ($(du -h "${KR_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: kourier companion requires kompile-app-kourier-*-exec.jar" >&2
+        exit 1
+    fi
+    cat > "${DIST_DIR}/bin/kompile-kourier" << 'KREOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-kourier.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install kourier" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_KOURIER_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+KREOF
+    chmod +x "${DIST_DIR}/bin/kompile-kourier"
+    cat > "${DIST_DIR}/bin/kompile-kourier.cmd" << 'KRCMDEOF'
+@echo off
+setlocal
+set "INSTALL_DIR=%~dp0.."
+set "APP_JAR=%INSTALL_DIR%\lib\kompile-kourier.jar"
+if not exist "%APP_JAR%" (
+  echo ERROR: %APP_JAR% not found. Install with: kompile install kourier 1>&2
+  exit /b 1
+)
+set "JAVA_BIN=java"
+if defined JAVA_HOME set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
+if not defined KOMPILE_DIST_HOME set "KOMPILE_DIST_HOME=%INSTALL_DIR%"
+"%JAVA_BIN%" %KOMPILE_KOURIER_JVM_OPTS% -jar "%APP_JAR%" %*
+KRCMDEOF
+    echo "  bin/kompile-kourier + .cmd"
 fi
 if [ "${CRAWL_MANAGER_COMPANION}" = true ]; then
     CM_EXEC_JAR="kompile-app/kompile-app-parent/kompile-app-crawl-manager/target/kompile-app-crawl-manager-${VERSION}-exec.jar"
@@ -2350,6 +2417,7 @@ cat > "${DIST_DIR}/.dist-info.json" << EOF
     "local-runtime": $(component_forms kompile-local-runtime kompile-local-runtime.jar),
     "contextual-intelligence": $(component_forms kompile-contextual-intelligence kompile-contextual-intelligence.jar),
     "coding-tools": $(component_forms kompile-coding-tools kompile-coding-tools.jar),
+    "kourier": $(component_forms kompile-kourier kompile-kourier.jar),
     "remote-cli": $(component_forms kompile-remote kompile-remote.jar),
     "agent-cli": $(component_forms kompile-agent kompile-agent.jar),
     "model-cli": $(component_forms kompile-model kompile-model.jar),

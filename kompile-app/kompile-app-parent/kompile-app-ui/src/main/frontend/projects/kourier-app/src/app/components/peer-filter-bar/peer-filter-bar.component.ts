@@ -41,8 +41,12 @@ import { KourierService, PeerHealthSummary } from '../../services/kourier.servic
           [class.offline]="!p.reachable"
           [matTooltip]="peerTooltip(p)"
           (click)="toggle(p.peer)">
-          <span class="status-dot" [class.online]="p.reachable" [class.inbound]="p.inboundOnly" [class.down]="!p.reachable && !p.inboundOnly"></span>
+          <span class="status-dot"
+                [class.online]="p.reachable && !p.error"
+                [class.inbound]="p.inboundOnly || (p.reachable && !!p.error)"
+                [class.down]="!p.reachable && !p.inboundOnly"></span>
           <span class="peer-name">{{ p.local ? 'Local' : p.peer }}</span>
+          <span class="pill live" *ngIf="p.activeCount > 0">{{ p.activeCount }} live</span>
           <span class="pill blocked" *ngIf="p.blockedCount > 0">{{ p.blockedCount }} blocked</span>
           <span class="pill unread" *ngIf="p.unreadInboxCount > 0">{{ p.unreadInboxCount }}</span>
         </button>
@@ -132,6 +136,10 @@ import { KourierService, PeerHealthSummary } from '../../services/kourier.servic
       padding: 1px 6px;
       border-radius: 999px;
     }
+    .pill.live {
+      background: rgba(16, 185, 129, 0.16);
+      color: #047857;
+    }
     .pill.blocked {
       background: rgba(239, 68, 68, 0.14);
       color: #b91c1c;
@@ -193,6 +201,9 @@ export class PeerFilterBarComponent {
     }
     if (!p.reachable) {
       return `${p.peer} (${p.address || 'offline'}): ${p.error || 'Unreachable'}`;
+    }
+    if (p.error) {
+      return `${p.peer} (${p.hostname}) — ${p.error}`;
     }
     return `${p.peer} (${p.hostname}) — ${p.activeCount} active, ${p.blockedCount} blocked, ${p.concludedCount} concluded, ${p.scheduleCount} schedules`;
   }

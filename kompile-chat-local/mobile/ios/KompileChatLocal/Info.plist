@@ -42,6 +42,15 @@
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
+    <!-- Background refresh for Tailscale/LAN peer Kourier alerts -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>fetch</string>
+    </array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>ai.kompile.chat.local.kourier.refresh</string>
+    </array>
     <!-- Privacy strings (required if submitting to App Store) -->
     <key>NSFileProviderDomainUsageDescription</key>
     <string>Kompile Chat imports .kgraph graphs, compiled .sdz models, and local GGUF/GGML component files.</string>

@@ -55,6 +55,13 @@
             android:foregroundServiceType="dataSync"
             android:stopWithTask="false" />
 
+        <!-- Optional user-enabled background peer monitor for Tailscale/LAN Kourier notifications. -->
+        <service
+            android:name=".notifications.KourierMonitorForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
+
         <!-- Opt-in on-device AccessibilityService for Kompile mobile phone-use automation (disabled by default until user enables in Android Accessibility settings). -->
         <service
             android:name=".phone.KompilePhoneAccessibilityService"
@@ -84,6 +91,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:label="@string/app_name"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.KompileChatLocal"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>

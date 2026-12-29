@@ -107,4 +107,53 @@ class HarnessModuleDetectionControllersTest {
         assertNotNull(badResp.getBody());
         assertEquals(Boolean.FALSE, badResp.getBody().get("ok"));
     }
+
+    @Test
+    void configEndpointsAndLaunchSupportKourierAndRewriteLoopbackUrlsForRemoteRequests() {
+        var withKourier = new CompanionModuleDetector.Status(
+                false, false, null, CompanionModuleDetector.Source.NONE,
+                true,
+                false, false, null, CompanionModuleDetector.Source.NONE,
+                false, false, null, CompanionModuleDetector.Source.NONE,
+                true, true, "http://localhost:8085", CompanionModuleDetector.Source.MANAGED_INSTANCE);
+
+        var config = new HarnessFrontendConfigController(() -> withKourier).getConfig().getBody();
+        assertNotNull(config);
+        assertEquals(Boolean.TRUE, config.get("kourierInstalled"));
+        assertEquals(Boolean.TRUE, config.get("kourierRunning"));
+        assertEquals("http://localhost:8085", config.get("kourierUrl"));
+
+        var endpoints = new HarnessServiceEndpointsController(() -> withKourier).endpoints().getBody();
+        assertNotNull(endpoints);
+        assertEquals("http://localhost:8085", endpoints.get("kourierUrl"));
+        Map<?, ?> routes = (Map<?, ?>) endpoints.get("routes");
+        assertEquals("kourier", routes.get("/api/kourier"));
+
+        var dep = new HarnessServiceEndpointsController(() -> withKourier).dependency("kourier").getBody();
+        assertNotNull(dep);
+        assertEquals("kourier", dep.get("dependency"));
+        assertEquals(Boolean.TRUE, dep.get("configured"));
+        assertEquals(Boolean.TRUE, dep.get("reachable"));
+        assertEquals(200, dep.get("statusCode"));
+        assertEquals("http://localhost:8085", dep.get("endpointUrl"));
+
+        var launcher = new HarnessFrontendConfigController(
+                () -> withKourier,
+                (module, timeout) -> WebHarnessLauncher.CompanionLaunchResult.running(module, "http://localhost:8085", true));
+        var req = new org.springframework.mock.web.MockHttpServletRequest();
+        req.setScheme("https");
+        req.setServerName("kompile.example.ts.net");
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(req));
+        try {
+            var launchResp = launcher.launchCompanion("kourier");
+            assertEquals(HttpStatus.OK, launchResp.getStatusCode());
+            assertNotNull(launchResp.getBody());
+            assertEquals("https://kompile.example.ts.net:8085", launchResp.getBody().get("url"));
+            assertEquals("https://kompile.example.ts.net:8085", launchResp.getBody().get("kourierUrl"));
+            assertEquals(Boolean.TRUE, launchResp.getBody().get("kourierRunning"));
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+    }
 }

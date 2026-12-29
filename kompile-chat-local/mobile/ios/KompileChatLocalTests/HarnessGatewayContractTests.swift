@@ -204,6 +204,61 @@ final class HarnessGatewayContractTests: XCTestCase {
         XCTAssertEqual(parsed.models.count, 1)
         XCTAssertEqual(parsed.models.first?.shaderFormat, "spirv")
     }
+
+    func testKourierSnapshotParsingTailscaleNormalizationAndNotificationPlanner() {
+        XCTAssertEqual(
+            KompileHarnessGateway.normalizePeerAddress(hostOrAddress: "fedora.tail883e56.ts.net"),
+            "tls://fedora.tail883e56.ts.net:7337"
+        )
+        XCTAssertEqual(
+            KompileHarnessGateway.normalizePeerAddress(hostOrAddress: "100.64.2.9:8443"),
+            "tls://100.64.2.9:8443"
+        )
+
+        let snap = KompileHarnessGateway.parseKourierSnapshot([
+            "connectedPeerCount": 1,
+            "totalPeerCount": 1,
+            "unreadCount": 2,
+            "peers": [[
+                "peer": "spark",
+                "reachable": true,
+                "address": "tls://spark.tail123.ts.net:7337",
+                "blockedCount": 1
+            ]],
+            "inbox": [
+                [
+                    "id": "blocked:spark:s1",
+                    "peer": "spark",
+                    "kind": "BLOCKED_AGENT",
+                    "priority": "URGENT",
+                    "title": "Approve release",
+                    "blockedReason": "Waiting for approval",
+                    "triageState": "UNREAD",
+                    "sessionId": "s1"
+                ],
+                [
+                    "id": "concluded:spark:s0:2",
+                    "peer": "spark",
+                    "kind": "CONCLUDED_AGENT",
+                    "priority": "NORMAL",
+                    "title": "Old run",
+                    "body": "Finished",
+                    "triageState": "UNREAD"
+                ]
+            ]
+        ])
+        XCTAssertEqual(snap.connectedPeerCount, 1)
+        XCTAssertEqual(snap.inbox.count, 2)
+
+        let first = KourierNotificationPlanner.plan(snapshot: snap, alreadySeenIds: [], seeded: false)
+        XCTAssertTrue(first.nowSeeded)
+        XCTAssertEqual(first.notifications.count, 1)
+        XCTAssertEqual(first.notifications.first?.id, "blocked:spark:s1")
+        XCTAssertTrue(first.notifications.first?.urgent == true)
+
+        let second = KourierNotificationPlanner.plan(snapshot: snap, alreadySeenIds: first.updatedSeenIds, seeded: true)
+        XCTAssertTrue(second.notifications.isEmpty)
+    }
 }
 
 private final class StubHarnessGateway: MobileHarnessGateway {

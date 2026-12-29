@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
         InstallLocalRuntime.class,
         InstallContextualIntelligence.class,
         InstallCodingTools.class,
+        InstallKourier.class,
         InstallCrawlManager.class,
         InstallDistribution.class,
         InstallKompileApp.class,

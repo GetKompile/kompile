@@ -124,6 +124,17 @@ public final class CompanionOverlayManager {
                     List.of("coding-tools", "codingTools", "kompile-coding-tools"),
                     "kompile-app-coding-tools"),
             new ComponentSpec(
+                    "kourier",
+                    "Standalone Kourier multi-peer scheduling, calendar & shared inbox app (:8085)",
+                    ".kourier-info.json",
+                    List.of(
+                            "lib/kompile-kourier.jar",
+                            "bin/kompile-kourier",
+                            "bin/kompile-kourier.cmd"),
+                    List.of(),
+                    List.of("kourier", "kompile-kourier"),
+                    "kompile-app-kourier"),
+            new ComponentSpec(
                     "crawl-manager",
                     "Standalone Crawl Manager app (:8082)",
                     ".crawl-manager-info.json",
@@ -195,6 +206,8 @@ public final class CompanionOverlayManager {
             token = "model-staging";
         } else if ("code-review".equals(token)) {
             token = "coding-tools";
+        } else if ("schedule-inbox".equals(token) || "inbox".equals(token)) {
+            token = "kourier";
         }
         if (!SPECS_BY_ID.containsKey(token)) {
             throw new IllegalArgumentException("Unknown component '" + raw.trim()

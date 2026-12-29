@@ -164,11 +164,49 @@ public class EmailChannelAdapter extends ai.kompile.gateway.core.gateway.channel
 
     @Override
     public DeliveryResult send(String target, String content) {
+        return send(target, null, content);
+    }
+
+    @Override
+    public DeliveryResult send(String target, String subject, String content) {
         if (emailClient == null || !isRunning()) {
             throw new IllegalStateException("Email connection is not running");
         }
-        emailClient.sendEmail(target, "Kompile message", content);
+        String body = content == null ? "" : content;
+        String resolvedSubject = resolveOutboundSubject(subject, body);
+        if ((subject == null || subject.isBlank()) && body.stripLeading().startsWith("Subject:")) {
+            int nl = body.stripLeading().indexOf('\n');
+            body = nl < 0 ? "" : body.stripLeading().substring(nl + 1).stripLeading();
+        }
+        emailClient.sendEmail(target, resolvedSubject, body);
         return DeliveryResult.accepted("Email accepted the message");
+    }
+
+    private static String resolveOutboundSubject(String explicitSubject, String content) {
+        String clean = sanitizeSubject(explicitSubject);
+        if (!clean.isEmpty()) return clean;
+        if (content != null && !content.isBlank()) {
+            for (String rawLine : content.split("\\R")) {
+                String line = rawLine.trim();
+                if (line.isEmpty()) continue;
+                if (line.regionMatches(true, 0, "Subject:", 0, 8)) {
+                    String h = sanitizeSubject(line.substring(8));
+                    if (!h.isEmpty()) return h;
+                }
+                if (line.startsWith("#")) {
+                    String h = sanitizeSubject(line.replaceFirst("^#+\\s*", ""));
+                    if (!h.isEmpty()) return h;
+                }
+                break;
+            }
+        }
+        return "Kompile message";
+    }
+
+    private static String sanitizeSubject(String raw) {
+        if (raw == null) return "";
+        String single = raw.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        return single.length() <= 160 ? single : single.substring(0, 157) + "...";
     }
 
     private boolean isAllowed(String from) {

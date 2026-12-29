@@ -8,6 +8,26 @@ struct MoreHubView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Kourier · Real-Time Alerts & Schedules") {
+                    NavigationLink {
+                        KourierView()
+                    } label: {
+                        HStack {
+                            Label("Kourier Feed, Inbox & Reminders", systemImage: "bell.badge.fill")
+                            Spacer()
+                            if harnessVm.kourierSnapshot.unreadCount > 0 {
+                                Text("\(harnessVm.kourierSnapshot.unreadCount)")
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.red)
+                                    .foregroundStyle(.white)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+
                 Section("Observability & Operations") {
                     NavigationLink {
                         InsightsView()

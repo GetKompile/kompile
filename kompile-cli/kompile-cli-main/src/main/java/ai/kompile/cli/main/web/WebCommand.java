@@ -233,7 +233,7 @@ public class WebCommand implements Callable<Integer> {
         }
 
         static String validNamesSummary() {
-            return "auto, chat-harness, crawl-manager, contextual-intelligence, coding-tools, model-staging, admin";
+            return "auto, chat-harness, crawl-manager, contextual-intelligence, coding-tools, kourier, model-staging, admin";
         }
     }
 
@@ -268,14 +268,14 @@ public class WebCommand implements Callable<Integer> {
 
     @Option(names = {"--app"},
             description = "Web application to launch: auto (default), chat-harness (:8081), crawl-manager (:8082), " +
-                    "contextual-intelligence (:8083), coding-tools (:8084), model-staging (:8090), admin (:8080).",
+                    "contextual-intelligence (:8083), coding-tools (:8084), kourier (:8085), model-staging (:8090), admin (:8080).",
             defaultValue = "auto")
     private String appPersona;
 
     @Option(names = {"--port", "-p"},
             description = "Port for the web application. Defaults to the selected app's port " +
                     "(8080 auto/admin, 8081 chat-harness, 8082 crawl-manager, 8083 contextual-intelligence, " +
-                    "8084 coding-tools, 8090 model-staging).")
+                    "8084 coding-tools, 8085 kourier, 8090 model-staging).")
     private Integer appPort;
 
     @Option(names = {"--staging-port"},
@@ -1649,7 +1649,7 @@ public class WebCommand implements Callable<Integer> {
 
         @Option(names = {"--app"},
                 description = "Web application to launch: auto (default, chat-harness :8081), chat-harness (:8081), " +
-                        "crawl-manager (:8082), contextual-intelligence (:8083), coding-tools (:8084), " +
+                        "crawl-manager (:8082), contextual-intelligence (:8083), coding-tools (:8084), kourier (:8085), " +
                         "model-staging (:8090), admin (:8080).",
                 defaultValue = "auto")
         private String appPersona;
@@ -1657,7 +1657,7 @@ public class WebCommand implements Callable<Integer> {
         @Option(names = {"--port", "-p"},
                 description = "Port for the web application. Defaults to the selected app's port " +
                         "(8081 default/chat-harness, 8082 crawl-manager, 8083 contextual-intelligence, " +
-                        "8084 coding-tools, 8090 model-staging, 8080 admin).")
+                        "8084 coding-tools, 8085 kourier, 8090 model-staging, 8080 admin).")
         private Integer appPort;
 
         @Option(names = {"--staging-port"},
@@ -1746,12 +1746,12 @@ public class WebCommand implements Callable<Integer> {
 
         @Option(names = {"--app"},
                 description = "Stop running instances of a specific web app: chat-harness, crawl-manager, " +
-                        "contextual-intelligence, coding-tools, model-staging, admin.")
+                        "contextual-intelligence, coding-tools, kourier, model-staging, admin.")
         private String appPersona;
 
         @Option(names = {"--all"},
                 description = "Stop all running Kompile web instances (admin, chat-harness, crawl-manager, " +
-                        "contextual-intelligence, coding-tools, model-staging) across all projects",
+                        "contextual-intelligence, coding-tools, kourier, model-staging) across all projects",
                 defaultValue = "false")
         private boolean stopAll;
 
@@ -1885,12 +1885,12 @@ public class WebCommand implements Callable<Integer> {
 
         @Option(names = {"--app"},
                 description = "Filter status to a specific web app: chat-harness, crawl-manager, " +
-                        "contextual-intelligence, coding-tools, model-staging, admin.")
+                        "contextual-intelligence, coding-tools, kourier, model-staging, admin.")
         private String appPersona;
 
         @Option(names = {"--all"},
                 description = "Show all Kompile web instances (admin, chat-harness, crawl-manager, " +
-                        "contextual-intelligence, coding-tools, model-staging) across all projects",
+                        "contextual-intelligence, coding-tools, kourier, model-staging) across all projects",
                 defaultValue = "false")
         private boolean showAll;
 

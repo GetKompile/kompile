@@ -10,10 +10,13 @@
 package ai.kompile.app.services.kourier;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
 import ai.kompile.cli.common.kourier.KourierModels.AgentEvent;
 import ai.kompile.cli.common.kourier.KourierModels.KourierAlert;
+import ai.kompile.cli.common.kourier.KourierModels.ModelOption;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleItem;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleRunRecord;
+import ai.kompile.cli.common.kourier.KourierModels.SessionTailSnapshot;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -34,7 +37,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Slim bridge from Kourier's web layer to paired TLS peers via direct-argv {@code kompile peer ...}
@@ -82,6 +88,16 @@ public class KourierPeerBridge {
     private final Path kompileHome;
     private final CliExecutor cliExecutor;
     private final ConcurrentHashMap<String, PeerSnapshot> snapshotCache = new ConcurrentHashMap<>();
+    private final AtomicBoolean refreshInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean peerModelsRefreshInFlight = new AtomicBoolean(false);
+    private volatile List<ModelOption> cachedPeerModels = List.of();
+    private volatile long lastPeerModelsFetchMs = 0L;
+    private static final long PEER_MODELS_TTL_MS = 30_000L;
+    private final ExecutorService asyncRefreshExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "kourier-peer-refresh");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile long lastFederatedFetchMs = 0L;
 
     @Autowired
@@ -119,6 +135,87 @@ public class KourierPeerBridge {
         } catch (IOException ignored) {
         }
         return out;
+    }
+
+    /**
+     * Non-blocking read of currently cached peer snapshots, seeded with paired peer entries from disk
+     * so HTTP handlers never stall on remote mTLS handshakes or CLI subprocess launches.
+     */
+    public Map<String, PeerSnapshot> getCachedSnapshots() {
+        List<PairedPeerInfo> paired = listPairedPeers();
+        if (paired.isEmpty()) {
+            snapshotCache.clear();
+            return Map.of();
+        }
+        Map<String, PeerSnapshot> out = new LinkedHashMap<>();
+        for (PairedPeerInfo info : paired) {
+            PeerSnapshot existing = snapshotCache.get(info.name());
+            if (existing != null) {
+                out.put(info.name(), existing);
+            } else {
+                out.put(info.name(), new PeerSnapshot(
+                        info.name(), false, info.inboundOnly(), info.address(), info.hostname(),
+                        0L, "Syncing peer…", List.of(), List.of(), List.of(), List.of(), List.of(), List.of()));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Triggers a deduplicated background peer snapshot refresh (no-op if one is already running).
+     */
+    public void refreshAllSnapshotsAsync(boolean forceRefresh, Runnable onComplete) {
+        if (!refreshInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        asyncRefreshExecutor.execute(() -> {
+            try {
+                fetchAllSnapshots(forceRefresh);
+                if (onComplete != null) {
+                    onComplete.run();
+                }
+            } catch (Exception e) {
+                log.debug("Async Kourier peer refresh failed: {}", e.getMessage());
+            } finally {
+                refreshInFlight.set(false);
+            }
+        });
+    }
+
+    /**
+     * Tails a remote peer session's rich turns over mTLS via {@code kompile peer chat-read}.
+     */
+    public SessionTailSnapshot readRemoteSessionTail(String peerName, String source, String sessionId, int limit) {
+        String effectiveSource = (source == null || source.isBlank()) ? "kompile" : source.trim();
+        int cap = limit <= 0 ? 20 : Math.min(limit, 100);
+        try {
+            JsonNode resp = cliExecutor.execute(List.of(
+                    "peer", "chat-read", peerName, sessionId,
+                    "--source", effectiveSource,
+                    "--limit", String.valueOf(cap),
+                    "--home", kompileHome.toString()), CLI_TIMEOUT_SECONDS);
+            if (resp == null || !resp.path("ok").asBoolean(false)) {
+                String err = resp != null ? resp.path("error").asText("Unable to read remote session") : "No response from peer";
+                return new SessionTailSnapshot(peerName, effectiveSource, effectiveSource, sessionId,
+                        sessionId, null, false, null, "", 0L, 0, List.of(), err);
+            }
+            List<RichTurn> turns = parseList(resp.path("turns"), RichTurn.class);
+            boolean active = resp.path("liveActive").asBoolean(false);
+            String activeReason = resp.path("activeReason").asText(null);
+            int totalTurns = resp.path("totalTurns").asInt(turns.size());
+            long lastMod = resp.path("lastModifiedMillis").asLong(System.currentTimeMillis());
+            String title = resp.path("title").asText(sessionId);
+            String wd = resp.path("workingDirectory").asText(null);
+            String sourceDisplay = resp.path("sourceDisplayName").asText(effectiveSource);
+            RichTurn last = turns.isEmpty() ? null : turns.get(turns.size() - 1);
+            String fp = peerName + "|" + totalTurns + "|" + lastMod + "|" + active + "|"
+                    + (last != null && last.content() != null ? last.content().length() : 0);
+            return new SessionTailSnapshot(peerName, effectiveSource, sourceDisplay, sessionId,
+                    title, wd, active, activeReason, fp, lastMod, totalTurns, turns, null);
+        } catch (Exception e) {
+            return new SessionTailSnapshot(peerName, effectiveSource, effectiveSource, sessionId,
+                    sessionId, null, false, null, "", 0L, 0, List.of(), e.getMessage());
+        }
     }
 
     /**
@@ -247,6 +344,55 @@ public class KourierPeerBridge {
 
     public void invalidateCache() {
         lastFederatedFetchMs = 0L;
+    }
+
+    /** Returns cached peer-hosted models non-blockingly and refreshes asynchronously when stale. */
+    public List<ModelOption> getCachedPeerModels() {
+        long now = System.currentTimeMillis();
+        if ((now - lastPeerModelsFetchMs) >= PEER_MODELS_TTL_MS && !listPairedPeers().isEmpty()) {
+            triggerPeerModelsRefresh();
+        }
+        return cachedPeerModels;
+    }
+
+    public void triggerPeerModelsRefresh() {
+        if (!peerModelsRefreshInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        asyncRefreshExecutor.submit(() -> {
+            try {
+                JsonNode resp = cliExecutor.execute(
+                        List.of("peer", "models", "--home", kompileHome.toString()),
+                        CLI_TIMEOUT_SECONDS);
+                List<ModelOption> discovered = new ArrayList<>();
+                if (resp != null && resp.path("peers").isArray()) {
+                    for (JsonNode p : resp.path("peers")) {
+                        if (!p.path("ok").asBoolean(false)) continue;
+                        String peerName = p.path("peer").asText("").trim();
+                        if (peerName.isEmpty()) continue;
+                        JsonNode models = p.path("models");
+                        if (models.isArray()) {
+                            for (JsonNode m : models) {
+                                String mid = m.path("id").asText("").trim();
+                                if (mid.isEmpty()) continue;
+                                boolean serving = m.path("serving").asBoolean(false);
+                                String qualifiedId = "peer:" + peerName + "/" + mid;
+                                String label = mid + " (" + peerName + (serving ? " · live" : "") + ")";
+                                discovered.add(new ModelOption(
+                                        qualifiedId, label, "peer", peerName, "peer-model", serving));
+                            }
+                        }
+                    }
+                }
+                cachedPeerModels = List.copyOf(discovered);
+                lastPeerModelsFetchMs = System.currentTimeMillis();
+            } catch (Exception e) {
+                log.debug("Async peer models discovery failed: {}", e.getMessage());
+                lastPeerModelsFetchMs = System.currentTimeMillis();
+            } finally {
+                peerModelsRefreshInFlight.set(false);
+            }
+        });
     }
 
     private PeerSnapshot parsePeerSnapshot(String peerName, JsonNode p, long nowMs) {

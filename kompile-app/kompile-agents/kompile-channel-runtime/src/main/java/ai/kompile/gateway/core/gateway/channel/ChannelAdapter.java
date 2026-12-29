@@ -48,6 +48,15 @@ public interface ChannelAdapter {
                 "Outbound send is not supported for channel " + getChannelName());
     }
 
+    /**
+     * Proactively send a message with an optional title/subject (used by email and other
+     * subject-bearing transports; channels without a separate subject field fall back to
+     * {@link #send(String, String)}).
+     */
+    default DeliveryResult send(String target, String subject, String content) {
+        return send(target, content);
+    }
+
     record DeliveryResult(boolean accepted, String message) {
         public static DeliveryResult accepted(String message) {
             return new DeliveryResult(true, message);

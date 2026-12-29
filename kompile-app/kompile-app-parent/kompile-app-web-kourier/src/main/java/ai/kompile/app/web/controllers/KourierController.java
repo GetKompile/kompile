@@ -92,9 +92,37 @@ public class KourierController {
         return ResponseEntity.ok(aggregation.listEvents(parsePeerSet(peers), status, limit));
     }
 
+    @GetMapping("/chats")
+    public ResponseEntity<List<ChatPickerOption>> chats(
+            @RequestParam(value = "peers", required = false) String peers) {
+        return ResponseEntity.ok(aggregation.listChatPickerOptions(parsePeerSet(peers)));
+    }
+
     @GetMapping(value = "/events/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter stream() {
         return liveEvents.subscribe();
+    }
+
+    @GetMapping("/sessions/tail")
+    public ResponseEntity<?> tailSession(
+            @RequestParam(value = "peer", defaultValue = "local") String peer,
+            @RequestParam(value = "source", defaultValue = "kompile") String source,
+            @RequestParam("sessionId") String sessionId,
+            @RequestParam(value = "limit", defaultValue = "20") int limit) {
+        try {
+            return ResponseEntity.ok(aggregation.tailSession(peer, source, sessionId, limit));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", e.getMessage()));
+        }
+    }
+
+    @GetMapping(value = "/sessions/tail/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamSessionTail(
+            @RequestParam(value = "peer", defaultValue = "local") String peer,
+            @RequestParam(value = "source", defaultValue = "kompile") String source,
+            @RequestParam("sessionId") String sessionId,
+            @RequestParam(value = "limit", defaultValue = "20") int limit) {
+        return liveEvents.subscribeSessionTail(peer, source, sessionId, limit);
     }
 
     @GetMapping("/inbox")
@@ -149,6 +177,11 @@ public class KourierController {
         return ResponseEntity.ok(aggregation.listCalendar(fromMs, toMs, parsePeerSet(peers)));
     }
 
+    @GetMapping("/models")
+    public ResponseEntity<ModelCatalogResponse> models() {
+        return ResponseEntity.ok(aggregation.listModelCatalog());
+    }
+
     @GetMapping("/schedules")
     public ResponseEntity<List<ScheduleItem>> schedules(
             @RequestParam(value = "peers", required = false) String peers) {
@@ -156,9 +189,11 @@ public class KourierController {
     }
 
     @PostMapping("/schedules")
-    public ResponseEntity<?> upsertSchedule(@RequestBody ScheduleItem item) {
+    public ResponseEntity<?> upsertSchedule(
+            @RequestBody ScheduleItem item,
+            @RequestParam(value = "previousPeer", required = false) String previousPeer) {
         try {
-            ScheduleItem saved = aggregation.upsertSchedule(item);
+            ScheduleItem saved = aggregation.upsertSchedule(item, previousPeer);
             liveEvents.notifyChanged();
             return ResponseEntity.ok(saved);
         } catch (IllegalArgumentException e) {
@@ -179,7 +214,11 @@ public class KourierController {
         try {
             String norm = request.action().trim().toLowerCase();
             if ("run-now".equals(norm) || "run_now".equals(norm)) {
-                Optional<ScheduleItem> ran = dispatcher.runNow(id);
+                boolean isLocal = request.peer() == null || request.peer().isBlank()
+                        || "local".equalsIgnoreCase(request.peer().trim());
+                Optional<ScheduleItem> ran = isLocal
+                        ? dispatcher.runNow(id)
+                        : aggregation.scheduleAction(request.peer(), id, "run-now");
                 liveEvents.notifyChanged();
                 return ran.<ResponseEntity<?>>map(ResponseEntity::ok)
                         .orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND)

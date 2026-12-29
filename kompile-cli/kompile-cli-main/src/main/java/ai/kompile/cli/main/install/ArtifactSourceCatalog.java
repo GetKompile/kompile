@@ -81,6 +81,7 @@ public final class ArtifactSourceCatalog {
     public static final String KIND_LOCAL_RUNTIME = "local-runtime";
     public static final String KIND_CONTEXTUAL_INTELLIGENCE = "contextual-intelligence";
     public static final String KIND_CODING_TOOLS = "coding-tools";
+    public static final String KIND_KOURIER = "kourier";
     public static final String KIND_CRAWL_MANAGER = "crawl-manager";
     public static final String KIND_MODEL_STAGING = "model-staging";
     public static final String KIND_PIPELINE_SERVING = "pipeline-serving";
@@ -89,7 +90,7 @@ public final class ArtifactSourceCatalog {
     public static final String KIND_DISTRIBUTION = "distribution";
 
     public static final List<String> KINDS = List.of(
-            KIND_LOCAL_RUNTIME, KIND_CONTEXTUAL_INTELLIGENCE, KIND_CODING_TOOLS, KIND_CRAWL_MANAGER,
+            KIND_LOCAL_RUNTIME, KIND_CONTEXTUAL_INTELLIGENCE, KIND_CODING_TOOLS, KIND_KOURIER, KIND_CRAWL_MANAGER,
             KIND_MODEL_STAGING, KIND_PIPELINE_SERVING, KIND_BACKEND_LIBS, KIND_EXTENSION, KIND_DISTRIBUTION);
 
     public static final String GITHUB_API_BASE_PROP = "kompile.github.api.baseUrl";
@@ -97,7 +98,7 @@ public final class ArtifactSourceCatalog {
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final Pattern DIST_ARCHIVE_PATTERN = Pattern.compile(
-            "^kompile-dist-([0-9A-Za-z._-]+?)-(local-runtime|contextual-intelligence|coding-tools|crawl-manager|model-staging|pipeline-serving|cli-harness|cli-only|cli-remote|full|local|hosted|cuda|cpu-intel|cpu-arm|amd-zluda)-(linux-x86_64|linux-arm64|macosx-arm64|macosx-x86_64|windows-x86_64|any)(?:-([a-z0-9._-]+))?\\.(zip|tar\\.gz|jar)$");
+            "^kompile-dist-([0-9A-Za-z._-]+?)-(local-runtime|contextual-intelligence|coding-tools|kourier|crawl-manager|model-staging|pipeline-serving|cli-harness|cli-only|cli-remote|full|local|hosted|cuda|cpu-intel|cpu-arm|amd-zluda)-(linux-x86_64|linux-arm64|macosx-arm64|macosx-x86_64|windows-x86_64|any)(?:-([a-z0-9._-]+))?\\.(zip|tar\\.gz|jar)$");
     private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Set<String> BACKEND_LIB_EXTS = Set.of(
             ".jar", ".so", ".dylib", ".dll", ".properties", ".json");
@@ -138,6 +139,7 @@ public final class ArtifactSourceCatalog {
             case "local-runtime", "native-runtime", "runtime" -> KIND_LOCAL_RUNTIME;
             case "contextual-intelligence", "kompile-contextual-intelligence", "ci-app" -> KIND_CONTEXTUAL_INTELLIGENCE;
             case "coding-tools", "kompile-coding-tools", "code-review", "coding" -> KIND_CODING_TOOLS;
+            case "kourier", "kompile-kourier", "kompile-app-kourier", "schedule-inbox", "inbox" -> KIND_KOURIER;
             case "crawl-manager", "kompile-crawl-manager", "kompile-app-crawl-manager" -> KIND_CRAWL_MANAGER;
             case "model-staging", "kompile-model-staging" -> KIND_MODEL_STAGING;
             case "pipeline-serving", "kompile-pipeline-serving", "model-serving" -> KIND_PIPELINE_SERVING;
@@ -325,6 +327,13 @@ public final class ArtifactSourceCatalog {
                     out.put("message", "Installed coding-tools (" + stagedCount
                             + " file(s)) from source '" + resolved.name()
                             + "'. Launch with `kompile web --app coding-tools`.");
+                }
+                case KIND_KOURIER -> {
+                    int stagedCount = InstallKourier.installLocalArtifact(downloaded, normInstall);
+                    out.put("installedFiles", stagedCount);
+                    out.put("message", "Installed kourier (" + stagedCount
+                            + " file(s)) from source '" + resolved.name()
+                            + "'. Launch with `kompile web --app kourier`.");
                 }
                 case KIND_BACKEND_LIBS -> {
                     String targetBackend = !isBlankOrAny(chosen.backend()) ? chosen.backend() : effectiveBackend;
@@ -759,6 +768,7 @@ public final class ArtifactSourceCatalog {
                 case "local-runtime" -> KIND_LOCAL_RUNTIME;
                 case "contextual-intelligence" -> KIND_CONTEXTUAL_INTELLIGENCE;
                 case "coding-tools" -> KIND_CODING_TOOLS;
+                case "kourier" -> KIND_KOURIER;
                 case "crawl-manager" -> KIND_CRAWL_MANAGER;
                 case "model-staging" -> KIND_MODEL_STAGING;
                 case "pipeline-serving" -> KIND_PIPELINE_SERVING;
@@ -782,6 +792,14 @@ public final class ArtifactSourceCatalog {
                 || lower.startsWith("kompile-app-coding-tools")) && lower.endsWith(".jar")) {
             String ver = extractSegment(relKey, "releases/", 0, "0.1.0-SNAPSHOT");
             return new ArtifactEntry(relKey, KIND_CODING_TOOLS, "coding-tools", ver,
+                    "any", "any", sizeBytes, "", sha256Ref, downloadRef, transport, modifiedAt, "", true);
+        }
+
+        // 1d. Direct kompile-kourier*.jar under releases/<ver>/
+        if ((lower.startsWith("kompile-kourier")
+                || lower.startsWith("kompile-app-kourier")) && lower.endsWith(".jar")) {
+            String ver = extractSegment(relKey, "releases/", 0, "0.1.0-SNAPSHOT");
+            return new ArtifactEntry(relKey, KIND_KOURIER, "kourier", ver,
                     "any", "any", sizeBytes, "", sha256Ref, downloadRef, transport, modifiedAt, "", true);
         }
 

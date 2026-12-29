@@ -10,6 +10,7 @@
 package ai.kompile.cli.common.kourier;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleActionMode;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleItem;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleKind;
@@ -22,7 +23,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
@@ -42,19 +45,28 @@ import java.util.UUID;
 
 /**
  * File-backed store for Kourier reminders and recurring tasks under {@code ~/.kompile/kourier/},
- * with read &amp; status interoperability with CLI {@code ScheduledLoopManager} JSON files under
- * {@code ~/.kompile/scheduled-loops/}.
+ * with full read, edit, pause/resume, delete, and run interoperability across:
+ * <ul>
+ *   <li>CLI project-level loops under {@code ~/.kompile/scheduled-loops/*.json}</li>
+ *   <li>Per-session chat loops under {@code ~/.kompile/conversations/*.loops.json}</li>
+ *   <li>Per-session broadcast loops under {@code ~/.kompile/conversations/*.broadcast-loops.json}</li>
+ * </ul>
+ * Also allocates and maintains a dedicated persistent Kompile chat transcript per reminder/task
+ * when not tied to a pre-existing chat, so recurring firings stay in one continuous conversation.
  */
 public final class KourierScheduleStore {
 
     public static final String SOURCE_KOURIER = "kourier";
     public static final String SOURCE_SCHEDULED_LOOP = "scheduled-loop";
+    public static final String SOURCE_SESSION_LOOP = "session-loop";
+    public static final String SOURCE_BROADCAST_LOOP = "broadcast-loop";
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final int MAX_RUN_HISTORY = 500;
 
     private final Path kompileHome;
     private final Path kourierDir;
+    private final Path conversationsDir;
     private final Path schedulesFile;
     private final Path runsFile;
     private final Path loopsDir;
@@ -67,6 +79,7 @@ public final class KourierScheduleStore {
     public KourierScheduleStore(Path kompileHome) {
         this.kompileHome = kompileHome.toAbsolutePath().normalize();
         this.kourierDir = this.kompileHome.resolve("kourier");
+        this.conversationsDir = this.kompileHome.resolve("conversations");
         this.schedulesFile = this.kourierDir.resolve("schedules.json");
         this.runsFile = this.kourierDir.resolve("runs.jsonl");
         this.loopsDir = this.kompileHome.resolve("scheduled-loops");
@@ -81,6 +94,9 @@ public final class KourierScheduleStore {
             }
             for (ScheduleItem loopItem : readCliScheduledLoops(now)) {
                 byId.putIfAbsent(loopItem.id(), loopItem);
+            }
+            for (ScheduleItem sessionLoop : readConversationLoops(now)) {
+                byId.putIfAbsent(sessionLoop.id(), sessionLoop);
             }
             List<ScheduleItem> sorted = new ArrayList<>(byId.values());
             sorted.sort(Comparator.comparing(
@@ -117,6 +133,16 @@ public final class KourierScheduleStore {
         synchronized (lock) {
             Instant now = Instant.now();
             String nowIso = now.toString();
+
+            // Support in-place editing of discovered CLI project/session/broadcast loops
+            if (input.id() != null && isCliLoopId(input.id().trim())) {
+                Optional<ScheduleItem> updatedLoop = updateCliLoopDetails(
+                        input.id().trim(), type, input.schedule(), input.prompt(), input.status(), now);
+                if (updatedLoop.isPresent()) {
+                    return updatedLoop.get();
+                }
+            }
+
             List<ScheduleItem> existing = new ArrayList<>(readKourierSchedules());
             String id = (input.id() != null && !input.id().isBlank())
                     ? input.id().trim()
@@ -141,6 +167,26 @@ public final class KourierScheduleStore {
                     ? input.targetPeer().trim()
                     : KourierModels.LOCAL_PEER;
             String createdAt = prev != null && prev.createdAt() != null ? prev.createdAt() : nowIso;
+            String workingDirectory = blankToNull(input.workingDirectory());
+
+            // Preserve existing bound chat, or allocate & initialize a dedicated persistent chat for
+            // standalone local reminders/recurring tasks so every firing stays in one continuous thread.
+            String targetSessionId = blankToNull(input.targetSessionId());
+            if (targetSessionId == null && prev != null) {
+                targetSessionId = blankToNull(prev.targetSessionId());
+            }
+            if (targetSessionId == null && KourierModels.LOCAL_PEER.equalsIgnoreCase(targetPeer)) {
+                targetSessionId = "kourier-" + id;
+                ensureDedicatedChatTranscript(
+                        targetSessionId,
+                        title,
+                        workingDirectory,
+                        kind,
+                        type,
+                        type == ScheduleType.ONCE ? input.dueAt() : input.schedule(),
+                        blankToNull(input.prompt()),
+                        now);
+            }
 
             ScheduleItem saved = new ScheduleItem(
                     id,
@@ -153,8 +199,8 @@ public final class KourierScheduleStore {
                             ? input.timezone().trim()
                             : KourierCronSupport.resolveZone(null).getId(),
                     targetPeer,
-                    blankToNull(input.workingDirectory()),
-                    blankToNull(input.targetSessionId()),
+                    workingDirectory,
+                    targetSessionId,
                     blankToNull(input.prompt()),
                     mode,
                     status,
@@ -166,7 +212,11 @@ public final class KourierScheduleStore {
                     prev != null ? prev.lastResultSessionId() : input.lastResultSessionId(),
                     prev != null ? prev.lastOutcomeSummary() : input.lastOutcomeSummary(),
                     SOURCE_KOURIER,
-                    null
+                    null,
+                    blankToNull(input.provider()),
+                    blankToNull(input.model()),
+                    blankToNull(input.agent()),
+                    blankToNull(input.thinking())
             );
             saved = withComputedNextFire(saved, now);
 
@@ -205,7 +255,8 @@ public final class KourierScheduleStore {
                             cur.actionMode(), status, cur.createdAt(), now.toString(),
                             cur.lastFiredAt(), null, cur.fireCount(),
                             cur.lastResultSessionId(), cur.lastOutcomeSummary(),
-                            cur.sourceStore(), cur.loopScope()), now);
+                            cur.sourceStore(), cur.loopScope(),
+                            cur.provider(), cur.model(), cur.agent(), cur.thinking()), now);
                     existing.set(i, updated);
                     writeKourierSchedules(existing);
                     return Optional.of(updated);
@@ -259,7 +310,8 @@ public final class KourierScheduleStore {
                             ts.toString(), null, cur.fireCount() + 1,
                             sessionId != null ? sessionId : cur.lastResultSessionId(),
                             outcomeSummary != null ? truncate(outcomeSummary, 400) : cur.lastOutcomeSummary(),
-                            cur.sourceStore(), cur.loopScope()), ts);
+                            cur.sourceStore(), cur.loopScope(),
+                            cur.provider(), cur.model(), cur.agent(), cur.thinking()), ts);
                     existing.set(i, updated);
                     writeKourierSchedules(existing);
                     appendRun(new ScheduleRunRecord(
@@ -269,7 +321,7 @@ public final class KourierScheduleStore {
                             cur.targetPeer(),
                             ts.toEpochMilli(),
                             success ? (cur.actionMode() == ScheduleActionMode.NOTIFY_INBOX ? "NOTIFIED" : "OK") : "FAILED",
-                            sessionId,
+                            sessionId != null ? sessionId : cur.targetSessionId(),
                             cur.workingDirectory(),
                             outcomeSummary != null ? truncate(outcomeSummary, 400) : "",
                             error
@@ -277,8 +329,147 @@ public final class KourierScheduleStore {
                     return Optional.of(updated);
                 }
             }
+            // Also support recording manual Run Now / fire outcomes on discovered CLI loops
+            if (isCliLoopId(id)) {
+                Optional<ScheduleItem> updatedLoop = recordCliLoopFire(id, ts, success, sessionId, outcomeSummary, error);
+                if (updatedLoop.isPresent()) {
+                    return updatedLoop;
+                }
+            }
             return Optional.empty();
         }
+    }
+
+    /**
+     * Ensures a standalone local schedule/reminder has a persistent dedicated Kompile chat session
+     * and returns that {@code sessionId}. Recurring firings of the same schedule always reuse it.
+     */
+    public String ensureDedicatedChatForSchedule(ScheduleItem item) throws IOException {
+        if (item == null) {
+            return null;
+        }
+        String existingSid = blankToNull(item.targetSessionId());
+        if (existingSid != null) {
+            return existingSid;
+        }
+        String dedicatedId = "kourier-" + item.id();
+        ensureDedicatedChatTranscript(
+                dedicatedId,
+                item.title(),
+                item.workingDirectory(),
+                item.kind(),
+                item.scheduleType(),
+                item.scheduleType() == ScheduleType.ONCE ? item.dueAt() : item.schedule(),
+                item.prompt(),
+                Instant.now());
+        if (SOURCE_KOURIER.equals(item.sourceStore())) {
+            synchronized (lock) {
+                List<ScheduleItem> existing = new ArrayList<>(readKourierSchedules());
+                for (int i = 0; i < existing.size(); i++) {
+                    ScheduleItem cur = existing.get(i);
+                    if (item.id().equals(cur.id())) {
+                        existing.set(i, new ScheduleItem(
+                                cur.id(), cur.title(), cur.kind(), cur.scheduleType(),
+                                cur.dueAt(), cur.schedule(), cur.timezone(), cur.targetPeer(),
+                                cur.workingDirectory(), dedicatedId, cur.prompt(),
+                                cur.actionMode(), cur.status(), cur.createdAt(), Instant.now().toString(),
+                                cur.lastFiredAt(), cur.nextFireAt(), cur.fireCount(),
+                                dedicatedId, cur.lastOutcomeSummary(), cur.sourceStore(), cur.loopScope(),
+                                cur.provider(), cur.model(), cur.agent(), cur.thinking()));
+                        writeKourierSchedules(existing);
+                        break;
+                    }
+                }
+            }
+        }
+        return dedicatedId;
+    }
+
+    /**
+     * Appends a timestamped turn to a local Kompile chat transcript (creating the header/title if needed)
+     * so reminders and recurring triggers build a continuous, resumable chat thread.
+     */
+    public void appendReminderChatTurn(
+            String sessionId,
+            String title,
+            String workingDirectory,
+            String role,
+            String content,
+            Instant timestamp) throws IOException {
+        String safeId = blankToNull(sessionId);
+        if (safeId == null || safeId.contains("/") || safeId.contains("\\") || safeId.contains("..")) {
+            return;
+        }
+        Instant ts = timestamp != null ? timestamp : Instant.now();
+        Files.createDirectories(conversationsDir);
+        Path transcriptFile = conversationsDir.resolve(safeId + ".txt");
+        if (!Files.isRegularFile(transcriptFile)) {
+            writeTranscriptHeader(transcriptFile, title, workingDirectory, ts);
+        }
+        try (BufferedWriter bw = Files.newBufferedWriter(transcriptFile, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+             PrintWriter pw = new PrintWriter(bw)) {
+            KompileTranscriptFormat.writeTurn(pw, role, content, ts);
+            pw.flush();
+        }
+    }
+
+    private void ensureDedicatedChatTranscript(
+            String sessionId,
+            String title,
+            String workingDirectory,
+            ScheduleKind kind,
+            ScheduleType scheduleType,
+            String scheduleExpr,
+            String prompt,
+            Instant now) throws IOException {
+        Files.createDirectories(conversationsDir);
+        Path transcriptFile = conversationsDir.resolve(sessionId + ".txt");
+        String displayTitle = (title == null || title.isBlank()) ? "Kourier Reminder" : title.trim();
+        if (!Files.isRegularFile(transcriptFile)) {
+            writeTranscriptHeader(transcriptFile, displayTitle, workingDirectory, now);
+            String kindLabel = kind == ScheduleKind.RECURRING_TASK ? "Recurring task" : "Reminder";
+            String cadence = scheduleType == ScheduleType.ONCE
+                    ? ("scheduled for " + (scheduleExpr != null ? scheduleExpr : "one-time"))
+                    : ("repeating (" + scheduleType.name().toLowerCase(Locale.ROOT) + ": " + (scheduleExpr != null ? scheduleExpr : "") + ")");
+            StringBuilder setupUser = new StringBuilder();
+            setupUser.append("Scheduled ").append(kindLabel.toLowerCase(Locale.ROOT))
+                    .append(": ").append(displayTitle).append(" (").append(cadence).append(").");
+            if (prompt != null && !prompt.isBlank()) {
+                setupUser.append("\n\nPrompt / instructions:\n").append(prompt.trim());
+            }
+            String setupAssistant = "Dedicated chat initialized for **" + displayTitle + "** (" + cadence + "). "
+                    + "Every scheduled trigger will run in this chat and carry previous context across runs. "
+                    + "Reply here anytime to continue working in context.";
+            try (BufferedWriter bw = Files.newBufferedWriter(transcriptFile, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                 PrintWriter pw = new PrintWriter(bw)) {
+                KompileTranscriptFormat.writeTurn(pw, "user", setupUser.toString(), now);
+                KompileTranscriptFormat.writeTurn(pw, "assistant", setupAssistant, now.plusMillis(1));
+                pw.flush();
+            }
+        }
+        try {
+            KompileTranscriptFormat.writeTitleOverride(transcriptFile, displayTitle);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void writeTranscriptHeader(Path transcriptFile, String title, String workingDirectory, Instant now)
+            throws IOException {
+        String cwd = (workingDirectory != null && !workingDirectory.isBlank())
+                ? workingDirectory.trim()
+                : kompileHome.toString();
+        StringBuilder hdr = new StringBuilder();
+        hdr.append("Started: ").append(now).append('\n');
+        hdr.append("Agent: kourier\n");
+        hdr.append("CWD: ").append(cwd).append('\n');
+        if (title != null && !title.isBlank()) {
+            hdr.append("[title] ").append(title.replace('\n', ' ').trim()).append('\n');
+        }
+        hdr.append('\n');
+        Files.writeString(transcriptFile, hdr.toString(), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
     }
 
     public List<ScheduleRunRecord> listRuns(int limit) {
@@ -422,20 +613,236 @@ public final class KourierScheduleStore {
         return out;
     }
 
-    private Optional<ScheduleItem> updateCliLoopStatus(String compositeId, ScheduleStatus status, Instant now)
-            throws IOException {
-        if (!compositeId.startsWith("loop:")) {
+    private List<ScheduleItem> readConversationLoops(Instant now) {
+        if (!Files.isDirectory(conversationsDir)) {
+            return List.of();
+        }
+        List<ScheduleItem> out = new ArrayList<>();
+        readConversationLoopPattern("*.loops.json", ".loops.json", "session-loop:", SOURCE_SESSION_LOOP, now, out);
+        readConversationLoopPattern("*.broadcast-loops.json", ".broadcast-loops.json", "broadcast-loop:", SOURCE_BROADCAST_LOOP, now, out);
+        return out;
+    }
+
+    private void readConversationLoopPattern(
+            String glob,
+            String suffix,
+            String idPrefix,
+            String sourceStore,
+            Instant now,
+            List<ScheduleItem> out) {
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(conversationsDir, glob)) {
+            for (Path file : stream) {
+                if (!Files.isRegularFile(file)) continue;
+                String fname = file.getFileName().toString();
+                if (!fname.endsWith(suffix)) continue;
+                String sessionId = fname.substring(0, fname.length() - suffix.length());
+                if (sessionId.isBlank()) continue;
+                String workingDirectory = null;
+                String chatTitle = null;
+                Path transcriptFile = conversationsDir.resolve(sessionId + ".txt");
+                if (Files.isRegularFile(transcriptFile)) {
+                    try {
+                        KompileTranscriptFormat.SummaryMetadata meta = KompileTranscriptFormat.readSummaryMetadata(transcriptFile);
+                        if (meta != null && meta.header() != null) {
+                            workingDirectory = blankToNull(meta.header().workingDirectory());
+                            String rawTitle = blankToNull(meta.header().title());
+                            if (rawTitle != null && !"(untitled)".equals(rawTitle)) {
+                                chatTitle = rawTitle;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                try {
+                    JsonNode root = MAPPER.readTree(Files.readString(file, StandardCharsets.UTF_8));
+                    JsonNode arr = root.isArray() ? root : root.path("loops");
+                    if (!arr.isArray()) continue;
+                    for (JsonNode n : arr) {
+                        String rawId = n.path("id").asText("");
+                        if (rawId.isBlank()) continue;
+                        String schedule = n.path("schedule").asText("");
+                        boolean isCron = n.path("isCron").asBoolean(false)
+                                || KourierCronSupport.parseCron(schedule).isPresent();
+                        ScheduleType type = isCron ? ScheduleType.CRON : ScheduleType.INTERVAL;
+                        String prompt = n.path("prompt").asText("");
+                        String rawStatus = n.path("status").asText("ACTIVE").toUpperCase(Locale.ROOT);
+                        ScheduleStatus status = switch (rawStatus) {
+                            case "PAUSED" -> ScheduleStatus.PAUSED;
+                            case "STOPPED" -> ScheduleStatus.COMPLETED;
+                            default -> ScheduleStatus.ACTIVE;
+                        };
+                        String id = idPrefix + sessionId + ":" + rawId;
+                        String baseTitle = !prompt.isBlank() ? truncate(prompt, 72) : ("Chat Loop " + rawId);
+                        String title = (chatTitle != null && !baseTitle.toLowerCase(Locale.ROOT).contains(chatTitle.toLowerCase(Locale.ROOT)))
+                                ? truncate(baseTitle, 80)
+                                : baseTitle;
+                        ScheduleItem item = new ScheduleItem(
+                                id,
+                                title,
+                                ScheduleKind.RECURRING_TASK,
+                                type,
+                                null,
+                                schedule,
+                                KourierCronSupport.resolveZone(null).getId(),
+                                KourierModels.LOCAL_PEER,
+                                workingDirectory,
+                                sessionId,
+                                prompt,
+                                ScheduleActionMode.RUN_PROMPT,
+                                status,
+                                blankToNull(n.path("createdAt").asText(null)),
+                                blankToNull(n.path("lastFiredAt").asText(null)),
+                                blankToNull(n.path("lastFiredAt").asText(null)),
+                                null,
+                                n.path("fireCount").asInt(0),
+                                sessionId,
+                                chatTitle != null ? ("Chat: " + chatTitle) : null,
+                                sourceStore,
+                                sessionId
+                        );
+                        out.add(withComputedNextFire(item, now));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static boolean isCliLoopId(String id) {
+        return id != null && (id.startsWith("loop:")
+                || id.startsWith("session-loop:")
+                || id.startsWith("broadcast-loop:"));
+    }
+
+    private record CliLoopRef(Path file, String rawId) { }
+
+    private Optional<CliLoopRef> resolveCliLoopRef(String compositeId) {
+        if (!isCliLoopId(compositeId)) {
             return Optional.empty();
         }
         String[] parts = compositeId.split(":", 3);
-        if (parts.length != 3) {
+        if (parts.length != 3 || parts[1].isBlank() || parts[2].isBlank()) {
             return Optional.empty();
         }
-        Path file = loopsDir.resolve(parts[1] + ".json");
-        if (!Files.isRegularFile(file)) {
+        String scope = parts[1];
+        if (scope.contains("/") || scope.contains("\\") || scope.contains("..")) {
             return Optional.empty();
         }
-        JsonNode root = MAPPER.readTree(Files.readString(file, StandardCharsets.UTF_8));
+        Path file = switch (parts[0]) {
+            case "loop" -> loopsDir.resolve(scope + ".json");
+            case "session-loop" -> conversationsDir.resolve(scope + ".loops.json");
+            case "broadcast-loop" -> conversationsDir.resolve(scope + ".broadcast-loops.json");
+            default -> null;
+        };
+        if (file == null || !Files.isRegularFile(file)) {
+            return Optional.empty();
+        }
+        return Optional.of(new CliLoopRef(file, parts[2]));
+    }
+
+    private Optional<ScheduleItem> updateCliLoopDetails(
+            String compositeId,
+            ScheduleType type,
+            String schedule,
+            String prompt,
+            ScheduleStatus status,
+            Instant now) throws IOException {
+        Optional<CliLoopRef> refOpt = resolveCliLoopRef(compositeId);
+        if (refOpt.isEmpty()) return Optional.empty();
+        CliLoopRef ref = refOpt.get();
+        JsonNode root = MAPPER.readTree(Files.readString(ref.file(), StandardCharsets.UTF_8));
+        JsonNode arr = root.isArray() ? root : root.path("loops");
+        if (!arr.isArray()) return Optional.empty();
+        boolean found = false;
+        for (JsonNode n : arr) {
+            if (n instanceof ObjectNode obj && ref.rawId().equals(obj.path("id").asText(""))) {
+                if (schedule != null && !schedule.isBlank()) {
+                    obj.put("schedule", schedule.trim());
+                    obj.put("isCron", type == ScheduleType.CRON || KourierCronSupport.parseCron(schedule).isPresent());
+                }
+                if (prompt != null && !prompt.isBlank()) {
+                    obj.put("prompt", prompt.trim());
+                }
+                if (status != null) {
+                    obj.put("status", switch (status) {
+                        case PAUSED -> "PAUSED";
+                        case COMPLETED, FAILED -> "STOPPED";
+                        default -> "ACTIVE";
+                    });
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) return Optional.empty();
+        writeAtomic(ref.file(), MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(root));
+        return findCliLoopById(compositeId, now);
+    }
+
+    private Optional<ScheduleItem> recordCliLoopFire(
+            String compositeId,
+            Instant ts,
+            boolean success,
+            String sessionId,
+            String outcomeSummary,
+            String error) throws IOException {
+        Optional<CliLoopRef> refOpt = resolveCliLoopRef(compositeId);
+        if (refOpt.isEmpty()) return Optional.empty();
+        CliLoopRef ref = refOpt.get();
+        JsonNode root = MAPPER.readTree(Files.readString(ref.file(), StandardCharsets.UTF_8));
+        JsonNode arr = root.isArray() ? root : root.path("loops");
+        if (!arr.isArray()) return Optional.empty();
+        boolean found = false;
+        for (JsonNode n : arr) {
+            if (n instanceof ObjectNode obj && ref.rawId().equals(obj.path("id").asText(""))) {
+                obj.put("lastFiredAt", ts.toString());
+                obj.put("fireCount", obj.path("fireCount").asInt(0) + 1);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return Optional.empty();
+        writeAtomic(ref.file(), MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(root));
+        Optional<ScheduleItem> updated = findCliLoopById(compositeId, ts);
+        updated.ifPresent(item -> {
+            try {
+                appendRun(new ScheduleRunRecord(
+                        "run-" + UUID.randomUUID().toString().substring(0, 8),
+                        item.id(),
+                        item.title(),
+                        KourierModels.LOCAL_PEER,
+                        ts.toEpochMilli(),
+                        success ? "OK" : "FAILED",
+                        sessionId != null ? sessionId : item.targetSessionId(),
+                        item.workingDirectory(),
+                        outcomeSummary != null ? truncate(outcomeSummary, 400) : "",
+                        error
+                ));
+            } catch (IOException ignored) {
+            }
+        });
+        return updated;
+    }
+
+    private Optional<ScheduleItem> findCliLoopById(String compositeId, Instant now) {
+        for (ScheduleItem s : readCliScheduledLoops(now)) {
+            if (compositeId.equals(s.id())) return Optional.of(s);
+        }
+        for (ScheduleItem s : readConversationLoops(now)) {
+            if (compositeId.equals(s.id())) return Optional.of(s);
+        }
+        return Optional.empty();
+    }
+
+    private Optional<ScheduleItem> updateCliLoopStatus(String compositeId, ScheduleStatus status, Instant now)
+            throws IOException {
+        Optional<CliLoopRef> refOpt = resolveCliLoopRef(compositeId);
+        if (refOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        CliLoopRef ref = refOpt.get();
+        JsonNode root = MAPPER.readTree(Files.readString(ref.file(), StandardCharsets.UTF_8));
         JsonNode arr = root.isArray() ? root : root.path("loops");
         if (!arr.isArray()) {
             return Optional.empty();
@@ -447,7 +854,7 @@ public final class KourierScheduleStore {
             default -> "ACTIVE";
         };
         for (JsonNode n : arr) {
-            if (n instanceof ObjectNode obj && parts[2].equals(obj.path("id").asText(""))) {
+            if (n instanceof ObjectNode obj && ref.rawId().equals(obj.path("id").asText(""))) {
                 obj.put("status", loopStatus);
                 found = true;
                 break;
@@ -456,23 +863,17 @@ public final class KourierScheduleStore {
         if (!found) {
             return Optional.empty();
         }
-        writeAtomic(file, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(root));
-        return readCliScheduledLoops(now).stream().filter(s -> compositeId.equals(s.id())).findFirst();
+        writeAtomic(ref.file(), MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(root));
+        return findCliLoopById(compositeId, now);
     }
 
     private boolean deleteCliLoop(String compositeId) throws IOException {
-        if (!compositeId.startsWith("loop:")) {
+        Optional<CliLoopRef> refOpt = resolveCliLoopRef(compositeId);
+        if (refOpt.isEmpty()) {
             return false;
         }
-        String[] parts = compositeId.split(":", 3);
-        if (parts.length != 3) {
-            return false;
-        }
-        Path file = loopsDir.resolve(parts[1] + ".json");
-        if (!Files.isRegularFile(file)) {
-            return false;
-        }
-        JsonNode root = MAPPER.readTree(Files.readString(file, StandardCharsets.UTF_8));
+        CliLoopRef ref = refOpt.get();
+        JsonNode root = MAPPER.readTree(Files.readString(ref.file(), StandardCharsets.UTF_8));
         ArrayNode arr = root.isArray() ? (ArrayNode) root
                 : (root.path("loops").isArray() ? (ArrayNode) root.path("loops") : null);
         if (arr == null) {
@@ -480,13 +881,13 @@ public final class KourierScheduleStore {
         }
         boolean removed = false;
         for (int i = arr.size() - 1; i >= 0; i--) {
-            if (parts[2].equals(arr.get(i).path("id").asText(""))) {
+            if (ref.rawId().equals(arr.get(i).path("id").asText(""))) {
                 arr.remove(i);
                 removed = true;
             }
         }
         if (removed) {
-            writeAtomic(file, MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(root));
+            writeAtomic(ref.file(), MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(root));
         }
         return removed;
     }
@@ -500,7 +901,8 @@ public final class KourierScheduleStore {
                 item.actionMode(), item.status(), item.createdAt(), item.updatedAt(),
                 item.lastFiredAt(), next, item.fireCount(),
                 item.lastResultSessionId(), item.lastOutcomeSummary(),
-                item.sourceStore(), item.loopScope()
+                item.sourceStore(), item.loopScope(),
+                item.provider(), item.model(), item.agent(), item.thinking()
         );
     }
 

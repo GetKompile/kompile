@@ -385,7 +385,26 @@ public final class WebHarnessLauncher {
             command.add("--spring.datasource.url=jdbc:h2:file:" + dbPath
                     + ";DB_CLOSE_DELAY=-1;AUTO_RECONNECT=TRUE;AUTO_SERVER=TRUE");
         }
+        if (isCurrentProcessHttps()) {
+            Path keystore = kompileHome.resolve("certs").resolve("kompile-web.p12").toAbsolutePath().normalize();
+            if (Files.isRegularFile(keystore)) {
+                command.add("--server.ssl.enabled=true");
+                command.add("--server.ssl.key-store=" + keystore);
+                command.add("--server.ssl.key-store-type=PKCS12");
+                command.add("--server.ssl.key-store-password=kompile-web-local");
+                command.add("--server.ssl.key-alias=kompile-web");
+            }
+        }
         return command;
+    }
+
+    private static boolean isCurrentProcessHttps() {
+        String prop = System.getProperty("server.ssl.enabled");
+        if ("true".equalsIgnoreCase(prop)) {
+            return true;
+        }
+        String cmd = System.getProperty("sun.java.command", "");
+        return cmd.contains("--server.ssl.enabled=true");
     }
 
     private static String resolveJavaBinary() {
@@ -469,5 +488,76 @@ public final class WebHarnessLauncher {
             trimmed = trimmed.substring(0, trimmed.length() - 1);
         }
         return trimmed.isBlank() ? null : trimmed;
+    }
+
+    /**
+     * Rewrites a loopback sibling URL (e.g. {@code http://localhost:8085/#/inbox}) so it follows
+     * the incoming HTTP request's host (and HTTPS scheme when accessed over a non-loopback HTTPS
+     * proxy such as Tailscale Serve or a LAN reverse proxy). Explicitly configured non-loopback
+     * URLs and already-relative URLs ({@code /...}, {@code #/...}) are returned unchanged.
+     */
+    public static String rewriteLoopbackUrlForRequest(String rawUrl, String requestScheme, String requestHost) {
+        if (rawUrl == null || rawUrl.isBlank() || requestHost == null || requestHost.isBlank()) {
+            return rawUrl;
+        }
+        String trimmed = rawUrl.trim();
+        if (trimmed.startsWith("/") || trimmed.startsWith("#")) {
+            return rawUrl;
+        }
+        java.net.URI uri;
+        try {
+            uri = java.net.URI.create(trimmed);
+        } catch (IllegalArgumentException e) {
+            return rawUrl;
+        }
+        String targetHost = uri.getHost();
+        String targetScheme = uri.getScheme();
+        if (targetHost == null || targetHost.isBlank() || targetScheme == null || targetScheme.isBlank()) {
+            return rawUrl;
+        }
+        if (!isLoopbackHost(targetHost)) {
+            return rawUrl;
+        }
+        String cleanReqHost = stripBrackets(requestHost.trim());
+        boolean sameHost = cleanReqHost.equalsIgnoreCase(stripBrackets(targetHost));
+        boolean upgradeScheme = "https".equalsIgnoreCase(requestScheme) && "http".equalsIgnoreCase(targetScheme);
+        if (cleanReqHost.isEmpty() || (sameHost && !upgradeScheme)) {
+            return rawUrl;
+        }
+        String scheme = upgradeScheme ? "https" : targetScheme;
+        String formattedHost = cleanReqHost.contains(":") ? "[" + cleanReqHost + "]" : cleanReqHost;
+        StringBuilder sb = new StringBuilder();
+        sb.append(scheme).append("://").append(formattedHost);
+        if (uri.getPort() >= 0) {
+            sb.append(':').append(uri.getPort());
+        }
+        if (uri.getRawPath() != null && !uri.getRawPath().isEmpty()) {
+            sb.append(uri.getRawPath());
+        }
+        if (uri.getRawQuery() != null) {
+            sb.append('?').append(uri.getRawQuery());
+        }
+        if (uri.getRawFragment() != null) {
+            sb.append('#').append(uri.getRawFragment());
+        }
+        return sb.toString();
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        String h = stripBrackets(host).toLowerCase(Locale.ROOT);
+        if ("localhost".equals(h) || "::1".equals(h) || "0:0:0:0:0:0:0:1".equals(h)) {
+            return true;
+        }
+        return h.startsWith("127.") && h.matches("^127(\\.[0-9]{1,3}){3}$");
+    }
+
+    private static String stripBrackets(String host) {
+        if (host == null) {
+            return "";
+        }
+        if (host.startsWith("[") && host.endsWith("]") && host.length() >= 2) {
+            return host.substring(1, host.length() - 1);
+        }
+        return host;
     }
 }

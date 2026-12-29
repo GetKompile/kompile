@@ -32,6 +32,7 @@ services:
       - KOMPILE_CRAWL_URL=http://crawl-manager:8082
       - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
       - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
+      - KOMPILE_KOURIER_URL=http://kourier:8085
       - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
     networks:
       - kompile-apps
@@ -43,6 +44,7 @@ services:
       - KOMPILE_CRAWL_URL=http://crawl-manager:8082
       - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
       - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
+      - KOMPILE_KOURIER_URL=http://kourier:8085
       - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
     networks:
       - kompile-apps
@@ -56,6 +58,7 @@ services:
         set -euo pipefail
         kompile install contextual-intelligence --dir /home/kompile/.kompile
         kompile install coding-tools --dir /home/kompile/.kompile
+        kompile install kourier --dir /home/kompile/.kompile
         kompile install crawl-manager --dir /home/kompile/.kompile
         kompile install model-staging --dir /home/kompile/.kompile
         kompile install pipeline-serving --dir /home/kompile/.kompile
@@ -116,6 +119,26 @@ services:
     environment:
       - KOMPILE_CHAT_URL=http://kompile:8081
       - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
+      - KOMPILE_KOURIER_URL=http://kourier:8085
+    volumes:
+      - ${KOMPILE_WORKSPACE:-.}:/workspace
+      - kompile-home:/home/kompile/.kompile
+      - kompile-cache:/home/kompile/.cache/kompile
+    working_dir: /workspace
+    networks:
+      - kompile-apps
+
+  kourier:
+    image: ghcr.io/getkompile/kompile:${KOMPILE_TAG:-latest}
+    container_name: kompile-kourier
+    restart: unless-stopped
+    command: ["web", "--app", "kourier", "--port", "8085", "--no-open"]
+    ports:
+      - "${KOMPILE_KOURIER_PORT:-8085}:8085"
+    environment:
+      - KOMPILE_CHAT_URL=http://kompile:8081
+      - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
+      - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
     volumes:
       - ${KOMPILE_WORKSPACE:-.}:/workspace
       - kompile-home:/home/kompile/.kompile
@@ -168,6 +191,7 @@ services:
       - KOMPILE_CRAWL_MANAGER_URL=http://crawl-manager:8082
       - KOMPILE_CONTEXTUAL_INTELLIGENCE_URL=http://contextual-intelligence:8083
       - KOMPILE_CODING_TOOLS_URL=http://coding-tools:8084
+      - KOMPILE_KOURIER_URL=http://kourier:8085
       - KOMPILE_MODEL_STAGING_URL=http://model-staging:8090
     volumes:
       - ${KOMPILE_WORKSPACE:-.}:/workspace

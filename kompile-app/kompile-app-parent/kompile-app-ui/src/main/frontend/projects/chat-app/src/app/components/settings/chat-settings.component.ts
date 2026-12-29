@@ -65,7 +65,7 @@ interface ServiceEndpointsConfig {
   styleUrls: ['./chat-settings.component.css']
 })
 export class ChatSettingsComponent implements OnInit {
-  stagingUrl = 'http://localhost:8090';
+  stagingUrl = '';
   harnessMode = false;
   showModelStatus = false;
   loading = false;

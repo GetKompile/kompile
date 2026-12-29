@@ -298,8 +298,9 @@ export class AppInteropService implements OnDestroy {
   }
 
   private openExternal(url: string): void {
-    if (url && typeof window !== 'undefined' && typeof window.open === 'function') {
-      window.open(url, '_blank', 'noopener');
+    const resolved = url ? siblingUrlForBrowser(url) : '';
+    if (resolved && typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(resolved, '_blank', 'noopener');
     }
   }
 
@@ -452,7 +453,7 @@ export class AppInteropService implements OnDestroy {
     return {
       selfAppId,
       harnessMcpAvailable: false,
-      peers,
+      peers: peers.map(p => AppInteropService.linksForBrowser(p)),
       routes: {}
     };
   }

@@ -18,6 +18,7 @@ export type KompileAppId =
   | 'chat-harness'
   | 'contextual-intelligence'
   | 'coding-tools'
+  | 'kourier'
   | 'crawl-manager'
   | 'model-staging';
 
@@ -114,7 +115,10 @@ export class AppInteropService implements OnDestroy {
       .pipe(catchError(() => of(null)))
       .subscribe(topo => {
         if (topo && Array.isArray(topo.peers)) {
-          this.topologySubject.next(topo);
+          this.topologySubject.next({
+            ...topo,
+            peers: topo.peers.map(p => AppInteropService.linksForBrowser(p))
+          });
         }
       });
   }
@@ -124,6 +128,7 @@ export class AppInteropService implements OnDestroy {
     return this.http
       .post<AppLaunchResult>(`/api/interop/apps/${encodeURIComponent(appId)}/launch`, {})
       .pipe(
+        map(res => (res?.url ? AppInteropService.linksForBrowser(res) : res)),
         tap(res => {
           if (res?.ok && res.url) {
             this.patchPeerRunning(appId, res.url, res.deepLinks || {});
@@ -223,9 +228,48 @@ export class AppInteropService implements OnDestroy {
     return url;
   }
 
+  private static siblingUrlForBrowser(raw: string): string {
+    if (!raw || typeof window === 'undefined' || !window.location?.hostname) {
+      return raw;
+    }
+    try {
+      const target = new URL(raw);
+      const host = target.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+      const isLoopback = host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
+      if (!isLoopback || target.hostname.toLowerCase() === window.location.hostname.toLowerCase()) {
+        return raw;
+      }
+      target.hostname = window.location.hostname;
+      if (window.location.protocol === 'https:' && target.protocol === 'http:') {
+        const port = target.port || '80';
+        target.protocol = 'https:';
+        target.port = port;
+      }
+      return target.href.replace(/\/+$/, '');
+    } catch {
+      return raw;
+    }
+  }
+
+  private static linksForBrowser<T extends { url: string; deepLinks?: Record<string, string> }>(peer: T): T {
+    const next = { ...peer } as { url: string; deepLinks?: Record<string, string> };
+    if (peer.url) {
+      next.url = AppInteropService.siblingUrlForBrowser(peer.url);
+    }
+    if (peer.deepLinks) {
+      const deepLinks: Record<string, string> = {};
+      for (const [key, link] of Object.entries(peer.deepLinks)) {
+        deepLinks[key] = AppInteropService.siblingUrlForBrowser(link);
+      }
+      next.deepLinks = deepLinks;
+    }
+    return next as T;
+  }
+
   private openExternal(url: string): void {
-    if (url && typeof window !== 'undefined' && typeof window.open === 'function') {
-      window.open(url, '_blank', 'noopener');
+    const resolved = url ? AppInteropService.siblingUrlForBrowser(url) : '';
+    if (resolved && typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(resolved, '_blank', 'noopener');
     }
   }
 

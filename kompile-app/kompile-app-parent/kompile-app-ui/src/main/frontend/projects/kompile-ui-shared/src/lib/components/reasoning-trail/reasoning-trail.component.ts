@@ -25,6 +25,7 @@ import {
   confidenceToStrengthBand
 } from '../../services/kb-grounding.service';
 import { getRuntimeContextualIntelligenceUrl } from '../../services/config.service';
+import { siblingUrlForBrowser } from '../../services/service-endpoint-routing';
 import { StrengthBadgeComponent } from '../strength-badge/strength-badge.component';
 
 interface BreakdownSegment {
@@ -236,7 +237,7 @@ export class ReasoningTrailComponent implements OnChanges, OnDestroy {
     if (!raw) {
       return null;
     }
-    const base = raw.replace(/\/+$/, '');
+    const base = siblingUrlForBrowser(raw).replace(/\/+$/, '');
     if (typeof window !== 'undefined' && window.location && window.location.origin === base) {
       return null;
     }

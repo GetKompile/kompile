@@ -47,7 +47,7 @@ public class UnInstallMain implements Callable<Integer> {
     @CommandLine.Parameters(
             arity = "0..*",
             paramLabel = "COMPONENT",
-            description = "Companion component(s) to uninstall (e.g. local-runtime, model-staging, crawl-manager, contextual-intelligence, coding-tools, pipeline-serving).")
+            description = "Companion component(s) to uninstall (e.g. local-runtime, model-staging, crawl-manager, contextual-intelligence, coding-tools, kourier, pipeline-serving).")
     private List<String> components;
 
     @CommandLine.Option(names = {"--dir", "-d"},

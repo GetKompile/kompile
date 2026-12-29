@@ -11,6 +11,7 @@ package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -21,6 +22,9 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -70,13 +74,16 @@ public class HarnessFrontendConfigController {
         CompanionModuleDetector.Status status = moduleDetector.get();
         boolean ciInstalled = status.contextualIntelligenceInstalled();
         boolean ciRunning = status.contextualIntelligenceRunning();
-        String ciUrl = status.activeContextualIntelligenceUrl();
+        String ciUrl = forCurrentRequest(status.activeContextualIntelligenceUrl());
         boolean crawlInstalled = status.crawlManagerInstalled();
         boolean crawlRunning = status.crawlManagerRunning();
-        String crawlUrl = status.activeCrawlManagerUrl();
+        String crawlUrl = forCurrentRequest(status.activeCrawlManagerUrl());
         boolean codingInstalled = status.codingToolsInstalled();
         boolean codingRunning = status.codingToolsRunning();
-        String codingUrl = status.activeCodingToolsUrl();
+        String codingUrl = forCurrentRequest(status.activeCodingToolsUrl());
+        boolean kourierInstalled = status.kourierInstalled();
+        boolean kourierRunning = status.kourierRunning();
+        String kourierUrl = forCurrentRequest(status.activeKourierUrl());
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("appTitle", appTitle);
@@ -95,6 +102,9 @@ public class HarnessFrontendConfigController {
         body.put("codingToolsInstalled", codingInstalled);
         body.put("codingToolsRunning", codingRunning);
         body.put("codingToolsUrl", codingUrl != null ? codingUrl : "");
+        body.put("kourierInstalled", kourierInstalled);
+        body.put("kourierRunning", kourierRunning);
+        body.put("kourierUrl", kourierUrl != null ? kourierUrl : "");
         body.put("localRuntimeInstalled", status.localRuntimeInstalled());
         body.put("installedModules", status.installedModules());
         body.put("installHint", ciRunning
@@ -106,8 +116,9 @@ public class HarnessFrontendConfigController {
     }
 
     /**
-     * Ensures an installed companion module ({@code contextual-intelligence} or {@code coding-tools})
-     * is running on demand so the Web Harness header can launch companions in one click.
+     * Ensures an installed companion module ({@code contextual-intelligence}, {@code coding-tools},
+     * or {@code kourier}) is running on demand so the Web Harness header can launch companions in
+     * one click.
      */
     @PostMapping("/launch-companion/{module}")
     public ResponseEntity<Map<String, Object>> launchCompanion(@PathVariable("module") String module) {
@@ -119,23 +130,27 @@ public class HarnessFrontendConfigController {
             bad.put("module", module != null ? module : "");
             bad.put("url", "");
             bad.put("error", "Unsupported companion module '" + module
-                    + "'. Expected 'contextual-intelligence' or 'coding-tools'.");
+                    + "'. Expected 'contextual-intelligence', 'coding-tools', or 'kourier'.");
             return ResponseEntity.badRequest().body(bad);
         }
 
         WebHarnessLauncher.CompanionLaunchResult result = companionLauncher.apply(
                 normalized, WebHarnessLauncher.DEFAULT_COMPANION_LAUNCH_TIMEOUT);
+        String resolvedUrl = result.url() != null ? forCurrentRequest(result.url()) : "";
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ok", result.ok());
         body.put("started", result.started());
         body.put("module", normalized);
-        body.put("url", result.url() != null ? result.url() : "");
+        body.put("url", resolvedUrl != null ? resolvedUrl : "");
         if (CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_MODULE.equals(normalized)) {
             body.put("contextualIntelligenceRunning", result.ok());
-            body.put("contextualIntelligenceUrl", result.url() != null ? result.url() : "");
+            body.put("contextualIntelligenceUrl", resolvedUrl != null ? resolvedUrl : "");
         } else if (CompanionModuleDetector.CODING_TOOLS_MODULE.equals(normalized)) {
             body.put("codingToolsRunning", result.ok());
-            body.put("codingToolsUrl", result.url() != null ? result.url() : "");
+            body.put("codingToolsUrl", resolvedUrl != null ? resolvedUrl : "");
+        } else if (CompanionModuleDetector.KOURIER_MODULE.equals(normalized)) {
+            body.put("kourierRunning", result.ok());
+            body.put("kourierUrl", resolvedUrl != null ? resolvedUrl : "");
         }
         if (result.error() != null && !result.error().isBlank()) {
             body.put("error", result.error());
@@ -143,5 +158,17 @@ public class HarnessFrontendConfigController {
         return result.ok()
                 ? ResponseEntity.ok(body)
                 : ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
+    }
+
+    private static String forCurrentRequest(String url) {
+        if (url == null || url.isBlank()) {
+            return url;
+        }
+        RequestAttributes attrs = RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof ServletRequestAttributes sra) {
+            HttpServletRequest req = sra.getRequest();
+            return WebHarnessLauncher.rewriteLoopbackUrlForRequest(url, req.getScheme(), req.getServerName());
+        }
+        return url;
     }
 }

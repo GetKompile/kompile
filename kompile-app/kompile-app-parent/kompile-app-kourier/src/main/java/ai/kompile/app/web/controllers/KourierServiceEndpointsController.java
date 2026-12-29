@@ -11,9 +11,13 @@ package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -38,15 +42,15 @@ public class KourierServiceEndpointsController {
     @GetMapping
     public ResponseEntity<Map<String, Object>> endpoints() {
         CompanionModuleDetector.Status status = moduleDetector.get();
-        String ciUrl = status.activeContextualIntelligenceUrl();
-        String crawlUrl = status.activeCrawlManagerUrl();
-        String codingUrl = status.activeCodingToolsUrl();
-        String chatUrl = resolveChatUrl();
+        String ciUrl = forCurrentRequest(status.activeContextualIntelligenceUrl());
+        String crawlUrl = forCurrentRequest(status.activeCrawlManagerUrl());
+        String codingUrl = forCurrentRequest(status.activeCodingToolsUrl());
+        String chatUrl = forCurrentRequest(resolveChatUrl());
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("mode", "kourier");
         body.put("adminUrl", "");
-        body.put("chatUrl", chatUrl);
+        body.put("chatUrl", chatUrl != null ? chatUrl : "");
         body.put("crawlUrl", crawlUrl != null ? crawlUrl : "");
         body.put("contextualIntelligenceUrl", ciUrl != null ? ciUrl : "");
         body.put("codingToolsUrl", codingUrl != null ? codingUrl : "");
@@ -59,6 +63,54 @@ public class KourierServiceEndpointsController {
 
     @GetMapping("/dependencies/{persona}")
     public ResponseEntity<Map<String, Object>> dependency(@PathVariable String persona) {
+        if ("chat".equalsIgnoreCase(persona) || "chat-harness".equalsIgnoreCase(persona)) {
+            String chatUrl = forCurrentRequest(resolveChatUrl());
+            boolean running = chatUrl != null && !chatUrl.isBlank();
+            boolean configured = running || WebHarnessLauncher.isInstalled();
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("dependency", "chat");
+            body.put("configured", configured);
+            body.put("endpointUrl", running ? chatUrl : "");
+            body.put("reachable", running);
+            body.put("statusCode", running ? 200 : 0);
+            return ResponseEntity.ok(body);
+        }
+        if ("coding-tools".equalsIgnoreCase(persona) || "code".equalsIgnoreCase(persona)) {
+            CompanionModuleDetector.Status status = moduleDetector.get();
+            boolean running = status.codingToolsRunning();
+            String url = forCurrentRequest(status.activeCodingToolsUrl());
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("dependency", "coding-tools");
+            body.put("configured", running || status.codingToolsInstalled());
+            body.put("endpointUrl", url != null ? url : "");
+            body.put("reachable", running);
+            body.put("statusCode", running ? 200 : 0);
+            return ResponseEntity.ok(body);
+        }
+        if ("contextual-intelligence".equalsIgnoreCase(persona)) {
+            CompanionModuleDetector.Status status = moduleDetector.get();
+            boolean running = status.contextualIntelligenceRunning();
+            String url = forCurrentRequest(status.activeContextualIntelligenceUrl());
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("dependency", "contextual-intelligence");
+            body.put("configured", running || status.contextualIntelligenceInstalled());
+            body.put("endpointUrl", url != null ? url : "");
+            body.put("reachable", running);
+            body.put("statusCode", running ? 200 : 0);
+            return ResponseEntity.ok(body);
+        }
+        if ("crawl".equalsIgnoreCase(persona) || "crawl-manager".equalsIgnoreCase(persona)) {
+            CompanionModuleDetector.Status status = moduleDetector.get();
+            boolean running = status.crawlManagerRunning();
+            String url = forCurrentRequest(status.activeCrawlManagerUrl());
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("dependency", "crawl");
+            body.put("configured", running || status.crawlManagerInstalled());
+            body.put("endpointUrl", url != null ? url : "");
+            body.put("reachable", running);
+            body.put("statusCode", running ? 200 : 0);
+            return ResponseEntity.ok(body);
+        }
         boolean isKourier = "kourier".equalsIgnoreCase(persona)
                 || "inbox".equalsIgnoreCase(persona)
                 || "schedule-inbox".equalsIgnoreCase(persona);
@@ -73,7 +125,18 @@ public class KourierServiceEndpointsController {
 
     private static String resolveChatUrl() {
         String live = WebHarnessLauncher.discoverLiveUrl();
-        if (live != null && !live.isBlank()) return live;
-        return "http://localhost:8081";
+        return live != null && !live.isBlank() ? live : "";
+    }
+
+    private static String forCurrentRequest(String url) {
+        if (url == null || url.isBlank()) {
+            return url;
+        }
+        RequestAttributes attrs = RequestContextHolder.getRequestAttributes();
+        if (attrs instanceof ServletRequestAttributes sra) {
+            HttpServletRequest req = sra.getRequest();
+            return WebHarnessLauncher.rewriteLoopbackUrlForRequest(url, req.getScheme(), req.getServerName());
+        }
+        return url;
     }
 }

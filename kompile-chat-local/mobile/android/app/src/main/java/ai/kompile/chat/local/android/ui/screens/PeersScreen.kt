@@ -96,6 +96,7 @@ import kotlin.math.roundToInt
 fun PeersScreen(
     harnessVm: HarnessViewModel,
     onUsePeerModels: () -> Unit,
+    onOpenKourier: () -> Unit = {},
 ) {
     val peers by harnessVm.peers.collectAsState()
     val discovered by harnessVm.discoveredPeers.collectAsState()
@@ -118,6 +119,7 @@ fun PeersScreen(
     var peerName by remember { mutableStateOf("") }
     var peerAddress by remember { mutableStateOf("") }
     var peerFingerprint by remember { mutableStateOf("") }
+    var peerToken by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var peerChatQuery by remember { mutableStateOf("") }
 
@@ -187,6 +189,12 @@ fun PeersScreen(
                                 Spacer(Modifier.padding(2.dp))
                                 Text("Browse Peer Chats")
                             }
+                            OutlinedButton(
+                                onClick = onOpenKourier,
+                                enabled = !busy,
+                            ) {
+                                Text("Kourier Feed & Alerts")
+                            }
                             OutlinedButton(onClick = { harnessVm.initPeerIdentity() }, enabled = !busy) {
                                 Text("Init TLS Identity")
                             }
@@ -229,7 +237,12 @@ fun PeersScreen(
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Pair Peer Manually", style = MaterialTheme.typography.titleSmall)
+                        Text("Pair Peer Manually (Tailscale / LAN)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Enter a Tailscale MagicDNS hostname (e.g. fedora.tail883e56.ts.net:7337) or Tailscale/LAN IP (100.x.y.z:7337). Leave fingerprint & token blank if your peer has discovery enabled.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         OutlinedTextField(
                             value = peerName,
                             onValueChange = { peerName = it },
@@ -242,7 +255,7 @@ fun PeersScreen(
                         OutlinedTextField(
                             value = peerAddress,
                             onValueChange = { peerAddress = it },
-                            label = { Text("Address (e.g. tls://192.168.1.50:7337)") },
+                            label = { Text("Tailscale host or IP (e.g. fedora.tail883e56.ts.net:7337)") },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -251,7 +264,16 @@ fun PeersScreen(
                         OutlinedTextField(
                             value = peerFingerprint,
                             onValueChange = { peerFingerprint = it },
-                            label = { Text("SHA-256 fingerprint (optional if LAN broadcast enabled)") },
+                            label = { Text("SHA-256 fingerprint (optional if peer is discoverable)") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp),
+                        )
+                        OutlinedTextField(
+                            value = peerToken,
+                            onValueChange = { peerToken = it },
+                            label = { Text("Pairing token (optional if peer is discoverable)") },
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -259,10 +281,11 @@ fun PeersScreen(
                         )
                         Button(
                             onClick = {
-                                harnessVm.addPeer(peerName, peerAddress, peerFingerprint)
+                                harnessVm.addPeer(peerName, peerAddress, peerFingerprint, token = peerToken)
                                 peerName = ""
                                 peerAddress = ""
                                 peerFingerprint = ""
+                                peerToken = ""
                             },
                             enabled = peerName.isNotBlank() && !busy,
                         ) { Text("Add & Pair Peer") }

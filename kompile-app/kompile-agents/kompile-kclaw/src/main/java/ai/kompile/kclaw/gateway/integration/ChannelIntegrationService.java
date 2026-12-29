@@ -306,7 +306,8 @@ public final class ChannelIntegrationService {
                 : request.message();
         ChannelAdapter adapter = channelManager.getConnectionAdapter(normalizeName(name))
                 .orElseThrow(() -> new IllegalStateException("Channel connection is not running: " + name));
-        ChannelAdapter.DeliveryResult result = adapter.send(request.target(), message);
+        ChannelAdapter.DeliveryResult result = adapter.send(
+                request.target(), request.subject(), message);
         return new ChannelTestResult(result.accepted(), result.message());
     }
 

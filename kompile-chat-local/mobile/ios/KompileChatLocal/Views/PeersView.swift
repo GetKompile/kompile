@@ -89,8 +89,8 @@ struct PeersView: View {
                 }
             }
             .sheet(isPresented: $showAddPeer) {
-                AddPeerSheet { name, host, port in
-                    Task { await harnessVm.addPeer(name: name, host: host, port: port) }
+                AddPeerSheet { name, host, port, fingerprint, token in
+                    Task { await harnessVm.addPeer(name: name, host: host, port: port, fingerprint: fingerprint, token: token) }
                 }
             }
             .sheet(isPresented: Binding(
@@ -116,6 +116,25 @@ struct PeersView: View {
 
     @ViewBuilder
     private var peersListSection: some View {
+        Section("Kourier Peer Feed & Alerts") {
+            NavigationLink {
+                KourierView()
+            } label: {
+                HStack {
+                    Label("Open Kourier Events, Inbox & Reminders", systemImage: "bell.badge.fill")
+                    Spacer()
+                    if harnessVm.kourierSnapshot.unreadCount > 0 {
+                        Text("\(harnessVm.kourierSnapshot.unreadCount)")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.red)
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                    }
+                }
+            }
+        }
         Section("Peer Status") {
             Text(harnessVm.peerStatusSummary).font(.caption)
         }
@@ -341,7 +360,7 @@ struct PeersView: View {
     }
 }
 
-private struct PeerChatTranscriptSheet: View {
+struct PeerChatTranscriptSheet: View {
     @EnvironmentObject var harnessVm: HarnessViewModel
     @Environment(\.dismiss) private var dismiss
 
@@ -711,33 +730,51 @@ private struct PeerRemoteComputerSheet: View {
 }
 
 private struct AddPeerSheet: View {
-    let onAdd: (String, String, Int) -> Void
+    let onAdd: (String, String, Int, String, String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var host = ""
-    @State private var port = "8742"
+    @State private var port = "7337"
+    @State private var fingerprint = ""
+    @State private var token = ""
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Peer name", text: $name)
-                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                TextField("Host / IP", text: $host)
-                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                TextField("Port", text: $port)
-                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                    .keyboardType(.numberPad)
+                Section("Tailscale / LAN Peer Address") {
+                    TextField("Peer name (e.g. workstation)", text: $name)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    TextField("Host or Tailscale IP (e.g. fedora.tail883e56.ts.net)", text: $host)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                    TextField("Port (default 7337)", text: $port)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .keyboardType(.numberPad)
+                }
+                Section {
+                    TextField("SHA-256 fingerprint (optional if discoverable)", text: $fingerprint)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    SecureField("Pairing token (optional if discoverable)", text: $token)
+                } header: {
+                    Text("TLS Pinning (Optional)")
+                } footer: {
+                    Text("Connects directly over encrypted mTLS (works over Tailscale MagicDNS, 100.x.y.z IPs, or LAN). Leave fingerprint & token blank if your desktop peer has discovery enabled.")
+                }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Add Desktop Peer")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
-                        onAdd(name, host, Int(port) ?? 8742)
+                    Button("Add & Pair") {
+                        onAdd(name, host, Int(port) ?? 7337, fingerprint, token)
                         dismiss()
                     }
-                    .disabled(name.isEmpty || host.isEmpty)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }

@@ -172,6 +172,125 @@ struct HarnessPeer: Identifiable, Equatable, Codable {
     let port: Int
     let status: String
     let allowHostControl: Bool
+    var address: String = ""
+    var fingerprint: String = ""
+    var remoteHostname: String = ""
+}
+
+// MARK: - Embedded Kourier Models
+
+struct HarnessKourierPeer: Identifiable, Equatable, Codable {
+    var id: String { peer }
+    let peer: String
+    let reachable: Bool
+    let inboundOnly: Bool
+    let address: String
+    let hostname: String
+    let error: String
+    let eventCount: Int
+    let blockedCount: Int
+    let scheduleCount: Int
+    let alertCount: Int
+}
+
+struct HarnessKourierEvent: Identifiable, Equatable, Codable {
+    var id: String { eventId }
+    let eventId: String
+    let peer: String
+    let sessionId: String
+    let source: String
+    let sourceDisplayName: String
+    let workingDirectory: String
+    let projectName: String
+    let title: String
+    let status: String
+    let blockedKind: String
+    let blockedReason: String
+    let summary: String
+    let timestampMs: Int64
+    let model: String
+    let agent: String
+}
+
+struct HarnessKourierInboxItem: Identifiable, Equatable, Codable {
+    let id: String
+    let peer: String
+    let kind: String
+    let priority: String
+    let title: String
+    let body: String
+    let timestampMs: Int64
+    let triageState: String
+    let snoozeUntilMs: Int64
+    let sessionId: String
+    let source: String
+    let workingDirectory: String
+    let projectName: String
+    let agent: String
+    let blockedKind: String
+    let blockedReason: String
+    let messageId: String
+    let scheduleId: String
+    let actionable: Bool
+}
+
+struct HarnessKourierSchedule: Identifiable, Equatable, Codable {
+    let id: String
+    let title: String
+    let kind: String
+    let scheduleType: String
+    let dueAt: String
+    let schedule: String
+    let timezone: String
+    let targetPeer: String
+    let workingDirectory: String
+    let targetSessionId: String
+    let prompt: String
+    let actionMode: String
+    let status: String
+    let nextFireAt: String
+    let lastFiredAt: String
+    let fireCount: Int
+    let lastOutcomeSummary: String
+    let provider: String
+    let model: String
+    let agent: String
+    let thinking: String
+}
+
+struct HarnessKourierRun: Identifiable, Equatable, Codable {
+    var id: String { runId }
+    let runId: String
+    let scheduleId: String
+    let scheduleTitle: String
+    let peer: String
+    let firedAtMs: Int64
+    let status: String
+    let sessionId: String
+    let summary: String
+    let error: String
+}
+
+struct HarnessKourierModel: Identifiable, Equatable, Codable {
+    let id: String
+    let name: String
+    let peer: String
+    let provider: String
+    let model: String
+}
+
+struct HarnessKourierSnapshot: Equatable, Codable {
+    var generatedAtMs: Int64 = 0
+    var connectedPeerCount: Int = 0
+    var totalPeerCount: Int = 0
+    var liveCount: Int = 0
+    var blockedCount: Int = 0
+    var unreadCount: Int = 0
+    var peers: [HarnessKourierPeer] = []
+    var events: [HarnessKourierEvent] = []
+    var inbox: [HarnessKourierInboxItem] = []
+    var schedules: [HarnessKourierSchedule] = []
+    var runs: [HarnessKourierRun] = []
 }
 
 struct HarnessPeerArtifact: Identifiable, Equatable, Codable {
@@ -697,6 +816,90 @@ protocol MobileHarnessGateway {
     func clearStorageCaches() async -> Result<String, Error>
     func clearStorageTmp() async -> Result<String, Error>
     func saveStorageConfig(gcRetentionDays: Int, logRetentionDays: Int) async -> Result<Void, Error>
+}
+
+extension MobileHarnessGateway {
+    func addPeer(name: String, host: String, port: Int, fingerprint: String, token: String) async -> Result<Void, Error> {
+        let normalized = KompileHarnessGateway.normalizePeerAddress(hostOrAddress: host, port: port)
+        var params: [String: Any] = [
+            "action": "add",
+            "peer": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "address": normalized,
+            "confirmed": true
+        ]
+        let fp = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fp.isEmpty { params["fingerprint"] = fp }
+        let tok = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty { params["token"] = tok }
+        let res = await callRaw(method: "peer.execute", params: params)
+        if (res["ok"] as? Bool) == false {
+            return .failure(HarnessGatewayError.rpcFailed((res["error"] as? String) ?? "Failed to pair peer"))
+        }
+        return .success(())
+    }
+
+    func fetchKourierSnapshot(peer: String = "all", limit: Int = 120) async -> Result<HarnessKourierSnapshot, Error> {
+        let res = await callRaw(method: "kourier.snapshot", params: ["peer": peer, "limit": limit])
+        if (res["ok"] as? Bool) == false {
+            return .failure(HarnessGatewayError.rpcFailed((res["error"] as? String) ?? "Kourier snapshot failed"))
+        }
+        return .success(KompileHarnessGateway.parseKourierSnapshot(res))
+    }
+
+    func fetchKourierModels(peer: String = "all") async -> [HarnessKourierModel] {
+        let res = await callRaw(method: "kourier.models", params: ["peer": peer])
+        return KompileHarnessGateway.parseKourierModels(res)
+    }
+
+    func upsertKourierSchedule(payload: [String: Any], previousPeer: String = "") async -> Result<Void, Error> {
+        var req = payload
+        if !previousPeer.isEmpty { req["previousPeer"] = previousPeer }
+        let res = await callRaw(method: "kourier.schedule_upsert", params: req)
+        if (res["ok"] as? Bool) == false {
+            return .failure(HarnessGatewayError.rpcFailed((res["error"] as? String) ?? "Schedule save failed"))
+        }
+        return .success(())
+    }
+
+    func actionKourierSchedule(peer: String, scheduleId: String, action: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "kourier.schedule_action", params: [
+            "peer": peer.isEmpty ? "local" : peer,
+            "scheduleId": scheduleId,
+            "scheduleAction": action
+        ])
+        if (res["ok"] as? Bool) == false {
+            return .failure(HarnessGatewayError.rpcFailed((res["error"] as? String) ?? "Schedule action failed"))
+        }
+        return .success(())
+    }
+
+    func ackKourierInbox(peer: String, itemId: String, messageId: String, state: String, snoozeUntilMs: Int64) async -> Result<Void, Error> {
+        var params: [String: Any] = [
+            "peer": peer,
+            "itemId": itemId,
+            "state": state,
+            "snoozeUntilMs": snoozeUntilMs
+        ]
+        if !messageId.isEmpty { params["messageId"] = messageId }
+        let res = await callRaw(method: "kourier.inbox_ack", params: params)
+        if (res["ok"] as? Bool) == false {
+            return .failure(HarnessGatewayError.rpcFailed((res["error"] as? String) ?? "Inbox update failed"))
+        }
+        return .success(())
+    }
+
+    func sendKourierSessionPrompt(peer: String, sessionId: String, prompt: String, source: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "kourier.session_prompt", params: [
+            "peer": peer,
+            "sessionId": sessionId,
+            "prompt": prompt,
+            "source": source.isEmpty ? "kompile" : source
+        ])
+        if (res["ok"] as? Bool) == false {
+            return .failure(HarnessGatewayError.rpcFailed((res["error"] as? String) ?? "Prompt send failed"))
+        }
+        return .success(())
+    }
 }
 
 // MARK: - Embedded AOT Implementation
@@ -1379,20 +1582,22 @@ final class KompileHarnessGateway: MobileHarnessGateway {
     }
 
     func addPeer(name: String, host: String, port: Int) async -> Result<Void, Error> {
-        return Self.voidResult(await callRaw(method: "peer.execute", params: [
-            "action": "add",
-            "name": name,
-            "host": host,
-            "port": port
-        ]))
+        return await addPeer(name: name, host: host, port: port, fingerprint: "", token: "")
     }
 
     func removePeer(name: String) async -> Result<Void, Error> {
-        return Self.voidResult(await callRaw(method: "peer.execute", params: ["action": "remove", "name": name]))
+        return Self.voidResult(await callRaw(method: "peer.execute", params: [
+            "action": "remove",
+            "peer": name,
+            "confirmed": true
+        ]))
     }
 
     func testPeer(name: String) async -> Result<String, Error> {
-        return Self.messageResult(await callRaw(method: "peer.execute", params: ["action": "test", "name": name]), fallback: "Peer reachable.")
+        return Self.messageResult(await callRaw(method: "peer.execute", params: [
+            "action": "status",
+            "peer": name
+        ]), fallback: "Peer reachable.")
     }
 
     func discoverPeers() async -> [HarnessPeer] {
@@ -1948,14 +2153,185 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         )
     }
 
+    static func normalizePeerAddress(hostOrAddress: String, port: Int = 7337) -> String {
+        let trimmed = hostOrAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let safePort = port > 0 ? port : 7337
+        var body = trimmed
+        for prefix in ["tls://", "https://", "http://"] {
+            if body.hasPrefix(prefix) {
+                body = String(body.dropFirst(prefix.count))
+                break
+            }
+        }
+        while body.hasSuffix("/") { body.removeLast() }
+        guard !body.isEmpty else { return "" }
+        if body.hasPrefix("[") {
+            if let close = body.firstIndex(of: "]") {
+                let after = body.index(after: close)
+                if after < body.endIndex && body[after] == ":" {
+                    return "tls://\(body)"
+                }
+            }
+            return "tls://\(body):\(safePort)"
+        }
+        let colons = body.filter { $0 == ":" }.count
+        if colons == 1 {
+            return "tls://\(body)"
+        } else if colons > 1 {
+            return "tls://[\(body)]:\(safePort)"
+        }
+        return "tls://\(body):\(safePort)"
+    }
+
     private static func parsePeer(_ item: [String: Any]) -> HarnessPeer {
-        HarnessPeer(
+        let rawAddress = str(item, "address")
+        var parsedHost = str(item, "host")
+        var parsedPort = int(item, "port", fallback: 7337)
+        if parsedHost.isEmpty && !rawAddress.isEmpty {
+            let normalized = normalizePeerAddress(hostOrAddress: rawAddress, port: 7337)
+            if let comps = URLComponents(string: normalized) {
+                parsedHost = comps.host ?? rawAddress
+                if let p = comps.port, p > 0 { parsedPort = p }
+            } else {
+                parsedHost = rawAddress
+            }
+        }
+        return HarnessPeer(
             name: str(item, "name"),
-            host: str(item, "host"),
-            port: int(item, "port", fallback: 8742),
-            status: str(item, "status", fallback: "configured"),
-            allowHostControl: (item["allowHostControl"] as? Bool) ?? false
+            host: parsedHost,
+            port: parsedPort,
+            status: str(item, "status", fallback: (item["inboundOnly"] as? Bool) == true ? "inbound-only" : "paired"),
+            allowHostControl: (item["allowHostControl"] as? Bool) ?? false,
+            address: rawAddress,
+            fingerprint: str(item, "fingerprint"),
+            remoteHostname: str(item, "remoteHostname")
         )
+    }
+
+    static func parseKourierSnapshot(_ data: [String: Any]) -> HarnessKourierSnapshot {
+        let peers = ((data["peers"] as? [[String: Any]]) ?? []).map { p in
+            HarnessKourierPeer(
+                peer: str(p, "peer"),
+                reachable: (p["reachable"] as? Bool) ?? false,
+                inboundOnly: (p["inboundOnly"] as? Bool) ?? false,
+                address: str(p, "address"),
+                hostname: str(p, "hostname"),
+                error: str(p, "error"),
+                eventCount: int(p, "eventCount", fallback: 0),
+                blockedCount: int(p, "blockedCount", fallback: 0),
+                scheduleCount: int(p, "scheduleCount", fallback: 0),
+                alertCount: int(p, "alertCount", fallback: 0)
+            )
+        }
+        let events = ((data["events"] as? [[String: Any]]) ?? []).map { e in
+            let eid = str(e, "eventId")
+            return HarnessKourierEvent(
+                eventId: eid.isEmpty ? "\(str(e, "peer")):\(str(e, "sessionId")):\(int64(e, "timestampMs"))" : eid,
+                peer: str(e, "peer"),
+                sessionId: str(e, "sessionId"),
+                source: str(e, "source", fallback: "kompile"),
+                sourceDisplayName: str(e, "sourceDisplayName"),
+                workingDirectory: str(e, "workingDirectory"),
+                projectName: str(e, "projectName"),
+                title: str(e, "title"),
+                status: str(e, "status", fallback: "ACTIVE"),
+                blockedKind: str(e, "blockedKind", fallback: "NONE"),
+                blockedReason: str(e, "blockedReason"),
+                summary: str(e, "summary"),
+                timestampMs: int64(e, "timestampMs"),
+                model: str(e, "model"),
+                agent: str(e, "agent")
+            )
+        }
+        let inbox = ((data["inbox"] as? [[String: Any]]) ?? []).map { i in
+            HarnessKourierInboxItem(
+                id: str(i, "id"),
+                peer: str(i, "peer"),
+                kind: str(i, "kind", fallback: "REMINDER_FIRED"),
+                priority: str(i, "priority", fallback: "NORMAL"),
+                title: str(i, "title"),
+                body: str(i, "body"),
+                timestampMs: int64(i, "timestampMs"),
+                triageState: str(i, "triageState", fallback: "UNREAD"),
+                snoozeUntilMs: int64(i, "snoozeUntilMs"),
+                sessionId: str(i, "sessionId"),
+                source: str(i, "source", fallback: "kompile"),
+                workingDirectory: str(i, "workingDirectory"),
+                projectName: str(i, "projectName"),
+                agent: str(i, "agent"),
+                blockedKind: str(i, "blockedKind", fallback: "NONE"),
+                blockedReason: str(i, "blockedReason"),
+                messageId: str(i, "messageId"),
+                scheduleId: str(i, "scheduleId"),
+                actionable: (i["actionable"] as? Bool) ?? false
+            )
+        }
+        let schedules = ((data["schedules"] as? [[String: Any]]) ?? []).map { s in
+            HarnessKourierSchedule(
+                id: str(s, "id"),
+                title: str(s, "title"),
+                kind: str(s, "kind", fallback: "REMINDER"),
+                scheduleType: str(s, "scheduleType", fallback: "INTERVAL"),
+                dueAt: str(s, "dueAt"),
+                schedule: str(s, "schedule"),
+                timezone: str(s, "timezone", fallback: "UTC"),
+                targetPeer: str(s, "targetPeer", fallback: "local"),
+                workingDirectory: str(s, "workingDirectory"),
+                targetSessionId: str(s, "targetSessionId"),
+                prompt: str(s, "prompt"),
+                actionMode: str(s, "actionMode", fallback: "NOTIFY_INBOX"),
+                status: str(s, "status", fallback: "ACTIVE"),
+                nextFireAt: str(s, "nextFireAt"),
+                lastFiredAt: str(s, "lastFiredAt"),
+                fireCount: int(s, "fireCount", fallback: 0),
+                lastOutcomeSummary: str(s, "lastOutcomeSummary"),
+                provider: str(s, "provider"),
+                model: str(s, "model"),
+                agent: str(s, "agent"),
+                thinking: str(s, "thinking")
+            )
+        }
+        let runs = ((data["runs"] as? [[String: Any]]) ?? []).map { r in
+            HarnessKourierRun(
+                runId: str(r, "runId"),
+                scheduleId: str(r, "scheduleId"),
+                scheduleTitle: str(r, "scheduleTitle"),
+                peer: str(r, "peer"),
+                firedAtMs: int64(r, "firedAtMs"),
+                status: str(r, "status"),
+                sessionId: str(r, "sessionId"),
+                summary: str(r, "summary"),
+                error: str(r, "error")
+            )
+        }
+        return HarnessKourierSnapshot(
+            generatedAtMs: int64(data, "generatedAtMs"),
+            connectedPeerCount: int(data, "connectedPeerCount", fallback: 0),
+            totalPeerCount: int(data, "totalPeerCount", fallback: peers.count),
+            liveCount: int(data, "liveCount", fallback: 0),
+            blockedCount: int(data, "blockedCount", fallback: 0),
+            unreadCount: int(data, "unreadCount", fallback: 0),
+            peers: peers,
+            events: events,
+            inbox: inbox,
+            schedules: schedules,
+            runs: runs
+        )
+    }
+
+    static func parseKourierModels(_ data: [String: Any]) -> [HarnessKourierModel] {
+        return ((data["models"] as? [[String: Any]]) ?? []).compactMap { m in
+            let id = str(m, "id")
+            guard !id.isEmpty else { return nil }
+            return HarnessKourierModel(
+                id: id,
+                name: str(m, "name", fallback: id),
+                peer: str(m, "peer"),
+                provider: str(m, "provider", fallback: "kompile-peer"),
+                model: str(m, "model", fallback: id)
+            )
+        }
     }
 
     static func parsePeerChatsResponse(_ data: [String: Any]) -> HarnessPeerChatsResponse {

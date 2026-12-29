@@ -17,6 +17,10 @@ struct KompileChatLocalApp: App {
                 .environmentObject(harnessViewModel)
                 .onAppear {
                     inferenceRouter.configure(settings: appSettings)
+                    KourierNotificationService.shared.installDelegateIfNeeded()
+                    KourierNotificationService.shared.registerBackgroundRefresh {
+                        await harnessViewModel.performBackgroundKourierRefresh()
+                    }
                 }
         }
     }

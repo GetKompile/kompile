@@ -22,7 +22,19 @@ export type ScheduleActionMode = 'NOTIFY_INBOX' | 'RUN_PROMPT';
 export type ScheduleStatus = 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'FAILED';
 export type InboxItemKind = 'BLOCKED_AGENT' | 'CONCLUDED_AGENT' | 'PEER_MESSAGE' | 'CHANNEL_INBOX' | 'REMINDER_FIRED' | 'SCHEDULE_RUN';
 export type TriageState = 'UNREAD' | 'READ' | 'ACKED' | 'SNOOZED' | 'ARCHIVED';
-export type CalendarEntryKind = 'REMINDER' | 'RECURRING_TASK' | 'AGENT_CONCLUDED' | 'AGENT_BLOCKED' | 'SCHEDULE_RUN';
+export type CalendarEntryKind = 'REMINDER' | 'RECURRING_TASK' | 'AGENT_ACTIVE' | 'AGENT_CONCLUDED' | 'AGENT_BLOCKED' | 'SCHEDULE_RUN';
+
+export interface ChatPickerOption {
+  peer: string;
+  sessionId: string;
+  source: string;
+  sourceDisplayName: string;
+  title: string;
+  workingDirectory?: string | null;
+  projectName?: string | null;
+  status: AgentStatus;
+  timestampMs: number;
+}
 
 export interface AgentEvent {
   eventId: string;
@@ -43,6 +55,45 @@ export interface AgentEvent {
   model?: string | null;
   agent?: string | null;
   fingerprint?: string | null;
+  activeReason?: string | null;
+  activeTool?: string | null;
+  runningProcesses?: number;
+}
+
+export interface TailToolCall {
+  callId?: string | null;
+  tool: string;
+  input?: string | null;
+  status?: string | null;
+  ok?: boolean | null;
+  preview?: string | null;
+  error?: string | null;
+}
+
+export interface TailTurn {
+  role: string;
+  content?: string | null;
+  thinking?: string | null;
+  toolUses?: TailToolCall[] | null;
+  timestamp?: string | null;
+  streaming?: boolean;
+  inProgress?: boolean;
+}
+
+export interface SessionTailSnapshot {
+  peer: string;
+  source: string;
+  sourceDisplayName: string;
+  sessionId: string;
+  title: string;
+  workingDirectory?: string | null;
+  active: boolean;
+  activeReason?: string | null;
+  fingerprint?: string | null;
+  lastModifiedMs: number;
+  totalTurns: number;
+  turns: TailTurn[];
+  error?: string | null;
 }
 
 export interface ScheduleItem {
@@ -68,6 +119,28 @@ export interface ScheduleItem {
   lastOutcomeSummary?: string | null;
   sourceStore?: string | null;
   loopScope?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  agent?: string | null;
+  thinking?: string | null;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  provider?: string | null;
+  peer?: string | null;
+  source: string;
+  serving: boolean;
+}
+
+export interface ModelCatalogResponse {
+  defaultProvider?: string | null;
+  defaultModel?: string | null;
+  defaultAgent?: string | null;
+  models: ModelOption[];
+  providers: string[];
+  agents: string[];
 }
 
 export interface ScheduleRunRecord {
@@ -244,6 +317,76 @@ export class KourierService implements OnDestroy {
     return this.http.get<AgentEvent[]>('/api/kourier/events', { params });
   }
 
+  getChats(peers?: string[]): Observable<ChatPickerOption[]> {
+    let params = new HttpParams();
+    if (peers && peers.length > 0) params = params.set('peers', peers.join(','));
+    return this.http.get<ChatPickerOption[]>('/api/kourier/chats', { params });
+  }
+
+  getSessionTail(peer: string, source: string, sessionId: string, limit = 20): Observable<SessionTailSnapshot> {
+    const params = new HttpParams()
+      .set('peer', peer || 'local')
+      .set('source', source || 'kompile')
+      .set('sessionId', sessionId)
+      .set('limit', String(limit));
+    return this.http.get<SessionTailSnapshot>('/api/kourier/sessions/tail', { params });
+  }
+
+  streamSessionTail(peer: string, source: string, sessionId: string, limit = 20): Observable<SessionTailSnapshot> {
+    return new Observable<SessionTailSnapshot>(observer => {
+      if (typeof EventSource === 'undefined') {
+        const sub = this.getSessionTail(peer, source, sessionId, limit).subscribe(observer);
+        return () => sub.unsubscribe();
+      }
+      const params = new URLSearchParams({
+        peer: peer || 'local',
+        source: source || 'kompile',
+        sessionId,
+        limit: String(limit)
+      });
+      let es: EventSource | null = null;
+      let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let closed = false;
+
+      const connect = () => {
+        if (closed) return;
+        this.zone.runOutsideAngular(() => {
+          es = new EventSource(`/api/kourier/sessions/tail/stream?${params.toString()}`);
+          es.addEventListener('tail-snapshot', (ev: MessageEvent) => {
+            this.zone.run(() => {
+              try {
+                observer.next(JSON.parse(ev.data) as SessionTailSnapshot);
+              } catch {
+                // ignore malformed frame
+              }
+            });
+          });
+          es.addEventListener('tail-reconnect', () => {
+            es?.close();
+            es = null;
+            if (!closed) {
+              reconnectTimer = setTimeout(connect, 500);
+            }
+          });
+          es.onerror = () => {
+            es?.close();
+            es = null;
+            if (!closed) {
+              reconnectTimer = setTimeout(connect, 3000);
+            }
+          };
+        });
+      };
+
+      connect();
+      return () => {
+        closed = true;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        if (es) es.close();
+      };
+    });
+  }
+
   getInbox(peers?: string[], kind?: string, includeArchived = false, query?: string): Observable<InboxItem[]> {
     let params = new HttpParams();
     if (peers && peers.length > 0) params = params.set('peers', peers.join(','));
@@ -287,14 +430,22 @@ export class KourierService implements OnDestroy {
     return this.http.get<CalendarEntry[]>('/api/kourier/calendar', { params });
   }
 
+  getModels(): Observable<ModelCatalogResponse> {
+    return this.http.get<ModelCatalogResponse>('/api/kourier/models');
+  }
+
   getSchedules(peers?: string[]): Observable<ScheduleItem[]> {
     let params = new HttpParams();
     if (peers && peers.length > 0) params = params.set('peers', peers.join(','));
     return this.http.get<ScheduleItem[]>('/api/kourier/schedules', { params });
   }
 
-  upsertSchedule(item: ScheduleItem): Observable<ScheduleItem> {
-    return this.http.post<ScheduleItem>('/api/kourier/schedules', item);
+  upsertSchedule(item: ScheduleItem, previousPeer?: string | null): Observable<ScheduleItem> {
+    let params = new HttpParams();
+    if (previousPeer && previousPeer.trim()) {
+      params = params.set('previousPeer', previousPeer.trim());
+    }
+    return this.http.post<ScheduleItem>('/api/kourier/schedules', item, { params });
   }
 
   scheduleAction(id: string, peer: string, action: 'pause' | 'resume' | 'complete' | 'delete' | 'run-now'): Observable<any> {

@@ -9,6 +9,7 @@
 #   ./redeploy.sh --local-runtime          # backend-coupled local runtime companion jar
 #   ./redeploy.sh --contextual-intelligence # standalone Graphs, Ontologies & Reasoning app (:8083)
 #   ./redeploy.sh --coding-tools            # standalone Coding Tools PR/Diff Reviewer app (:8084)
+#   ./redeploy.sh --kourier                 # standalone Kourier Scheduling & Shared Inbox app (:8085)
 #   ./redeploy.sh --model-staging           # standalone Model Staging service & UI (:8090)
 #   ./redeploy.sh --chat --serving         # installed lane, add chat/serving
 #   ./redeploy.sh --all                    # cli + chat + serving
@@ -70,6 +71,7 @@ DO_CHAT_HARNESS=false
 DO_LOCAL_RUNTIME=false
 DO_CONTEXTUAL_INTELLIGENCE=false
 DO_CODING_TOOLS=false
+DO_KOURIER=false
 DO_MODEL_STAGING=false
 DO_CHAT=false
 DO_SERVING=false
@@ -94,6 +96,7 @@ while [ $# -gt 0 ]; do
         --local-runtime) DO_LOCAL_RUNTIME=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --contextual-intelligence) DO_CONTEXTUAL_INTELLIGENCE=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --coding-tools)  DO_CODING_TOOLS=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
+        --kourier)       DO_KOURIER=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --model-staging) DO_MODEL_STAGING=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --chat)          DO_CHAT=true; EXPLICIT_SCOPE=true; shift ;;
         --serving)       DO_SERVING=true; EXPLICIT_SCOPE=true; shift ;;
@@ -236,6 +239,11 @@ if [ "${DO_CODING_TOOLS}" = true ]; then
         "kompile-app/kompile-app-parent/kompile-app-coding-tools/target|*-exec.jar|kompile-coding-tools.jar|server-agnostic"
     )
 fi
+if [ "${DO_KOURIER}" = true ]; then
+    JAR_SPECS+=(
+        "kompile-app/kompile-app-parent/kompile-app-kourier/target|*-exec.jar|kompile-kourier.jar|server-agnostic"
+    )
+fi
 if [ "${DO_MODEL_STAGING}" = true ]; then
     JAR_SPECS+=(
         "kompile-app/kompile-models/kompile-model-staging/target|*-exec.jar|kompile-model-staging.jar|server"
@@ -263,7 +271,7 @@ echo "  Repo:        ${REPO}"
 echo "  Install:     ${INSTALL_DIR}"
 echo "  Backend:     ${BACKEND_PROFILE:-cpu (none)}  →  ${ND4J_BACKEND:-<no nd4j>}"
 [ "${LANE_SWITCH}" = true ] && echo "  ⚠ lane switch: installed lane is ${INSTALLED_PROFILE}; pass --allow-lane-switch if intended" && exit 1
-echo "  Scope:       cli=$DO_CLI harness=$DO_HARNESS chat-harness=$DO_CHAT_HARNESS local-runtime=$DO_LOCAL_RUNTIME contextual-intelligence=$DO_CONTEXTUAL_INTELLIGENCE coding-tools=$DO_CODING_TOOLS model-staging=$DO_MODEL_STAGING chat=$DO_CHAT serving=$DO_SERVING"
+echo "  Scope:       cli=$DO_CLI harness=$DO_HARNESS chat-harness=$DO_CHAT_HARNESS local-runtime=$DO_LOCAL_RUNTIME contextual-intelligence=$DO_CONTEXTUAL_INTELLIGENCE coding-tools=$DO_CODING_TOOLS kourier=$DO_KOURIER model-staging=$DO_MODEL_STAGING chat=$DO_CHAT serving=$DO_SERVING"
 echo ""
 
 # ── Module derivation ────────────────────────────────────────────────────────
@@ -653,6 +661,29 @@ CTEOF
     chmod 755 "${CT_LAUNCHER_TMP}"
     mv -f "${CT_LAUNCHER_TMP}" "${CT_LAUNCHER}"
     echo "  deployed: ${CT_LAUNCHER} (launcher script)"
+fi
+
+if [ "${DO_KOURIER}" = true ]; then
+    KR_LAUNCHER="${INSTALL_DIR}/bin/kompile-kourier"
+    KR_LAUNCHER_TMP="${INSTALL_DIR}/bin/.kompile-kourier.tmp.$$"
+    cat > "${KR_LAUNCHER_TMP}" << 'KREOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-kourier.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install kourier" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_KOURIER_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+KREOF
+    chmod 755 "${KR_LAUNCHER_TMP}"
+    mv -f "${KR_LAUNCHER_TMP}" "${KR_LAUNCHER}"
+    echo "  deployed: ${KR_LAUNCHER} (launcher script)"
 fi
 
 if [ "${DO_MODEL_STAGING}" = true ]; then

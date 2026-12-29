@@ -37,6 +37,7 @@ import {
 } from '../pr-diff-viewer/pr-diff-viewer.component';
 import { FileContextPanelComponent } from '../file-context-panel/file-context-panel.component';
 import { DiffIndexEntry, DiffIndexService } from '@shared/services/diff-index.service';
+import { siblingUrlForBrowser } from '@shared/services/service-endpoint-routing';
 import { TranscriptContextPaneComponent } from '@shared/components/transcript-context-pane/transcript-context-pane.component';
 
 @Component({
@@ -737,7 +738,7 @@ export class PrDetailComponent implements OnInit, OnDestroy {
 
   openInWebChat(): void {
     if (!this.detail?.webChatUrl) return;
-    const base = this.detail.webChatUrl.replace(/\/+$/, '');
+    const base = siblingUrlForBrowser(this.detail.webChatUrl).replace(/\/+$/, '');
     window.open(`${base}/#/chat?session=${encodeURIComponent(this.sessionId)}`, '_blank', 'noopener');
   }
 

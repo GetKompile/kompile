@@ -74,4 +74,47 @@ class AppInteropControllerTest {
         assertEquals(HttpStatus.BAD_REQUEST, bad.getStatusCode());
         assertFalse(bad.getBody().ok());
     }
+
+    @Test
+    void rewritesPeerAndLaunchUrlsRelativeToIncomingRequestHostAndScheme() {
+        CompanionModuleDetector.Status status = new CompanionModuleDetector.Status(
+                false, false, null, CompanionModuleDetector.Source.NONE,
+                true,
+                false, false, null, CompanionModuleDetector.Source.NONE,
+                false, false, null, CompanionModuleDetector.Source.NONE,
+                true, true, "http://localhost:8085", CompanionModuleDetector.Source.MANAGED_INSTANCE
+        );
+        AppInteropRegistry registry = new AppInteropRegistry(
+                () -> status,
+                () -> "http://localhost:8081",
+                () -> true,
+                () -> true
+        );
+        AppInteropController controller = new AppInteropController(
+                registry,
+                (app, timeout) -> AppLaunchResult.running(app, "http://localhost:8085", true),
+                "chat-harness"
+        );
+
+        var req = new org.springframework.mock.web.MockHttpServletRequest();
+        req.setScheme("https");
+        req.setServerName("kompile.tailnet.ts.net");
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(req));
+        try {
+            InteropTopology topo = controller.topology().getBody();
+            assertNotNull(topo);
+            AppPeerStatus kourier = topo.peer(KompileAppId.KOURIER);
+            assertNotNull(kourier);
+            assertEquals("https://kompile.tailnet.ts.net:8085", kourier.url());
+            assertEquals("https://kompile.tailnet.ts.net:8085/#/inbox", kourier.deepLinks().get("home"));
+
+            AppLaunchResult launched = controller.launch("kourier").getBody();
+            assertNotNull(launched);
+            assertEquals("https://kompile.tailnet.ts.net:8085", launched.url());
+            assertEquals("https://kompile.tailnet.ts.net:8085/#/calendar", launched.deepLinks().get("calendar"));
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+    }
 }

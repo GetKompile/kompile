@@ -115,5 +115,19 @@ class AppInteropRegistryTest {
         assertEquals("", endpoints.get("contextualIntelligenceUrl"));
         assertEquals("", endpoints.get("codingToolsUrl"));
         assertEquals("http://localhost:8090", endpoints.get("stagingUrl"));
+
+        // Non-localhost and HTTPS requests must receive request-relative host URLs, never hardcoded localhost.
+        AppInteropRegistry.InteropTopology lanTopo = topology.forRequest("http", "192.168.1.42");
+        assertEquals("http://192.168.1.42:37151", lanTopo.peer(KompileAppId.CHAT_HARNESS).url());
+        assertEquals("http://192.168.1.42:37151/#/settings",
+                lanTopo.peer(KompileAppId.CHAT_HARNESS).deepLinks().get("settings"));
+        assertEquals("http://192.168.1.42:8090/catalog",
+                lanTopo.peer(KompileAppId.MODEL_STAGING).deepLinks().get("catalog"));
+
+        AppInteropRegistry.AppLaunchResult tlsLaunch = AppInteropRegistry.AppLaunchResult
+                .running(KompileAppId.KOURIER, "http://localhost:8085", true)
+                .forRequest("https", "kompile.tail123.ts.net");
+        assertEquals("https://kompile.tail123.ts.net:8085", tlsLaunch.url());
+        assertEquals("https://kompile.tail123.ts.net:8085/#/inbox", tlsLaunch.deepLinks().get("inbox"));
     }
 }
