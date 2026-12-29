@@ -1,0 +1,14 @@
+name = "kompile-direct-broker"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+workers_dev = false
+
+[[routes]]
+pattern = "direct-dns.getkompile.com"
+custom_domain = true
+
+[vars]
+BASE_DOMAIN = "direct.getkompile.com"
+CF_ZONE_ID = "435bb7a9b718f9ae260ce7c23288b419"
+MAX_IPS_PER_NODE = "8"
+MAX_TIMESTAMP_SKEW_SECONDS = "300"

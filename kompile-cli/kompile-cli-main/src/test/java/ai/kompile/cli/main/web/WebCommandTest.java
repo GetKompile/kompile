@@ -330,6 +330,14 @@ class WebCommandTest {
                 "--http-redirect-port", "80");
         assertTrue(acmeStart.isHttps());
 
+        WebCommand directRoot = new WebCommand();
+        new CommandLine(directRoot).parseArgs("--direct", "--direct-broker-url", "https://direct-dns.getkompile.com");
+        assertTrue(directRoot.isHttps());
+
+        WebCommand.StartCommand directStart = new WebCommand.StartCommand();
+        new CommandLine(directStart).parseArgs("--direct");
+        assertTrue(directStart.isHttps());
+
         WebCommand.WebTlsConfig acmeTls = new WebCommand.WebTlsConfig(
                 tempHome.resolve("acme.p12"),
                 "pw",

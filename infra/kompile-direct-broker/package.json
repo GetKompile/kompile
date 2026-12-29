@@ -1,0 +1,16 @@
+{
+  "name": "kompile-direct-broker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-config Let's Encrypt DNS-01 & private LAN A-record broker for Kompile Direct (*.direct.getkompile.com)",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250101.0",
+    "typescript": "^5.7.2",
+    "wrangler": "^3.101.0"
+  }
+}

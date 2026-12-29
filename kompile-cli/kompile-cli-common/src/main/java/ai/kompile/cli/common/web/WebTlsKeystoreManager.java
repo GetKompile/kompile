@@ -408,13 +408,39 @@ public final class WebTlsKeystoreManager {
      * exist. Never generates or falls back to an untrusted Local Root CA.
      */
     public static WebTlsConfig findBrowserTrustedCert(Path homeDir, boolean allowTailscale) throws IOException {
+        AcmeDns01CertificateManager.AcmeSavedConfig saved = AcmeDns01CertificateManager.loadSavedConfig(homeDir);
         WebTlsConfig acme = AcmeDns01CertificateManager.loadValidCachedAcmeCert(homeDir, null);
         if (acme != null) {
+            if (saved != null && "direct".equalsIgnoreCase(saved.dnsProvider())) {
+                String directHost = KompileDirectCertificateManager.loadSavedPrimaryHost(homeDir);
+                if (directHost != null && !directHost.isBlank()) {
+                    return new WebTlsConfig(
+                            acme.keystorePath(),
+                            acme.password(),
+                            acme.alias(),
+                            directHost,
+                            acme.tailscaleTrusted(),
+                            acme.mode(),
+                            acme.caCertPath(),
+                            acme.tailscaleHint());
+                }
+            }
             return acme;
         }
-        AcmeDns01CertificateManager.AcmeSavedConfig saved = AcmeDns01CertificateManager.loadSavedConfig(homeDir);
         if (saved != null) {
             try {
+                if ("direct".equalsIgnoreCase(saved.dnsProvider())) {
+                    return KompileDirectCertificateManager.ensureDirectCertificate(
+                            homeDir,
+                            new KompileDirectCertificateManager.DirectRequest(
+                                    null,
+                                    saved.email(),
+                                    saved.staging(),
+                                    saved.directoryUrl(),
+                                    15,
+                                    null),
+                            false);
+                }
                 return AcmeDns01CertificateManager.ensureAcmeCertificate(
                         homeDir,
                         new AcmeDns01CertificateManager.AcmeRequest(

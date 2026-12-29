@@ -24,6 +24,8 @@ import ai.kompile.cli.common.util.EnvironmentUtils;
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.cli.common.web.AcmeDns01CertificateManager;
 import ai.kompile.cli.common.web.BrowserOriginPolicyManager;
+import ai.kompile.cli.common.web.KompileDirectCertificateManager;
+import ai.kompile.cli.common.web.KompileDirectCertificateManager.DirectRequest;
 import ai.kompile.cli.common.web.LoopbackWebProxy;
 import ai.kompile.cli.common.web.WebTlsKeystoreManager;
 import ai.kompile.cli.main.GlobalBootstrap;
@@ -331,6 +333,15 @@ public class WebCommand implements Callable<Integer> {
             description = "Optional plain-HTTP port that 308-redirects all requests to HTTPS (auto-defaults to 80 when --port=443 with TLS).")
     private Integer httpRedirectPort;
 
+    @Option(names = {"--direct"},
+            description = "Zero-config browser-trusted Let's Encrypt HTTPS for LAN/Tailscale via Kompile Direct (*.direct.getkompile.com; no domain or Cloudflare account needed; implies --https).",
+            defaultValue = "false")
+    private boolean direct;
+
+    @Option(names = {"--direct-broker-url"},
+            description = "Override the Kompile Direct DNS-01 broker URL (default: https://direct-dns.getkompile.com).")
+    private String directBrokerUrl;
+
     @Option(names = {"--acme-domain"},
             description = "Obtain/renew a real browser-trusted Let's Encrypt certificate via ACME DNS-01 for this domain (works with private LAN/Tailscale IPs; implies --https).")
     private String acmeDomain;
@@ -502,6 +513,7 @@ public class WebCommand implements Callable<Integer> {
 
     boolean isHttps() {
         return https
+                || direct
                 || resolveCustomTlsCertPath() != null
                 || resolveCustomTlsKeyPath() != null
                 || (acmeDomain != null && !acmeDomain.isBlank());
@@ -1042,6 +1054,21 @@ public class WebCommand implements Callable<Integer> {
             int redirectPort = resolveEffectiveHttpRedirectPort(port);
             WebTlsConfig tls = WebTlsConfig.from(
                     WebTlsKeystoreManager.importCustomCertificate(homeDir.toPath(), customCert, customKey));
+            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort, redirectPort));
+            return tls;
+        }
+        if (direct) {
+            int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
+            int redirectPort = resolveEffectiveHttpRedirectPort(port);
+            DirectRequest req = new DirectRequest(
+                    directBrokerUrl,
+                    acmeEmail,
+                    acmeStaging,
+                    null,
+                    15,
+                    null);
+            WebTlsConfig tls = WebTlsConfig.from(
+                    KompileDirectCertificateManager.ensureDirectCertificate(homeDir.toPath(), req, false));
             appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort, redirectPort));
             return tls;
         }
@@ -1707,6 +1734,15 @@ public class WebCommand implements Callable<Integer> {
                 description = "Optional plain-HTTP port that 308-redirects all requests to HTTPS (auto-defaults to 80 when --port=443 with TLS).")
         private Integer httpRedirectPort;
 
+        @Option(names = {"--direct"},
+                description = "Zero-config browser-trusted Let's Encrypt HTTPS for LAN/Tailscale via Kompile Direct (*.direct.getkompile.com; no domain or Cloudflare account needed; implies --https).",
+                defaultValue = "false")
+        private boolean direct;
+
+        @Option(names = {"--direct-broker-url"},
+                description = "Override the Kompile Direct DNS-01 broker URL (default: https://direct-dns.getkompile.com).")
+        private String directBrokerUrl;
+
         @Option(names = {"--acme-domain"},
                 description = "Obtain/renew a real browser-trusted Let's Encrypt certificate via ACME DNS-01 for this domain (works with private LAN/Tailscale IPs; implies --https).")
         private String acmeDomain;
@@ -1756,7 +1792,7 @@ public class WebCommand implements Callable<Integer> {
         }
 
         boolean isHttps() {
-            return https || tlsCert != null || tlsKey != null || (acmeDomain != null && !acmeDomain.isBlank());
+            return https || direct || tlsCert != null || tlsKey != null || (acmeDomain != null && !acmeDomain.isBlank());
         }
 
         @Override
@@ -1773,6 +1809,8 @@ public class WebCommand implements Callable<Integer> {
             delegate.https = this.https;
             delegate.noHttps = this.noHttps;
             delegate.httpRedirectPort = this.httpRedirectPort;
+            delegate.direct = this.direct;
+            delegate.directBrokerUrl = this.directBrokerUrl;
             delegate.acmeDomain = this.acmeDomain;
             delegate.acmeEmail = this.acmeEmail;
             delegate.acmeDnsProvider = this.acmeDnsProvider;
