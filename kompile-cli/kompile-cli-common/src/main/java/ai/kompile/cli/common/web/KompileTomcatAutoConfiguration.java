@@ -17,6 +17,7 @@
 package ai.kompile.cli.common.web;
 
 import ai.kompile.cli.common.gc.SessionTmpPaths;
+import org.apache.catalina.connector.Connector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -32,6 +33,9 @@ import org.springframework.core.Ordered;
 import org.springframework.core.env.Environment;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -79,6 +83,14 @@ public class KompileTomcatAutoConfiguration {
 
     /** Optional override for the managed Tomcat tmp root (primarily for isolated tests). */
     public static final String TOMCAT_TMP_ROOT_PROPERTY = "kompile.tomcat.tmp-root";
+
+    /**
+     * Optional loopback-only plain-HTTP companion port when {@code server.ssl.enabled=true}.
+     * Binds strictly to {@code 127.0.0.1} so local browsers can access {@code http://localhost:<port>}
+     * as a WebGPU Secure Context with zero TLS certificate warnings while remote LAN/Tailscale
+     * clients use the primary HTTPS port.
+     */
+    public static final String LOOPBACK_HTTP_PORT_PROPERTY = "kompile.web.loopback-http-port";
 
     @Bean
     @ConditionalOnMissingBean
@@ -141,6 +153,41 @@ public class KompileTomcatAutoConfiguration {
             } catch (IOException e) {
                 log.warn("Failed to prepare Kompile Tomcat temp directory under {}: {}",
                         tomcatRoot, e.getMessage());
+            }
+
+            configureOptionalLoopbackHttpConnector(factory);
+        }
+
+        private void configureOptionalLoopbackHttpConnector(TomcatServletWebServerFactory factory) {
+            boolean sslEnabled = Boolean.parseBoolean(environment.getProperty("server.ssl.enabled", "false"));
+            if (!sslEnabled) {
+                return;
+            }
+            int loopbackPort = environment.getProperty(LOOPBACK_HTTP_PORT_PROPERTY, Integer.class, 0);
+            if (loopbackPort <= 0 || loopbackPort > 65_535) {
+                return;
+            }
+            if (!isLoopbackPortAvailable(loopbackPort)) {
+                log.warn("Loopback HTTP companion port 127.0.0.1:{} is already in use; continuing with HTTPS only.",
+                        loopbackPort);
+                return;
+            }
+            Connector connector = new Connector(TomcatServletWebServerFactory.DEFAULT_PROTOCOL);
+            connector.setScheme("http");
+            connector.setSecure(false);
+            connector.setPort(loopbackPort);
+            connector.setProperty("address", "127.0.0.1");
+            factory.addAdditionalTomcatConnectors(connector);
+            log.info("Enabled zero-warning loopback HTTP companion connector on http://127.0.0.1:{}", loopbackPort);
+        }
+
+        private static boolean isLoopbackPortAvailable(int port) {
+            try (ServerSocket socket = new ServerSocket()) {
+                socket.setReuseAddress(true);
+                socket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port));
+                return true;
+            } catch (IOException ignored) {
+                return false;
             }
         }
 

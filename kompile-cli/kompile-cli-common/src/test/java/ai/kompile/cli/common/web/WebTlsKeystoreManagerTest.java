@@ -79,6 +79,18 @@ class WebTlsKeystoreManagerTest {
         assertTrue(status.trustCommands().containsKey("fedora_rhel"));
         assertTrue(status.trustCommands().containsKey("chrome_manual"));
         assertNotNull(WebTlsKeystoreManager.createLocalWebSslContext(tempHome));
+        assertEquals(18081, WebTlsKeystoreManager.defaultLoopbackHttpPort(8081));
+
+        byte[] der = WebTlsKeystoreManager.buildDerCertificate(caCert);
+        assertTrue(der.length > 256);
+        String mobileConfig = WebTlsKeystoreManager.buildAppleMobileConfig(caCert);
+        assertTrue(mobileConfig.contains("com.apple.security.root"));
+        assertTrue(mobileConfig.contains("Kompile Local HTTPS Trust"));
+        String linuxScript = WebTlsKeystoreManager.buildLinuxInstallScript(
+                Files.readString(tls.caCertPath()), status.caFingerprintSha256());
+        assertTrue(linuxScript.startsWith("#!/usr/bin/env sh"));
+        assertTrue(linuxScript.contains("pkexec"));
+        assertTrue(linuxScript.contains("BEGIN CERTIFICATE"));
     }
 
     @Test

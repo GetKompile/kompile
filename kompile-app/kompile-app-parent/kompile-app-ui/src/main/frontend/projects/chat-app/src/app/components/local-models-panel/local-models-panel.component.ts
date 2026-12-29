@@ -1613,12 +1613,103 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     mode?: string;
     browserTrustedByDefault?: boolean;
     caCertAvailable?: boolean;
+    caTrustedOnHost?: boolean;
     caDownloadUrl?: string;
     caFingerprintSha256?: string;
     leafValidityDays?: number;
     tailscaleHint?: string;
+    installers?: {
+      pemUrl?: string;
+      windowsAndroidCerUrl?: string;
+      appleMobileConfigUrl?: string;
+      linuxScriptUrl?: string;
+    };
   } | null = null;
   tlsTrustPanelOpen = false;
+
+  detectedClientPlatform(): 'ios' | 'macos' | 'windows' | 'android' | 'linux' {
+    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : '';
+    if (ua.includes('iphone') || ua.includes('ipad') || ua.includes('ipod')) return 'ios';
+    if (ua.includes('android')) return 'android';
+    if (ua.includes('mac os') || ua.includes('macintosh')) return 'macos';
+    if (ua.includes('windows')) return 'windows';
+    return 'linux';
+  }
+
+  clientPlatformLabel(): string {
+    switch (this.detectedClientPlatform()) {
+      case 'ios': return 'iPhone / iPad';
+      case 'macos': return 'macOS';
+      case 'windows': return 'Windows';
+      case 'android': return 'Android';
+      default: return 'Linux';
+    }
+  }
+
+  primaryTrustDownloadUrl(): string {
+    const base = '/api/agents/chat/sources/local-models/web-runner/tls';
+    const inst = this.webRunnerTlsStatus?.installers;
+    switch (this.detectedClientPlatform()) {
+      case 'ios':
+      case 'macos':
+        return inst?.appleMobileConfigUrl || `${base}/kompile-ca.mobileconfig`;
+      case 'windows':
+      case 'android':
+        return inst?.windowsAndroidCerUrl || `${base}/kompile-root-ca.cer`;
+      default:
+        return inst?.linuxScriptUrl || `${base}/install-ca.sh`;
+    }
+  }
+
+  primaryTrustDownloadFilename(): string {
+    switch (this.detectedClientPlatform()) {
+      case 'ios':
+      case 'macos': return 'kompile-ca.mobileconfig';
+      case 'windows':
+      case 'android': return 'kompile-root-ca.cer';
+      default: return 'install-kompile-ca.sh';
+    }
+  }
+
+  primaryTrustButtonLabel(): string {
+    switch (this.detectedClientPlatform()) {
+      case 'ios':
+      case 'macos': return 'Install Apple Trust Profile';
+      case 'windows': return 'Download Windows Certificate';
+      case 'android': return 'Download Android Certificate';
+      default: return 'Download 1-Click Linux Installer';
+    }
+  }
+
+  clientTrustInstruction(): string {
+    switch (this.detectedClientPlatform()) {
+      case 'ios':
+        return 'Tap Install Apple Trust Profile, then Settings -> Profile Downloaded -> Install, and enable full trust under Settings -> General -> About -> Certificate Trust Settings.';
+      case 'macos':
+        return 'Download and double-click the Apple Trust Profile to install in System Settings -> Profiles (or run kompile web trust-ca on macOS).';
+      case 'windows':
+        return 'Download and double-click kompile-root-ca.cer -> Install Certificate -> Current User -> Trusted Root Certification Authorities.';
+      case 'android':
+        return 'Download kompile-root-ca.cer and tap to install as a CA certificate (or Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate).';
+      default:
+        return 'Download and run install-kompile-ca.sh (or copy the 1-line command) — it pops up your desktop password dialog and installs trust for Chrome & Firefox automatically.';
+    }
+  }
+
+  copyLinuxOneLineInstaller(): void {
+    const origin = typeof window !== 'undefined' && window.location ? window.location.origin : '';
+    const scriptUrl = origin + (this.webRunnerTlsStatus?.installers?.linuxScriptUrl
+      || '/api/agents/chat/sources/local-models/web-runner/tls/install-ca.sh');
+    const cmd = `curl -fsSk "${scriptUrl}" | sh`;
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(cmd).then(
+        () => this.notify('Copied 1-line Linux CA installer command to clipboard.'),
+        () => this.notify(`Run: ${cmd}`)
+      );
+    } else {
+      this.notify(`Run: ${cmd}`);
+    }
+  }
 
   loadWebRunnerTlsStatus(): void {
     if (typeof fetch !== 'function') {

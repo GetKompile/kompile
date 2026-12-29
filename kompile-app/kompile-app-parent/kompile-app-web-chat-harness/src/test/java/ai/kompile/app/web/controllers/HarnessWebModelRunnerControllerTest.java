@@ -344,6 +344,24 @@ class HarnessWebModelRunnerControllerTest {
         String pem = new String(caResp.getBody(), StandardCharsets.UTF_8);
         assertTrue(pem.contains("BEGIN CERTIFICATE"));
         assertFalse(pem.contains("PRIVATE KEY"));
+
+        ResponseEntity<byte[]> derResp = controller.downloadLocalRootCaDer(HttpMethod.GET);
+        assertEquals(HttpStatus.OK, derResp.getStatusCode());
+        assertTrue(derResp.getBody().length > 256);
+
+        ResponseEntity<byte[]> appleResp = controller.downloadAppleMobileConfig(HttpMethod.GET);
+        assertEquals(HttpStatus.OK, appleResp.getStatusCode());
+        String plist = new String(appleResp.getBody(), StandardCharsets.UTF_8);
+        assertTrue(plist.contains("com.apple.security.root"));
+        assertTrue(plist.contains("Kompile Local HTTPS Trust"));
+
+        ResponseEntity<byte[]> linuxResp = controller.downloadLinuxInstallScript(HttpMethod.GET);
+        assertEquals(HttpStatus.OK, linuxResp.getStatusCode());
+        String sh = new String(linuxResp.getBody(), StandardCharsets.UTF_8);
+        assertTrue(sh.startsWith("#!/usr/bin/env sh"));
+        assertTrue(sh.contains("BEGIN CERTIFICATE"));
+        assertTrue(sh.contains("pkexec"));
+        assertFalse(sh.contains("PRIVATE KEY"));
     }
 
     private static final class FakeSubprocess extends Process {

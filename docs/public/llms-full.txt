@@ -4255,8 +4255,11 @@ The Kompile Web Harness exposes the WebGPU runner and diagnostics collector unde
 | `GET /app/` & `/app/pkg/sdx_web_runtime*` | Self-contained browser runner HTML, JS host, and WASM runtime |
 | `POST /diagnostics` | Record a browser WebGPU telemetry snapshot (in-memory 100-entry ring buffer + JSONL append) |
 | `GET /diagnostics?limit=25` | Retrieve recent browser WebGPU telemetry snapshots (newest first, hydrated from disk across restarts) |
-| `GET /tls/status` | Inspect active HTTPS certificate mode (`TAILSCALE_LETS_ENCRYPT` vs `LOCAL_CA`), CA SHA-256 fingerprint, SANs, leaf validity days, and OS/browser trust commands |
-| `GET/HEAD /tls/ca.crt` | Download the public `kompile-root-ca.crt` PEM certificate for one-time trust import on remote LAN/mobile browsers (never exposes private keys) |
+| `GET /tls/status` | Inspect active HTTPS certificate mode (`TAILSCALE_LETS_ENCRYPT`, `CUSTOM_CERT`, or `LOCAL_CA`), CA SHA-256 fingerprint, host trust state, OS installer URLs, SANs, and leaf validity days |
+| `GET/HEAD /tls/ca.crt` | Download the public `kompile-root-ca.crt` PEM certificate (never exposes private keys) |
+| `GET/HEAD /tls/kompile-ca.mobileconfig` | 1-tap Apple Configuration Profile (`com.apple.security.root`) for iOS, iPadOS, and macOS |
+| `GET/HEAD /tls/kompile-root-ca.cer` | X.509 DER certificate for 1-tap Windows and Android trust installation |
+| `GET/HEAD /tls/install-ca.sh` | Self-contained Linux 1-click CA installer (auto-detects Fedora/Debian/Arch/NSS and uses `pkexec` desktop dialog or `sudo`) |
 
 ### Inspecting Client GPU Telemetry from the Server
 

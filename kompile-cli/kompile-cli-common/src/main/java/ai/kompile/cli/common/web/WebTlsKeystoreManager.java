@@ -31,12 +31,14 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -47,6 +49,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -240,14 +243,36 @@ public final class WebTlsKeystoreManager {
         return null;
     }
 
+    public static final String LOOPBACK_HTTP_PORT_PROPERTY = "kompile.web.loopback-http-port";
+
+    /**
+     * Returns the default loopback-only HTTP companion port for a given HTTPS port
+     * (e.g., {@code 8081 -> 18081}), or {@code 0} if out of range.
+     */
+    public static int defaultLoopbackHttpPort(int httpsPort) {
+        if (httpsPort <= 0) {
+            return 0;
+        }
+        int candidate = httpsPort + 10_000;
+        return candidate <= 65_535 ? candidate : 0;
+    }
+
     public static List<String> buildTlsAppArgs(WebTlsConfig tls) {
+        return buildTlsAppArgs(tls, 0);
+    }
+
+    public static List<String> buildTlsAppArgs(WebTlsConfig tls, int loopbackHttpPort) {
         Objects.requireNonNull(tls, "tls");
-        return List.of(
-                "--server.ssl.enabled=true",
-                "--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath(),
-                "--server.ssl.key-store-type=PKCS12",
-                "--server.ssl.key-store-password=" + tls.password(),
-                "--server.ssl.key-alias=" + tls.alias());
+        List<String> args = new ArrayList<>();
+        args.add("--server.ssl.enabled=true");
+        args.add("--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath());
+        args.add("--server.ssl.key-store-type=PKCS12");
+        args.add("--server.ssl.key-store-password=" + tls.password());
+        args.add("--server.ssl.key-alias=" + tls.alias());
+        if (loopbackHttpPort > 0 && loopbackHttpPort <= 65_535) {
+            args.add("--" + LOOPBACK_HTTP_PORT_PROPERTY + "=" + loopbackHttpPort);
+        }
+        return List.copyOf(args);
     }
 
     public static WebTlsConfig ensureWebTlsKeystore(Path homeDir, boolean allowTailscale) throws IOException {
@@ -538,6 +563,17 @@ public final class WebTlsKeystoreManager {
      * for system-wide trust and remote LAN clients.
      */
     public static TrustInstallResult installLocalRootCa(Path homeDir, boolean regenerate) throws IOException {
+        return installLocalRootCa(homeDir, regenerate, false);
+    }
+
+    /**
+     * Ensures the local Root CA exists and installs it into the local OS/browser trust store.
+     * When {@code allowInteractiveElevation} is {@code true} on a Linux desktop session, invokes
+     * {@code pkexec} (the standard OS graphical password prompt) so users never need to type
+     * terminal commands.
+     */
+    public static TrustInstallResult installLocalRootCa(
+            Path homeDir, boolean regenerate, boolean allowInteractiveElevation) throws IOException {
         WebTlsConfig config = ensureWebTlsKeystore(homeDir, true, regenerate);
         if (config.mode() == TlsMode.TAILSCALE_LETS_ENCRYPT) {
             return new TrustInstallResult(
@@ -552,6 +588,15 @@ public final class WebTlsKeystoreManager {
         X509Certificate parsed = readPemCertificate(caCert);
         String fp = parsed != null ? sha256Fingerprint(parsed) : "";
         Map<String, String> commands = buildTrustCommands(caCert);
+
+        if (isLocalRootCaTrustedBySystem(caCert)) {
+            return new TrustInstallResult(
+                    true,
+                    "Kompile Local Development CA is already trusted by this machine's system certificate store.",
+                    caCert,
+                    fp,
+                    commands);
+        }
 
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (os.contains("linux")) {
@@ -575,10 +620,24 @@ public final class WebTlsKeystoreManager {
                             commands);
                 }
             }
+            if (allowInteractiveElevation && hasGraphicalDesktop() && isCommandAvailable("pkexec")) {
+                String installShell = buildLinuxSystemInstallCommand(caCert);
+                if (installShell != null) {
+                    ProcessResult pk = runProcess(List.of("pkexec", "/bin/sh", "-c", installShell), 60);
+                    if (pk.exitCode() == 0) {
+                        return new TrustInstallResult(
+                                true,
+                                "Installed Kompile Local Development CA into the system trust store via desktop authorization. Restart your browser to apply.",
+                                caCert,
+                                fp,
+                                commands);
+                    }
+                }
+            }
             return new TrustInstallResult(
                     false,
                     "Generated Kompile Local Development CA at " + caCert
-                            + ". Run the Fedora/Debian command below (or import in Chrome -> Settings -> Security -> Manage certificates -> Authorities) to eliminate browser warnings.",
+                            + ". Run `kompile web trust-ca --gui` (or the command below) once to eliminate browser warnings.",
                     caCert,
                     fp,
                     commands);
@@ -593,7 +652,7 @@ public final class WebTlsKeystoreManager {
                                 "-r", "trustRoot",
                                 "-k", loginKeychain.toString(),
                                 caCert.toString()),
-                        15);
+                        30);
                 if (res.exitCode() == 0) {
                     return new TrustInstallResult(
                             true,
@@ -608,7 +667,7 @@ public final class WebTlsKeystoreManager {
         if (os.contains("win")) {
             ProcessResult res = runProcess(
                     List.of("certutil", "-user", "-addstore", "Root", caCert.toString()),
-                    15);
+                    30);
             if (res.exitCode() == 0) {
                 return new TrustInstallResult(
                         true,
@@ -625,6 +684,178 @@ public final class WebTlsKeystoreManager {
                 caCert,
                 fp,
                 commands);
+    }
+
+    /**
+     * Checks whether the exact {@code kompile-root-ca.crt} (matched by SHA-256 fingerprint) is
+     * already present in the host OS system trust anchor directory. Pure filesystem read (no sudo).
+     */
+    public static boolean isLocalRootCaTrustedBySystem(Path caCertPath) {
+        if (caCertPath == null || !Files.isRegularFile(caCertPath)) {
+            return false;
+        }
+        X509Certificate expected = readPemCertificate(caCertPath);
+        if (expected == null) {
+            return false;
+        }
+        String expectedFp = sha256Fingerprint(expected);
+        if (expectedFp.isBlank()) {
+            return false;
+        }
+        List<Path> candidates = List.of(
+                Path.of("/etc/pki/ca-trust/source/anchors/kompile-root-ca.crt"),
+                Path.of("/usr/local/share/ca-certificates/kompile-root-ca.crt"),
+                Path.of("/etc/ca-certificates/trust-source/anchors/kompile-root-ca.crt"),
+                Path.of("/etc/pki/trust/anchors/kompile-root-ca.crt"));
+        for (Path anchor : candidates) {
+            if (Files.isRegularFile(anchor)) {
+                X509Certificate installed = readPemCertificate(anchor);
+                if (installed != null && expectedFp.equalsIgnoreCase(sha256Fingerprint(installed))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Encodes the public Root CA certificate as raw X.509 DER bytes (for Windows / Android `.cer`). */
+    public static byte[] buildDerCertificate(X509Certificate caCert) throws IOException {
+        Objects.requireNonNull(caCert, "caCert");
+        try {
+            return caCert.getEncoded();
+        } catch (CertificateEncodingException e) {
+            throw new IOException("Failed to encode Root CA as DER", e);
+        }
+    }
+
+    /**
+     * Builds an Apple Configuration Profile ({@code .mobileconfig}) embedding the public Root CA
+     * for 1-tap trust installation on iOS, iPadOS, and macOS.
+     */
+    public static String buildAppleMobileConfig(X509Certificate caCert) throws IOException {
+        Objects.requireNonNull(caCert, "caCert");
+        byte[] der = buildDerCertificate(caCert);
+        String base64Der = Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(der);
+        String fp = sha256Fingerprint(caCert);
+        String rootUuid = UUID.nameUUIDFromBytes(("kompile-ca-profile:" + fp).getBytes(StandardCharsets.UTF_8))
+                .toString().toUpperCase(Locale.ROOT);
+        String certUuid = UUID.nameUUIDFromBytes(("kompile-ca-cert:" + fp).getBytes(StandardCharsets.UTF_8))
+                .toString().toUpperCase(Locale.ROOT);
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\">\n"
+                + "<dict>\n"
+                + "  <key>PayloadContent</key>\n"
+                + "  <array>\n"
+                + "    <dict>\n"
+                + "      <key>PayloadCertificateFileName</key>\n"
+                + "      <string>kompile-root-ca.cer</string>\n"
+                + "      <key>PayloadContent</key>\n"
+                + "      <data>\n" + base64Der + "\n      </data>\n"
+                + "      <key>PayloadDescription</key>\n"
+                + "      <string>Trusts HTTPS connections to your local Kompile Web Harness (WebGPU SecureContext).</string>\n"
+                + "      <key>PayloadDisplayName</key>\n"
+                + "      <string>" + ROOT_CA_COMMON_NAME + "</string>\n"
+                + "      <key>PayloadIdentifier</key>\n"
+                + "      <string>ai.kompile.local-ca.cert." + certUuid + "</string>\n"
+                + "      <key>PayloadType</key>\n"
+                + "      <string>com.apple.security.root</string>\n"
+                + "      <key>PayloadUUID</key>\n"
+                + "      <string>" + certUuid + "</string>\n"
+                + "      <key>PayloadVersion</key>\n"
+                + "      <integer>1</integer>\n"
+                + "    </dict>\n"
+                + "  </array>\n"
+                + "  <key>PayloadDescription</key>\n"
+                + "  <string>Installs the Kompile Local Development CA so Safari and Chrome trust local HTTPS without warnings.</string>\n"
+                + "  <key>PayloadDisplayName</key>\n"
+                + "  <string>Kompile Local HTTPS Trust</string>\n"
+                + "  <key>PayloadIdentifier</key>\n"
+                + "  <string>ai.kompile.local-ca.profile</string>\n"
+                + "  <key>PayloadOrganization</key>\n"
+                + "  <string>Kompile Local</string>\n"
+                + "  <key>PayloadRemovalDisallowed</key>\n"
+                + "  <false/>\n"
+                + "  <key>PayloadType</key>\n"
+                + "  <string>Configuration</string>\n"
+                + "  <key>PayloadUUID</key>\n"
+                + "  <string>" + rootUuid + "</string>\n"
+                + "  <key>PayloadVersion</key>\n"
+                + "  <integer>1</integer>\n"
+                + "</dict>\n"
+                + "</plist>\n";
+    }
+
+    /**
+     * Builds a self-contained Linux shell installer embedding the public Root CA PEM.
+     * Auto-detects Fedora/RHEL, Debian/Ubuntu, Arch, openSUSE, and Chrome NSS, and uses
+     * {@code pkexec} on desktop sessions (GUI password dialog) or {@code sudo} in terminals.
+     */
+    public static String buildLinuxInstallScript(String caPem, String caFingerprint) {
+        String cleanPem = Objects.requireNonNull(caPem, "caPem").trim();
+        String fp = caFingerprint == null ? "" : caFingerprint.trim();
+        return "#!/usr/bin/env sh\n"
+                + "set -eu\n"
+                + "echo \"Installing Kompile Local Development CA (SHA-256: " + fp + ")...\"\n"
+                + "TMP_CA=\"$(mktemp /tmp/kompile-root-ca.XXXXXX.crt)\"\n"
+                + "trap 'rm -f \"$TMP_CA\"' EXIT\n"
+                + "cat <<'KOMPILE_CA_EOF' > \"$TMP_CA\"\n"
+                + cleanPem + "\n"
+                + "KOMPILE_CA_EOF\n"
+                + "INSTALLED=0\n"
+                + "if command -v certutil >/dev/null 2>&1 && [ -d \"$HOME/.pki/nssdb\" ]; then\n"
+                + "  certutil -d \"sql:$HOME/.pki/nssdb\" -A -t \"C,,\" -n \"" + ROOT_CA_COMMON_NAME + "\" -i \"$TMP_CA\" && INSTALLED=1 || true\n"
+                + "fi\n"
+                + "ELEVATE=\"\"\n"
+                + "if [ \"$(id -u)\" -eq 0 ]; then\n"
+                + "  ELEVATE=\"\"\n"
+                + "elif [ -n \"${DISPLAY:-}${WAYLAND_DISPLAY:-}\" ] && command -v pkexec >/dev/null 2>&1; then\n"
+                + "  ELEVATE=\"pkexec\"\n"
+                + "elif command -v sudo >/dev/null 2>&1; then\n"
+                + "  ELEVATE=\"sudo\"\n"
+                + "fi\n"
+                + "if [ -d /etc/pki/ca-trust/source/anchors ] && command -v update-ca-trust >/dev/null 2>&1; then\n"
+                + "  $ELEVATE sh -c \"cp '$TMP_CA' /etc/pki/ca-trust/source/anchors/kompile-root-ca.crt && chmod 644 /etc/pki/ca-trust/source/anchors/kompile-root-ca.crt && update-ca-trust\"\n"
+                + "  INSTALLED=1\n"
+                + "elif [ -d /usr/local/share/ca-certificates ] && command -v update-ca-certificates >/dev/null 2>&1; then\n"
+                + "  $ELEVATE sh -c \"cp '$TMP_CA' /usr/local/share/ca-certificates/kompile-root-ca.crt && chmod 644 /usr/local/share/ca-certificates/kompile-root-ca.crt && update-ca-certificates\"\n"
+                + "  INSTALLED=1\n"
+                + "elif command -v trust >/dev/null 2>&1; then\n"
+                + "  $ELEVATE trust anchor --store \"$TMP_CA\"\n"
+                + "  INSTALLED=1\n"
+                + "fi\n"
+                + "if [ \"$INSTALLED\" -eq 1 ]; then\n"
+                + "  echo \"Done! Restart Chrome/Firefox to clear HTTPS warnings for Kompile.\"\n"
+                + "else\n"
+                + "  echo \"Could not auto-detect Linux trust store. Import $TMP_CA in chrome://settings/certificates -> Authorities.\" >&2\n"
+                + "  exit 1\n"
+                + "fi\n";
+    }
+
+    private static boolean hasGraphicalDesktop() {
+        String display = System.getenv("DISPLAY");
+        String wayland = System.getenv("WAYLAND_DISPLAY");
+        return (display != null && !display.isBlank()) || (wayland != null && !wayland.isBlank());
+    }
+
+    private static boolean isCommandAvailable(String cmd) {
+        return runProcess(List.of("which", cmd), 3).exitCode() == 0;
+    }
+
+    private static String buildLinuxSystemInstallCommand(Path caCert) {
+        String quoted = "'" + caCert.toAbsolutePath().toString().replace("'", "'\"'\"'") + "'";
+        if (Files.isDirectory(Path.of("/etc/pki/ca-trust/source/anchors")) && isCommandAvailable("update-ca-trust")) {
+            return "cp " + quoted + " /etc/pki/ca-trust/source/anchors/kompile-root-ca.crt"
+                    + " && chmod 644 /etc/pki/ca-trust/source/anchors/kompile-root-ca.crt && update-ca-trust";
+        }
+        if (Files.isDirectory(Path.of("/usr/local/share/ca-certificates")) && isCommandAvailable("update-ca-certificates")) {
+            return "cp " + quoted + " /usr/local/share/ca-certificates/kompile-root-ca.crt"
+                    + " && chmod 644 /usr/local/share/ca-certificates/kompile-root-ca.crt && update-ca-certificates";
+        }
+        if (isCommandAvailable("trust")) {
+            return "trust anchor --store " + quoted;
+        }
+        return null;
     }
 
     public static Map<String, String> buildTrustCommands(Path caCertPath) {

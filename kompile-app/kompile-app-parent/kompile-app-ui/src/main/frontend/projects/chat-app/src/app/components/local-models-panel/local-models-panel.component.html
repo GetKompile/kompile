@@ -50,19 +50,25 @@
     <div *ngIf="tlsTrustPanelOpen && webRunnerTlsStatus"
          class="row-title drift-banner"
          data-testid="local-models-trust-ca-panel">
-      <div class="small" style="display:flex;flex-direction:column;gap:6px;width:100%;">
+      <div class="small" style="display:flex;flex-direction:column;gap:8px;width:100%;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <span>
-            <strong>Remove browser HTTPS warnings for WebGPU:</strong>
-            Import Kompile's Local Root CA once on this device (or enable Tailscale HTTPS Certificates in Tailscale Admin &rarr; DNS for zero-setup Let's Encrypt).
+            <strong>Remove browser HTTPS warnings in 1 step ({{ clientPlatformLabel() }}):</strong>
+            {{ clientTrustInstruction() }}
           </span>
-          <span style="display:flex;gap:8px;align-items:center;">
-            <a mat-stroked-button
-               [href]="webRunnerTlsStatus.caDownloadUrl || '/api/agents/chat/sources/local-models/web-runner/tls/ca.crt'"
-               download="kompile-root-ca.crt"
+          <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <a mat-flat-button color="primary"
+               [href]="primaryTrustDownloadUrl()"
+               [attr.download]="primaryTrustDownloadFilename()"
                data-testid="download-local-ca-btn">
-              <mat-icon>download</mat-icon> Download kompile-root-ca.crt
+              <mat-icon>download</mat-icon> {{ primaryTrustButtonLabel() }}
             </a>
+            <button *ngIf="detectedClientPlatform() === 'linux'"
+                    mat-stroked-button type="button"
+                    (click)="copyLinuxOneLineInstaller()"
+                    data-testid="copy-linux-ca-installer-btn">
+              <mat-icon>content_copy</mat-icon> Copy 1-Line Linux Command
+            </button>
             <button mat-icon-button type="button" aria-label="Close HTTPS trust help" (click)="tlsTrustPanelOpen = false">
               <mat-icon>close</mat-icon>
             </button>
@@ -72,9 +78,13 @@
           SHA-256: <code>{{ webRunnerTlsStatus.caFingerprintSha256 }}</code>
           <span *ngIf="webRunnerTlsStatus.leafValidityDays"> · Server cert valid {{ webRunnerTlsStatus.leafValidityDays }}d</span>
         </div>
-        <div class="muted">
-          Chrome: open <code>chrome://settings/certificates</code> &rarr; <strong>Authorities</strong> &rarr; <strong>Import</strong> <code>kompile-root-ca.crt</code> &rarr; check <em>Trust this certificate for identifying websites</em>.
-          On Linux hosts you can also run <code>kompile web trust-ca</code>.
+        <div class="muted" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;">
+          <span>Other devices:</span>
+          <a [href]="webRunnerTlsStatus.installers?.appleMobileConfigUrl || '/api/agents/chat/sources/local-models/web-runner/tls/kompile-ca.mobileconfig'" download="kompile-ca.mobileconfig">iOS/macOS (.mobileconfig)</a>
+          <a [href]="webRunnerTlsStatus.installers?.windowsAndroidCerUrl || '/api/agents/chat/sources/local-models/web-runner/tls/kompile-root-ca.cer'" download="kompile-root-ca.cer">Windows/Android (.cer)</a>
+          <a [href]="webRunnerTlsStatus.installers?.linuxScriptUrl || '/api/agents/chat/sources/local-models/web-runner/tls/install-ca.sh'" download="install-kompile-ca.sh">Linux (.sh)</a>
+          <a [href]="webRunnerTlsStatus.caDownloadUrl || '/api/agents/chat/sources/local-models/web-runner/tls/ca.crt'" download="kompile-root-ca.crt">Raw PEM (.crt)</a>
+          <span>· Or enable <strong>Tailscale HTTPS</strong> in Tailscale Admin &rarr; DNS for zero-setup Let's Encrypt.</span>
         </div>
       </div>
     </div>

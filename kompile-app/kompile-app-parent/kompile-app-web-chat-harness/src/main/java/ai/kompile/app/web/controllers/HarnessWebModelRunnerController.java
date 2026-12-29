@@ -317,7 +317,15 @@ public class HarnessWebModelRunnerController {
         out.put("mode", status.mode().name());
         out.put("browserTrustedByDefault", status.browserTrustedByDefault());
         out.put("caCertAvailable", status.caCertAvailable());
-        out.put("caDownloadUrl", "/api/agents/chat/sources/local-models/web-runner/tls/ca.crt");
+        out.put("caTrustedOnHost", status.caCertAvailable()
+                && WebTlsKeystoreManager.isLocalRootCaTrustedBySystem(status.caCertPath()));
+        String tlsBase = "/api/agents/chat/sources/local-models/web-runner/tls";
+        out.put("caDownloadUrl", tlsBase + "/ca.crt");
+        ObjectNode installers = out.putObject("installers");
+        installers.put("pemUrl", tlsBase + "/ca.crt");
+        installers.put("windowsAndroidCerUrl", tlsBase + "/kompile-root-ca.cer");
+        installers.put("appleMobileConfigUrl", tlsBase + "/kompile-ca.mobileconfig");
+        installers.put("linuxScriptUrl", tlsBase + "/install-ca.sh");
         if (status.caCertPath() != null) {
             out.put("caCertPath", status.caCertPath().toString());
         }
@@ -383,6 +391,85 @@ public class HarnessWebModelRunnerController {
             throw e;
         } catch (IOException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Unable to read local Root CA certificate", e);
+        }
+    }
+
+    @RequestMapping(value = "/tls/kompile-root-ca.cer", method = {RequestMethod.GET, RequestMethod.HEAD})
+    public ResponseEntity<byte[]> downloadLocalRootCaDer(HttpMethod method) {
+        Path caCert = WebTlsKeystoreManager.rootCaCertPath(resolveHome());
+        if (!Files.isRegularFile(caCert)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Kompile local Root CA certificate not found");
+        }
+        var parsed = WebTlsKeystoreManager.readPemCertificate(caCert);
+        if (parsed == null) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Invalid local Root CA certificate file");
+        }
+        try {
+            byte[] der = WebTlsKeystoreManager.buildDerCertificate(parsed);
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("application/pkix-cert"));
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"kompile-root-ca.cer\"");
+            headers.setCacheControl("no-cache");
+            headers.setContentLength(der.length);
+            return method == HttpMethod.HEAD
+                    ? ResponseEntity.ok().headers(headers).build()
+                    : ResponseEntity.ok().headers(headers).body(der);
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Unable to encode local Root CA DER", e);
+        }
+    }
+
+    @RequestMapping(value = "/tls/kompile-ca.mobileconfig", method = {RequestMethod.GET, RequestMethod.HEAD})
+    public ResponseEntity<byte[]> downloadAppleMobileConfig(HttpMethod method) {
+        Path caCert = WebTlsKeystoreManager.rootCaCertPath(resolveHome());
+        if (!Files.isRegularFile(caCert)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Kompile local Root CA certificate not found");
+        }
+        var parsed = WebTlsKeystoreManager.readPemCertificate(caCert);
+        if (parsed == null) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Invalid local Root CA certificate file");
+        }
+        try {
+            byte[] bytes = WebTlsKeystoreManager.buildAppleMobileConfig(parsed).getBytes(StandardCharsets.UTF_8);
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("application/x-apple-aspen-config"));
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"kompile-ca.mobileconfig\"");
+            headers.setCacheControl("no-cache");
+            headers.setContentLength(bytes.length);
+            return method == HttpMethod.HEAD
+                    ? ResponseEntity.ok().headers(headers).build()
+                    : ResponseEntity.ok().headers(headers).body(bytes);
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Unable to build Apple mobileconfig", e);
+        }
+    }
+
+    @RequestMapping(value = "/tls/install-ca.sh", method = {RequestMethod.GET, RequestMethod.HEAD})
+    public ResponseEntity<byte[]> downloadLinuxInstallScript(HttpMethod method) {
+        Path caCert = WebTlsKeystoreManager.rootCaCertPath(resolveHome());
+        if (!Files.isRegularFile(caCert)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Kompile local Root CA certificate not found");
+        }
+        try {
+            String pem = Files.readString(caCert, StandardCharsets.UTF_8);
+            if (!pem.contains("BEGIN CERTIFICATE") || pem.contains("PRIVATE KEY")) {
+                throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Invalid local Root CA certificate file");
+            }
+            WebTlsKeystoreManager.TlsStatus status = WebTlsKeystoreManager.inspectStatus(resolveHome(), false);
+            byte[] bytes = WebTlsKeystoreManager.buildLinuxInstallScript(pem, status.caFingerprintSha256())
+                    .getBytes(StandardCharsets.UTF_8);
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("text/x-shellscript; charset=utf-8"));
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"install-kompile-ca.sh\"");
+            headers.setCacheControl("no-cache");
+            headers.setContentLength(bytes.length);
+            return method == HttpMethod.HEAD
+                    ? ResponseEntity.ok().headers(headers).build()
+                    : ResponseEntity.ok().headers(headers).body(bytes);
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Unable to build Linux CA install script", e);
         }
     }
 

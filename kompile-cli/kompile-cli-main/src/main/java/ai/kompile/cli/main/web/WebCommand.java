@@ -988,6 +988,7 @@ public class WebCommand implements Callable<Integer> {
     }
 
     private WebTlsConfig applyHttpsIfRequested(File homeDir, int port, List<String> appArgs) throws IOException {
+        int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
         Path customCert = resolveCustomTlsCertPath();
         Path customKey = resolveCustomTlsKeyPath();
         if (customCert != null || customKey != null) {
@@ -996,14 +997,14 @@ public class WebCommand implements Callable<Integer> {
             }
             WebTlsConfig tls = WebTlsConfig.from(
                     WebTlsKeystoreManager.importCustomCertificate(homeDir.toPath(), customCert, customKey));
-            appArgs.addAll(buildTlsAppArgs(tls));
+            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
             return tls;
         }
         if (!https) {
             return null;
         }
         WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
-        appArgs.addAll(buildTlsAppArgs(tls));
+        appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
         return tls;
     }
 
@@ -1019,14 +1020,18 @@ public class WebCommand implements Callable<Integer> {
         } else {
             trustLabel = "Kompile Local Root CA cert (" + tls.keystorePath() + ")";
         }
+        int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
         System.out.println("  TLS:     enabled — " + trustLabel);
-        System.out.println("  URL:     https://localhost:" + port);
+        if (loopbackHttpPort > 0) {
+            System.out.println("  Local:   http://localhost:" + loopbackHttpPort + "  (zero-warning localhost SecureContext)");
+        }
+        System.out.println("  HTTPS:   https://localhost:" + port);
         if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
             System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + port + "  (SecureContext for browser WebGPU)");
         }
         if (!tls.tailscaleTrusted() && tls.mode() != WebTlsKeystoreManager.TlsMode.CUSTOM_CERT) {
             if (tls.caCertPath() != null) {
-                System.out.println("  CA Cert: " + tls.caCertPath() + "  (run `kompile web trust-ca` once to remove browser warnings)");
+                System.out.println("  CA Cert: " + tls.caCertPath() + "  (run `kompile web trust-ca --gui` once to remove remote browser warnings)");
             }
             if (tls.tailscaleHint() != null && !tls.tailscaleHint().isBlank()) {
                 System.out.println("  Tip:     " + tls.tailscaleHint());
@@ -1035,12 +1040,20 @@ public class WebCommand implements Callable<Integer> {
     }
 
     static List<String> buildTlsAppArgs(WebTlsConfig tls) {
-        return List.of(
-                "--server.ssl.enabled=true",
-                "--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath(),
-                "--server.ssl.key-store-type=PKCS12",
-                "--server.ssl.key-store-password=" + tls.password(),
-                "--server.ssl.key-alias=" + tls.alias());
+        return buildTlsAppArgs(tls, 0);
+    }
+
+    static List<String> buildTlsAppArgs(WebTlsConfig tls, int loopbackHttpPort) {
+        List<String> args = new ArrayList<>();
+        args.add("--server.ssl.enabled=true");
+        args.add("--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath());
+        args.add("--server.ssl.key-store-type=PKCS12");
+        args.add("--server.ssl.key-store-password=" + tls.password());
+        args.add("--server.ssl.key-alias=" + tls.alias());
+        if (loopbackHttpPort > 0 && loopbackHttpPort <= 65_535) {
+            args.add("--" + WebTlsKeystoreManager.LOOPBACK_HTTP_PORT_PROPERTY + "=" + loopbackHttpPort);
+        }
+        return List.copyOf(args);
     }
 
     static WebTlsConfig ensureWebTlsKeystore(File homeDir, boolean allowTailscale) throws IOException {
@@ -1924,6 +1937,11 @@ public class WebCommand implements Callable<Integer> {
                 defaultValue = "false")
         private boolean printPath;
 
+        @Option(names = {"--gui"},
+                description = "Use the OS graphical authorization prompt (pkexec on Linux desktop) to install the CA system-wide without manual commands.",
+                defaultValue = "false")
+        private boolean gui;
+
         @Option(names = {"--json"},
                 description = "Output TLS status and trust commands as JSON.",
                 defaultValue = "false")
@@ -1933,7 +1951,7 @@ public class WebCommand implements Callable<Integer> {
         public Integer call() throws Exception {
             Path home = Info.homeDirectory().toPath();
             WebTlsKeystoreManager.TrustInstallResult result =
-                    WebTlsKeystoreManager.installLocalRootCa(home, regenerate);
+                    WebTlsKeystoreManager.installLocalRootCa(home, regenerate, gui);
             WebTlsKeystoreManager.TlsStatus status = WebTlsKeystoreManager.inspectStatus(home, true);
 
             if (printPath) {
