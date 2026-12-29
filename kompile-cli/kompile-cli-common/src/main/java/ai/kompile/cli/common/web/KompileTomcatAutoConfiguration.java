@@ -121,6 +121,51 @@ public class KompileTomcatAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(name = "kompileGatewayAuthFilter")
+    public FilterRegistrationBean<Filter> kompileGatewayAuthFilter(Environment environment) {
+        String token = resolveGatewayAuthToken(environment);
+        FilterRegistrationBean<Filter> reg = new FilterRegistrationBean<>();
+        if (token != null && !token.isBlank()) {
+            reg.setFilter(new KompileGatewayAuthFilter(token));
+            reg.setEnabled(true);
+        } else {
+            reg.setFilter((request, response, chain) -> chain.doFilter(request, response));
+            reg.setEnabled(false);
+        }
+        reg.addUrlPatterns("/*");
+        reg.setOrder(Ordered.HIGHEST_PRECEDENCE + 3);
+        return reg;
+    }
+
+    private static String resolveGatewayAuthToken(Environment environment) {
+        String configured = environment.getProperty(KompileGatewayAuthFilter.GATEWAY_TOKEN_PROPERTY);
+        if (configured != null && !configured.isBlank()) {
+            return configured.trim();
+        }
+        String envVal = System.getenv(KompileGatewayAuthFilter.GATEWAY_TOKEN_ENV);
+        if (envVal != null && !envVal.isBlank()) {
+            return envVal.trim();
+        }
+        String distHome = environment.getProperty("kompile.dist.home", System.getProperty("kompile.dist.home", ""));
+        Path homeDir = !distHome.isBlank()
+                ? Path.of(distHome)
+                : Path.of(System.getProperty("user.home", "."), ".kompile");
+        Path tokenFile = WebTlsKeystoreManager.certsDir(homeDir)
+                .resolve(KompileGatewayAuthFilter.GATEWAY_TOKEN_FILENAME);
+        if (Files.isRegularFile(tokenFile)) {
+            try {
+                String content = Files.readString(tokenFile).trim();
+                if (!content.isBlank()) {
+                    return content;
+                }
+            } catch (IOException ignored) {
+                // Fall through if unreadable
+            }
+        }
+        return null;
+    }
+
+    @Bean
     @ConditionalOnMissingBean(name = "kompileHttpRedirectAndHstsFilter")
     public FilterRegistrationBean<Filter> kompileHttpRedirectAndHstsFilter(
             Environment environment,
