@@ -199,6 +199,19 @@ class ChannelControlPlaneClientTest {
         assertFalse(failure.getMessage().contains("sensitive-message"));
     }
 
+    @Test
+    void detectsTlsRequiredBadRequestAndUpgradesLoopbackUri() {
+        assertTrue(ChannelControlPlaneClient.indicatesTlsRequired(
+                "Bad Request\r\nThis combination of host and port requires TLS."));
+        assertTrue(ChannelControlPlaneClient.indicatesTlsRequired(
+                "400 The plain HTTP request was sent to HTTPS port"));
+        assertFalse(ChannelControlPlaneClient.indicatesTlsRequired("Invalid target"));
+        assertEquals(
+                java.net.URI.create("https://localhost:8081/api/channel-integrations/connections"),
+                ChannelControlPlaneClient.upgradeToHttps(
+                        java.net.URI.create("http://localhost:8081/api/channel-integrations/connections")));
+    }
+
     private static void respond(com.sun.net.httpserver.HttpExchange exchange, String json)
             throws java.io.IOException {
         assertEquals(TOKEN,

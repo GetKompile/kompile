@@ -21,6 +21,7 @@ import ai.kompile.channel.api.TelegramPairingApprovalRequest;
 import ai.kompile.channel.api.TelegramPairingStartView;
 import ai.kompile.channel.api.TelegramPairingView;
 import ai.kompile.channel.api.TelegramWebhookInfoView;
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.auth.IntegrationAdminCredential;
 import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
@@ -29,12 +30,22 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
@@ -80,9 +91,87 @@ public final class ChannelControlPlaneClient {
         this.adminToken = adminToken;
         this.pinned = pinned;
         this.mapper = JsonUtils.standardMapper();
-        this.transport = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.transport = buildHttpClient();
+    }
+
+    private static HttpClient buildHttpClient() {
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10));
+        SSLContext localSsl = localWebSslContext();
+        if (localSsl != null) {
+            builder.sslContext(localSsl);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Trusts the JVM default CA bundle plus Kompile's local self-signed web keystore
+     * ({@code ~/.kompile/certs/kompile-web.p12}) when present, so channel control-plane
+     * calls against an HTTPS local Web Chat Harness ({@code https://localhost:8081}) work
+     * without weakening TLS verification for remote hosts.
+     */
+    private static SSLContext localWebSslContext() {
+        try {
+            Path keystorePath = KompileHome.homeDirectory().toPath()
+                    .resolve("certs").resolve("kompile-web.p12");
+            if (!Files.isRegularFile(keystorePath)) {
+                return null;
+            }
+            TrustManagerFactory defaultTmf = TrustManagerFactory.getInstance(
+                    TrustManagerFactory.getDefaultAlgorithm());
+            defaultTmf.init((KeyStore) null);
+            X509TrustManager defaultTm = findX509TrustManager(defaultTmf.getTrustManagers());
+
+            KeyStore localKs = KeyStore.getInstance("PKCS12");
+            try (InputStream in = Files.newInputStream(keystorePath)) {
+                localKs.load(in, "kompile-web-local".toCharArray());
+            }
+            TrustManagerFactory localTmf = TrustManagerFactory.getInstance(
+                    TrustManagerFactory.getDefaultAlgorithm());
+            localTmf.init(localKs);
+            X509TrustManager localTm = findX509TrustManager(localTmf.getTrustManagers());
+            if (defaultTm == null || localTm == null) {
+                return null;
+            }
+
+            X509TrustManager composite = new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType)
+                        throws CertificateException {
+                    defaultTm.checkClientTrusted(chain, authType);
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType)
+                        throws CertificateException {
+                    try {
+                        defaultTm.checkServerTrusted(chain, authType);
+                    } catch (CertificateException primaryFailure) {
+                        localTm.checkServerTrusted(chain, authType);
+                    }
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return defaultTm.getAcceptedIssuers();
+                }
+            };
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[]{composite}, null);
+            return ctx;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static X509TrustManager findX509TrustManager(TrustManager[] managers) {
+        if (managers == null) return null;
+        for (TrustManager tm : managers) {
+            if (tm instanceof X509TrustManager x509) {
+                return x509;
+            }
+        }
+        return null;
     }
 
     public List<ChannelProviderDescriptor> providers() throws IOException, InterruptedException {
@@ -245,6 +334,38 @@ public final class ChannelControlPlaneClient {
                             + ChannelControlHeaders.TOKEN_ENVIRONMENT + ".");
         }
 
+        HttpResponse<String> response = transport.send(
+                buildRequest(uri, method, body), HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() == 400
+                && "http".equalsIgnoreCase(uri.getScheme())
+                && isLoopback(uri.getHost())
+                && indicatesTlsRequired(response.body())) {
+            URI httpsUri = upgradeToHttps(uri);
+            HttpResponse<String> tlsResponse = transport.send(
+                    buildRequest(httpsUri, method, body), HttpResponse.BodyHandlers.ofString());
+            if (tlsResponse.statusCode() >= 200 && tlsResponse.statusCode() < 300) {
+                String origin = httpsUri.getScheme() + "://" + httpsUri.getRawAuthority();
+                this.activeFallbackBaseUrl = origin;
+                return tlsResponse.body() == null ? "" : tlsResponse.body();
+            }
+            response = tlsResponse;
+        }
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            // A mutation body can contain channel secrets or outbound message text. Do not
+            // include any server response body in an exception for such requests: an upstream
+            // proxy/provider may echo the submitted payload, and callers print this message.
+            String responseBody = body == null && response.body() != null
+                    ? response.body().trim() : "";
+            if (responseBody.length() > 500) {
+                responseBody = responseBody.substring(0, 500);
+            }
+            throw new IOException("Channel API returned HTTP " + response.statusCode()
+                    + (responseBody.isEmpty() ? "" : ": " + responseBody));
+        }
+        return response.body() == null ? "" : response.body();
+    }
+
+    private HttpRequest buildRequest(URI uri, String method, Object body) throws IOException {
         HttpRequest.Builder request = HttpRequest.newBuilder()
                 .uri(uri)
                 .timeout(Duration.ofSeconds(30))
@@ -259,22 +380,18 @@ public final class ChannelControlPlaneClient {
             request.header("Content-Type", "application/json")
                     .method(method, HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)));
         }
+        return request.build();
+    }
 
-        HttpResponse<String> response = transport.send(
-                request.build(), HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            // A mutation body can contain channel secrets or outbound message text. Do not
-            // include any server response body in an exception for such requests: an upstream
-            // proxy/provider may echo the submitted payload, and callers print this message.
-            String responseBody = body == null && response.body() != null
-                    ? response.body().trim() : "";
-            if (responseBody.length() > 500) {
-                responseBody = responseBody.substring(0, 500);
-            }
-            throw new IOException("Channel API returned HTTP " + response.statusCode()
-                    + (responseBody.isEmpty() ? "" : ": " + responseBody));
-        }
-        return response.body() == null ? "" : response.body();
+    static boolean indicatesTlsRequired(String responseBody) {
+        if (responseBody == null || responseBody.isBlank()) return false;
+        String lower = responseBody.toLowerCase(Locale.ROOT);
+        return lower.contains("requires tls") || lower.contains("sent to https port");
+    }
+
+    static URI upgradeToHttps(URI httpUri) {
+        String raw = httpUri.toString();
+        return URI.create("https" + raw.substring(4));
     }
 
     private String connectionPath(String name) {
