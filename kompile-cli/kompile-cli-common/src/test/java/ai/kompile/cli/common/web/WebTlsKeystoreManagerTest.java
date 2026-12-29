@@ -60,6 +60,15 @@ class WebTlsKeystoreManagerTest {
         List<String> sans = WebTlsKeystoreManager.extractSanStrings(leaf);
         assertTrue(sans.contains("dns:localhost"), "SANs must include dns:localhost: " + sans);
         assertTrue(sans.contains("ip:127.0.0.1"), "SANs must include ip:127.0.0.1: " + sans);
+        assertTrue(sans.contains("ip:0:0:0:0:0:0:0:1") || sans.contains("ip:::1"),
+                "SANs must include IPv6 loopback ::1: " + sans);
+
+        // Second call must reuse the existing keystore without regenerating it (including IPv6 ::1 normalization).
+        long mtimeBefore = Files.getLastModifiedTime(tls.keystorePath()).toMillis();
+        WebTlsKeystoreManager.WebTlsConfig second = WebTlsKeystoreManager.ensureWebTlsKeystore(tempHome, false);
+        assertEquals(WebTlsKeystoreManager.TlsMode.LOCAL_CA, second.mode());
+        assertEquals(mtimeBefore, Files.getLastModifiedTime(second.keystorePath()).toMillis(),
+                "Second ensureWebTlsKeystore call should reuse the compliant keystore without regenerating");
 
         WebTlsKeystoreManager.TlsStatus status = WebTlsKeystoreManager.inspectStatus(tempHome, false);
         assertTrue(status.tlsConfigured());
@@ -106,5 +115,29 @@ class WebTlsKeystoreManagerTest {
         assertEquals(WebTlsKeystoreManager.TlsMode.LOCAL_CA, after.mode());
         assertFalse(after.leafNeedsUpgrade());
         assertTrue(after.leafValidityDays() <= 397L);
+    }
+
+    @Test
+    void importsCustomPemCertAndKeyIntoManagedPkcs12(@TempDir Path tempHome) throws Exception {
+        Path certPem = tempHome.resolve("custom.crt");
+        Path keyPem = tempHome.resolve("custom.key");
+        Process p = new ProcessBuilder(
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", keyPem.toString(),
+                "-out", certPem.toString(),
+                "-days", "30",
+                "-subj", "/CN=custom.example.local")
+                .redirectErrorStream(true)
+                .start();
+        if (p.waitFor() != 0) {
+            return; // skip cleanly only if openssl is absent in a minimal CI container
+        }
+
+        WebTlsKeystoreManager.WebTlsConfig custom =
+                WebTlsKeystoreManager.importCustomCertificate(tempHome, certPem, keyPem);
+        assertEquals(WebTlsKeystoreManager.TlsMode.CUSTOM_CERT, custom.mode());
+        assertEquals("custom.example.local", custom.primaryHost());
+        assertTrue(Files.isRegularFile(custom.keystorePath()));
+        assertTrue(Files.size(custom.keystorePath()) > 512L);
     }
 }

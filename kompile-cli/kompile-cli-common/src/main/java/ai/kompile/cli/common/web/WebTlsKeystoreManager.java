@@ -69,6 +69,7 @@ public final class WebTlsKeystoreManager {
 
     public static final String CERTS_DIR_NAME = "certs";
     public static final String WEB_KEYSTORE_FILENAME = "kompile-web.p12";
+    public static final String CUSTOM_WEB_KEYSTORE_FILENAME = "kompile-web-custom.p12";
     public static final String ROOT_CA_KEYSTORE_FILENAME = "kompile-root-ca.p12";
     public static final String ROOT_CA_CERT_FILENAME = "kompile-root-ca.crt";
     public static final String TAILSCALE_MARKER_FILENAME = "kompile-web.tailscale-dns";
@@ -91,6 +92,7 @@ public final class WebTlsKeystoreManager {
 
     public enum TlsMode {
         TAILSCALE_LETS_ENCRYPT,
+        CUSTOM_CERT,
         LOCAL_CA,
         LEGACY_SELF_SIGNED,
         NONE
@@ -250,6 +252,94 @@ public final class WebTlsKeystoreManager {
 
     public static WebTlsConfig ensureWebTlsKeystore(Path homeDir, boolean allowTailscale) throws IOException {
         return ensureWebTlsKeystore(homeDir, allowTailscale, false);
+    }
+
+    /**
+     * Converts a user-supplied PEM certificate (or fullchain) and PEM private key (for example from
+     * Let's Encrypt, Caddy, corporate PKI, or {@code mkcert}) into a managed PKCS12 keystore under
+     * {@code <homeDir>/certs/kompile-web-custom.p12}. Reuses the cached keystore while newer than
+     * both source PEM files.
+     */
+    public static WebTlsConfig importCustomCertificate(Path homeDir, Path certPem, Path keyPem) throws IOException {
+        Objects.requireNonNull(homeDir, "homeDir");
+        Objects.requireNonNull(certPem, "certPem");
+        Objects.requireNonNull(keyPem, "keyPem");
+        Path absCert = certPem.toAbsolutePath().normalize();
+        Path absKey = keyPem.toAbsolutePath().normalize();
+        if (!Files.isRegularFile(absCert)) {
+            throw new IOException("TLS certificate PEM not found: " + absCert);
+        }
+        if (!Files.isRegularFile(absKey)) {
+            throw new IOException("TLS private key PEM not found: " + absKey);
+        }
+
+        Path certsDir = certsDir(homeDir);
+        Files.createDirectories(certsDir);
+        restrictDirectoryPermissions(certsDir);
+
+        Path customKeystore = certsDir.resolve(CUSTOM_WEB_KEYSTORE_FILENAME);
+        boolean upToDate = Files.isRegularFile(customKeystore)
+                && Files.size(customKeystore) > 0
+                && Files.getLastModifiedTime(customKeystore).compareTo(Files.getLastModifiedTime(absCert)) >= 0
+                && Files.getLastModifiedTime(customKeystore).compareTo(Files.getLastModifiedTime(absKey)) >= 0;
+
+        if (!upToDate) {
+            Path tmpP12 = certsDir.resolve(CUSTOM_WEB_KEYSTORE_FILENAME + ".tmp");
+            Files.deleteIfExists(tmpP12);
+            ProcessResult res = runProcess(
+                    List.of(
+                            "openssl", "pkcs12", "-export",
+                            "-in", absCert.toString(),
+                            "-inkey", absKey.toString(),
+                            "-out", tmpP12.toString(),
+                            "-name", WEB_TLS_KEY_ALIAS,
+                            "-passout", "pass:" + WEB_TLS_KEYSTORE_PASSWORD),
+                    15);
+            if (res.exitCode() != 0 || !Files.isRegularFile(tmpP12)) {
+                Files.deleteIfExists(tmpP12);
+                throw new IOException("Failed to build PKCS12 keystore from --tls-cert/--tls-key via openssl: "
+                        + summarizeProcessFailure(res));
+            }
+            Files.move(tmpP12, customKeystore, StandardCopyOption.REPLACE_EXISTING);
+            restrictFilePermissions(customKeystore);
+        }
+
+        X509Certificate leaf = readPemCertificate(absCert);
+        String primaryHost = resolvePrimaryHostFromCert(leaf);
+        boolean publicCa = leaf != null && isIssuedByPublicCa(leaf);
+        return new WebTlsConfig(
+                customKeystore,
+                WEB_TLS_KEYSTORE_PASSWORD,
+                WEB_TLS_KEY_ALIAS,
+                primaryHost,
+                publicCa,
+                TlsMode.CUSTOM_CERT,
+                null,
+                null);
+    }
+
+    private static String resolvePrimaryHostFromCert(X509Certificate cert) {
+        if (cert != null) {
+            for (String san : extractSanStrings(cert)) {
+                if (san.startsWith("dns:")) {
+                    String host = san.substring(4).trim();
+                    if (!host.isBlank() && !"localhost".equalsIgnoreCase(host)) {
+                        return host;
+                    }
+                }
+            }
+            String dn = cert.getSubjectX500Principal().getName();
+            for (String part : dn.split(",")) {
+                String trimmed = part.trim();
+                if (trimmed.regionMatches(true, 0, "CN=", 0, 3)) {
+                    String cn = trimmed.substring(3).trim();
+                    if (!cn.isBlank()) {
+                        return cn;
+                    }
+                }
+            }
+        }
+        return resolveLocalHostName();
     }
 
     public static WebTlsConfig ensureWebTlsKeystore(
@@ -448,7 +538,16 @@ public final class WebTlsKeystoreManager {
      * for system-wide trust and remote LAN clients.
      */
     public static TrustInstallResult installLocalRootCa(Path homeDir, boolean regenerate) throws IOException {
-        WebTlsConfig config = ensureWebTlsKeystore(homeDir, false, regenerate);
+        WebTlsConfig config = ensureWebTlsKeystore(homeDir, true, regenerate);
+        if (config.mode() == TlsMode.TAILSCALE_LETS_ENCRYPT) {
+            return new TrustInstallResult(
+                    true,
+                    "Tailscale Let's Encrypt HTTPS certificate is already active for " + config.primaryHost()
+                            + " — browsers trust it automatically without installing a local CA.",
+                    config.keystorePath(),
+                    "",
+                    Map.of());
+        }
         Path caCert = config.caCertPath() != null ? config.caCertPath() : rootCaCertPath(homeDir);
         X509Certificate parsed = readPemCertificate(caCert);
         String fp = parsed != null ? sha256Fingerprint(parsed) : "";
@@ -817,14 +916,30 @@ public final class WebTlsKeystoreManager {
         }
         Set<String> presentSans = new LinkedHashSet<>();
         for (String s : extractSanStrings(leaf)) {
-            presentSans.add(s.toLowerCase(Locale.ROOT));
+            presentSans.add(normalizeSanEntry(s));
         }
         for (String expected : expectedSans) {
-            if (!presentSans.contains(expected.toLowerCase(Locale.ROOT))) {
+            if (!presentSans.contains(normalizeSanEntry(expected))) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static String normalizeSanEntry(String san) {
+        if (san == null) {
+            return "";
+        }
+        String lower = san.trim().toLowerCase(Locale.ROOT);
+        if (lower.startsWith("ip:")) {
+            String rawIp = lower.substring(3).trim();
+            try {
+                return "ip:" + InetAddress.getByName(rawIp).getHostAddress().toLowerCase(Locale.ROOT);
+            } catch (Exception ignored) {
+                return lower;
+            }
+        }
+        return lower;
     }
 
     private static boolean isLeafExpiringSoon(Path keystorePath) {
@@ -938,6 +1053,7 @@ public final class WebTlsKeystoreManager {
         Set<String> entries = new LinkedHashSet<>();
         entries.add("dns:localhost");
         entries.add("ip:127.0.0.1");
+        entries.add("ip:::1");
         if (primaryHost != null && !primaryHost.isBlank() && !primaryHost.contains(",")) {
             String clean = primaryHost.trim();
             entries.add("dns:" + clean);

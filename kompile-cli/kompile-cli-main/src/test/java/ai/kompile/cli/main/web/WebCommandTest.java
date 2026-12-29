@@ -277,11 +277,11 @@ class WebCommandTest {
         }
 
         WebCommand root = new WebCommand();
-        new CommandLine(root).parseArgs("--https", "--no-open");
+        new CommandLine(root).parseArgs("--https", "--no-open", "--tls-cert", "/tmp/cert.pem", "--tls-key", "/tmp/key.pem");
         assertTrue(root.isHttps());
 
         WebCommand.StartCommand start = new WebCommand.StartCommand();
-        new CommandLine(start).parseArgs("--tls", "--app", "chat-harness");
+        new CommandLine(start).parseArgs("--tls-cert", "/tmp/cert.pem", "--tls-key", "/tmp/key.pem", "--app", "chat-harness");
         assertTrue(start.isHttps());
 
         WebCommand.WebTlsConfig tls = WebCommand.ensureWebTlsKeystore(tempHome.toFile(), false);

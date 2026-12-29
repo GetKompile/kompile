@@ -312,6 +312,14 @@ public class WebCommand implements Callable<Integer> {
             defaultValue = "false")
     private boolean https;
 
+    @Option(names = {"--tls-cert"},
+            description = "Path to a custom PEM certificate/fullchain file (implies --https; pair with --tls-key or KOMPILE_WEB_TLS_KEY).")
+    private File tlsCert;
+
+    @Option(names = {"--tls-key"},
+            description = "Path to a custom PEM private key file (implies --https; pair with --tls-cert or KOMPILE_WEB_TLS_CERT).")
+    private File tlsKey;
+
     @Option(names = {"--jvm-args"},
             description = "Additional JVM arguments for the web application (comma-separated)",
             split = ",")
@@ -452,11 +460,27 @@ public class WebCommand implements Callable<Integer> {
     }
 
     boolean isHttps() {
-        return https;
+        return https || resolveCustomTlsCertPath() != null || resolveCustomTlsKeyPath() != null;
     }
 
     private String scheme() {
-        return https ? "https" : "http";
+        return isHttps() ? "https" : "http";
+    }
+
+    private Path resolveCustomTlsCertPath() {
+        if (tlsCert != null) {
+            return tlsCert.toPath();
+        }
+        String env = System.getenv("KOMPILE_WEB_TLS_CERT");
+        return (env != null && !env.isBlank()) ? Path.of(env.trim()) : null;
+    }
+
+    private Path resolveCustomTlsKeyPath() {
+        if (tlsKey != null) {
+            return tlsKey.toPath();
+        }
+        String env = System.getenv("KOMPILE_WEB_TLS_KEY");
+        return (env != null && !env.isBlank()) ? Path.of(env.trim()) : null;
     }
 
     @FunctionalInterface
@@ -964,6 +988,17 @@ public class WebCommand implements Callable<Integer> {
     }
 
     private WebTlsConfig applyHttpsIfRequested(File homeDir, int port, List<String> appArgs) throws IOException {
+        Path customCert = resolveCustomTlsCertPath();
+        Path customKey = resolveCustomTlsKeyPath();
+        if (customCert != null || customKey != null) {
+            if (customCert == null || customKey == null) {
+                throw new IOException("Both --tls-cert and --tls-key must be specified together (or KOMPILE_WEB_TLS_CERT and KOMPILE_WEB_TLS_KEY).");
+            }
+            WebTlsConfig tls = WebTlsConfig.from(
+                    WebTlsKeystoreManager.importCustomCertificate(homeDir.toPath(), customCert, customKey));
+            appArgs.addAll(buildTlsAppArgs(tls));
+            return tls;
+        }
         if (!https) {
             return null;
         }
@@ -976,15 +1011,20 @@ public class WebCommand implements Callable<Integer> {
         if (tls == null) {
             return;
         }
-        String trustLabel = tls.tailscaleTrusted()
-                ? "Tailscale Let's Encrypt HTTPS cert (browser-trusted)"
-                : "Kompile Local Root CA cert (" + tls.keystorePath() + ")";
+        String trustLabel;
+        if (tls.mode() == WebTlsKeystoreManager.TlsMode.CUSTOM_CERT) {
+            trustLabel = "custom PEM certificate (" + tls.keystorePath() + ")";
+        } else if (tls.tailscaleTrusted()) {
+            trustLabel = "Tailscale Let's Encrypt HTTPS cert (browser-trusted)";
+        } else {
+            trustLabel = "Kompile Local Root CA cert (" + tls.keystorePath() + ")";
+        }
         System.out.println("  TLS:     enabled — " + trustLabel);
         System.out.println("  URL:     https://localhost:" + port);
         if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
             System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + port + "  (SecureContext for browser WebGPU)");
         }
-        if (!tls.tailscaleTrusted()) {
+        if (!tls.tailscaleTrusted() && tls.mode() != WebTlsKeystoreManager.TlsMode.CUSTOM_CERT) {
             if (tls.caCertPath() != null) {
                 System.out.println("  CA Cert: " + tls.caCertPath() + "  (run `kompile web trust-ca` once to remove browser warnings)");
             }
@@ -1522,6 +1562,14 @@ public class WebCommand implements Callable<Integer> {
                 defaultValue = "false")
         private boolean https;
 
+        @Option(names = {"--tls-cert"},
+                description = "Path to a custom PEM certificate/fullchain file (implies --https; pair with --tls-key or KOMPILE_WEB_TLS_KEY).")
+        private File tlsCert;
+
+        @Option(names = {"--tls-key"},
+                description = "Path to a custom PEM private key file (implies --https; pair with --tls-cert or KOMPILE_WEB_TLS_CERT).")
+        private File tlsKey;
+
         @Option(names = {"--jvm-args"},
                 description = "Additional JVM arguments for the web application (comma-separated)",
                 split = ",")
@@ -1541,7 +1589,7 @@ public class WebCommand implements Callable<Integer> {
         }
 
         boolean isHttps() {
-            return https;
+            return https || tlsCert != null || tlsKey != null;
         }
 
         @Override
@@ -1556,6 +1604,8 @@ public class WebCommand implements Callable<Integer> {
             delegate.noOpenBrowser = this.noOpenBrowser;
             delegate.daemon = this.daemon;
             delegate.https = this.https;
+            delegate.tlsCert = this.tlsCert;
+            delegate.tlsKey = this.tlsKey;
             delegate.jvmArgs = this.jvmArgs;
             delegate.javacppPlatform = this.javacppPlatform;
             delegate.mavenHome = this.mavenHome;
