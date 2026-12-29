@@ -7,6 +7,10 @@ workers_dev = false
 pattern = "direct-dns.getkompile.com"
 custom_domain = true
 
+[[routes]]
+pattern = "direct.getkompile.com"
+custom_domain = true
+
 [vars]
 BASE_DOMAIN = "direct.getkompile.com"
 CF_ZONE_ID = "435bb7a9b718f9ae260ce7c23288b419"

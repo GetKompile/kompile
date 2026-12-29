@@ -316,10 +316,69 @@ async function handleHostRegister(env: Env, nodeId: string, body: Record<string,
   });
 }
 
+const SECURITY_TXT = [
+  "Contact: mailto:security@getkompile.com",
+  "Contact: mailto:abuse@getkompile.com",
+  "Policy: https://direct.getkompile.com/abuse",
+  "Canonical: https://direct.getkompile.com/.well-known/security.txt",
+  "Expires: 2028-12-31T23:59:59Z",
+  "",
+].join("\n");
+
+const ABUSE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Kompile Direct — LAN HTTPS Service &amp; Abuse Reporting</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 48px auto; padding: 0 20px; line-height: 1.6; color: #1f2937; }
+    code { background: #f3f4f6; padding: 2px 6px; border-radius: 4px; }
+    h1, h2 { color: #111827; }
+  </style>
+</head>
+<body>
+  <h1>Kompile Direct (<code>*.direct.getkompile.com</code>)</h1>
+  <p>Kompile Direct provides private-network DNS resolution and Let's Encrypt DNS-01 certificate validation for self-hosted <a href="https://getkompile.com">Kompile</a> installations.</p>
+  <ul>
+    <li>Only private RFC 1918 LAN IPv4 addresses (<code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>, <code>192.168.0.0/16</code>) and CGNAT/Tailscale addresses (<code>100.64.0.0/10</code>) are permitted.</li>
+    <li>Publicly routable IP addresses are strictly rejected.</li>
+    <li>Each installation is isolated under a cryptographically derived node namespace (<code>&lt;node-id&gt;.direct.getkompile.com</code>).</li>
+  </ul>
+  <h2>Abuse &amp; Security Reporting</h2>
+  <p>To report abuse, phishing, policy violations, or security issues involving any <code>*.direct.getkompile.com</code> subdomain:</p>
+  <ul>
+    <li>Abuse reports: <a href="mailto:abuse@getkompile.com">abuse@getkompile.com</a></li>
+    <li>Security reports: <a href="mailto:security@getkompile.com">security@getkompile.com</a></li>
+    <li>RFC 9116 security metadata: <a href="/.well-known/security.txt">/.well-known/security.txt</a></li>
+  </ul>
+</body>
+</html>
+`;
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
+
+    if (request.method === "GET" && pathname === "/.well-known/security.txt") {
+      return new Response(SECURITY_TXT, {
+        status: 200,
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "public, max-age=3600",
+        },
+      });
+    }
+
+    if (request.method === "GET" && (pathname === "/" || pathname === "/abuse")) {
+      return new Response(ABUSE_HTML, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "public, max-age=3600",
+        },
+      });
+    }
 
     if (request.method === "GET" && pathname === "/v1/health") {
       return jsonResponse({
