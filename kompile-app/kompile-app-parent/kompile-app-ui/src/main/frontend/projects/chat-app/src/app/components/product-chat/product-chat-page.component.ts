@@ -17,12 +17,15 @@ import { PRODUCT_INLINE_BOARD_REGISTRATIONS } from './product-inline-board-card.
 import { PRODUCT_INLINE_INITIATIVE_REGISTRATIONS } from './product-inline-initiative-card.component';
 import { ElthoriaRuntimeApiService } from './elthoria-runtime-api.service';
 import { ElthoriaDashboardSnapshot } from './elthoria-vtt-hud.component';
+import { BrowserWebGpuState } from '../../services/browser-webgpu-chat.service';
 
 interface PlayScope { [key: string]: string | number | undefined; }
 interface ContentApproval { approvalId: string; summary: string; }
+interface WebGpuModelEntry { id: string; hasWebPlan: boolean; spirvShaderCount?: number; archiveBytes?: number; }
 const ELTHORIA_PROTOCOL = 'elthoria.play-panels.v1';
 const DEFAULT_PROTOCOL = 'kompile.product-panels.v1';
 const ENDPOINT = `${backendUrl}/agents/chat/product`;
+const WEB_RUNNER_STATUS_ENDPOINT = `${backendUrl}/agents/chat/sources/local-models/web-runner/status`;
 
 /** Composition only: no independent agent loop or domain-state authority. */
 @Component({
@@ -46,16 +49,37 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
               <span class="status-dot"></span>
               {{ sessionOpen ? 'Session attached' : 'Detached' }}
             </span>
-            <span class="model-pill" *ngIf="activeLocalModel" [title]="'Local model active: ' + activeLocalModel">
+            <span class="model-pill webgpu-pill" *ngIf="browserWebGpuModelId"
+                  [title]="'Browser WebGPU active: ' + browserWebGpuModelId"
+                  data-testid="product-webgpu-pill">
+              <mat-icon>memory</mat-icon>
+              <span>WebGPU · {{ browserWebGpuModelId }}</span>
+            </span>
+            <span class="model-pill" *ngIf="!browserWebGpuModelId && activeLocalModel" [title]="'Local model active: ' + activeLocalModel">
               <mat-icon>memory</mat-icon>
               <span>{{ activeLocalModel }}</span>
             </span>
           </div>
 
           <div class="header-actions">
-            <button mat-stroked-button type="button" (click)="openLocalModels()" [disabled]="busy">
+            <label *ngIf="webGpuBundledWasm && webGpuModels.length > 0" class="webgpu-inline-picker"
+                   title="Pick a local .sdz model to auto-prepare and run directly in Browser WebGPU + WASM (OPFS cached)">
+              <mat-icon>bolt</mat-icon>
+              <select aria-label="Browser WebGPU model"
+                      data-testid="product-webgpu-model-select"
+                      [ngModel]="browserWebGpuModelId || ''"
+                      (ngModelChange)="onInlineWebGpuModelSelect($event)"
+                      [disabled]="busy">
+                <option value="">Browser WebGPU: Off</option>
+                <option *ngFor="let wm of webGpuModels" [value]="wm.id">
+                  {{ wm.hasWebPlan ? 'Ready · ' : 'Auto-prep · ' }}{{ wm.id }}
+                </option>
+              </select>
+            </label>
+            <button mat-stroked-button type="button" (click)="openLocalModels()" [disabled]="busy"
+                    title="Manage local GGUF / SDZ models and Browser WebGPU (WASM) execution">
               <mat-icon>memory</mat-icon>
-              <span>Local Models</span>
+              <span>Local &amp; WebGPU Models</span>
             </button>
             <button mat-stroked-button type="button" (click)="openProviderAuth()" [disabled]="busy">
               <mat-icon>vpn_key</mat-icon>
@@ -143,19 +167,22 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
               [runIdle]="inlineRunIdle"></app-product-inline-initiative-card>
           </ng-template>
 
-          <div class="chat-host-wrap" *ngIf="sessionOpen">
+          <div class="chat-host-wrap" *ngIf="sessionOpen || browserWebGpuModelId">
             <app-unified-chat [hostContext]="product" (hostEvent)="observeChat($event)"
+              [browserWebGpuModel]="browserWebGpuModelId"
+              (browserWebGpuStateChange)="onBrowserWebGpuStateChange($event)"
+              (browserWebGpuExited)="onBrowserWebGpuExited()"
               [toolPresentationTemplate]="inlineToolCard" [toolPresentationRegistrations]="inlineBoardRegistrations"></app-unified-chat>
           </div>
 
-          <div *ngIf="!sessionOpen" class="signin-stage">
+          <div *ngIf="!sessionOpen && !browserWebGpuModelId" class="signin-stage">
             <div class="signin-prompt">
               <div class="signin-icon">
                 <mat-icon>{{ isElthoria ? 'auto_stories' : 'auto_awesome' }}</mat-icon>
               </div>
               <span class="signin-kicker" *ngIf="isElthoria">Pathfinder 1e Tabletop Engine</span>
               <h2>Ready to enter {{ product.title }}</h2>
-              <p>Run an offline local GGUF / SameDiff model via Kompile local-runtime, or sign in with a subscription (ChatGPT, Claude, Gemini, GitHub Copilot) or an API key (OpenRouter, Anthropic, OpenAI, Gemini, etc.) before opening your {{ sessionLabel }}. Opening a session does not request a model response.</p>
+              <p>Run an offline local GGUF / SameDiff model via Kompile local-runtime or directly in your browser with WebGPU + WASM (zero LLM server required), or sign in with a subscription (ChatGPT, Claude, Gemini, GitHub Copilot) or an API key before opening your {{ sessionLabel }}.</p>
               <div class="signin-actions">
                 <button mat-flat-button color="primary" type="button" class="vtt-primary-btn" (click)="openSession()" [disabled]="busy">
                   <mat-icon>play_arrow</mat-icon>
@@ -163,7 +190,7 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
                 </button>
                 <button mat-stroked-button type="button" (click)="openLocalModels()" [disabled]="busy">
                   <mat-icon>memory</mat-icon>
-                  <span>Local Models</span>
+                  <span>Local &amp; WebGPU Models</span>
                 </button>
                 <button mat-stroked-button type="button" (click)="openProviderAuth()" [disabled]="busy">
                   <mat-icon>vpn_key</mat-icon>
@@ -463,6 +490,45 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
       width: 17px;
       height: 17px;
       margin: 0;
+    }
+
+    .webgpu-inline-picker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 8px;
+      border-radius: var(--radius-md, 8px);
+      border: 1px solid var(--border-color);
+      background: var(--bg-surface-elevated);
+      color: var(--text-primary);
+      font-size: 0.78rem;
+    }
+
+    .elthoria-vtt .webgpu-inline-picker {
+      background: var(--vtt-pane-elevated);
+      border-color: var(--vtt-border);
+      color: var(--vtt-gold);
+    }
+
+    .webgpu-inline-picker select {
+      border: 0;
+      background: transparent;
+      color: var(--text-primary);
+      font: inherit;
+      font-weight: 600;
+      max-width: 220px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .elthoria-vtt .webgpu-inline-picker select {
+      color: var(--vtt-text);
+    }
+
+    .elthoria-vtt .webgpu-inline-picker select option {
+      background: var(--vtt-pane);
+      color: var(--vtt-text);
     }
 
     .channels-link {
@@ -963,6 +1029,10 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   approvalStatus = '';
   activeRoute: ProductActiveRoute | null = null;
   runtimeId: string | null = null;
+  browserWebGpuModelId: string | null = null;
+  browserWebGpuState: BrowserWebGpuState | null = null;
+  webGpuBundledWasm = false;
+  webGpuModels: WebGpuModelEntry[] = [];
 
   private selectedScope: PlayScope | null = null;
   private generation = 0;
@@ -1052,18 +1122,110 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
         panelClass: 'kompile-local-models-dialog-panel',
         data: {
           productTitle: this.profile?.title ?? 'Elthoria',
-          activeLocalModel: this.activeLocalModel
+          activeLocalModel: this.activeLocalModel,
+          activeWebGpuModel: this.browserWebGpuModelId
         }
       }
     );
     ref.afterClosed().subscribe(result => {
-      if (this.destroyed || !result) return;
-      if (result.action === 'use-local' && result.modelId) {
+      if (this.destroyed) return;
+      void this.refreshWebGpuModels();
+      if (!result) return;
+      if (result.action === 'use-webgpu' && result.modelId) {
+        void this.activateBrowserWebGpu(result.modelId, true);
+      } else if (result.action === 'use-local' && result.modelId) {
+        this.browserWebGpuModelId = null;
         void this.applyLocalModelSelection(result.modelId);
       } else if (result.action === 'use-cloud') {
+        this.browserWebGpuModelId = null;
         void this.applyLocalModelSelection('');
       }
     });
+  }
+
+  onInlineWebGpuModelSelect(modelId: string): void {
+    const trimmed = (modelId || '').trim();
+    if (!trimmed) {
+      this.onBrowserWebGpuExited();
+      return;
+    }
+    void this.activateBrowserWebGpu(trimmed, true);
+  }
+
+  async activateBrowserWebGpu(modelId: string, persist = true): Promise<void> {
+    const trimmed = (modelId || '').trim();
+    if (!trimmed || this.destroyed) return;
+    this.error = '';
+    this.browserWebGpuModelId = trimmed;
+    this.status = `Browser WebGPU active: ${trimmed} (auto-preparing / loading in-browser WASM + WebGPU)`;
+    if (persist) {
+      try {
+        const updated = await firstValueFrom(
+          this.http.post<Record<string, unknown>>(`${ENDPOINT}/local-model`, {
+            modelId: trimmed,
+            provider: 'browser-webgpu'
+          })
+        );
+        if (!this.destroyed) {
+          const route = updated?.['activeRoute'] as Record<string, unknown> | undefined;
+          if (route && typeof route === 'object') {
+            this.activeRoute = {
+              provider: typeof route['provider'] === 'string' ? route['provider'] : 'browser-webgpu',
+              model: typeof route['model'] === 'string' ? route['model'] : trimmed,
+              local: false,
+              browserWebGpu: true
+            };
+          }
+        }
+      } catch {
+        // Persistence is best-effort; in-browser WebGPU still executes locally.
+      }
+    }
+  }
+
+  onBrowserWebGpuStateChange(state: BrowserWebGpuState): void {
+    this.browserWebGpuState = state;
+    if (state.modelId && !this.browserWebGpuModelId) {
+      this.browserWebGpuModelId = state.modelId;
+    }
+  }
+
+  onBrowserWebGpuExited(): void {
+    const wasPersistedWebGpu = this.activeRoute?.browserWebGpu === true || this.activeRoute?.provider === 'browser-webgpu';
+    this.browserWebGpuModelId = null;
+    if (wasPersistedWebGpu) {
+      this.activeRoute = null;
+      void firstValueFrom(this.http.post<Record<string, unknown>>(`${ENDPOINT}/local-model`, { modelId: '' })).catch(() => undefined);
+    }
+    if (!this.sessionOpen) {
+      this.status = 'Browser WebGPU unloaded. Open play or choose another model to continue.';
+    }
+  }
+
+  private async refreshWebGpuModels(): Promise<void> {
+    try {
+      const resp = await firstValueFrom(this.http.get<Record<string, unknown>>(WEB_RUNNER_STATUS_ENDPOINT));
+      if (this.destroyed || !resp || typeof resp !== 'object') return;
+      this.webGpuBundledWasm = resp['bundledWasmAvailable'] === true;
+      const rawModels = Array.isArray(resp['models']) ? resp['models'] : [];
+      const parsed: WebGpuModelEntry[] = [];
+      for (const item of rawModels) {
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as Record<string, unknown>;
+        const id = typeof obj['id'] === 'string' ? obj['id'].trim() : '';
+        if (!id) continue;
+        parsed.push({
+          id,
+          hasWebPlan: obj['hasWebPlan'] === true,
+          spirvShaderCount: typeof obj['spirvShaderCount'] === 'number' ? obj['spirvShaderCount'] : undefined,
+          archiveBytes: typeof obj['archiveBytes'] === 'number' ? obj['archiveBytes'] : undefined
+        });
+      }
+      parsed.sort((a, b) => Number(b.hasWebPlan) - Number(a.hasWebPlan) || a.id.localeCompare(b.id));
+      this.webGpuModels = parsed;
+    } catch {
+      // Older harness backends without /web-runner/status gracefully omit the inline picker.
+    }
   }
 
   async applyLocalModelSelection(modelId: string): Promise<void> {
@@ -1136,6 +1298,10 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
       this.profile = profile;
       this.activeRoute = profile.activeRoute ?? null;
       this.panelsUrl = this.sanitizer.bypassSecurityTrustResourceUrl(profile.panelsUrl);
+      void this.refreshWebGpuModels();
+      if ((profile.activeRoute?.browserWebGpu || profile.activeRoute?.provider === 'browser-webgpu') && profile.activeRoute?.model) {
+        void this.activateBrowserWebGpu(profile.activeRoute.model, false);
+      }
       if (['READY', 'IDLE', 'BUSY', 'SETTLING'].includes(profile.status.toUpperCase())) await this.openSession();
       else if (['QUARANTINED', 'FAILED', 'CLOSING'].includes(profile.status.toUpperCase()))
         this.status = 'This runtime needs explicit closure before further play. Its outcome is not confirmed.';

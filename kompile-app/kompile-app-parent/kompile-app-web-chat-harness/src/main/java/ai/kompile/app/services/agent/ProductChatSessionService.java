@@ -101,8 +101,9 @@ public class ProductChatSessionService implements AutoCloseable {
     }
 
     /**
-     * Switches the product workspace to a local Kompile model ({@code provider="kompile-local"}),
-     * or clears the workspace local-model pin when {@code modelId} is blank / {@code "active-provider"}.
+     * Switches the product workspace to a local Kompile model ({@code provider="kompile-local"})
+     * or in-browser WebGPU model ({@code provider="browser-webgpu"}), or clears the workspace
+     * local/WebGPU model pin when {@code modelId} is blank / {@code "active-provider"}.
      */
     public synchronized Map<String, Object> selectLocalModel(JsonNode body) {
         requireEnabled();
@@ -111,6 +112,13 @@ public class ProductChatSessionService implements AutoCloseable {
         String modelId = rawNode != null && rawNode.isTextual() ? rawNode.asText().trim() : "";
         if (modelId.length() > 256 || modelId.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7f)) {
             throw badRequest("Invalid local model identifier");
+        }
+        JsonNode providerNode = body.get("provider");
+        String requestedProvider = providerNode != null && providerNode.isTextual()
+                ? providerNode.asText().trim().toLowerCase(Locale.ROOT) : "kompile-local";
+        if (requestedProvider.isEmpty()) requestedProvider = "kompile-local";
+        if (!"kompile-local".equals(requestedProvider) && !"browser-webgpu".equals(requestedProvider)) {
+            throw badRequest("Unsupported product local model provider: " + requestedProvider);
         }
         Path configDir = policy.workspace().resolve(".kompile");
         Path configPath = configDir.resolve("chat-config.json");
@@ -125,15 +133,16 @@ public class ProductChatSessionService implements AutoCloseable {
             }
             if (modelId.isEmpty() || "active-provider".equalsIgnoreCase(modelId) || "default".equalsIgnoreCase(modelId)) {
                 root.remove("managedBySpin");
-                if ("kompile-local".equalsIgnoreCase(root.path("provider").asText(""))) {
+                String existingProvider = root.path("provider").asText("");
+                if ("kompile-local".equalsIgnoreCase(existingProvider) || "browser-webgpu".equalsIgnoreCase(existingProvider)) {
                     root.remove("provider");
                     root.remove("model");
                 }
             } else {
-                root.put("provider", "kompile-local");
+                root.put("provider", requestedProvider);
                 root.put("model", modelId);
                 root.putNull("baseUrl");
-                root.put("authenticationMethod", "native");
+                root.put("authenticationMethod", "browser-webgpu".equals(requestedProvider) ? "none" : "native");
                 root.put("chatMode", "standard");
                 root.put("managedBySpin", true);
                 if (!root.has("autoCompactEnabled")) root.put("autoCompactEnabled", true);
@@ -168,6 +177,7 @@ public class ProductChatSessionService implements AutoCloseable {
             if (!provider.isEmpty()) route.put("provider", provider);
             if (!model.isEmpty()) route.put("model", model);
             route.put("local", "kompile-local".equalsIgnoreCase(provider));
+            route.put("browserWebGpu", "browser-webgpu".equalsIgnoreCase(provider));
             return route;
         } catch (IOException | RuntimeException ignored) {
             return null;

@@ -30,6 +30,7 @@ export interface ProductActiveRoute {
   readonly provider?: string;
   readonly model?: string;
   readonly local: boolean;
+  readonly browserWebGpu?: boolean;
 }
 
 export interface ProductChatDescriptor extends ChatHostContext {
@@ -115,7 +116,8 @@ export function readProductChatDescriptor(value: unknown, origin: string): Produ
     activeRoute = Object.freeze({
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
-      local: rawRoute['local'] === true || provider === 'kompile-local'
+      local: rawRoute['local'] === true || provider === 'kompile-local',
+      browserWebGpu: rawRoute['browserWebGpu'] === true || provider === 'browser-webgpu'
     });
   }
   return Object.freeze({ ...identity,

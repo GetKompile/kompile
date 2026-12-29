@@ -274,6 +274,25 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return this.hostContext?.chat || this.workspaceChat;
   }
   @Output() hostEvent = new EventEmitter<ChatHostEvent>();
+  @Output() browserWebGpuStateChange = new EventEmitter<BrowserWebGpuState>();
+  @Output() browserWebGpuExited = new EventEmitter<void>();
+  private pendingBrowserWebGpuModel: string | null = null;
+  @Input() set browserWebGpuModel(value: string | null | undefined) {
+    const trimmed = (value || '').trim();
+    if (!trimmed) {
+      this.pendingBrowserWebGpuModel = null;
+      if (this.browserWebGpuModelId) {
+        this.exitBrowserWebGpuMode(true);
+      }
+      return;
+    }
+    if (!this.mounted) {
+      this.pendingBrowserWebGpuModel = trimmed;
+      return;
+    }
+    this.pendingBrowserWebGpuModel = null;
+    this.activateBrowserWebGpuModel(trimmed);
+  }
   private hostRunId?: string;
   // Replay can repeat terminal cards. Bound the view-local dedupe ledger; host event IDs remain stable.
   private readonly hostEventKeys = new Set<string>();
@@ -516,6 +535,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.subscriptions.push(
         this.browserWebGpuChat.state$.subscribe(state => {
           this.browserWebGpuState = state;
+          this.browserWebGpuStateChange.emit(state);
           this.cdr.markForCheck();
         })
       );
@@ -527,6 +547,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     };
     const initial = this.readCurrentQueryParams();
     applyParams(initial.get('provider'), initial.get('model'));
+    if (this.pendingBrowserWebGpuModel) {
+      const pending = this.pendingBrowserWebGpuModel;
+      this.pendingBrowserWebGpuModel = null;
+      this.activateBrowserWebGpuModel(pending);
+    }
     if (this.route?.queryParamMap) {
       this.subscriptions.push(
         this.route.queryParamMap.subscribe(qpm => {
@@ -565,9 +590,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   exitBrowserWebGpuMode(unload = true): void {
+    const wasActive = !!this.browserWebGpuModelId;
     this.browserWebGpuModelId = null;
     if (unload) {
       this.browserWebGpuChat?.unloadModel();
+    }
+    if (wasActive) {
+      this.browserWebGpuExited.emit();
     }
     this.cdr.markForCheck();
   }
@@ -609,6 +638,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const history: BrowserWebGpuChatMessage[] = [];
     if (this.systemPrompt?.trim()) {
       history.push({ role: 'system', content: this.systemPrompt.trim() });
+    } else if (this.managedEmbedding) {
+      const hostTitle = this.hostContext?.title || 'Elthoria';
+      history.push({
+        role: 'system',
+        content: `You are the ${hostTitle} Game Master assistant. Respond clearly and help guide the tabletop RPG session.`
+      });
     }
     for (const m of this.messages) {
       if (m === assistantMessage) continue;
@@ -1531,6 +1566,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.showHistorySidebar = false;
       this.ragEnabled = false;
       this.graphRagEnabled = false;
+      this.initBrowserWebGpuFromQuery();
       this.loadSessions();
       const reloads = this.agentChatService.getTranscriptReloads?.();
       if (reloads) this.subscriptions.push(reloads.subscribe(sessionId => this.reloadAfterRun(sessionId)));

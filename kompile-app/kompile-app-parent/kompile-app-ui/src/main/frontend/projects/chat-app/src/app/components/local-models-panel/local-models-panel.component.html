@@ -440,10 +440,10 @@
                   [attr.data-testid]="'installed-use-in-chat-' + m.id">
             <mat-icon>chat</mat-icon> Chat
           </button>
-          <button *ngIf="m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER'"
+          <button *ngIf="m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER' && isSdzModel(m)"
                   mat-stroked-button type="button"
                   (click)="onUseInBrowserWebGpu(m.id)"
-                  title="Compile/load directly in your browser's WebGPU + WASM engine with local OPFS weight caching (zero backend LLM server)"
+                  title="Auto-prepare (compile plan.bin if needed) and chat directly in your browser's WebGPU + WASM engine with OPFS weight caching"
                   [attr.data-testid]="'installed-use-in-webgpu-' + m.id">
             <mat-icon>memory</mat-icon> WebGPU Chat
           </button>

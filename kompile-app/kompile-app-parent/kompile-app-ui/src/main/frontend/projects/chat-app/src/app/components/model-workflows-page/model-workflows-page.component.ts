@@ -1017,6 +1017,12 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
     }
   }
 
+  useInBrowserWebGpu(modelId: string): void {
+    if (this.router) {
+      this.router.navigate(['/chat'], { queryParams: { provider: 'browser-webgpu', model: modelId } });
+    }
+  }
+
   prepareWorkflowForModel(modelId: string, workflowId: string): void {
     this.selectedWorkflow = workflowId;
     this.baseModelId = modelId;

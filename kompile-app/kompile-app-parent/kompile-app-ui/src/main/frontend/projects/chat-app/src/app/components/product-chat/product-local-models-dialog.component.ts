@@ -13,17 +13,19 @@ import { LocalModelsPanelComponent } from '../local-models-panel/local-models-pa
 export interface ProductLocalModelsDialogData {
   productTitle?: string;
   activeLocalModel?: string | null;
+  activeWebGpuModel?: string | null;
 }
 
 export interface ProductLocalModelsDialogResult {
-  action: 'use-local' | 'use-cloud' | 'closed';
+  action: 'use-local' | 'use-webgpu' | 'use-cloud' | 'closed';
   modelId?: string;
 }
 
 /**
  * Hosts Kompile's mature standalone LocalModelsPanelComponent (HuggingFace GGUF search &
- * download, local serving start/stop, KV cache & context tuning, LoRA adapters, GPU
- * diagnostics, and peer models) directly inside Product Chat (e.g. Elthoria web).
+ * download, local serving start/stop, Browser WebGPU + WASM execution with OPFS weight
+ * caching, KV cache & context tuning, LoRA adapters, GPU diagnostics, and peer models)
+ * directly inside Product Chat (e.g. Elthoria web).
  */
 @Component({
   selector: 'app-product-local-models-dialog',
@@ -35,11 +37,12 @@ export interface ProductLocalModelsDialogResult {
         <div class="dialog-title-group">
           <h2 mat-dialog-title>
             <mat-icon>memory</mat-icon>
-            <span>Local Models</span>
+            <span>Local &amp; Browser WebGPU Models</span>
           </h2>
           <p class="dialog-subtitle">
-            Run offline GGUF / SameDiff models locally via Kompile local-runtime for {{ productTitle }}.
-            <span *ngIf="activeLocalModel" class="active-chip">Active: {{ activeLocalModel }}</span>
+            Run offline GGUF / SameDiff models locally or directly in your browser via WebGPU + WASM for {{ productTitle }}.
+            <span *ngIf="activeWebGpuModel" class="active-chip">WebGPU: {{ activeWebGpuModel }}</span>
+            <span *ngIf="!activeWebGpuModel && activeLocalModel" class="active-chip">Active: {{ activeLocalModel }}</span>
           </p>
         </div>
         <button mat-icon-button type="button" (click)="close()" aria-label="Close Local Models">
@@ -48,11 +51,14 @@ export interface ProductLocalModelsDialogResult {
       </header>
 
       <mat-dialog-content class="dialog-body">
-        <app-local-models-panel (useInChat)="selectLocalModel($event)"></app-local-models-panel>
+        <app-local-models-panel
+          (useInChat)="selectLocalModel($event)"
+          (useInBrowserWebGpu)="selectBrowserWebGpuModel($event)">
+        </app-local-models-panel>
       </mat-dialog-content>
 
       <mat-dialog-actions align="end" class="dialog-footer">
-        <button *ngIf="activeLocalModel" mat-stroked-button type="button" (click)="switchToCloudProvider()">
+        <button *ngIf="activeLocalModel || activeWebGpuModel" mat-stroked-button type="button" (click)="switchToCloudProvider()">
           <mat-icon>cloud</mat-icon>
           <span>Use Active Cloud Provider</span>
         </button>
@@ -130,6 +136,7 @@ export interface ProductLocalModelsDialogResult {
 export class ProductLocalModelsDialogComponent {
   readonly productTitle: string;
   readonly activeLocalModel: string | null;
+  readonly activeWebGpuModel: string | null;
 
   constructor(
     private readonly dialogRef: MatDialogRef<ProductLocalModelsDialogComponent, ProductLocalModelsDialogResult>,
@@ -137,12 +144,19 @@ export class ProductLocalModelsDialogComponent {
   ) {
     this.productTitle = data?.productTitle || 'Product Chat';
     this.activeLocalModel = data?.activeLocalModel ?? null;
+    this.activeWebGpuModel = data?.activeWebGpuModel ?? null;
   }
 
   selectLocalModel(modelId: string): void {
     const trimmed = (modelId || '').trim();
     if (!trimmed) return;
     this.dialogRef.close({ action: 'use-local', modelId: trimmed });
+  }
+
+  selectBrowserWebGpuModel(modelId: string): void {
+    const trimmed = (modelId || '').trim();
+    if (!trimmed) return;
+    this.dialogRef.close({ action: 'use-webgpu', modelId: trimmed });
   }
 
   switchToCloudProvider(): void {
