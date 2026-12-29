@@ -47,7 +47,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
     private static final String PEERS_MODELS = BASE + "/sources/peers/models";
     private static final String JOB_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
     private static final String ADAPTER_ID = "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}";
-    private static final Set<String> LOCAL_MODEL_QUERY_KEYS = Set.of("q", "ggufOnly", "limit", "repository", "revision", "modelId", "peer", "model", "plan", "autorun", "file");
+    private static final Set<String> LOCAL_MODEL_QUERY_KEYS = Set.of("q", "ggufOnly", "limit", "repository", "revision", "modelId", "peer", "model", "plan", "autorun", "file", "v");
     private static final int LOCAL_MODELS_BODY_LIMIT = 65_536;
     private final ProductChatSessionService products;
     private final Environment environment;
@@ -225,6 +225,8 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                     || path.equals(LOCAL_MODELS + "/diagnostics")
                     || path.equals(LOCAL_MODELS + "/web-runner/status")
                     || path.equals(LOCAL_MODELS + "/web-runner/diagnostics")
+                    || path.equals(LOCAL_MODELS + "/web-runner/tls/status")
+                    || path.equals(LOCAL_MODELS + "/web-runner/tls/ca.crt")
                     || path.equals(LOCAL_MODELS + "/web-runner/model")
                     || path.equals(LOCAL_MODELS + "/web-runner/companion")
                     || path.equals(LOCAL_MODELS + "/web-runner/prepare")

@@ -501,6 +501,13 @@ class ProductChatHttpFilterTest {
                 "/api/agents/chat/sources/local-models/adapters",
                 "/api/agents/chat/sources/local-models/diagnostics",
                 "/api/agents/chat/sources/local-models/web-runner/status",
+                "/api/agents/chat/sources/local-models/web-runner/diagnostics",
+                "/api/agents/chat/sources/local-models/web-runner/tls/status",
+                "/api/agents/chat/sources/local-models/web-runner/tls/ca.crt",
+                "/api/agents/chat/sources/local-models/web-runner/model",
+                "/api/agents/chat/sources/local-models/web-runner/companion",
+                "/api/agents/chat/sources/local-models/web-runner/app/pkg/sdx_web_runtime.js",
+                "/api/agents/chat/sources/local-models/web-runner/app/pkg/sdx_web_runtime_bg.wasm",
                 "/api/agents/chat/sources/local-models/web-runner/prepare",
                 "/api/agents/chat/sources/local-models/web-runner/prepare/webprep-1",
                 "/api/agents/chat/sources/local-models/web-runner/prepare/webprep-1/stream",
@@ -511,6 +518,16 @@ class ProductChatHttpFilterTest {
                 req.addParameter("q", "qwen");
                 req.addParameter("ggufOnly", "true");
                 req.addParameter("limit", "10");
+            } else if (getPath.endsWith("sdx_web_runtime.js") || getPath.endsWith("sdx_web_runtime_bg.wasm")) {
+                req.setQueryString("v=1735460000");
+                req.addParameter("v", "1735460000");
+            } else if (getPath.endsWith("/web-runner/model")) {
+                req.setQueryString("modelId=web/qwen.sdz");
+                req.addParameter("modelId", "web/qwen.sdz");
+            } else if (getPath.endsWith("/web-runner/companion")) {
+                req.setQueryString("modelId=web/qwen.sdz&file=tokenizer.json");
+                req.addParameter("modelId", "web/qwen.sdz");
+                req.addParameter("file", "tokenizer.json");
             }
             AtomicBoolean reached = new AtomicBoolean();
             MockHttpServletResponse resp = new MockHttpServletResponse();

@@ -22,6 +22,7 @@ import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.routing.ServiceEndpointsConfigManager;
 import ai.kompile.cli.common.util.EnvironmentUtils;
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
+import ai.kompile.cli.common.web.WebTlsKeystoreManager;
 import ai.kompile.cli.main.GlobalBootstrap;
 import ai.kompile.cli.main.Info;
 import ai.kompile.cli.main.install.ComponentInstaller;
@@ -80,6 +81,7 @@ import java.util.zip.ZipFile;
                 "Examples:%n" +
                 "  kompile web start                                # start installed Web Chat Harness on :8081%n" +
                 "  kompile web start --https                        # serve over HTTPS (exposes browser WebGPU on Tailscale/LAN URLs)%n" +
+                "  kompile web trust-ca                             # install/print local Root CA so browsers trust HTTPS with zero warnings%n" +
                 "  kompile web start --daemon                       # start detached in background (survives SSH exit)%n" +
                 "  kompile web                                      # same as `kompile web start`%n" +
                 "  kompile web --app chat-harness                   # Web Chat Harness on :8081%n" +
@@ -98,7 +100,8 @@ import java.util.zip.ZipFile;
         subcommands = {
                 WebCommand.StartCommand.class,
                 WebCommand.StopCommand.class,
-                WebCommand.StatusCommand.class
+                WebCommand.StatusCommand.class,
+                WebCommand.TrustCaCommand.class
         },
         mixinStandardHelpOptions = true)
 public class WebCommand implements Callable<Integer> {
@@ -935,10 +938,30 @@ public class WebCommand implements Callable<Integer> {
         t.start();
     }
 
-    static final String WEB_TLS_KEYSTORE_PASSWORD = "kompile-web-local";
-    static final String WEB_TLS_KEY_ALIAS = "kompile-web";
+    static final String WEB_TLS_KEYSTORE_PASSWORD = WebTlsKeystoreManager.WEB_TLS_KEYSTORE_PASSWORD;
+    static final String WEB_TLS_KEY_ALIAS = WebTlsKeystoreManager.WEB_TLS_KEY_ALIAS;
 
-    record WebTlsConfig(Path keystorePath, String password, String alias, String primaryHost, boolean tailscaleTrusted) { }
+    record WebTlsConfig(
+            Path keystorePath,
+            String password,
+            String alias,
+            String primaryHost,
+            boolean tailscaleTrusted,
+            WebTlsKeystoreManager.TlsMode mode,
+            Path caCertPath,
+            String tailscaleHint) {
+        static WebTlsConfig from(WebTlsKeystoreManager.WebTlsConfig cfg) {
+            return new WebTlsConfig(
+                    cfg.keystorePath(),
+                    cfg.password(),
+                    cfg.alias(),
+                    cfg.primaryHost(),
+                    cfg.tailscaleTrusted(),
+                    cfg.mode(),
+                    cfg.caCertPath(),
+                    cfg.tailscaleHint());
+        }
+    }
 
     private WebTlsConfig applyHttpsIfRequested(File homeDir, int port, List<String> appArgs) throws IOException {
         if (!https) {
@@ -954,12 +977,20 @@ public class WebCommand implements Callable<Integer> {
             return;
         }
         String trustLabel = tls.tailscaleTrusted()
-                ? "Tailscale HTTPS cert (browser-trusted)"
-                : "local PKCS12 cert (" + tls.keystorePath() + ")";
+                ? "Tailscale Let's Encrypt HTTPS cert (browser-trusted)"
+                : "Kompile Local Root CA cert (" + tls.keystorePath() + ")";
         System.out.println("  TLS:     enabled — " + trustLabel);
         System.out.println("  URL:     https://localhost:" + port);
         if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
             System.out.println("  Remote:  https://" + tls.primaryHost() + ":" + port + "  (SecureContext for browser WebGPU)");
+        }
+        if (!tls.tailscaleTrusted()) {
+            if (tls.caCertPath() != null) {
+                System.out.println("  CA Cert: " + tls.caCertPath() + "  (run `kompile web trust-ca` once to remove browser warnings)");
+            }
+            if (tls.tailscaleHint() != null && !tls.tailscaleHint().isBlank()) {
+                System.out.println("  Tip:     " + tls.tailscaleHint());
+            }
         }
     }
 
@@ -973,207 +1004,7 @@ public class WebCommand implements Callable<Integer> {
     }
 
     static WebTlsConfig ensureWebTlsKeystore(File homeDir, boolean allowTailscale) throws IOException {
-        Path certsDir = homeDir.toPath().resolve("certs").toAbsolutePath().normalize();
-        Files.createDirectories(certsDir);
-        try {
-            Files.setPosixFilePermissions(certsDir, PosixFilePermissions.fromString("rwx------"));
-        } catch (UnsupportedOperationException | IOException ignored) {
-        }
-
-        Path keystorePath = certsDir.resolve("kompile-web.p12");
-        Path tailscaleMarker = certsDir.resolve("kompile-web.tailscale-dns");
-        String tailscaleDns = allowTailscale ? detectTailscaleDnsName() : null;
-
-        if (Files.isRegularFile(keystorePath) && Files.size(keystorePath) > 0) {
-            boolean alreadyTailscale = Files.isRegularFile(tailscaleMarker)
-                    && tailscaleDns != null
-                    && tailscaleDns.equalsIgnoreCase(Files.readString(tailscaleMarker, StandardCharsets.UTF_8).trim());
-            if (alreadyTailscale) {
-                return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, tailscaleDns, true);
-            }
-            if (tailscaleDns == null) {
-                return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, resolveLocalHostName(), false);
-            }
-        }
-
-        if (tailscaleDns != null && tryGenerateTailscalePkcs12(certsDir, keystorePath, tailscaleDns)) {
-            Files.writeString(tailscaleMarker, tailscaleDns + "\n", StandardCharsets.UTF_8);
-            return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, tailscaleDns, true);
-        }
-
-        if (Files.isRegularFile(keystorePath) && Files.size(keystorePath) > 0) {
-            String host = tailscaleDns != null ? tailscaleDns : resolveLocalHostName();
-            return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, host, false);
-        }
-
-        String primaryHost = tailscaleDns != null ? tailscaleDns : resolveLocalHostName();
-        generateSelfSignedPkcs12(keystorePath, primaryHost, tailscaleDns);
-        Files.deleteIfExists(tailscaleMarker);
-        return new WebTlsConfig(keystorePath, WEB_TLS_KEYSTORE_PASSWORD, WEB_TLS_KEY_ALIAS, primaryHost, false);
-    }
-
-    private static String detectTailscaleDnsName() {
-        try {
-            Process p = new ProcessBuilder("tailscale", "status", "--json")
-                    .redirectErrorStream(true)
-                    .start();
-            boolean finished = p.waitFor(3, TimeUnit.SECONDS);
-            if (!finished) {
-                p.destroyForcibly();
-                return null;
-            }
-            if (p.exitValue() != 0) {
-                return null;
-            }
-            String json = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            JsonNode root = new ObjectMapper().readTree(json);
-            String dns = root.path("Self").path("DNSName").asText("").trim();
-            if (dns.endsWith(".")) {
-                dns = dns.substring(0, dns.length() - 1);
-            }
-            return dns.isBlank() ? null : dns;
-        } catch (Exception ignored) {
-            return null;
-        }
-    }
-
-    private static boolean tryGenerateTailscalePkcs12(Path certsDir, Path keystorePath, String dnsName) {
-        try {
-            Path crt = certsDir.resolve("tailscale.crt");
-            Path key = certsDir.resolve("tailscale.key");
-            Process certProc = new ProcessBuilder(
-                    "tailscale", "cert",
-                    "--cert-file", crt.toString(),
-                    "--key-file", key.toString(),
-                    dnsName)
-                    .redirectErrorStream(true)
-                    .start();
-            if (!certProc.waitFor(15, TimeUnit.SECONDS) || certProc.exitValue() != 0) {
-                certProc.destroyForcibly();
-                return false;
-            }
-            if (!Files.isRegularFile(crt) || !Files.isRegularFile(key)) {
-                return false;
-            }
-            Path tmpP12 = certsDir.resolve("kompile-web.p12.tmp");
-            Files.deleteIfExists(tmpP12);
-            Process pkcsProc = new ProcessBuilder(
-                    "openssl", "pkcs12", "-export",
-                    "-in", crt.toString(),
-                    "-inkey", key.toString(),
-                    "-out", tmpP12.toString(),
-                    "-name", WEB_TLS_KEY_ALIAS,
-                    "-passout", "pass:" + WEB_TLS_KEYSTORE_PASSWORD)
-                    .redirectErrorStream(true)
-                    .start();
-            if (!pkcsProc.waitFor(10, TimeUnit.SECONDS) || pkcsProc.exitValue() != 0 || !Files.isRegularFile(tmpP12)) {
-                pkcsProc.destroyForcibly();
-                Files.deleteIfExists(tmpP12);
-                return false;
-            }
-            Files.move(tmpP12, keystorePath, StandardCopyOption.REPLACE_EXISTING);
-            try {
-                Files.setPosixFilePermissions(keystorePath, PosixFilePermissions.fromString("rw-------"));
-            } catch (UnsupportedOperationException | IOException ignored) {
-            }
-            return true;
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private static void generateSelfSignedPkcs12(Path keystorePath, String primaryHost, String tailscaleDns) throws IOException {
-        String keytool = resolveKeytoolExecutable();
-        String san = buildSanExtension(primaryHost, tailscaleDns);
-        Files.deleteIfExists(keystorePath);
-        List<String> cmd = List.of(
-                keytool,
-                "-genkeypair",
-                "-alias", WEB_TLS_KEY_ALIAS,
-                "-keyalg", "RSA",
-                "-keysize", "2048",
-                "-storetype", "PKCS12",
-                "-keystore", keystorePath.toAbsolutePath().toString(),
-                "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
-                "-keypass", WEB_TLS_KEYSTORE_PASSWORD,
-                "-validity", "825",
-                "-dname", "CN=" + (primaryHost == null || primaryHost.isBlank() ? "localhost" : primaryHost) + ", O=Kompile Local",
-                "-ext", "SAN=" + san);
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-        String output;
-        try {
-            boolean done = p.waitFor(20, TimeUnit.SECONDS);
-            output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (!done || p.exitValue() != 0 || !Files.isRegularFile(keystorePath)) {
-                p.destroyForcibly();
-                throw new IOException("Failed to generate HTTPS keystore via keytool (exit " + (done ? p.exitValue() : -1) + "): " + output);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            p.destroyForcibly();
-            throw new IOException("Interrupted while generating HTTPS keystore", e);
-        }
-        try {
-            Files.setPosixFilePermissions(keystorePath, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException | IOException ignored) {
-        }
-    }
-
-    private static String resolveKeytoolExecutable() {
-        String javaExe = JavaRuntimeLocator.javaExecutable();
-        if (javaExe != null && !javaExe.isBlank()) {
-            Path javaPath = Path.of(javaExe);
-            Path binDir = javaPath.getParent();
-            if (binDir != null) {
-                boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-                Path candidate = binDir.resolve(isWin ? "keytool.exe" : "keytool");
-                if (Files.isExecutable(candidate)) {
-                    return candidate.toAbsolutePath().toString();
-                }
-            }
-        }
-        return "keytool";
-    }
-
-    private static String resolveLocalHostName() {
-        try {
-            String host = InetAddress.getLocalHost().getHostName();
-            if (host != null && !host.isBlank()) {
-                return host.trim();
-            }
-        } catch (Exception ignored) {
-        }
-        return "localhost";
-    }
-
-    private static String buildSanExtension(String primaryHost, String tailscaleDns) {
-        Set<String> entries = new LinkedHashSet<>();
-        entries.add("dns:localhost");
-        entries.add("ip:127.0.0.1");
-        if (primaryHost != null && !primaryHost.isBlank() && !primaryHost.contains(",")) {
-            entries.add("dns:" + primaryHost.trim());
-        }
-        if (tailscaleDns != null && !tailscaleDns.isBlank() && !tailscaleDns.contains(",")) {
-            entries.add("dns:" + tailscaleDns.trim());
-        }
-        try {
-            Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
-            while (nics != null && nics.hasMoreElements()) {
-                NetworkInterface nic = nics.nextElement();
-                if (!nic.isUp() || nic.isLoopback()) {
-                    continue;
-                }
-                Enumeration<InetAddress> addrs = nic.getInetAddresses();
-                while (addrs.hasMoreElements()) {
-                    InetAddress addr = addrs.nextElement();
-                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
-                        entries.add("ip:" + addr.getHostAddress());
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return String.join(",", entries);
+        return WebTlsConfig.from(WebTlsKeystoreManager.ensureWebTlsKeystore(homeDir.toPath(), allowTailscale));
     }
 
     // ─── Project mode (existing behavior) ──────────────────────────────────────
@@ -2021,6 +1852,83 @@ public class WebCommand implements Callable<Integer> {
                         status.getPid().map(Object::toString).orElse("-"),
                         status.getUrl().orElse(""));
             }
+        }
+    }
+
+    /**
+     * Generate/upgrade Kompile's Local Root CA and install or print trust instructions so browsers
+     * trust {@code kompile web --https} without insecure-encryption warnings.
+     */
+    @Command(name = "trust-ca",
+            description = "Install or print trust instructions for Kompile's Local Root CA so browsers trust HTTPS with zero warnings.",
+            mixinStandardHelpOptions = true)
+    public static class TrustCaCommand implements Callable<Integer> {
+
+        @Option(names = {"--regen", "--regenerate"},
+                description = "Force regeneration of the CA-signed server leaf certificate (keeps the Root CA if valid).",
+                defaultValue = "false")
+        private boolean regenerate;
+
+        @Option(names = {"--print-path"},
+                description = "Print only the path to kompile-root-ca.crt and exit.",
+                defaultValue = "false")
+        private boolean printPath;
+
+        @Option(names = {"--json"},
+                description = "Output TLS status and trust commands as JSON.",
+                defaultValue = "false")
+        private boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            Path home = Info.homeDirectory().toPath();
+            WebTlsKeystoreManager.TrustInstallResult result =
+                    WebTlsKeystoreManager.installLocalRootCa(home, regenerate);
+            WebTlsKeystoreManager.TlsStatus status = WebTlsKeystoreManager.inspectStatus(home, true);
+
+            if (printPath) {
+                System.out.println(result.caCertPath().toAbsolutePath());
+                return 0;
+            }
+            if (json) {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("installedLocally", result.installedLocally());
+                payload.put("summary", result.summary());
+                payload.put("caCertPath", result.caCertPath().toAbsolutePath().toString());
+                payload.put("caFingerprintSha256", result.caFingerprintSha256());
+                payload.put("mode", status.mode().name());
+                payload.put("leafValidityDays", status.leafValidityDays());
+                payload.put("leafSans", status.leafSans());
+                payload.put("tailscaleDns", status.tailscaleDns());
+                payload.put("tailscaleHint", status.tailscaleHint());
+                payload.put("manualCommands", result.manualCommands());
+                System.out.println(new ObjectMapper().writerWithDefaultPrettyPrinter().writeValueAsString(payload));
+                return 0;
+            }
+
+            System.out.println();
+            System.out.println(result.summary());
+            System.out.println("  CA Cert:     " + result.caCertPath().toAbsolutePath());
+            if (result.caFingerprintSha256() != null && !result.caFingerprintSha256().isBlank()) {
+                System.out.println("  SHA-256:     " + result.caFingerprintSha256());
+            }
+            System.out.println("  Leaf Valid:  " + status.leafValidityDays() + " days (SANs: " + String.join(", ", status.leafSans()) + ")");
+            System.out.println();
+            System.out.println("System / Browser Trust Commands (run once per client machine):");
+            for (Map.Entry<String, String> entry : result.manualCommands().entrySet()) {
+                System.out.printf("  %-18s %s%n", entry.getKey() + ":", entry.getValue());
+            }
+            System.out.println();
+            System.out.println("Remote LAN / Mobile Clients:");
+            System.out.println("  Download CA directly from a running HTTPS harness at:");
+            System.out.println("    /api/agents/chat/sources/local-models/web-runner/tls/ca.crt");
+            if (status.tailscaleHint() != null && !status.tailscaleHint().isBlank()) {
+                System.out.println();
+                System.out.println("Zero-Setup Tailscale Alternative:");
+                System.out.println("  " + status.tailscaleHint());
+            }
+            System.out.println();
+            return 0;
         }
     }
 

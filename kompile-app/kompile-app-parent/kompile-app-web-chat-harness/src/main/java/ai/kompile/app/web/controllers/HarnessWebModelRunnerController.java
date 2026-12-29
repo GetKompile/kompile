@@ -13,6 +13,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.common.util.KompileCliLauncher;
 import ai.kompile.cli.common.web.SdxWebModelRunner;
+import ai.kompile.cli.common.web.WebTlsKeystoreManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -305,6 +306,84 @@ public class HarnessWebModelRunnerController {
         out.put("totalSdzModels", models.size());
         out.put("webReadyModels", webReady);
         return out;
+    }
+
+    @GetMapping("/tls/status")
+    public ObjectNode tlsStatus() {
+        WebTlsKeystoreManager.TlsStatus status = WebTlsKeystoreManager.inspectStatus(resolveHome(), false);
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("tlsConfigured", status.tlsConfigured());
+        out.put("mode", status.mode().name());
+        out.put("browserTrustedByDefault", status.browserTrustedByDefault());
+        out.put("caCertAvailable", status.caCertAvailable());
+        out.put("caDownloadUrl", "/api/agents/chat/sources/local-models/web-runner/tls/ca.crt");
+        if (status.caCertPath() != null) {
+            out.put("caCertPath", status.caCertPath().toString());
+        }
+        if (status.caSubject() != null) {
+            out.put("caSubject", status.caSubject());
+        }
+        if (status.caFingerprintSha256() != null) {
+            out.put("caFingerprintSha256", status.caFingerprintSha256());
+        }
+        if (status.leafSubject() != null) {
+            out.put("leafSubject", status.leafSubject());
+        }
+        if (status.leafIssuer() != null) {
+            out.put("leafIssuer", status.leafIssuer());
+        }
+        if (status.leafNotBefore() != null) {
+            out.put("leafNotBefore", status.leafNotBefore());
+        }
+        if (status.leafNotAfter() != null) {
+            out.put("leafNotAfter", status.leafNotAfter());
+        }
+        out.put("leafValidityDays", status.leafValidityDays());
+        out.put("leafNeedsUpgrade", status.leafNeedsUpgrade());
+        ArrayNode sans = out.putArray("leafSans");
+        for (String san : status.leafSans()) {
+            sans.add(san);
+        }
+        if (status.tailscaleDns() != null) {
+            out.put("tailscaleDns", status.tailscaleDns());
+        }
+        if (status.tailscaleHint() != null) {
+            out.put("tailscaleHint", status.tailscaleHint());
+        }
+        ObjectNode commands = out.putObject("trustCommands");
+        for (Map.Entry<String, String> entry : status.trustCommands().entrySet()) {
+            commands.put(entry.getKey(), entry.getValue());
+        }
+        return out;
+    }
+
+    @RequestMapping(value = "/tls/ca.crt", method = {RequestMethod.GET, RequestMethod.HEAD})
+    public ResponseEntity<byte[]> downloadLocalRootCa(HttpMethod method) {
+        Path caCert = WebTlsKeystoreManager.rootCaCertPath(resolveHome());
+        if (!Files.isRegularFile(caCert)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Kompile local Root CA certificate not found");
+        }
+        try {
+            byte[] bytes = Files.readAllBytes(caCert);
+            String pem = new String(bytes, StandardCharsets.UTF_8);
+            if (!pem.contains("BEGIN CERTIFICATE") || pem.contains("PRIVATE KEY")) {
+                throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Invalid local Root CA certificate file");
+            }
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("application/x-x509-ca-cert"));
+            headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"kompile-root-ca.crt\"");
+            headers.setCacheControl("no-cache");
+            headers.setContentLength(bytes.length);
+            if (method == HttpMethod.HEAD) {
+                return ResponseEntity.ok().headers(headers).build();
+            }
+            return ResponseEntity.ok().headers(headers).body(bytes);
+        } catch (ResponseStatusException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Unable to read local Root CA certificate", e);
+        }
     }
 
     @RequestMapping(value = {"/app", "/app/", "/app/index.html"}, method = {RequestMethod.GET, RequestMethod.HEAD})

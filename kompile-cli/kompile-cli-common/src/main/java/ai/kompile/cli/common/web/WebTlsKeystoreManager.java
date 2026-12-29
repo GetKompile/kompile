@@ -1,0 +1,963 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+package ai.kompile.cli.common.web;
+
+import ai.kompile.cli.common.util.JavaRuntimeLocator;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Manages HTTPS certificates for Kompile's web apps ({@code kompile web --https}).
+ *
+ * <p>Prefers a real, publicly trusted Let's Encrypt certificate via {@code tailscale cert}
+ * whenever Tailscale HTTPS certificates are enabled for the node. Otherwise maintains a
+ * two-tier local PKI under {@code ~/.kompile/certs/}:
+ * <ul>
+ *   <li>A 10-year local Root CA ({@code kompile-root-ca.p12} private key + {@code kompile-root-ca.crt}
+ *       public PEM with {@code BasicConstraints=CA:TRUE,pathlen:0} and {@code keyCertSign,cRLSign}).</li>
+ *   <li>A CA-signed 365-day server leaf keystore ({@code kompile-web.p12}, strictly under the
+ *       398-day Chrome/Safari maximum) carrying {@code serverAuth} EKU and SANs for
+ *       {@code localhost}, loopback, local hostname, Tailscale DNS, and active LAN/Tailscale IPs.</li>
+ * </ul>
+ * Legacy bare self-signed keystores (chain length 1 or validity &gt; 398 days) and expired or
+ * IP-stale leaf certificates are upgraded automatically.</p>
+ */
+public final class WebTlsKeystoreManager {
+
+    public static final String CERTS_DIR_NAME = "certs";
+    public static final String WEB_KEYSTORE_FILENAME = "kompile-web.p12";
+    public static final String ROOT_CA_KEYSTORE_FILENAME = "kompile-root-ca.p12";
+    public static final String ROOT_CA_CERT_FILENAME = "kompile-root-ca.crt";
+    public static final String TAILSCALE_MARKER_FILENAME = "kompile-web.tailscale-dns";
+
+    public static final String WEB_TLS_KEYSTORE_PASSWORD = "kompile-web-local";
+    public static final String WEB_TLS_KEY_ALIAS = "kompile-web";
+    public static final String ROOT_CA_ALIAS = "kompile-root-ca";
+    public static final String ROOT_CA_COMMON_NAME = "Kompile Local Development CA";
+
+    static final int ROOT_CA_VALIDITY_DAYS = 3650;
+    static final int LEAF_VALIDITY_DAYS = 365;
+    static final long MAX_BROWSER_LEAF_VALIDITY_DAYS = 397L;
+    static final long RENEW_WITHIN_DAYS = 14L;
+    private static final String EKU_SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private WebTlsKeystoreManager() {
+    }
+
+    public enum TlsMode {
+        TAILSCALE_LETS_ENCRYPT,
+        LOCAL_CA,
+        LEGACY_SELF_SIGNED,
+        NONE
+    }
+
+    public record WebTlsConfig(
+            Path keystorePath,
+            String password,
+            String alias,
+            String primaryHost,
+            boolean tailscaleTrusted,
+            TlsMode mode,
+            Path caCertPath,
+            String tailscaleHint) {
+    }
+
+    public record TailscaleProbe(
+            String dnsName,
+            boolean certDomainEnabled,
+            String hint) {
+    }
+
+    public record TlsStatus(
+            boolean tlsConfigured,
+            TlsMode mode,
+            boolean browserTrustedByDefault,
+            boolean caCertAvailable,
+            Path caCertPath,
+            String caSubject,
+            String caFingerprintSha256,
+            String leafSubject,
+            String leafIssuer,
+            String leafNotBefore,
+            String leafNotAfter,
+            long leafValidityDays,
+            boolean leafNeedsUpgrade,
+            List<String> leafSans,
+            String tailscaleDns,
+            String tailscaleHint,
+            Map<String, String> trustCommands) {
+    }
+
+    public record TrustInstallResult(
+            boolean installedLocally,
+            String summary,
+            Path caCertPath,
+            String caFingerprintSha256,
+            Map<String, String> manualCommands) {
+    }
+
+    public static Path certsDir(Path homeDir) {
+        return Objects.requireNonNull(homeDir, "homeDir")
+                .resolve(CERTS_DIR_NAME)
+                .toAbsolutePath()
+                .normalize();
+    }
+
+    public static Path webKeystorePath(Path homeDir) {
+        return certsDir(homeDir).resolve(WEB_KEYSTORE_FILENAME);
+    }
+
+    public static Path rootCaCertPath(Path homeDir) {
+        return certsDir(homeDir).resolve(ROOT_CA_CERT_FILENAME);
+    }
+
+    public static List<String> buildTlsAppArgs(WebTlsConfig tls) {
+        Objects.requireNonNull(tls, "tls");
+        return List.of(
+                "--server.ssl.enabled=true",
+                "--server.ssl.key-store=" + tls.keystorePath().toAbsolutePath(),
+                "--server.ssl.key-store-type=PKCS12",
+                "--server.ssl.key-store-password=" + tls.password(),
+                "--server.ssl.key-alias=" + tls.alias());
+    }
+
+    public static WebTlsConfig ensureWebTlsKeystore(Path homeDir, boolean allowTailscale) throws IOException {
+        return ensureWebTlsKeystore(homeDir, allowTailscale, false);
+    }
+
+    public static WebTlsConfig ensureWebTlsKeystore(
+            Path homeDir, boolean allowTailscale, boolean forceRegenerate) throws IOException {
+        Path certsDir = certsDir(homeDir);
+        Files.createDirectories(certsDir);
+        restrictDirectoryPermissions(certsDir);
+
+        Path keystorePath = certsDir.resolve(WEB_KEYSTORE_FILENAME);
+        Path tailscaleMarker = certsDir.resolve(TAILSCALE_MARKER_FILENAME);
+        TailscaleProbe ts = allowTailscale ? probeTailscale() : new TailscaleProbe(null, false, null);
+        String tailscaleDns = ts.dnsName();
+        String tailscaleHint = ts.hint();
+
+        if (tailscaleDns != null && ts.certDomainEnabled()) {
+            boolean alreadyTailscale = !forceRegenerate
+                    && Files.isRegularFile(keystorePath)
+                    && Files.size(keystorePath) > 0
+                    && Files.isRegularFile(tailscaleMarker)
+                    && tailscaleDns.equalsIgnoreCase(Files.readString(tailscaleMarker, StandardCharsets.UTF_8).trim())
+                    && !isLeafExpiringSoon(keystorePath);
+            if (alreadyTailscale) {
+                return new WebTlsConfig(
+                        keystorePath,
+                        WEB_TLS_KEYSTORE_PASSWORD,
+                        WEB_TLS_KEY_ALIAS,
+                        tailscaleDns,
+                        true,
+                        TlsMode.TAILSCALE_LETS_ENCRYPT,
+                        null,
+                        null);
+            }
+            String certFailure = tryGenerateTailscalePkcs12(certsDir, keystorePath, tailscaleDns);
+            if (certFailure == null) {
+                Files.writeString(tailscaleMarker, tailscaleDns + "\n", StandardCharsets.UTF_8);
+                return new WebTlsConfig(
+                        keystorePath,
+                        WEB_TLS_KEYSTORE_PASSWORD,
+                        WEB_TLS_KEY_ALIAS,
+                        tailscaleDns,
+                        true,
+                        TlsMode.TAILSCALE_LETS_ENCRYPT,
+                        null,
+                        null);
+            }
+            tailscaleHint = "tailscale cert failed for " + tailscaleDns + ": " + certFailure;
+        }
+
+        // Fall back to Kompile's two-tier Local Root CA -> 365-day signed server leaf cert.
+        Path rootCaKeystore = certsDir.resolve(ROOT_CA_KEYSTORE_FILENAME);
+        Path rootCaCert = certsDir.resolve(ROOT_CA_CERT_FILENAME);
+        ensureLocalRootCa(rootCaKeystore, rootCaCert);
+
+        String primaryHost = tailscaleDns != null ? tailscaleDns : resolveLocalHostName();
+        Set<String> expectedSans = collectSanEntries(primaryHost, tailscaleDns);
+        if (forceRegenerate || needsLocalLeafRegeneration(keystorePath, rootCaCert, expectedSans)) {
+            generateCaSignedLeafPkcs12(certsDir, rootCaKeystore, rootCaCert, keystorePath, primaryHost, expectedSans);
+            Files.deleteIfExists(tailscaleMarker);
+        }
+
+        return new WebTlsConfig(
+                keystorePath,
+                WEB_TLS_KEYSTORE_PASSWORD,
+                WEB_TLS_KEY_ALIAS,
+                primaryHost,
+                false,
+                TlsMode.LOCAL_CA,
+                rootCaCert,
+                tailscaleHint);
+    }
+
+    /**
+     * Inspects existing TLS files under {@code <homeDir>/certs} without running external subprocesses
+     * (except an optional fast check only when requested). Safe to call from REST endpoints.
+     */
+    public static TlsStatus inspectStatus(Path homeDir) {
+        return inspectStatus(homeDir, false);
+    }
+
+    public static TlsStatus inspectStatus(Path homeDir, boolean includeTailscaleProbe) {
+        Path certsDir = certsDir(homeDir);
+        Path keystorePath = certsDir.resolve(WEB_KEYSTORE_FILENAME);
+        Path rootCaCert = certsDir.resolve(ROOT_CA_CERT_FILENAME);
+        Path tailscaleMarker = certsDir.resolve(TAILSCALE_MARKER_FILENAME);
+
+        boolean caAvailable = Files.isRegularFile(rootCaCert);
+        X509Certificate caCert = caAvailable ? readPemCertificate(rootCaCert) : null;
+        String caSubject = caCert != null ? caCert.getSubjectX500Principal().getName() : null;
+        String caFingerprint = caCert != null ? sha256Fingerprint(caCert) : null;
+
+        String markerDns = null;
+        if (Files.isRegularFile(tailscaleMarker)) {
+            try {
+                String raw = Files.readString(tailscaleMarker, StandardCharsets.UTF_8).trim();
+                if (!raw.isBlank()) {
+                    markerDns = raw;
+                }
+            } catch (IOException ignored) {
+            }
+        }
+
+        TailscaleProbe ts = includeTailscaleProbe ? probeTailscale() : new TailscaleProbe(markerDns, markerDns != null, null);
+        String tailscaleDns = ts.dnsName() != null ? ts.dnsName() : markerDns;
+        String tailscaleHint = ts.hint();
+
+        boolean keystoreExists = Files.isRegularFile(keystorePath);
+        if (!keystoreExists) {
+            return new TlsStatus(
+                    false,
+                    TlsMode.NONE,
+                    false,
+                    caCert != null,
+                    caCert != null ? rootCaCert : null,
+                    caSubject,
+                    caFingerprint,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0L,
+                    false,
+                    List.of(),
+                    tailscaleDns,
+                    tailscaleHint,
+                    caCert != null ? buildTrustCommands(rootCaCert) : Map.of());
+        }
+
+        Certificate[] chain = readKeystoreChain(keystorePath);
+        X509Certificate leaf = (chain != null && chain.length > 0 && chain[0] instanceof X509Certificate x) ? x : null;
+        if (leaf == null) {
+            return new TlsStatus(
+                    false,
+                    TlsMode.NONE,
+                    false,
+                    caCert != null,
+                    caCert != null ? rootCaCert : null,
+                    caSubject,
+                    caFingerprint,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0L,
+                    true,
+                    List.of(),
+                    tailscaleDns,
+                    tailscaleHint,
+                    caCert != null ? buildTrustCommands(rootCaCert) : Map.of());
+        }
+
+        long validityDays = Duration.between(leaf.getNotBefore().toInstant(), leaf.getNotAfter().toInstant()).toDays();
+        List<String> sans = extractSanStrings(leaf);
+        TlsMode mode;
+        boolean browserTrusted;
+        boolean needsUpgrade = false;
+
+        if (markerDns != null && isIssuedByPublicCa(leaf)) {
+            mode = TlsMode.TAILSCALE_LETS_ENCRYPT;
+            browserTrusted = true;
+            needsUpgrade = isExpiringWithin(leaf, RENEW_WITHIN_DAYS);
+        } else if (caCert != null && chain.length >= 2 && isSignedBy(leaf, caCert)) {
+            mode = TlsMode.LOCAL_CA;
+            browserTrusted = false;
+            needsUpgrade = validityDays > MAX_BROWSER_LEAF_VALIDITY_DAYS
+                    || isExpiringWithin(leaf, RENEW_WITHIN_DAYS)
+                    || !hasServerAuthEku(leaf);
+        } else {
+            mode = TlsMode.LEGACY_SELF_SIGNED;
+            browserTrusted = false;
+            needsUpgrade = true;
+        }
+
+        return new TlsStatus(
+                true,
+                mode,
+                browserTrusted,
+                caCert != null,
+                caCert != null ? rootCaCert : null,
+                caSubject,
+                caFingerprint,
+                leaf.getSubjectX500Principal().getName(),
+                leaf.getIssuerX500Principal().getName(),
+                leaf.getNotBefore().toInstant().toString(),
+                leaf.getNotAfter().toInstant().toString(),
+                validityDays,
+                needsUpgrade,
+                sans,
+                tailscaleDns,
+                tailscaleHint,
+                caCert != null ? buildTrustCommands(rootCaCert) : Map.of());
+    }
+
+    /**
+     * Ensures the local Root CA exists and attempts to register it in the current user's browser
+     * trust store (without requiring root elevation). Always returns exact copy-pasteable commands
+     * for system-wide trust and remote LAN clients.
+     */
+    public static TrustInstallResult installLocalRootCa(Path homeDir, boolean regenerate) throws IOException {
+        WebTlsConfig config = ensureWebTlsKeystore(homeDir, false, regenerate);
+        Path caCert = config.caCertPath() != null ? config.caCertPath() : rootCaCertPath(homeDir);
+        X509Certificate parsed = readPemCertificate(caCert);
+        String fp = parsed != null ? sha256Fingerprint(parsed) : "";
+        Map<String, String> commands = buildTrustCommands(caCert);
+
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("linux")) {
+            Path nssDb = Path.of(System.getProperty("user.home", ""), ".pki", "nssdb");
+            if (Files.isDirectory(nssDb)) {
+                ProcessResult res = runProcess(
+                        List.of(
+                                "certutil",
+                                "-d", "sql:" + nssDb,
+                                "-A",
+                                "-t", "C,,",
+                                "-n", ROOT_CA_COMMON_NAME,
+                                "-i", caCert.toString()),
+                        10);
+                if (res.exitCode() == 0) {
+                    return new TrustInstallResult(
+                            true,
+                            "Installed Kompile Local Development CA into Chrome/Chromium NSS trust store (" + nssDb + "). Restart Chrome to apply.",
+                            caCert,
+                            fp,
+                            commands);
+                }
+            }
+            return new TrustInstallResult(
+                    false,
+                    "Generated Kompile Local Development CA at " + caCert
+                            + ". Run the Fedora/Debian command below (or import in Chrome -> Settings -> Security -> Manage certificates -> Authorities) to eliminate browser warnings.",
+                    caCert,
+                    fp,
+                    commands);
+        }
+
+        if (os.contains("mac")) {
+            Path loginKeychain = Path.of(System.getProperty("user.home", ""), "Library", "Keychains", "login.keychain-db");
+            if (Files.isRegularFile(loginKeychain)) {
+                ProcessResult res = runProcess(
+                        List.of(
+                                "security", "add-trusted-cert",
+                                "-r", "trustRoot",
+                                "-k", loginKeychain.toString(),
+                                caCert.toString()),
+                        15);
+                if (res.exitCode() == 0) {
+                    return new TrustInstallResult(
+                            true,
+                            "Installed Kompile Local Development CA into macOS login keychain. Restart your browser to apply.",
+                            caCert,
+                            fp,
+                            commands);
+                }
+            }
+        }
+
+        if (os.contains("win")) {
+            ProcessResult res = runProcess(
+                    List.of("certutil", "-user", "-addstore", "Root", caCert.toString()),
+                    15);
+            if (res.exitCode() == 0) {
+                return new TrustInstallResult(
+                        true,
+                        "Installed Kompile Local Development CA into Windows Current User Root store. Restart your browser to apply.",
+                        caCert,
+                        fp,
+                        commands);
+            }
+        }
+
+        return new TrustInstallResult(
+                false,
+                "Kompile Local Development CA is ready at " + caCert + ". Follow the OS or browser import command below.",
+                caCert,
+                fp,
+                commands);
+    }
+
+    public static Map<String, String> buildTrustCommands(Path caCertPath) {
+        String p = caCertPath.toAbsolutePath().toString();
+        Map<String, String> cmds = new LinkedHashMap<>();
+        cmds.put("fedora_rhel",
+                "sudo cp \"" + p + "\" /etc/pki/ca-trust/source/anchors/kompile-root-ca.crt && sudo update-ca-trust");
+        cmds.put("debian_ubuntu",
+                "sudo cp \"" + p + "\" /usr/local/share/ca-certificates/kompile-root-ca.crt && sudo update-ca-certificates");
+        cmds.put("linux_chrome_nss",
+                "certutil -d sql:$HOME/.pki/nssdb -A -t \"C,,\" -n \"" + ROOT_CA_COMMON_NAME + "\" -i \"" + p + "\"");
+        cmds.put("macos",
+                "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"" + p + "\"");
+        cmds.put("windows",
+                "certutil -user -addstore Root \"" + p + "\"");
+        cmds.put("chrome_manual",
+                "Open chrome://settings/certificates -> Authorities (or Local Certificates) -> Import kompile-root-ca.crt -> Trust for websites");
+        return Collections.unmodifiableMap(cmds);
+    }
+
+    static TailscaleProbe probeTailscale() {
+        ProcessResult res = runProcess(List.of("tailscale", "status", "--json"), 3);
+        if (res.exitCode() != 0 || res.output().isBlank()) {
+            return new TailscaleProbe(null, false, null);
+        }
+        try {
+            JsonNode root = MAPPER.readTree(res.output());
+            String dns = root.path("Self").path("DNSName").asText("").trim();
+            if (dns.endsWith(".")) {
+                dns = dns.substring(0, dns.length() - 1);
+            }
+            if (dns.isBlank()) {
+                return new TailscaleProbe(null, false, null);
+            }
+            JsonNode certDomains = root.path("CertDomains");
+            boolean enabled = false;
+            if (certDomains.isArray()) {
+                for (JsonNode d : certDomains) {
+                    String candidate = d.asText("").trim();
+                    if (candidate.endsWith(".")) {
+                        candidate = candidate.substring(0, candidate.length() - 1);
+                    }
+                    if (dns.equalsIgnoreCase(candidate)) {
+                        enabled = true;
+                        break;
+                    }
+                }
+            }
+            String hint = enabled
+                    ? null
+                    : "Tailscale is connected (" + dns + "), but HTTPS Certificates are disabled in Tailscale Admin -> DNS (https://login.tailscale.com/admin/dns). Enable HTTPS there for zero-setup browser-trusted Let's Encrypt certs.";
+            return new TailscaleProbe(dns, enabled, hint);
+        } catch (Exception ignored) {
+            return new TailscaleProbe(null, false, null);
+        }
+    }
+
+    private static String tryGenerateTailscalePkcs12(Path certsDir, Path keystorePath, String dnsName) {
+        try {
+            Path crt = certsDir.resolve("tailscale.crt");
+            Path key = certsDir.resolve("tailscale.key");
+            ProcessResult certRes = runProcess(
+                    List.of(
+                            "tailscale", "cert",
+                            "--cert-file", crt.toString(),
+                            "--key-file", key.toString(),
+                            dnsName),
+                    15);
+            if (certRes.exitCode() != 0 || !Files.isRegularFile(crt) || !Files.isRegularFile(key)) {
+                return summarizeProcessFailure(certRes);
+            }
+            Path tmpP12 = certsDir.resolve("kompile-web.p12.tmp");
+            Files.deleteIfExists(tmpP12);
+            ProcessResult pkcsRes = runProcess(
+                    List.of(
+                            "openssl", "pkcs12", "-export",
+                            "-in", crt.toString(),
+                            "-inkey", key.toString(),
+                            "-out", tmpP12.toString(),
+                            "-name", WEB_TLS_KEY_ALIAS,
+                            "-passout", "pass:" + WEB_TLS_KEYSTORE_PASSWORD),
+                    10);
+            if (pkcsRes.exitCode() != 0 || !Files.isRegularFile(tmpP12)) {
+                Files.deleteIfExists(tmpP12);
+                return "openssl pkcs12 failed: " + summarizeProcessFailure(pkcsRes);
+            }
+            Files.move(tmpP12, keystorePath, StandardCopyOption.REPLACE_EXISTING);
+            restrictFilePermissions(keystorePath);
+            return null;
+        } catch (Exception e) {
+            return e.getMessage();
+        }
+    }
+
+    private static void ensureLocalRootCa(Path rootCaKeystore, Path rootCaCert) throws IOException {
+        boolean caValid = Files.isRegularFile(rootCaKeystore)
+                && Files.isRegularFile(rootCaCert)
+                && isValidRootCa(rootCaCert);
+        if (caValid) {
+            return;
+        }
+
+        String keytool = resolveKeytoolExecutable();
+        Path tmpCaKs = rootCaKeystore.resolveSibling(ROOT_CA_KEYSTORE_FILENAME + ".tmp");
+        Path tmpCaCert = rootCaCert.resolveSibling(ROOT_CA_CERT_FILENAME + ".tmp");
+        Files.deleteIfExists(tmpCaKs);
+        Files.deleteIfExists(tmpCaCert);
+
+        ProcessResult genRes = runProcess(
+                List.of(
+                        keytool,
+                        "-genkeypair",
+                        "-alias", ROOT_CA_ALIAS,
+                        "-keyalg", "RSA",
+                        "-keysize", "2048",
+                        "-storetype", "PKCS12",
+                        "-keystore", tmpCaKs.toAbsolutePath().toString(),
+                        "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                        "-keypass", WEB_TLS_KEYSTORE_PASSWORD,
+                        "-validity", String.valueOf(ROOT_CA_VALIDITY_DAYS),
+                        "-dname", "CN=" + ROOT_CA_COMMON_NAME + ", O=Kompile Local",
+                        "-ext", "BasicConstraints:critical=ca:true,pathlen:0",
+                        "-ext", "KeyUsage:critical=keyCertSign,cRLSign"),
+                20);
+        if (genRes.exitCode() != 0 || !Files.isRegularFile(tmpCaKs)) {
+            Files.deleteIfExists(tmpCaKs);
+            throw new IOException("Failed to generate Kompile local Root CA via keytool: " + genRes.output());
+        }
+
+        ProcessResult exportRes = runProcess(
+                List.of(
+                        keytool,
+                        "-exportcert",
+                        "-rfc",
+                        "-alias", ROOT_CA_ALIAS,
+                        "-keystore", tmpCaKs.toAbsolutePath().toString(),
+                        "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                        "-file", tmpCaCert.toAbsolutePath().toString()),
+                15);
+        if (exportRes.exitCode() != 0 || !Files.isRegularFile(tmpCaCert)) {
+            Files.deleteIfExists(tmpCaKs);
+            Files.deleteIfExists(tmpCaCert);
+            throw new IOException("Failed to export Kompile local Root CA cert via keytool: " + exportRes.output());
+        }
+
+        Files.move(tmpCaKs, rootCaKeystore, StandardCopyOption.REPLACE_EXISTING);
+        Files.move(tmpCaCert, rootCaCert, StandardCopyOption.REPLACE_EXISTING);
+        restrictFilePermissions(rootCaKeystore);
+        setPublicReadPermissions(rootCaCert);
+    }
+
+    private static void generateCaSignedLeafPkcs12(
+            Path certsDir,
+            Path rootCaKeystore,
+            Path rootCaCert,
+            Path keystorePath,
+            String primaryHost,
+            Set<String> sanEntries) throws IOException {
+        String keytool = resolveKeytoolExecutable();
+        String san = String.join(",", sanEntries);
+        String cn = (primaryHost == null || primaryHost.isBlank()) ? "localhost" : primaryHost.trim();
+
+        Path tmpKs = certsDir.resolve(WEB_KEYSTORE_FILENAME + ".tmp");
+        Path csrPath = certsDir.resolve("kompile-web.csr.tmp");
+        Path signedLeafPath = certsDir.resolve("kompile-web.crt.tmp");
+        Files.deleteIfExists(tmpKs);
+        Files.deleteIfExists(csrPath);
+        Files.deleteIfExists(signedLeafPath);
+
+        try {
+            // 1. Generate leaf keypair
+            ProcessResult genLeaf = runProcess(
+                    List.of(
+                            keytool,
+                            "-genkeypair",
+                            "-alias", WEB_TLS_KEY_ALIAS,
+                            "-keyalg", "RSA",
+                            "-keysize", "2048",
+                            "-storetype", "PKCS12",
+                            "-keystore", tmpKs.toAbsolutePath().toString(),
+                            "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                            "-keypass", WEB_TLS_KEYSTORE_PASSWORD,
+                            "-validity", String.valueOf(LEAF_VALIDITY_DAYS),
+                            "-dname", "CN=" + cn + ", O=Kompile Local"),
+                    20);
+            if (genLeaf.exitCode() != 0 || !Files.isRegularFile(tmpKs)) {
+                throw new IOException("Failed to generate server keypair via keytool: " + genLeaf.output());
+            }
+
+            // 2. Create CSR
+            ProcessResult csrRes = runProcess(
+                    List.of(
+                            keytool,
+                            "-certreq",
+                            "-alias", WEB_TLS_KEY_ALIAS,
+                            "-keystore", tmpKs.toAbsolutePath().toString(),
+                            "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                            "-file", csrPath.toAbsolutePath().toString()),
+                    15);
+            if (csrRes.exitCode() != 0 || !Files.isRegularFile(csrPath)) {
+                throw new IOException("Failed to create server CSR via keytool: " + csrRes.output());
+            }
+
+            // 3. Sign CSR with Kompile Local Root CA (365-day validity, CA:FALSE, serverAuth EKU, full SANs)
+            ProcessResult signRes = runProcess(
+                    List.of(
+                            keytool,
+                            "-gencert",
+                            "-rfc",
+                            "-alias", ROOT_CA_ALIAS,
+                            "-keystore", rootCaKeystore.toAbsolutePath().toString(),
+                            "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                            "-infile", csrPath.toAbsolutePath().toString(),
+                            "-outfile", signedLeafPath.toAbsolutePath().toString(),
+                            "-validity", String.valueOf(LEAF_VALIDITY_DAYS),
+                            "-ext", "BasicConstraints:critical=ca:false",
+                            "-ext", "KeyUsage:critical=digitalSignature,keyEncipherment",
+                            "-ext", "ExtendedKeyUsage=serverAuth",
+                            "-ext", "SAN=" + san),
+                    20);
+            if (signRes.exitCode() != 0 || !Files.isRegularFile(signedLeafPath)) {
+                throw new IOException("Failed to sign server cert with local Root CA via keytool: " + signRes.output());
+            }
+
+            // 4. Import Root CA as trusted cert entry so both Tomcat chain and Java TrustManagerFactory work
+            ProcessResult importCa = runProcess(
+                    List.of(
+                            keytool,
+                            "-importcert",
+                            "-noprompt",
+                            "-trustcacerts",
+                            "-alias", ROOT_CA_ALIAS,
+                            "-keystore", tmpKs.toAbsolutePath().toString(),
+                            "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                            "-file", rootCaCert.toAbsolutePath().toString()),
+                    15);
+            if (importCa.exitCode() != 0) {
+                throw new IOException("Failed to import local Root CA into server keystore: " + importCa.output());
+            }
+
+            // 5. Import signed leaf cert (completes [leaf, root-ca] chain on WEB_TLS_KEY_ALIAS)
+            ProcessResult importLeaf = runProcess(
+                    List.of(
+                            keytool,
+                            "-importcert",
+                            "-noprompt",
+                            "-alias", WEB_TLS_KEY_ALIAS,
+                            "-keystore", tmpKs.toAbsolutePath().toString(),
+                            "-storepass", WEB_TLS_KEYSTORE_PASSWORD,
+                            "-file", signedLeafPath.toAbsolutePath().toString()),
+                    15);
+            if (importLeaf.exitCode() != 0) {
+                throw new IOException("Failed to import CA-signed server cert into keystore: " + importLeaf.output());
+            }
+
+            Files.move(tmpKs, keystorePath, StandardCopyOption.REPLACE_EXISTING);
+            restrictFilePermissions(keystorePath);
+        } finally {
+            Files.deleteIfExists(tmpKs);
+            Files.deleteIfExists(csrPath);
+            Files.deleteIfExists(signedLeafPath);
+        }
+    }
+
+    private static boolean needsLocalLeafRegeneration(Path keystorePath, Path rootCaCert, Set<String> expectedSans) {
+        if (!Files.isRegularFile(keystorePath)) {
+            return true;
+        }
+        X509Certificate caCert = readPemCertificate(rootCaCert);
+        if (caCert == null) {
+            return true;
+        }
+        Certificate[] chain = readKeystoreChain(keystorePath);
+        if (chain == null || chain.length < 2 || !(chain[0] instanceof X509Certificate leaf)) {
+            return true;
+        }
+        if (!isSignedBy(leaf, caCert)) {
+            return true;
+        }
+        long validityDays = Duration.between(leaf.getNotBefore().toInstant(), leaf.getNotAfter().toInstant()).toDays();
+        if (validityDays > MAX_BROWSER_LEAF_VALIDITY_DAYS) {
+            return true;
+        }
+        if (isExpiringWithin(leaf, RENEW_WITHIN_DAYS)) {
+            return true;
+        }
+        if (!hasServerAuthEku(leaf)) {
+            return true;
+        }
+        Set<String> presentSans = new LinkedHashSet<>();
+        for (String s : extractSanStrings(leaf)) {
+            presentSans.add(s.toLowerCase(Locale.ROOT));
+        }
+        for (String expected : expectedSans) {
+            if (!presentSans.contains(expected.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLeafExpiringSoon(Path keystorePath) {
+        Certificate[] chain = readKeystoreChain(keystorePath);
+        if (chain == null || chain.length == 0 || !(chain[0] instanceof X509Certificate leaf)) {
+            return true;
+        }
+        return isExpiringWithin(leaf, RENEW_WITHIN_DAYS);
+    }
+
+    private static boolean isValidRootCa(Path rootCaCert) {
+        X509Certificate cert = readPemCertificate(rootCaCert);
+        if (cert == null) {
+            return false;
+        }
+        return cert.getBasicConstraints() >= 0 && !isExpiringWithin(cert, 30L);
+    }
+
+    private static boolean isExpiringWithin(X509Certificate cert, long days) {
+        Instant threshold = Instant.now().plus(Duration.ofDays(days));
+        return cert.getNotAfter().toInstant().isBefore(threshold);
+    }
+
+    private static boolean isSignedBy(X509Certificate leaf, X509Certificate issuer) {
+        try {
+            leaf.verify(issuer.getPublicKey());
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isIssuedByPublicCa(X509Certificate leaf) {
+        String issuer = leaf.getIssuerX500Principal().getName();
+        String subject = leaf.getSubjectX500Principal().getName();
+        return !issuer.equals(subject) && !issuer.contains(ROOT_CA_COMMON_NAME);
+    }
+
+    private static boolean hasServerAuthEku(X509Certificate cert) {
+        try {
+            List<String> ekus = cert.getExtendedKeyUsage();
+            return ekus != null && ekus.contains(EKU_SERVER_AUTH);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static Certificate[] readKeystoreChain(Path keystorePath) {
+        try {
+            KeyStore ks = KeyStore.getInstance("PKCS12");
+            try (InputStream in = Files.newInputStream(keystorePath)) {
+                ks.load(in, WEB_TLS_KEYSTORE_PASSWORD.toCharArray());
+            }
+            return ks.getCertificateChain(WEB_TLS_KEY_ALIAS);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static X509Certificate readPemCertificate(Path pemPath) {
+        try (InputStream in = Files.newInputStream(pemPath)) {
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            Certificate cert = cf.generateCertificate(in);
+            return cert instanceof X509Certificate x ? x : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static List<String> extractSanStrings(X509Certificate cert) {
+        List<String> out = new ArrayList<>();
+        try {
+            Collection<List<?>> altNames = cert.getSubjectAlternativeNames();
+            if (altNames == null) {
+                return out;
+            }
+            for (List<?> entry : altNames) {
+                if (entry.size() < 2) {
+                    continue;
+                }
+                int type = ((Number) entry.get(0)).intValue();
+                String val = String.valueOf(entry.get(1));
+                if (type == 2) {
+                    out.add("dns:" + val);
+                } else if (type == 7) {
+                    out.add("ip:" + val);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    static String sha256Fingerprint(X509Certificate cert) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+            StringBuilder sb = new StringBuilder(digest.length * 3);
+            for (int i = 0; i < digest.length; i++) {
+                if (i > 0) {
+                    sb.append(':');
+                }
+                sb.append(String.format("%02X", digest[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    static Set<String> collectSanEntries(String primaryHost, String tailscaleDns) {
+        Set<String> entries = new LinkedHashSet<>();
+        entries.add("dns:localhost");
+        entries.add("ip:127.0.0.1");
+        if (primaryHost != null && !primaryHost.isBlank() && !primaryHost.contains(",")) {
+            String clean = primaryHost.trim();
+            entries.add("dns:" + clean);
+            if (!clean.contains(".") && !"localhost".equalsIgnoreCase(clean)) {
+                entries.add("dns:" + clean + ".local");
+            }
+        }
+        if (tailscaleDns != null && !tailscaleDns.isBlank() && !tailscaleDns.contains(",")) {
+            entries.add("dns:" + tailscaleDns.trim());
+        }
+        try {
+            Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+            while (nics != null && nics.hasMoreElements()) {
+                NetworkInterface nic = nics.nextElement();
+                if (!nic.isUp() || nic.isLoopback()) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = nic.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                        entries.add("ip:" + addr.getHostAddress());
+                    } else if (addr instanceof Inet6Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()
+                            && !addr.getHostAddress().contains("%")) {
+                        entries.add("ip:" + addr.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return entries;
+    }
+
+    public static String resolveLocalHostName() {
+        try {
+            String host = InetAddress.getLocalHost().getHostName();
+            if (host != null && !host.isBlank()) {
+                return host.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return "localhost";
+    }
+
+    static String resolveKeytoolExecutable() {
+        String javaExe = JavaRuntimeLocator.javaExecutable();
+        if (javaExe != null && !javaExe.isBlank()) {
+            Path javaPath = Path.of(javaExe);
+            Path binDir = javaPath.getParent();
+            if (binDir != null) {
+                boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+                Path candidate = binDir.resolve(isWin ? "keytool.exe" : "keytool");
+                if (Files.isExecutable(candidate)) {
+                    return candidate.toAbsolutePath().toString();
+                }
+            }
+        }
+        return "keytool";
+    }
+
+    private record ProcessResult(int exitCode, String output) {
+    }
+
+    private static ProcessResult runProcess(List<String> cmd, int timeoutSeconds) {
+        try {
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            boolean finished = p.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (!finished) {
+                p.destroyForcibly();
+                return new ProcessResult(-1, "Timed out after " + timeoutSeconds + "s: " + out);
+            }
+            return new ProcessResult(p.exitValue(), out);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new ProcessResult(-1, "Interrupted");
+        } catch (Exception e) {
+            return new ProcessResult(-1, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+        }
+    }
+
+    private static String summarizeProcessFailure(ProcessResult res) {
+        String trimmed = res.output() == null ? "" : res.output().trim();
+        if (trimmed.length() > 240) {
+            trimmed = trimmed.substring(0, 240) + "...";
+        }
+        return trimmed.isEmpty() ? ("exit " + res.exitCode()) : trimmed.replace('\n', ' ');
+    }
+
+    private static void restrictDirectoryPermissions(Path dir) {
+        try {
+            Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"));
+        } catch (UnsupportedOperationException | IOException ignored) {
+        }
+    }
+
+    private static void restrictFilePermissions(Path file) {
+        try {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException | IOException ignored) {
+        }
+    }
+
+    private static void setPublicReadPermissions(Path file) {
+        try {
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-r--r--"));
+        } catch (UnsupportedOperationException | IOException ignored) {
+        }
+    }
+}

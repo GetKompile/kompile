@@ -73,6 +73,7 @@ import {
 export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   @Input() openDiagnostics = false;
   @Output() useInChat = new EventEmitter<string>();
+  @Output() useInBrowserWebGpu = new EventEmitter<string>();
   @Output() adaptModel = new EventEmitter<{ modelId: string; workflow: string }>();
   @Output() modelsChanged = new EventEmitter<void>();
 
@@ -198,6 +199,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       this.localDiagDetailsOpen = true;
     }
     this.refreshLocalModels(false);
+    this.loadWebRunnerTlsStatus();
     if (this.api.localModelsChanged$) {
       this.localModelsChangedSub = this.api.localModelsChanged$.subscribe((origin: string) => {
         if (origin === this.localModelsEventOrigin) return;
@@ -304,6 +306,10 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
 
   onUseInChat(modelId: string): void {
     this.useInChat.emit(modelId);
+  }
+
+  onUseInBrowserWebGpu(modelId: string): void {
+    this.useInBrowserWebGpu.emit(modelId);
   }
 
   onAdaptModel(modelId: string, workflow: string): void {
@@ -1600,6 +1606,51 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
 
   webRunnerAppUrl(): string {
     return '/api/agents/chat/sources/local-models/web-runner/app/';
+  }
+
+  webRunnerTlsStatus: {
+    tlsConfigured?: boolean;
+    mode?: string;
+    browserTrustedByDefault?: boolean;
+    caCertAvailable?: boolean;
+    caDownloadUrl?: string;
+    caFingerprintSha256?: string;
+    leafValidityDays?: number;
+    tailscaleHint?: string;
+  } | null = null;
+  tlsTrustPanelOpen = false;
+
+  loadWebRunnerTlsStatus(): void {
+    if (typeof fetch !== 'function') {
+      return;
+    }
+    fetch('/api/agents/chat/sources/local-models/web-runner/tls/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && data.ok) {
+          this.runInZone(() => {
+            this.webRunnerTlsStatus = data;
+          });
+        }
+      })
+      .catch(() => {
+        // Non-fatal: older harness servers may not expose /tls/status.
+      });
+  }
+
+  showLocalCaTrustHelper(): boolean {
+    if (!this.webRunnerTlsStatus || !this.webRunnerTlsStatus.caCertAvailable) {
+      return false;
+    }
+    if (this.webRunnerTlsStatus.browserTrustedByDefault) {
+      return false;
+    }
+    return this.webRunnerTlsStatus.mode === 'LOCAL_CA'
+      || this.webRunnerTlsStatus.mode === 'LEGACY_SELF_SIGNED';
+  }
+
+  toggleTlsTrustPanel(): void {
+    this.tlsTrustPanelOpen = !this.tlsTrustPanelOpen;
   }
 
   webRunnerLaunchUrl(modelId: string): string {

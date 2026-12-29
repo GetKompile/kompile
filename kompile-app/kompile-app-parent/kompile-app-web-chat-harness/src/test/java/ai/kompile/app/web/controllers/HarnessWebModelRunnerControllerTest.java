@@ -9,6 +9,7 @@
  */
 package ai.kompile.app.web.controllers;
 
+import ai.kompile.cli.common.web.WebTlsKeystoreManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
@@ -313,6 +314,36 @@ class HarnessWebModelRunnerControllerTest {
         assertEquals(2, hydrated.path("count").asInt());
         assertEquals("generation_complete", hydrated.path("entries").get(0).path("event").asText());
         assertEquals("load_ready", hydrated.path("entries").get(1).path("event").asText());
+    }
+
+    @Test
+    void servesLocalRootCaAndTlsStatusWhenConfigured(@TempDir Path tempHome) throws Exception {
+        HarnessWebModelRunnerController controller = new HarnessWebModelRunnerController(tempHome);
+
+        ObjectNode emptyStatus = controller.tlsStatus();
+        assertTrue(emptyStatus.path("ok").asBoolean());
+        assertFalse(emptyStatus.path("tlsConfigured").asBoolean());
+        assertFalse(emptyStatus.path("caCertAvailable").asBoolean());
+        ResponseStatusException missingEx = assertThrows(
+                ResponseStatusException.class,
+                () -> controller.downloadLocalRootCa(HttpMethod.GET));
+        assertEquals(HttpStatus.NOT_FOUND, missingEx.getStatusCode());
+
+        WebTlsKeystoreManager.ensureWebTlsKeystore(tempHome, false);
+
+        ObjectNode readyStatus = controller.tlsStatus();
+        assertTrue(readyStatus.path("tlsConfigured").asBoolean());
+        assertEquals("LOCAL_CA", readyStatus.path("mode").asText());
+        assertTrue(readyStatus.path("caCertAvailable").asBoolean());
+        assertFalse(readyStatus.path("leafNeedsUpgrade").asBoolean());
+        assertTrue(readyStatus.path("leafValidityDays").asLong() <= 397L);
+        assertFalse(readyStatus.path("caFingerprintSha256").asText().isBlank());
+
+        ResponseEntity<byte[]> caResp = controller.downloadLocalRootCa(HttpMethod.GET);
+        assertEquals(HttpStatus.OK, caResp.getStatusCode());
+        String pem = new String(caResp.getBody(), StandardCharsets.UTF_8);
+        assertTrue(pem.contains("BEGIN CERTIFICATE"));
+        assertFalse(pem.contains("PRIVATE KEY"));
     }
 
     private static final class FakeSubprocess extends Process {

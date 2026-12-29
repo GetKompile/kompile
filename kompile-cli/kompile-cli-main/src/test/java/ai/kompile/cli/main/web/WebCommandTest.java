@@ -26,6 +26,7 @@ import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -287,6 +288,14 @@ class WebCommandTest {
         assertTrue(Files.isRegularFile(tls.keystorePath()));
         assertTrue(Files.size(tls.keystorePath()) > 512L);
         assertEquals(WebCommand.WEB_TLS_KEY_ALIAS, tls.alias());
+        assertNotNull(tls.caCertPath());
+        assertTrue(Files.isRegularFile(tls.caCertPath()));
+
+        CommandLine trustCmd = new CommandLine(new WebCommand());
+        StringWriter trustOut = new StringWriter();
+        trustCmd.setOut(new PrintWriter(trustOut));
+        assertEquals(0, trustCmd.execute("trust-ca", "--help"));
+        assertTrue(trustOut.toString().contains("--regen"));
 
         List<String> sslArgs = WebCommand.buildTlsAppArgs(tls);
         assertTrue(sslArgs.contains("--server.ssl.enabled=true"));

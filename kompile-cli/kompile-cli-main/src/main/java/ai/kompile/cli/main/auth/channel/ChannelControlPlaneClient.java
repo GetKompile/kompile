@@ -22,6 +22,7 @@ import ai.kompile.channel.api.TelegramPairingStartView;
 import ai.kompile.channel.api.TelegramPairingView;
 import ai.kompile.channel.api.TelegramWebhookInfoView;
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.web.WebTlsKeystoreManager;
 import ai.kompile.cli.common.auth.IntegrationAdminCredential;
 import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
@@ -112,9 +113,10 @@ public final class ChannelControlPlaneClient {
      */
     private static SSLContext localWebSslContext() {
         try {
-            Path keystorePath = KompileHome.homeDirectory().toPath()
-                    .resolve("certs").resolve("kompile-web.p12");
-            if (!Files.isRegularFile(keystorePath)) {
+            Path homePath = KompileHome.homeDirectory().toPath();
+            Path keystorePath = WebTlsKeystoreManager.webKeystorePath(homePath);
+            Path rootCaPath = WebTlsKeystoreManager.rootCaCertPath(homePath);
+            if (!Files.isRegularFile(keystorePath) && !Files.isRegularFile(rootCaPath)) {
                 return null;
             }
             TrustManagerFactory defaultTmf = TrustManagerFactory.getInstance(
@@ -123,8 +125,18 @@ public final class ChannelControlPlaneClient {
             X509TrustManager defaultTm = findX509TrustManager(defaultTmf.getTrustManagers());
 
             KeyStore localKs = KeyStore.getInstance("PKCS12");
-            try (InputStream in = Files.newInputStream(keystorePath)) {
-                localKs.load(in, "kompile-web-local".toCharArray());
+            if (Files.isRegularFile(keystorePath)) {
+                try (InputStream in = Files.newInputStream(keystorePath)) {
+                    localKs.load(in, WebTlsKeystoreManager.WEB_TLS_KEYSTORE_PASSWORD.toCharArray());
+                }
+            } else {
+                localKs.load(null, null);
+            }
+            if (Files.isRegularFile(rootCaPath)) {
+                X509Certificate caCert = WebTlsKeystoreManager.readPemCertificate(rootCaPath);
+                if (caCert != null) {
+                    localKs.setCertificateEntry("kompile-local-root-ca", caCert);
+                }
             }
             TrustManagerFactory localTmf = TrustManagerFactory.getInstance(
                     TrustManagerFactory.getDefaultAlgorithm());

@@ -33,10 +33,49 @@
            data-testid="local-models-webgpu-runner-btn">
           <mat-icon>memory</mat-icon> WebGPU Runner
         </a>
+        <button *ngIf="showLocalCaTrustHelper()"
+                mat-stroked-button type="button"
+                (click)="toggleTlsTrustPanel()"
+                title="Download Kompile's Local Root CA so your browser trusts HTTPS for WebGPU with zero security warnings"
+                data-testid="local-models-trust-ca-btn">
+          <mat-icon>verified_user</mat-icon> Trust HTTPS CA
+        </button>
         <button mat-stroked-button type="button" (click)="refreshLocalModels(false)" [disabled]="localModelsLoading"
                 data-testid="local-models-refresh-btn">
           <mat-icon>refresh</mat-icon> Refresh
         </button>
+      </div>
+    </div>
+
+    <div *ngIf="tlsTrustPanelOpen && webRunnerTlsStatus"
+         class="row-title drift-banner"
+         data-testid="local-models-trust-ca-panel">
+      <div class="small" style="display:flex;flex-direction:column;gap:6px;width:100%;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span>
+            <strong>Remove browser HTTPS warnings for WebGPU:</strong>
+            Import Kompile's Local Root CA once on this device (or enable Tailscale HTTPS Certificates in Tailscale Admin &rarr; DNS for zero-setup Let's Encrypt).
+          </span>
+          <span style="display:flex;gap:8px;align-items:center;">
+            <a mat-stroked-button
+               [href]="webRunnerTlsStatus.caDownloadUrl || '/api/agents/chat/sources/local-models/web-runner/tls/ca.crt'"
+               download="kompile-root-ca.crt"
+               data-testid="download-local-ca-btn">
+              <mat-icon>download</mat-icon> Download kompile-root-ca.crt
+            </a>
+            <button mat-icon-button type="button" aria-label="Close HTTPS trust help" (click)="tlsTrustPanelOpen = false">
+              <mat-icon>close</mat-icon>
+            </button>
+          </span>
+        </div>
+        <div *ngIf="webRunnerTlsStatus.caFingerprintSha256" class="muted">
+          SHA-256: <code>{{ webRunnerTlsStatus.caFingerprintSha256 }}</code>
+          <span *ngIf="webRunnerTlsStatus.leafValidityDays"> · Server cert valid {{ webRunnerTlsStatus.leafValidityDays }}d</span>
+        </div>
+        <div class="muted">
+          Chrome: open <code>chrome://settings/certificates</code> &rarr; <strong>Authorities</strong> &rarr; <strong>Import</strong> <code>kompile-root-ca.crt</code> &rarr; check <em>Trust this certificate for identifying websites</em>.
+          On Linux hosts you can also run <code>kompile web trust-ca</code>.
+        </div>
       </div>
     </div>
 
@@ -400,6 +439,13 @@
                   (click)="onUseInChat(m.id)"
                   [attr.data-testid]="'installed-use-in-chat-' + m.id">
             <mat-icon>chat</mat-icon> Chat
+          </button>
+          <button *ngIf="m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER'"
+                  mat-stroked-button type="button"
+                  (click)="onUseInBrowserWebGpu(m.id)"
+                  title="Compile/load directly in your browser's WebGPU + WASM engine with local OPFS weight caching (zero backend LLM server)"
+                  [attr.data-testid]="'installed-use-in-webgpu-' + m.id">
+            <mat-icon>memory</mat-icon> WebGPU Chat
           </button>
           <button *ngIf="!m.serving && m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER'"
                   mat-flat-button color="primary" type="button"
