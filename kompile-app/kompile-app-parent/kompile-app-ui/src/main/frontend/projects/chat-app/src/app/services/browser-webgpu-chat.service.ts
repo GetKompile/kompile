@@ -299,8 +299,9 @@ export class BrowserWebGpuChatService {
         if (this.wasmModuleLoader) {
           return this.wasmModuleLoader();
         }
-        const jsUrl = `${WEB_RUNNER_BASE}/app/pkg/sdx_web_runtime.js`;
-        const wasmUrl = `${WEB_RUNNER_BASE}/app/pkg/sdx_web_runtime_bg.wasm`;
+        const bust = Date.now();
+        const jsUrl = `${WEB_RUNNER_BASE}/app/pkg/sdx_web_runtime.js?v=${bust}`;
+        const wasmUrl = `${WEB_RUNNER_BASE}/app/pkg/sdx_web_runtime_bg.wasm?v=${bust}`;
         // Runtime ESM import from the harness server; CSP-safe (no eval / new Function).
         const mod = (await import(/* @vite-ignore */ /* webpackIgnore: true */ jsUrl)) as SdxWasmModule;
         await mod.default({ module_or_path: wasmUrl } as unknown as string);
