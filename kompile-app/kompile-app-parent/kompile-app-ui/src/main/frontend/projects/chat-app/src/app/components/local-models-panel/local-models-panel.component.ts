@@ -1729,15 +1729,25 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
       });
   }
 
+  showLanWebGpuHelper(): boolean {
+    return typeof window !== 'undefined' && window.isSecureContext === false;
+  }
+
+  currentOrigin(): string {
+    return typeof window !== 'undefined' && window.location ? window.location.origin : 'http://192.168.1.194:8081';
+  }
+
+  connectCommand(): string {
+    const host = typeof window !== 'undefined' && window.location ? window.location.host : '192.168.1.194:8081';
+    return `kompile web connect ${host}`;
+  }
+
+  trustBrowserCommand(): string {
+    return `kompile web trust-browser ${this.currentOrigin()}`;
+  }
+
   showLocalCaTrustHelper(): boolean {
-    if (!this.webRunnerTlsStatus || !this.webRunnerTlsStatus.caCertAvailable) {
-      return false;
-    }
-    if (this.webRunnerTlsStatus.browserTrustedByDefault) {
-      return false;
-    }
-    return this.webRunnerTlsStatus.mode === 'LOCAL_CA'
-      || this.webRunnerTlsStatus.mode === 'LEGACY_SELF_SIGNED';
+    return this.showLanWebGpuHelper();
   }
 
   toggleTlsTrustPanel(): void {

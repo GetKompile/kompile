@@ -142,6 +142,7 @@ export interface SdxWasmRunnerHandle {
   write_input_by_index_i64_from_i32(index: number, data: Int32Array): void;
   set_state_loopbacks?(outputIndices: Uint32Array, inputIndices: Uint32Array): void;
   run(): Promise<string>;
+  sync_gpu?(): Promise<void>;
   read_output_bytes(name: string): Promise<Uint8Array>;
   read_output_f32(name: string): Promise<Float32Array>;
   read_output_by_index_bytes(index: number): Promise<Uint8Array>;
@@ -199,6 +200,8 @@ export class BrowserWebGpuChatService {
   private wasmModulePromise: Promise<SdxWasmModule> | null = null;
   private runner: SdxWasmRunnerHandle | null = null;
   private tokenizer: SdxWasmTokenizerHandle | null = null;
+  private cachedRunnerRef: SdxWasmRunnerHandle | null = null;
+  private cachedProcessedIds: number[] = [];
   private usingFallbackAdapter = false;
   private loadedFromOpfsCache = false;
   private lastAdapterProfile: BrowserWebGpuAdapterProfile | null = null;
@@ -362,9 +365,11 @@ export class BrowserWebGpuChatService {
     const origin = typeof window !== 'undefined' && window.location ? window.location.origin : 'this origin';
     const port = typeof window !== 'undefined' && window.location && window.location.port ? window.location.port : '8081';
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
-      return `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on HTTPS or http://localhost. `
-        + `Run 'kompile web --https' (or 'tailscale serve https / http://127.0.0.1:${port}'), open http://localhost:${port}, `
-        + `or add ${origin} to chrome://flags/#unsafely-treat-insecure-origin-as-secure and relaunch Chrome.`;
+      const host = window.location?.host || `localhost:${port}`;
+      return `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on http://localhost, Chrome-trusted LAN origins, or HTTPS. `
+        + `Zero-cert options: run 'kompile web connect ${host}' (works in Firefox/Chrome/Safari via http://*.localhost), `
+        + `or run 'kompile web trust-browser ${origin}' (Chrome/Edge policy override), `
+        + `or start the server with 'kompile web start --acme-domain <domain>' for Let's Encrypt HTTPS.`;
     }
     const gpu = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { gpu?: { requestAdapter?: (opts?: unknown) => Promise<unknown> } }).gpu
@@ -727,6 +732,8 @@ export class BrowserWebGpuChatService {
     }
     this.tokenizer = null;
     this.runner = null;
+    this.cachedRunnerRef = null;
+    this.cachedProcessedIds = [];
     this.loadedFromOpfsCache = false;
     this.activeLoadModelId = null;
     this.activeLoadPromise = null;
@@ -776,6 +783,10 @@ export class BrowserWebGpuChatService {
     const baseReadyDetail = (this.snapshot.detail || 'Ready on WebGPU').replace(/\s*·\s*[0-9.]+\s*tok\/s$/, '');
     this.patchState({ status: 'generating', error: null });
     const startMs = performance.now();
+    let diagPromptTokens = 0;
+    let diagPrefillSteps = 0;
+    let diagReusedPrefixTokens = 0;
+    let diagDecodeSteps = 0;
 
     try {
       if (!tokenizer) {
@@ -820,6 +831,7 @@ export class BrowserWebGpuChatService {
 
       const formatted = tokenizer.format_chat(JSON.stringify(messages));
       const promptIds = Array.from(tokenizer.encode(formatted, true));
+      diagPromptTokens = promptIds.length;
       const eosSet = new Set<number>(Array.from(tokenizer.eos_ids()));
       const vocabSize = tokenizer.vocab_size();
 
@@ -828,13 +840,6 @@ export class BrowserWebGpuChatService {
         throw new Error(
           `Model '${modelId}' does not expose recognizable token input / logits output buffers for autoregressive chat.`
         );
-      }
-
-      // Reset persistent KV cache and recurrent conv/GDN state buffers before each new turn.
-      for (const st of binding.resettableStateInputs) {
-        if (st.byteSize > 0) {
-          runner.write_input_by_index_bytes(st.idx, new Uint8Array(st.byteSize));
-        }
       }
 
       const singleTokenStep = binding.fixedSeqLen === 1;
@@ -862,12 +867,44 @@ export class BrowserWebGpuChatService {
         runner.set_state_loopbacks!(outIds, inIds);
       }
 
+      // Reuse resident GPU KV/recurrent state across multi-turn chat whenever the new prompt
+      // strictly extends the exact token sequence already processed by this runner instance.
+      // Recurrent conv/GDN states cannot be rolled back, so partial prefixes trigger a full reset.
+      const canReusePrefix =
+        singleTokenStep &&
+        this.cachedRunnerRef === runner &&
+        this.cachedProcessedIds.length > 0 &&
+        effectivePromptIds.length > this.cachedProcessedIds.length &&
+        this.cachedProcessedIds.every((tok, idx) => effectivePromptIds[idx] === tok);
+      const reusedPrefixTokens = canReusePrefix ? this.cachedProcessedIds.length : 0;
+      diagReusedPrefixTokens = reusedPrefixTokens;
+
+      // Clear cached state until this turn commits cleanly (guards against abort/error corruption).
+      const processedIds: number[] = canReusePrefix ? [...this.cachedProcessedIds] : [];
+      this.cachedProcessedIds = [];
+      this.cachedRunnerRef = null;
+
+      if (!canReusePrefix) {
+        // Reset persistent KV cache and recurrent conv/GDN state buffers before starting from pos 0.
+        for (const st of binding.resettableStateInputs) {
+          if (st.byteSize > 0) {
+            runner.write_input_by_index_bytes(st.idx, new Uint8Array(st.byteSize));
+          }
+        }
+      }
+
       // If the plan uses a 1-token KV-cache step (seqLen === 1) with multiple prompt tokens,
-      // step through the prompt prefix first before sampling new tokens.
+      // step through the uncached prompt prefix first before sampling new tokens.
+      // Periodically drain the WebGPU queue via sync_gpu() with adaptive TDR pacing so long
+      // prompts never flood D3D12/Vulkan/wgpu-core queues past the Windows 2s TDR timeout.
       const prefillStartMs = performance.now();
       let prefillSteps = 0;
       if (singleTokenStep && effectivePromptIds.length > 1) {
-        for (let p = 0; p < effectivePromptIds.length - 1; p++) {
+        const prefillEnd = effectivePromptIds.length - 1;
+        let prefillSyncStride = 8;
+        let stepsSinceSync = 0;
+        let chunkStartMs = performance.now();
+        for (let p = reusedPrefixTokens; p < prefillEnd; p++) {
           if (signal.aborted) {
             stoppedReason = 'aborted';
             break;
@@ -877,8 +914,29 @@ export class BrowserWebGpuChatService {
           if (!onGpuLoopback) {
             await this.loopbackKvCache(runner, binding);
           }
+          processedIds.push(effectivePromptIds[p]);
           prefillSteps++;
-          if (p === 0 || (p + 1) % 8 === 0 || p + 1 === effectivePromptIds.length - 1) {
+          diagPrefillSteps = prefillSteps;
+          stepsSinceSync++;
+
+          const isLastPrefill = p + 1 === prefillEnd;
+          if (stepsSinceSync >= prefillSyncStride || (isLastPrefill && stepsSinceSync >= 2)) {
+            if (typeof runner.sync_gpu === 'function') {
+              await runner.sync_gpu();
+              const chunkMs = performance.now() - chunkStartMs;
+              if (chunkMs > 350 && prefillSyncStride > 1) {
+                prefillSyncStride = Math.max(1, Math.floor(prefillSyncStride / 2));
+              } else if (chunkMs < 120 && prefillSyncStride < 8) {
+                prefillSyncStride = Math.min(8, prefillSyncStride * 2);
+              }
+            }
+            stepsSinceSync = 0;
+            chunkStartMs = performance.now();
+            this.patchState({
+              detail: `Prefilling prompt (${p + 1}/${effectivePromptIds.length} tokens)…`
+            });
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          } else if (p === reusedPrefixTokens) {
             this.patchState({
               detail: `Prefilling prompt (${p + 1}/${effectivePromptIds.length} tokens)…`
             });
@@ -917,6 +975,9 @@ export class BrowserWebGpuChatService {
         if (!onGpuLoopback) {
           await this.loopbackKvCache(runner, binding);
         }
+        if (singleTokenStep) {
+          processedIds.push(stepTokens[0]);
+        }
         const t2 = performance.now();
 
         seed = (seed + 0x9e3779b9) >>> 0;
@@ -942,6 +1003,7 @@ export class BrowserWebGpuChatService {
           steadySampleMs += t3 - t2;
         }
         decodeSteps++;
+        diagDecodeSteps = decodeSteps;
         if (eosSet.has(nextId)) {
           stoppedReason = 'eos';
           break;
@@ -977,6 +1039,11 @@ export class BrowserWebGpuChatService {
         }
       }
 
+      if (singleTokenStep && stoppedReason !== 'aborted' && processedIds.length > 0) {
+        this.cachedRunnerRef = runner;
+        this.cachedProcessedIds = processedIds;
+      }
+
       const endMs = performance.now();
       const elapsedMs = Math.max(0.1, endMs - decodeStartMs);
       const steadySteps = Math.max(0, decodeSteps - 1);
@@ -1000,6 +1067,7 @@ export class BrowserWebGpuChatService {
       this.reportDiagnostics('generation_complete', {
         promptTokens: promptIds.length,
         prefillSteps,
+        reusedPrefixTokens,
         prefillMs: Number(prefillMs.toFixed(2)),
         ttftMs: Number(ttftMs.toFixed(2)),
         completionTokens: generatedIds.length,
@@ -1030,10 +1098,32 @@ export class BrowserWebGpuChatService {
       return finalStats;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.patchState({ status: 'ready', detail: baseReadyDetail, error: message });
+      this.cachedProcessedIds = [];
+      this.cachedRunnerRef = null;
+      const isDeviceLoss = /BufferAsyncError|map_async failed|device.*lost|OutOfMemory/i.test(message);
+      if (isDeviceLoss) {
+        try {
+          this.runner?.free?.();
+        } catch {
+          // Ignore double-free on lost device cleanup
+        }
+        this.runner = null;
+        this.patchState({
+          status: 'error',
+          detail: 'WebGPU device lost — send again to reload automatically from cache',
+          error: message
+        });
+      } else {
+        this.patchState({ status: 'ready', detail: baseReadyDetail, error: message });
+      }
       this.reportDiagnostics('generation_error', {
         modelId,
         elapsedMs: Math.round(performance.now() - startMs),
+        promptTokens: diagPromptTokens,
+        prefillSteps: diagPrefillSteps,
+        reusedPrefixTokens: diagReusedPrefixTokens,
+        decodeSteps: diagDecodeSteps,
+        deviceLostInvalidated: isDeviceLoss,
         error: message
       });
       throw err;

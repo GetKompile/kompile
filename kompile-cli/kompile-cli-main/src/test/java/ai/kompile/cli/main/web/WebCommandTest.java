@@ -303,4 +303,27 @@ class WebCommandTest {
         assertTrue(sslArgs.contains("--server.ssl.key-store-type=PKCS12"));
         assertTrue(sslArgs.contains("--server.ssl.key-alias=" + WebCommand.WEB_TLS_KEY_ALIAS));
     }
+
+    @Test
+    void zeroCertConnectTrustBrowserAndAcmeDomainOptionsParse(@TempDir Path tempHome) throws Exception {
+        for (String[] args : new String[][]{{"connect", "--help"}, {"trust-browser", "--help"}}) {
+            CommandLine cmd = new CommandLine(new WebCommand());
+            StringWriter out = new StringWriter();
+            cmd.setOut(new PrintWriter(out));
+            assertEquals(0, cmd.execute(args));
+        }
+
+        WebCommand acmeRoot = new WebCommand();
+        new CommandLine(acmeRoot).parseArgs("--acme-domain", "spark.example.com", "--acme-dns", "cloudflare", "--acme-staging");
+        assertTrue(acmeRoot.isHttps());
+
+        WebCommand.StartCommand acmeStart = new WebCommand.StartCommand();
+        new CommandLine(acmeStart).parseArgs("--acme-domain", "spark.example.com", "--acme-dns-cmd", "/usr/local/bin/dns-hook");
+        assertTrue(acmeStart.isHttps());
+
+        var target = WebCommand.ConnectCommand.resolveTarget(tempHome, "192.168.1.174:8081", 8081);
+        assertNotNull(target);
+        assertEquals("192.168.1.174", target.host());
+        assertEquals(8081, target.port());
+    }
 }

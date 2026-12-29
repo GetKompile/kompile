@@ -94,6 +94,7 @@ public final class WebTlsKeystoreManager {
     }
 
     public enum TlsMode {
+        ACME_LETS_ENCRYPT,
         TAILSCALE_LETS_ENCRYPT,
         CUSTOM_CERT,
         LOCAL_CA,
@@ -398,11 +399,88 @@ public final class WebTlsKeystoreManager {
         return resolveLocalHostName();
     }
 
+    /**
+     * Returns a real, publicly browser-trusted certificate (Let's Encrypt ACME DNS-01 or Tailscale
+     * Let's Encrypt) when configured on this host, or {@code null} when only untrusted local certs
+     * exist. Never generates or falls back to an untrusted Local Root CA.
+     */
+    public static WebTlsConfig findBrowserTrustedCert(Path homeDir, boolean allowTailscale) throws IOException {
+        WebTlsConfig acme = AcmeDns01CertificateManager.loadValidCachedAcmeCert(homeDir, null);
+        if (acme != null) {
+            return acme;
+        }
+        AcmeDns01CertificateManager.AcmeSavedConfig saved = AcmeDns01CertificateManager.loadSavedConfig(homeDir);
+        if (saved != null) {
+            try {
+                return AcmeDns01CertificateManager.ensureAcmeCertificate(
+                        homeDir,
+                        new AcmeDns01CertificateManager.AcmeRequest(
+                                saved.domain(),
+                                saved.email(),
+                                saved.dnsProvider(),
+                                null,
+                                saved.dnsHookCommand(),
+                                saved.staging(),
+                                saved.directoryUrl(),
+                                15),
+                        false);
+            } catch (IOException ignored) {
+                // Fall through if renewal token is absent in this environment.
+            }
+        }
+        if (allowTailscale) {
+            Path certsDir = certsDir(homeDir);
+            Path keystorePath = certsDir.resolve(WEB_KEYSTORE_FILENAME);
+            Path tailscaleMarker = certsDir.resolve(TAILSCALE_MARKER_FILENAME);
+            TailscaleProbe ts = probeTailscale();
+            if (ts.dnsName() != null && ts.certDomainEnabled()) {
+                Files.createDirectories(certsDir);
+                restrictDirectoryPermissions(certsDir);
+                boolean alreadyTailscale = Files.isRegularFile(keystorePath)
+                        && Files.size(keystorePath) > 0
+                        && Files.isRegularFile(tailscaleMarker)
+                        && ts.dnsName().equalsIgnoreCase(Files.readString(tailscaleMarker, StandardCharsets.UTF_8).trim())
+                        && !isLeafExpiringSoon(keystorePath);
+                if (alreadyTailscale) {
+                    return new WebTlsConfig(
+                            keystorePath,
+                            WEB_TLS_KEYSTORE_PASSWORD,
+                            WEB_TLS_KEY_ALIAS,
+                            ts.dnsName(),
+                            true,
+                            TlsMode.TAILSCALE_LETS_ENCRYPT,
+                            null,
+                            null);
+                }
+                if (tryGenerateTailscalePkcs12(certsDir, keystorePath, ts.dnsName()) == null) {
+                    Files.writeString(tailscaleMarker, ts.dnsName() + "\n", StandardCharsets.UTF_8);
+                    return new WebTlsConfig(
+                            keystorePath,
+                            WEB_TLS_KEYSTORE_PASSWORD,
+                            WEB_TLS_KEY_ALIAS,
+                            ts.dnsName(),
+                            true,
+                            TlsMode.TAILSCALE_LETS_ENCRYPT,
+                            null,
+                            null);
+                }
+            }
+        }
+        return null;
+    }
+
     public static WebTlsConfig ensureWebTlsKeystore(
             Path homeDir, boolean allowTailscale, boolean forceRegenerate) throws IOException {
         Path certsDir = certsDir(homeDir);
         Files.createDirectories(certsDir);
         restrictDirectoryPermissions(certsDir);
+
+        if (!forceRegenerate) {
+            WebTlsConfig acme = AcmeDns01CertificateManager.loadValidCachedAcmeCert(homeDir, null);
+            if (acme != null) {
+                return acme;
+            }
+        }
 
         Path keystorePath = certsDir.resolve(WEB_KEYSTORE_FILENAME);
         Path tailscaleMarker = certsDir.resolve(TAILSCALE_MARKER_FILENAME);
@@ -477,7 +555,9 @@ public final class WebTlsKeystoreManager {
 
     public static TlsStatus inspectStatus(Path homeDir, boolean includeTailscaleProbe) {
         Path certsDir = certsDir(homeDir);
-        Path keystorePath = certsDir.resolve(WEB_KEYSTORE_FILENAME);
+        Path acmeKeystore = certsDir.resolve(AcmeDns01CertificateManager.ACME_KEYSTORE_FILENAME);
+        Path keystorePath = Files.isRegularFile(acmeKeystore) ? acmeKeystore : certsDir.resolve(WEB_KEYSTORE_FILENAME);
+        boolean isAcmeKeystore = keystorePath.equals(acmeKeystore);
         Path rootCaCert = certsDir.resolve(ROOT_CA_CERT_FILENAME);
         Path tailscaleMarker = certsDir.resolve(TAILSCALE_MARKER_FILENAME);
 
@@ -552,7 +632,11 @@ public final class WebTlsKeystoreManager {
         boolean browserTrusted;
         boolean needsUpgrade = false;
 
-        if (markerDns != null && isIssuedByPublicCa(leaf)) {
+        if (isAcmeKeystore) {
+            mode = TlsMode.ACME_LETS_ENCRYPT;
+            browserTrusted = true;
+            needsUpgrade = isExpiringWithin(leaf, AcmeDns01CertificateManager.RENEW_WITHIN_DAYS);
+        } else if (markerDns != null && isIssuedByPublicCa(leaf)) {
             mode = TlsMode.TAILSCALE_LETS_ENCRYPT;
             browserTrusted = true;
             needsUpgrade = isExpiringWithin(leaf, RENEW_WITHIN_DAYS);
@@ -1309,6 +1393,33 @@ public final class WebTlsKeystoreManager {
         } catch (Exception ignored) {
             return "";
         }
+    }
+
+    /** Collect active non-loopback local network hosts (LAN IPv4, Tailscale IP, hostname). */
+    public static List<String> collectLocalNetworkHosts() {
+        LinkedHashSet<String> hosts = new LinkedHashSet<>();
+        String localHost = resolveLocalHostName();
+        if (localHost != null && !localHost.isBlank() && !"localhost".equalsIgnoreCase(localHost)) {
+            hosts.add(localHost);
+        }
+        try {
+            Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+            while (nics != null && nics.hasMoreElements()) {
+                NetworkInterface nic = nics.nextElement();
+                if (!nic.isUp() || nic.isLoopback()) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = nic.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
+                        hosts.add(addr.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return List.copyOf(hosts);
     }
 
     static Set<String> collectSanEntries(String primaryHost, String tailscaleDns) {

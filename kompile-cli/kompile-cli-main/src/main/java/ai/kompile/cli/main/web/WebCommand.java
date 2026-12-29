@@ -22,6 +22,9 @@ import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.routing.ServiceEndpointsConfigManager;
 import ai.kompile.cli.common.util.EnvironmentUtils;
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
+import ai.kompile.cli.common.web.AcmeDns01CertificateManager;
+import ai.kompile.cli.common.web.BrowserOriginPolicyManager;
+import ai.kompile.cli.common.web.LoopbackWebProxy;
 import ai.kompile.cli.common.web.WebTlsKeystoreManager;
 import ai.kompile.cli.main.GlobalBootstrap;
 import ai.kompile.cli.main.Info;
@@ -39,12 +42,14 @@ import org.apache.maven.shared.invoker.*;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
+import picocli.CommandLine.Parameters;
 
 import java.io.*;
 import java.lang.reflect.Method;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -52,6 +57,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -80,8 +86,10 @@ import java.util.zip.ZipFile;
                 "  admin                   Admin Console: kompile-app-main / kompile-server (default port 8080)%n%n" +
                 "Examples:%n" +
                 "  kompile web start                                # start installed Web Chat Harness on :8081%n" +
-                "  kompile web start --https                        # serve over HTTPS (exposes browser WebGPU on Tailscale/LAN URLs)%n" +
-                "  kompile web trust-ca                             # install/print local Root CA so browsers trust HTTPS with zero warnings%n" +
+                "  kompile web connect <peer|host:port>             # zero-cert http://<peer>.localhost proxy (WebGPU works in Firefox/Chrome/Safari)%n" +
+                "  kompile web trust-browser                        # configure Chrome/Edge policy for direct http://<lan-ip>:8081 WebGPU (zero certs)%n" +
+                "  kompile web start --acme-domain chat.example.com # real Let's Encrypt HTTPS via DNS-01 (works on LAN/Tailscale, all browsers/phones)%n" +
+                "  kompile web start --https                        # serve over HTTPS on the primary port%n" +
                 "  kompile web start --daemon                       # start detached in background (survives SSH exit)%n" +
                 "  kompile web                                      # same as `kompile web start`%n" +
                 "  kompile web --app chat-harness                   # Web Chat Harness on :8081%n" +
@@ -101,6 +109,8 @@ import java.util.zip.ZipFile;
                 WebCommand.StartCommand.class,
                 WebCommand.StopCommand.class,
                 WebCommand.StatusCommand.class,
+                WebCommand.ConnectCommand.class,
+                WebCommand.TrustBrowserCommand.class,
                 WebCommand.TrustCaCommand.class
         },
         mixinStandardHelpOptions = true)
@@ -308,7 +318,7 @@ public class WebCommand implements Callable<Integer> {
 
     @Option(names = {"--https", "--tls"},
             description = "Serve HTTPS directly on the primary port (plus a zero-warning loopback HTTP companion port). " +
-                    "By default without --https, Kompile already runs dual-stack: zero-warning HTTP locally + automatic HTTPS on <port+362> (e.g., :8443 for :8081) with auto-redirect for remote LAN/Tailscale browsers.",
+                    "Uses Let's Encrypt (--acme-domain or Tailscale) when configured, otherwise falls back to Local CA.",
             defaultValue = "false")
     private boolean https;
 
@@ -316,6 +326,28 @@ public class WebCommand implements Callable<Integer> {
             description = "Disable automatic companion HTTPS listener (HTTP only).",
             defaultValue = "false")
     private boolean noHttps;
+
+    @Option(names = {"--acme-domain"},
+            description = "Obtain/renew a real browser-trusted Let's Encrypt certificate via ACME DNS-01 for this domain (works with private LAN/Tailscale IPs; implies --https).")
+    private String acmeDomain;
+
+    @Option(names = {"--acme-email"},
+            description = "Optional contact email for Let's Encrypt ACME account registration.")
+    private String acmeEmail;
+
+    @Option(names = {"--acme-dns"},
+            description = "DNS-01 provider for --acme-domain: cloudflare (default, uses CLOUDFLARE_API_TOKEN) or cmd (uses --acme-dns-cmd).",
+            defaultValue = "cloudflare")
+    private String acmeDnsProvider;
+
+    @Option(names = {"--acme-dns-cmd"},
+            description = "External DNS-01 hook script invoked as `<cmd> present|cleanup <fqdn> <txtValue>`.")
+    private String acmeDnsCmd;
+
+    @Option(names = {"--acme-staging"},
+            description = "Use Let's Encrypt staging directory for testing ACME DNS-01.",
+            defaultValue = "false")
+    private boolean acmeStaging;
 
     @Option(names = {"--tls-cert"},
             description = "Path to a custom PEM certificate/fullchain file (implies --https; pair with --tls-key or KOMPILE_WEB_TLS_KEY).")
@@ -465,7 +497,10 @@ public class WebCommand implements Callable<Integer> {
     }
 
     boolean isHttps() {
-        return https || resolveCustomTlsCertPath() != null || resolveCustomTlsKeyPath() != null;
+        return https
+                || resolveCustomTlsCertPath() != null
+                || resolveCustomTlsKeyPath() != null
+                || (acmeDomain != null && !acmeDomain.isBlank());
     }
 
     private String scheme() {
@@ -1005,6 +1040,22 @@ public class WebCommand implements Callable<Integer> {
             appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
             return tls;
         }
+        if (acmeDomain != null && !acmeDomain.isBlank()) {
+            int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
+            AcmeDns01CertificateManager.AcmeRequest req = new AcmeDns01CertificateManager.AcmeRequest(
+                    acmeDomain.trim(),
+                    acmeEmail,
+                    acmeDnsProvider,
+                    null,
+                    acmeDnsCmd,
+                    acmeStaging,
+                    null,
+                    15);
+            WebTlsConfig tls = WebTlsConfig.from(
+                    AcmeDns01CertificateManager.ensureAcmeCertificate(homeDir.toPath(), req, false));
+            appArgs.addAll(buildTlsAppArgs(tls, loopbackHttpPort));
+            return tls;
+        }
         if (https) {
             int loopbackHttpPort = WebTlsKeystoreManager.defaultLoopbackHttpPort(port);
             WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
@@ -1014,26 +1065,22 @@ public class WebCommand implements Callable<Integer> {
         if (noHttps) {
             return null;
         }
-        // Default dual-stack mode: keep primary port zero-warning HTTP locally AND bind an automatic
-        // companion HTTPS connector on <port+362> (e.g. :8443 for :8081) with remote HTTP->HTTPS redirect.
+        // Default mode: only enable automatic dual-stack HTTPS + remote redirect when a real,
+        // browser-trusted Let's Encrypt certificate (ACME DNS-01 or Tailscale) is configured.
+        // Never force remote LAN browsers into an untrusted self-signed / Local Root CA cert wall;
+        // for zero-cert LAN/Tailscale WebGPU, users can run `kompile web connect <host>` (any
+        // browser) or `kompile web trust-browser` (Chrome/Edge).
         int companionHttpsPort = WebTlsKeystoreManager.defaultCompanionHttpsPort(port);
         if (companionHttpsPort <= 0) {
             return null;
         }
         try {
-            WebTlsConfig tls = ensureWebTlsKeystore(homeDir, true);
-            appArgs.addAll(WebTlsKeystoreManager.buildCompanionHttpsAppArgs(
-                    new WebTlsKeystoreManager.WebTlsConfig(
-                            tls.keystorePath(),
-                            tls.password(),
-                            tls.alias(),
-                            tls.primaryHost(),
-                            tls.tailscaleTrusted(),
-                            tls.mode(),
-                            tls.caCertPath(),
-                            tls.tailscaleHint()),
-                    companionHttpsPort));
-            return tls;
+            WebTlsKeystoreManager.WebTlsConfig trusted = WebTlsKeystoreManager.findBrowserTrustedCert(homeDir.toPath(), true);
+            if (trusted == null) {
+                return null;
+            }
+            appArgs.addAll(WebTlsKeystoreManager.buildCompanionHttpsAppArgs(trusted, companionHttpsPort));
+            return WebTlsConfig.from(trusted);
         } catch (IOException e) {
             System.err.println("  ⚠ Companion HTTPS setup skipped (" + e.getMessage() + "); continuing with HTTP only.");
             return null;
@@ -1042,10 +1089,15 @@ public class WebCommand implements Callable<Integer> {
 
     private void printTlsSummary(WebTlsConfig tls, int port) {
         if (tls == null) {
+            System.out.println("  Remote:  zero-cert WebGPU on any browser -> run `kompile web connect <this-host>` on client");
+            System.out.println("           or direct Chrome/Edge LAN HTTP  -> run `kompile web trust-browser` once");
+            System.out.println("           or real Let's Encrypt HTTPS     -> start with `--acme-domain <host>`");
             return;
         }
         String trustLabel;
-        if (tls.mode() == WebTlsKeystoreManager.TlsMode.CUSTOM_CERT) {
+        if (tls.mode() == WebTlsKeystoreManager.TlsMode.ACME_LETS_ENCRYPT) {
+            trustLabel = "Let's Encrypt ACME DNS-01 cert (browser-trusted)";
+        } else if (tls.mode() == WebTlsKeystoreManager.TlsMode.CUSTOM_CERT) {
             trustLabel = "custom PEM certificate (" + tls.keystorePath() + ")";
         } else if (tls.tailscaleTrusted()) {
             trustLabel = "Tailscale Let's Encrypt HTTPS cert (browser-trusted)";
@@ -1073,13 +1125,8 @@ public class WebCommand implements Callable<Integer> {
                 System.out.println("  HTTPS:   https://localhost:" + companionHttpsPort);
             }
         }
-        if (!tls.tailscaleTrusted() && tls.mode() != WebTlsKeystoreManager.TlsMode.CUSTOM_CERT) {
-            if (tls.caCertPath() != null) {
-                System.out.println("  CA Cert: " + tls.caCertPath() + "  (run `kompile web trust-ca --gui` once to remove remote browser warnings)");
-            }
-            if (tls.tailscaleHint() != null && !tls.tailscaleHint().isBlank()) {
-                System.out.println("  Tip:     " + tls.tailscaleHint());
-            }
+        if (tls.mode() == WebTlsKeystoreManager.TlsMode.LOCAL_CA) {
+            System.out.println("  Tip:     To skip CA installs completely, use `kompile web connect <host>` (any browser), `kompile web trust-browser` (Chrome/Edge), or `--acme-domain <host>` (Let's Encrypt).");
         }
     }
 
@@ -1615,7 +1662,7 @@ public class WebCommand implements Callable<Integer> {
 
         @Option(names = {"--https", "--tls"},
                 description = "Serve HTTPS directly on the primary port (plus a zero-warning loopback HTTP companion port). " +
-                        "By default without --https, Kompile already runs dual-stack: zero-warning HTTP locally + automatic HTTPS on <port+362> (e.g., :8443 for :8081) with auto-redirect for remote LAN/Tailscale browsers.",
+                        "Uses Let's Encrypt (--acme-domain or Tailscale) when configured, otherwise falls back to Local CA.",
                 defaultValue = "false")
         private boolean https;
 
@@ -1623,6 +1670,28 @@ public class WebCommand implements Callable<Integer> {
                 description = "Disable automatic companion HTTPS listener (HTTP only).",
                 defaultValue = "false")
         private boolean noHttps;
+
+        @Option(names = {"--acme-domain"},
+                description = "Obtain/renew a real browser-trusted Let's Encrypt certificate via ACME DNS-01 for this domain (works with private LAN/Tailscale IPs; implies --https).")
+        private String acmeDomain;
+
+        @Option(names = {"--acme-email"},
+                description = "Optional contact email for Let's Encrypt ACME account registration.")
+        private String acmeEmail;
+
+        @Option(names = {"--acme-dns"},
+                description = "DNS-01 provider for --acme-domain: cloudflare (default, uses CLOUDFLARE_API_TOKEN) or cmd (uses --acme-dns-cmd).",
+                defaultValue = "cloudflare")
+        private String acmeDnsProvider;
+
+        @Option(names = {"--acme-dns-cmd"},
+                description = "External DNS-01 hook script invoked as `<cmd> present|cleanup <fqdn> <txtValue>`.")
+        private String acmeDnsCmd;
+
+        @Option(names = {"--acme-staging"},
+                description = "Use Let's Encrypt staging directory for testing ACME DNS-01.",
+                defaultValue = "false")
+        private boolean acmeStaging;
 
         @Option(names = {"--tls-cert"},
                 description = "Path to a custom PEM certificate/fullchain file (implies --https; pair with --tls-key or KOMPILE_WEB_TLS_KEY).")
@@ -1651,7 +1720,7 @@ public class WebCommand implements Callable<Integer> {
         }
 
         boolean isHttps() {
-            return https || tlsCert != null || tlsKey != null;
+            return https || tlsCert != null || tlsKey != null || (acmeDomain != null && !acmeDomain.isBlank());
         }
 
         @Override
@@ -1667,6 +1736,11 @@ public class WebCommand implements Callable<Integer> {
             delegate.daemon = this.daemon;
             delegate.https = this.https;
             delegate.noHttps = this.noHttps;
+            delegate.acmeDomain = this.acmeDomain;
+            delegate.acmeEmail = this.acmeEmail;
+            delegate.acmeDnsProvider = this.acmeDnsProvider;
+            delegate.acmeDnsCmd = this.acmeDnsCmd;
+            delegate.acmeStaging = this.acmeStaging;
             delegate.tlsCert = this.tlsCert;
             delegate.tlsKey = this.tlsKey;
             delegate.jvmArgs = this.jvmArgs;
@@ -1965,6 +2039,181 @@ public class WebCommand implements Callable<Integer> {
                         status.getPid().map(Object::toString).orElse("-"),
                         status.getUrl().orElse(""));
             }
+        }
+    }
+
+    /**
+     * Zero-certificate loopback proxy exposing any remote LAN or Tailscale Kompile web harness at
+     * {@code http://<peer>.localhost:<port>} — a full W3C Secure Context (WebGPU + OPFS) in
+     * Firefox, Chrome, Safari, and Edge with zero TLS certificate or Root CA installation.
+     */
+    @Command(name = "connect",
+            description = "Open a remote LAN/Tailscale Kompile web harness via a local http://<peer>.localhost proxy (zero certs, full WebGPU in Firefox/Chrome/Safari).",
+            mixinStandardHelpOptions = true)
+    public static class ConnectCommand implements Callable<Integer> {
+
+        @Parameters(index = "0",
+                description = "Registered peer name (e.g. thinkstationpgx-05fc, fedora), host[:port], or http(s):// URL.")
+        private String target;
+
+        @Option(names = {"--remote-port"},
+                description = "Remote web harness port when not specified in target (default: 8081).",
+                defaultValue = "8081")
+        private int remotePort;
+
+        @Option(names = {"--port", "-p"},
+                description = "Local loopback port to bind on 127.0.0.1 (0 = pick automatically; default: 18081).",
+                defaultValue = "18081")
+        private int localPort;
+
+        @Option(names = {"--no-open"},
+                description = "Do not automatically open the local URL in the browser.",
+                defaultValue = "false")
+        private boolean noOpen;
+
+        @Override
+        public Integer call() throws Exception {
+            Path home = Info.homeDirectory().toPath();
+            ResolvedTarget resolved = resolveTarget(home, target, remotePort);
+            if (resolved == null) {
+                System.err.println("Could not resolve remote target: '" + target + "'");
+                return 1;
+            }
+            LoopbackWebProxy proxy;
+            try {
+                proxy = new LoopbackWebProxy(resolved.host(), resolved.port(), resolved.scheme(), localPort);
+            } catch (IOException bindErr) {
+                proxy = new LoopbackWebProxy(resolved.host(), resolved.port(), resolved.scheme(), 0);
+            }
+            try (LoopbackWebProxy active = proxy) {
+                active.start();
+                boolean tls = active.isUpstreamTls();
+                String label = LoopbackWebProxy.toLocalhostLabel(resolved.label());
+                String localUrl = "http://" + label + ".localhost:" + active.localPort();
+                String ipUrl = "http://127.0.0.1:" + active.localPort();
+                System.out.println("Kompile Web Connect (Zero-Cert Secure Context)");
+                System.out.println("==============================================");
+                System.out.println("  Open:     " + localUrl);
+                System.out.println("  Alt URL:  " + ipUrl);
+                System.out.println("  Upstream: " + (tls ? "https://" : "http://") + resolved.host() + ":" + resolved.port());
+                System.out.println("  Browsers: Firefox, Chrome, Edge, Safari — zero certs, full WebGPU & OPFS.");
+                System.out.println("  Press Ctrl+C to disconnect.");
+                if (!noOpen) {
+                    new WebCommand().openBrowser(localUrl);
+                }
+                CountDownLatch latch = new CountDownLatch(1);
+                Runtime.getRuntime().addShutdownHook(new Thread(latch::countDown));
+                latch.await();
+            }
+            return 0;
+        }
+
+        record ResolvedTarget(String label, String host, int port, LoopbackWebProxy.UpstreamScheme scheme) {
+        }
+
+        static ResolvedTarget resolveTarget(Path home, String rawTarget, int defaultRemotePort) {
+            if (rawTarget == null || rawTarget.isBlank()) {
+                return null;
+            }
+            String trimmed = rawTarget.trim();
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                URI uri = URI.create(trimmed);
+                String host = uri.getHost();
+                if (host == null || host.isBlank()) {
+                    return null;
+                }
+                boolean isHttps = "https".equalsIgnoreCase(uri.getScheme());
+                int port = uri.getPort() > 0 ? uri.getPort() : (isHttps ? 443 : defaultRemotePort);
+                return new ResolvedTarget(
+                        host,
+                        host,
+                        port,
+                        isHttps ? LoopbackWebProxy.UpstreamScheme.HTTPS : LoopbackWebProxy.UpstreamScheme.HTTP);
+            }
+            String peerHost = BrowserOriginPolicyManager.resolveRegisteredPeerHost(home, trimmed);
+            if (peerHost != null) {
+                return new ResolvedTarget(trimmed, peerHost, defaultRemotePort, LoopbackWebProxy.UpstreamScheme.AUTO);
+            }
+            URI uri = URI.create("tcp://" + trimmed);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return null;
+            }
+            int port = uri.getPort() > 0 ? uri.getPort() : defaultRemotePort;
+            return new ResolvedTarget(host, host, port, LoopbackWebProxy.UpstreamScheme.AUTO);
+        }
+    }
+
+    /**
+     * Configure Chrome / Chromium / Edge / Brave to treat plain-HTTP LAN/Tailscale Kompile origins
+     * as full Secure Contexts (unlocking WebGPU + OPFS with zero HTTPS certs or warnings).
+     */
+    @Command(name = "trust-browser",
+            description = "Configure Chrome/Chromium/Edge/Brave policy (OverrideSecurityRestrictionsOnInsecureOrigin) for zero-cert LAN/Tailscale HTTP WebGPU.",
+            mixinStandardHelpOptions = true)
+    public static class TrustBrowserCommand implements Callable<Integer> {
+
+        @Parameters(arity = "0..*",
+                description = "Optional explicit origins or hosts (e.g. http://192.168.1.194:8081 192.168.1.174). Defaults to local LAN/Tailscale IPs + registered peers.")
+        private List<String> origins;
+
+        @Option(names = {"--port", "-p"},
+                description = "Default port for bare hostnames/IPs (default: 8081).",
+                defaultValue = "8081")
+        private int defaultPort;
+
+        @Option(names = {"--no-auto"},
+                description = "Do not auto-add local LAN IPs and registered Kompile peers; only use explicit arguments.",
+                defaultValue = "false")
+        private boolean noAuto;
+
+        @Option(names = {"--gui"},
+                description = "Use OS graphical elevation prompt (pkexec on Linux) when writing /etc/opt/chrome/policies/managed.",
+                defaultValue = "false")
+        private boolean gui;
+
+        @Option(names = {"--print-only"},
+                description = "Print generated policy JSON and commands without modifying system files.",
+                defaultValue = "false")
+        private boolean printOnly;
+
+        @Option(names = {"--json"},
+                description = "Output result as JSON.",
+                defaultValue = "false")
+        private boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            Path home = Info.homeDirectory().toPath();
+            List<String> resolved = BrowserOriginPolicyManager.collectOrigins(home, origins, defaultPort, !noAuto);
+            BrowserOriginPolicyManager.PolicyResult result =
+                    BrowserOriginPolicyManager.installPolicy(home, resolved, printOnly, gui);
+            if (json) {
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("appliedLocally", result.appliedLocally());
+                out.put("origins", result.origins());
+                out.put("writtenPaths", result.writtenPaths().stream().map(Path::toString).toList());
+                out.put("summary", result.summary());
+                out.put("manualCommands", result.manualCommands());
+                System.out.println(new ObjectMapper().writerWithDefaultPrettyPrinter().writeValueAsString(out));
+                return 0;
+            }
+            System.out.println();
+            System.out.println(result.summary());
+            System.out.println("  Origins: " + String.join(", ", result.origins()));
+            if (!result.writtenPaths().isEmpty()) {
+                System.out.println("  Files:   " + result.writtenPaths());
+            }
+            System.out.println();
+            System.out.println("Manual / Remote Client Commands:");
+            for (Map.Entry<String, String> e : result.manualCommands().entrySet()) {
+                System.out.printf("  %-26s %s%n", e.getKey() + ":", e.getValue());
+            }
+            System.out.println();
+            System.out.println("Note: Chrome/Chromium/Edge/Brave support direct HTTP LAN Secure Contexts.");
+            System.out.println("      For Firefox or Safari, use `kompile web connect <host>` (zero certs) or `--acme-domain <domain>` (Let's Encrypt).");
+            System.out.println();
+            return 0;
         }
     }
 
