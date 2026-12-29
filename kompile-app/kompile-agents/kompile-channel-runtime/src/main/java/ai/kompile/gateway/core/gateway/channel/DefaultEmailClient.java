@@ -19,7 +19,9 @@ import lombok.extern.slf4j.Slf4j;
 
 import jakarta.mail.*;
 import jakarta.mail.internet.InternetAddress;
+import jakarta.mail.internet.MimeBodyPart;
 import jakarta.mail.internet.MimeMessage;
+import jakarta.mail.internet.MimeMultipart;
 import jakarta.mail.search.FlagTerm;
 import org.eclipse.angus.mail.imap.IMAPFolder;
 
@@ -295,7 +297,7 @@ public class DefaultEmailClient implements EmailClient {
             message.setFrom(new InternetAddress(config.fromAddress(), config.fromName()));
             message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to));
             message.setSubject(subject, "UTF-8");
-            message.setText(body, "UTF-8");
+            applyMultipartBody(message, body, subject);
             message.setHeader(KOMPILE_REPLY_HEADER, "1");
             message.setHeader("Auto-Submitted", "auto-replied");
 
@@ -313,12 +315,13 @@ public class DefaultEmailClient implements EmailClient {
             String safeSubject = subject == null || subject.isBlank()
                     ? "Re: (no subject)"
                     : subject;
+            String replySubject = safeSubject.regionMatches(true, 0, "Re:", 0, 3)
+                    ? safeSubject : "Re: " + safeSubject;
             MimeMessage message = new MimeMessage(session);
             message.setFrom(new InternetAddress(config.fromAddress(), config.fromName()));
             message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to));
-            message.setSubject(safeSubject.regionMatches(true, 0, "Re:", 0, 3)
-                    ? safeSubject : "Re: " + safeSubject, "UTF-8");
-            message.setText(body, "UTF-8");
+            message.setSubject(replySubject, "UTF-8");
+            applyMultipartBody(message, body, replySubject);
             message.setHeader(KOMPILE_REPLY_HEADER, "1");
             message.setHeader("Auto-Submitted", "auto-replied");
 
@@ -333,6 +336,22 @@ public class DefaultEmailClient implements EmailClient {
             log.error("Failed to send email reply to {}", to, e);
             throw new IllegalStateException("Failed to send email reply", e);
         }
+    }
+
+    static void applyMultipartBody(MimeMessage message, String body, String subject) throws MessagingException {
+        String plain = body == null ? "" : body;
+        MimeBodyPart textPart = new MimeBodyPart();
+        textPart.setText(plain, "UTF-8", "plain");
+        textPart.setHeader("Content-Type", "text/plain; charset=UTF-8");
+
+        MimeBodyPart htmlPart = new MimeBodyPart();
+        htmlPart.setContent(EmailMarkdownFormatter.toHtml(plain, subject), "text/html; charset=UTF-8");
+        htmlPart.setHeader("Content-Type", "text/html; charset=UTF-8");
+
+        MimeMultipart multipart = new MimeMultipart("alternative");
+        multipart.addBodyPart(textPart);
+        multipart.addBodyPart(htmlPart);
+        message.setContent(multipart);
     }
 
     @Override
