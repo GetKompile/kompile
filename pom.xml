@@ -966,6 +966,11 @@
       <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-onednn-avx512</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-onednn-avx512</kompile.distribution.platform.classifier></properties>
     </profile>
     <profile>
+      <id>backend-cpu-onednn-compile</id>
+      <activation><property><name>kompile.backend</name><value>cpu-onednn-compile</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-onednn-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-onednn-compile</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
       <id>backend-cpu-compile</id>
       <activation><property><name>kompile.backend</name><value>cpu-compile</value></property></activation>
       <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-compile</kompile.distribution.platform.classifier></properties>
@@ -984,6 +989,11 @@
       <id>backend-cpu-armcompute</id>
       <activation><property><name>kompile.backend</name><value>cpu-armcompute</value></property></activation>
       <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-armcompute</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-armcompute</kompile.distribution.platform.classifier></properties>
+    </profile>
+    <profile>
+      <id>backend-cpu-armcompute-compile</id>
+      <activation><property><name>kompile.backend</name><value>cpu-armcompute-compile</value></property></activation>
+      <properties><nd4j.backend>nd4j-native</nd4j.backend><javacpp.platform.extension>-armcompute-compile</javacpp.platform.extension><kompile.distribution.platform.classifier>${javacpp.platform}-armcompute-compile</kompile.distribution.platform.classifier></properties>
     </profile>
     <profile>
       <id>backend-cpu-mps</id>

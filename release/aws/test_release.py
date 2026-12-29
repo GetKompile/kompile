@@ -2009,8 +2009,8 @@ class BuildPlatformParityTest(unittest.TestCase):
         )
         for cpu_variant in (
             "cpu-avx2", "cpu-avx512", "cpu-onednn", "cpu-onednn-avx2",
-            "cpu-onednn-avx512", "cpu-compile", "cpu-compile-avx2",
-            "cpu-compile-avx512", "cpu-armcompute", "cpu-mps",
+            "cpu-onednn-avx512", "cpu-onednn-compile", "cpu-compile", "cpu-compile-avx2",
+            "cpu-compile-avx512", "cpu-armcompute", "cpu-armcompute-compile", "cpu-mps",
             "cpu-mps-compile", "cpu-nnapi", "cpu-compile-nnapi",
         ):
             self.assertNotIn("tokenizers.platform.classifier", profile(cpu_variant))
@@ -3864,6 +3864,24 @@ class JavaMatrixTest(unittest.TestCase):
             "distributionClassifier": "full-linux-arm64-armcompute",
             "nd4jBackend": "nd4j-native", "nativeBackend": "nd4j-native",
             "nativeClassifier": "linux-arm64-armcompute",
+        },
+        {
+            "classifier": "linux-arm64-onednn-compile", "platform": "linux-arm64",
+            "runner": "ubuntu-24.04-arm", "variant": "full",
+            "backendProfile": "cpu-onednn-compile", "cudaVersion": "",
+            "sdkClassifier": "linux-arm64-onednn-compile",
+            "distributionClassifier": "full-linux-arm64-onednn-compile",
+            "nd4jBackend": "nd4j-native", "nativeBackend": "nd4j-native",
+            "nativeClassifier": "linux-arm64-onednn-compile",
+        },
+        {
+            "classifier": "linux-arm64-armcompute-compile", "platform": "linux-arm64",
+            "runner": "ubuntu-24.04-arm", "variant": "full",
+            "backendProfile": "cpu-armcompute-compile", "cudaVersion": "",
+            "sdkClassifier": "linux-arm64-armcompute-compile",
+            "distributionClassifier": "full-linux-arm64-armcompute-compile",
+            "nd4jBackend": "nd4j-native", "nativeBackend": "nd4j-native",
+            "nativeClassifier": "linux-arm64-armcompute-compile",
         },
         {
             "classifier": "macosx-arm64-mps", "platform": "macosx-arm64",

@@ -27,6 +27,8 @@
     {"classifier": "linux-arm64-armcompute", "variant": "full"},
     {"classifier": "linux-arm64-onednn", "variant": "full"},
     {"classifier": "linux-arm64-compile", "variant": "full"},
+    {"classifier": "linux-arm64-onednn-compile", "variant": "full"},
+    {"classifier": "linux-arm64-armcompute-compile", "variant": "full"},
     {"classifier": "android-arm64", "blocked": "android"},
     {"classifier": "android-arm64-armcompute", "blocked": "android"},
     {"classifier": "android-arm64-nnapi", "blocked": "android"},

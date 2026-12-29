@@ -90,9 +90,10 @@ class VerificationTests(unittest.TestCase):
 
     def test_all_39_bytes_and_identity_verified_read_only(self):
         raw, receipt = self.verify()
-        self.assertEqual(39, receipt["verified_count"])
-        self.assertEqual(19, len(json.loads(raw)["blocked"]))
-        self.assertEqual(118, len(receipt["object_etags"]))
+        self.assertEqual(len(self.rows), receipt["verified_count"])
+        self.assertEqual(49, receipt["verified_count"])
+        self.assertEqual(17, len(json.loads(raw)["blocked"]))
+        self.assertEqual(3 * len(self.rows) + 1, len(receipt["object_etags"]))
         self.assertEqual({"get", "head"}, {op for op, _ in self.client.calls})
         self.assertTrue(all(body.closed for body in self.client.bodies))
 

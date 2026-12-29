@@ -316,6 +316,8 @@ KOMPILE_PLATFORMS=(
   "linux-arm64-armcompute"
   "linux-arm64-onednn"
   "linux-arm64-compile"
+  "linux-arm64-onednn-compile"
+  "linux-arm64-armcompute-compile"
   "android-arm64"
   "android-arm64-armcompute"
   "android-arm64-nnapi"
@@ -457,9 +459,11 @@ _resolve_backend_from_platform() {
     *compile-avx2)     backend_type="cpu"; cuda_version=""; backend_profile="cpu-compile-avx2" ;;
     *onednn-avx512)    backend_type="cpu"; cuda_version=""; backend_profile="cpu-onednn-avx512" ;;
     *onednn-avx2)      backend_type="cpu"; cuda_version=""; backend_profile="cpu-onednn-avx2" ;;
+    *onednn-compile)   backend_type="cpu"; cuda_version=""; backend_profile="cpu-onednn-compile" ;;
     *onednn)           backend_type="cpu"; cuda_version=""; backend_profile="cpu-onednn" ;;
     *avx512)           backend_type="cpu"; cuda_version=""; backend_profile="cpu-avx512" ;;
     *avx2)             backend_type="cpu"; cuda_version=""; backend_profile="cpu-avx2" ;;
+    *armcompute-compile) backend_type="cpu"; cuda_version=""; backend_profile="cpu-armcompute-compile" ;;
     *armcompute)       backend_type="cpu"; cuda_version=""; backend_profile="cpu-armcompute" ;;
     *mps-compile)      backend_type="cpu"; cuda_version=""; backend_profile="cpu-mps-compile" ;;
     *mps)              backend_type="cpu"; cuda_version=""; backend_profile="cpu-mps" ;;
