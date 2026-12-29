@@ -12,6 +12,8 @@ import ai.kompile.cli.common.chat.SessionChannelInbox;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
+import ai.kompile.cli.common.kourier.KourierModels;
+import ai.kompile.cli.common.kourier.KourierScheduleStore;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -47,6 +49,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pure-JDK, non-blocking, per-session serialized channel turn executor backed by
@@ -61,6 +65,15 @@ import java.util.function.Supplier;
 public final class HarnessChannelExecutor implements AutoCloseable {
 
     public static final long DEFAULT_TYPING_INTERVAL_MS = 6_000L;
+
+    private static final Pattern KOURIER_SESSION_REF =
+            Pattern.compile("\\b(kourier-ksc-[0-9a-f]{8})\\b", Pattern.CASE_INSENSITIVE);
+
+    private record KourierReplyTarget(
+            String sessionId,
+            File workingDirectory,
+            String agent,
+            String model) {}
 
     @FunctionalInterface
     public interface TurnRunner {
@@ -240,12 +253,19 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             ChannelAdapter.IncomingMessage message,
             ChannelAdapter.MessageResponder responder) {
         ChannelType effectiveType = channelType == null ? ChannelType.RESPOND : channelType;
+        KourierReplyTarget kourierTarget = resolveKourierReplyTarget(message);
         String resolvedUserLabel = effectiveType == ChannelType.USER_SESSIONS
                 ? ChannelUserSessionResolver.resolveUserLabel(message, sessionUserNames)
                 : null;
-        String sessionKey = resolvedUserLabel != null
-                ? ChannelUserSessionResolver.buildUserSessionKey(connectionName, resolvedUserLabel)
-                : buildSessionKey(connectionName, message);
+        String sessionKey;
+        if (kourierTarget != null) {
+            String conn = connectionName == null ? "channel" : connectionName.trim().toLowerCase(Locale.ROOT);
+            sessionKey = conn + ":kourier:" + kourierTarget.sessionId();
+        } else {
+            sessionKey = resolvedUserLabel != null
+                    ? ChannelUserSessionResolver.buildUserSessionKey(connectionName, resolvedUserLabel)
+                    : buildSessionKey(connectionName, message);
+        }
         return sessionChains.compute(sessionKey, (key, previous) -> {
             CompletableFuture<Void> base = previous == null
                     ? CompletableFuture.completedFuture(null)
@@ -253,7 +273,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             CompletableFuture<Void> next = base.thenRunAsync(
                     () -> runTurn(connectionName, sessionKey, agentId, model,
                             configuredWorkingDirectory, configuredHarnessInstance, configuredSessionId,
-                            effectiveType, resolvedUserLabel, message, responder),
+                            effectiveType, resolvedUserLabel, kourierTarget, message, responder),
                     executor);
             next.whenComplete((ignored, err) -> sessionChains.remove(key, next));
             return next;
@@ -270,6 +290,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String configuredSessionId,
             ChannelType channelType,
             String resolvedUserLabel,
+            KourierReplyTarget kourierTarget,
             ChannelAdapter.IncomingMessage message,
             ChannelAdapter.MessageResponder responder) {
         try {
@@ -289,10 +310,24 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             }
 
             safeTyping(responder);
-            String effectiveAgent = state.agentOverride != null ? state.agentOverride : defaultAgentId;
-            String effectiveModel = state.modelOverride != null ? state.modelOverride : defaultModel;
-            String attachedSession = resolveAttachedSession(state, configuredSessionId, configuredHarnessInstance);
-            File effectiveDir = resolveWorkingDirectory(state, configuredWorkingDirectory, configuredHarnessInstance);
+            String effectiveAgent = state.agentOverride != null
+                    ? state.agentOverride
+                    : (kourierTarget != null && kourierTarget.agent() != null && !kourierTarget.agent().isBlank()
+                            ? kourierTarget.agent()
+                            : defaultAgentId);
+            String effectiveModel = state.modelOverride != null
+                    ? state.modelOverride
+                    : (kourierTarget != null && kourierTarget.model() != null && !kourierTarget.model().isBlank()
+                            ? kourierTarget.model()
+                            : defaultModel);
+            String attachedSession = kourierTarget != null
+                    ? kourierTarget.sessionId()
+                    : resolveAttachedSession(state, configuredSessionId, configuredHarnessInstance);
+            File effectiveDir = (kourierTarget != null
+                    && (state.workingDirectoryOverride == null || !state.workingDirectoryOverride.isDirectory())
+                    && kourierTarget.workingDirectory() != null)
+                    ? kourierTarget.workingDirectory()
+                    : resolveWorkingDirectory(state, configuredWorkingDirectory, configuredHarnessInstance);
             boolean userManagedSession = channelType == ChannelType.USER_SESSIONS
                     && resolvedUserLabel != null
                     && attachedSession == null;
@@ -771,6 +806,59 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             sb.append('\n');
         }
         return sb.toString().trim();
+    }
+
+    private KourierReplyTarget resolveKourierReplyTarget(ChannelAdapter.IncomingMessage message) {
+        if (message == null) {
+            return null;
+        }
+        String candidate = null;
+        if (message.metadata() != null) {
+            Object subject = message.metadata().get("subject");
+            if (subject != null) {
+                candidate = extractKourierSessionRef(subject.toString());
+            }
+        }
+        if (candidate == null) {
+            candidate = extractKourierSessionRef(message.content());
+        }
+        if (candidate == null || !SessionChannelInbox.isSafeSessionId(candidate)) {
+            return null;
+        }
+        try {
+            KourierScheduleStore store = new KourierScheduleStore(deriveKompileHome());
+            for (KourierModels.ScheduleItem item : store.listAll()) {
+                if (item != null && item.targetSessionId() != null
+                        && item.targetSessionId().equalsIgnoreCase(candidate)) {
+                    File dir = null;
+                    if (item.workingDirectory() != null && !item.workingDirectory().isBlank()) {
+                        File f = new File(item.workingDirectory().trim());
+                        if (f.isDirectory()) {
+                            dir = f;
+                        }
+                    }
+                    return new KourierReplyTarget(item.targetSessionId(), dir, item.agent(), item.model());
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Could not resolve Kourier schedule target for '{}': {}", candidate, e.getMessage());
+        }
+        return null;
+    }
+
+    static String extractKourierSessionRef(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        Matcher matcher = KOURIER_SESSION_REF.matcher(text);
+        return matcher.find() ? matcher.group(1).toLowerCase(Locale.ROOT) : null;
+    }
+
+    private Path deriveKompileHome() {
+        if (conversationsDir != null && conversationsDir.getParent() != null) {
+            return conversationsDir.getParent();
+        }
+        return KompileHome.homeDirectory().toPath();
     }
 
     private File resolveWorkingDirectory(

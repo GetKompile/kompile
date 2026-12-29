@@ -9,6 +9,8 @@ import ai.kompile.channel.api.ChannelChatEngine;
 import ai.kompile.channel.api.ChannelConnectionRequest;
 import ai.kompile.cli.common.chat.SessionChannelInbox;
 import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
+import ai.kompile.cli.common.kourier.KourierModels;
+import ai.kompile.cli.common.kourier.KourierScheduleStore;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.gateway.core.gateway.channel.ChannelAdapter;
@@ -566,6 +568,84 @@ class HarnessChannelCommandsTest {
             assertEquals(4, service.list().size());
         } finally {
             mockMeta.stop(0);
+        }
+    }
+
+    @Test
+    void routesEmailReplyWithKourierChatTagToMatchingScheduleSessionAndWorkspace() throws Exception {
+        Path kompileHome = Files.createDirectory(tempDir.resolve("kourier-home"));
+        Path conversationsDir = Files.createDirectory(kompileHome.resolve("conversations"));
+        Path evalsRepo = Files.createDirectory(tempDir.resolve("evals-repo"));
+        Path defaultRepo = Files.createDirectory(tempDir.resolve("default-repo"));
+        Path stateFile = kompileHome.resolve("kclaw/harness-channel-sessions.json");
+
+        KourierScheduleStore store = new KourierScheduleStore(kompileHome);
+        KourierModels.ScheduleItem schedule = store.upsert(new KourierModels.ScheduleItem(
+                "ksc-52a83bd7",
+                "Agent Evals Watch",
+                KourierModels.ScheduleKind.RECURRING_TASK,
+                KourierModels.ScheduleType.CRON,
+                null,
+                "40 3 * * *",
+                "Asia/Tokyo",
+                KourierModels.LOCAL_PEER,
+                evalsRepo.toString(),
+                "kourier-ksc-52a83bd7",
+                "Watch agent evals",
+                KourierModels.ScheduleActionMode.RUN_PROMPT,
+                KourierModels.ScheduleStatus.ACTIVE,
+                null, null, null, null, 0, null, null,
+                KourierScheduleStore.SOURCE_KOURIER,
+                null, null, null, null, null));
+        assertEquals("kourier-ksc-52a83bd7", schedule.targetSessionId());
+
+        List<KompileCliRunner.RunOptions> runs = new CopyOnWriteArrayList<>();
+        List<String> replies = new CopyOnWriteArrayList<>();
+        ChannelAdapter.MessageResponder responder = new ChannelAdapter.MessageResponder() {
+            @Override public void reply(ChannelAdapter.OutgoingMessage message) { replies.add(message.content()); }
+            @Override public void replyError(String error) { replies.add("ERR:" + error); }
+            @Override public void typing() {}
+        };
+
+        try (HarnessChannelExecutor executor = new HarnessChannelExecutor(
+                (prompt, options) -> {
+                    runs.add(options);
+                    return new KompileCliRunner.Result(true, "routed:" + options.sessionId(), null);
+                },
+                () -> true,
+                defaultRepo.toFile(),
+                List::of,
+                stateFile,
+                conversationsDir,
+                HarnessChannelExecutor.DEFAULT_TYPING_INTERVAL_MS)) {
+
+            // 1. Replying to a morning digest referencing kourier-ksc-52a83bd7 routes directly to that Kourier session & repo
+            ChannelAdapter.IncomingMessage digestReply = new ChannelAdapter.IncomingMessage(
+                    "email-1", "agibsonccc@gmail.com", "Adam",
+                    "Subject: Re: [Daily Agent Evals — 2026-12-29]\n\nApprove #1 and start implementing\n\n> Chat ID: kourier-ksc-52a83bd7",
+                    "email", System.currentTimeMillis(), "orig-1",
+                    Map.of("subject", "Re: [Daily Agent Evals — 2026-12-29]", "reply_to", "agibsonccc@gmail.com"));
+            executor.dispatch("email", "coder", null, defaultRepo.toString(), null, "default-pinned-session",
+                    digestReply, responder).get(5, TimeUnit.SECONDS);
+
+            assertEquals(1, runs.size());
+            assertEquals("kourier-ksc-52a83bd7", runs.get(0).sessionId());
+            assertTrue(runs.get(0).resume());
+            assertEquals(evalsRepo.toFile(), runs.get(0).workingDirectory());
+            assertEquals("routed:kourier-ksc-52a83bd7", replies.get(replies.size() - 1));
+
+            // 2. Unknown / unregistered kourier-ksc tag is NOT hijacked; falls back to the pinned connection session
+            ChannelAdapter.IncomingMessage spoofed = new ChannelAdapter.IncomingMessage(
+                    "email-2", "agibsonccc@gmail.com", "Adam",
+                    "Subject: Test\n\nCheck kourier-ksc-deadbeef",
+                    "email", System.currentTimeMillis(), null,
+                    Map.of("subject", "Test"));
+            executor.dispatch("email", "coder", null, defaultRepo.toString(), null, "default-pinned-session",
+                    spoofed, responder).get(5, TimeUnit.SECONDS);
+
+            assertEquals(2, runs.size());
+            assertEquals("default-pinned-session", runs.get(1).sessionId());
+            assertEquals(defaultRepo.toFile(), runs.get(1).workingDirectory());
         }
     }
 
