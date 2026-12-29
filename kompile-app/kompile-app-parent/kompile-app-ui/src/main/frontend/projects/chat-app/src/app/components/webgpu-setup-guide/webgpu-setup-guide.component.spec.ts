@@ -28,6 +28,7 @@ describe('WebGpuSetupGuideComponent', () => {
     comp.hostOverride = '10.20.30.40:8081';
     comp.userAgentOverride = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0 Safari/537.36';
     comp.isBraveOverride = false;
+    comp.expanded = true;
     fixture.detectChanges();
 
     expect(comp.profile.displayName).toBe('Chrome');
@@ -36,6 +37,30 @@ describe('WebGpuSetupGuideComponent', () => {
     expect(comp.chromiumFlagsUrl).toBe('chrome://flags/#unsafely-treat-insecure-origin-as-secure');
     expect(comp.orderedTabs[0].id).toBe('browser-flag');
     expect(fixture.nativeElement.querySelector('[data-testid="webgpu-linux-vulkan-hint"]')).toBeTruthy();
+  });
+
+  it('starts collapsed in compact chat mode and toggles open and closed on click', () => {
+    const fixture = TestBed.createComponent(WebGpuSetupGuideComponent);
+    const comp = fixture.componentInstance;
+    comp.compact = true;
+    comp.originOverride = 'http://10.20.30.40:8081';
+    comp.userAgentOverride = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0 Safari/537.36';
+    comp.isBraveOverride = false;
+    fixture.detectChanges();
+
+    expect(comp.isExpanded).toBeFalse();
+    expect(fixture.nativeElement.querySelector('[data-testid="webgpu-guide-body"]')).toBeNull();
+
+    const toggleBtn: HTMLButtonElement = fixture.nativeElement.querySelector('[data-testid="webgpu-guide-toggle-btn"]');
+    toggleBtn.click();
+    fixture.detectChanges();
+    expect(comp.isExpanded).toBeTrue();
+    expect(fixture.nativeElement.querySelector('[data-testid="webgpu-guide-body"]')).toBeTruthy();
+
+    toggleBtn.click();
+    fixture.detectChanges();
+    expect(comp.isExpanded).toBeFalse();
+    expect(fixture.nativeElement.querySelector('[data-testid="webgpu-guide-body"]')).toBeNull();
   });
 
   it('uses edge://flags for Microsoft Edge on Windows and PowerShell terminal hint', () => {

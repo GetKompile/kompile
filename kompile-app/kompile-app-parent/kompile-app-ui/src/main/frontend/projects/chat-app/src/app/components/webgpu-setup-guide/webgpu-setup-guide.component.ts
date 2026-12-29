@@ -41,9 +41,34 @@ export interface DetectedBrowserProfile {
   standalone: true,
   imports: [CommonModule, MatButtonModule, MatIconModule],
   template: `
-    <div class="wgpu-guide" [class.wgpu-guide-compact]="compact" data-testid="webgpu-setup-guide">
+    <div class="wgpu-guide"
+         [class.wgpu-guide-compact]="compact"
+         [class.wgpu-guide-collapsed]="!isExpanded"
+         data-testid="webgpu-setup-guide">
       <div class="wgpu-guide-header">
-        <div class="wgpu-guide-title">
+        <button *ngIf="collapsible"
+                type="button"
+                class="wgpu-toggle-header"
+                [attr.aria-expanded]="isExpanded"
+                (click)="toggleExpanded()"
+                data-testid="webgpu-guide-toggle-btn">
+          <mat-icon class="wgpu-chevron">{{ isExpanded ? 'expand_more' : 'chevron_right' }}</mat-icon>
+          <mat-icon class="wgpu-guide-icon">memory</mat-icon>
+          <span class="wgpu-title-wrap">
+            <span class="wgpu-title-row">
+              <strong>Enable Browser WebGPU</strong>
+              <span class="wgpu-browser-badge" data-testid="webgpu-detected-browser">
+                {{ profile.displayName }}<ng-container *ngIf="profile.osLabel"> · {{ profile.osLabel }}</ng-container>
+              </span>
+              <span *ngIf="!isExpanded" class="wgpu-collapsed-hint">Show setup steps</span>
+            </span>
+            <span *ngIf="isExpanded" class="wgpu-guide-sub" data-testid="webgpu-profile-summary">
+              {{ profile.summary }}
+            </span>
+          </span>
+        </button>
+
+        <div *ngIf="!collapsible" class="wgpu-guide-title">
           <mat-icon class="wgpu-guide-icon">memory</mat-icon>
           <div>
             <div class="wgpu-title-row">
@@ -57,6 +82,7 @@ export interface DetectedBrowserProfile {
             </div>
           </div>
         </div>
+
         <div class="wgpu-guide-header-actions">
           <button *ngIf="showRetry" mat-stroked-button type="button" class="wgpu-small-btn"
                   (click)="retry.emit()" data-testid="webgpu-guide-retry-btn">
@@ -69,122 +95,124 @@ export interface DetectedBrowserProfile {
         </div>
       </div>
 
-      <div class="wgpu-tabs" role="tablist" aria-label="WebGPU bypass methods">
-        <button *ngFor="let tab of orderedTabs"
-                type="button"
-                role="tab"
-                class="wgpu-tab"
-                [class.active]="activeMethod === tab.id"
-                [attr.aria-selected]="activeMethod === tab.id"
-                (click)="activeMethod = tab.id"
-                [attr.data-testid]="'webgpu-tab-' + tab.id">
-          {{ tab.label }}
-          <span *ngIf="tab.recommended" class="wgpu-rec-pill" data-testid="webgpu-recommended-pill">Recommended</span>
-        </button>
-      </div>
-
-      <!-- Option 1: Chromium insecure-origin flag -->
-      <div *ngIf="activeMethod === 'browser-flag'" class="wgpu-panel" data-testid="webgpu-panel-browser-flag">
-        <div *ngIf="!profile.supportsInsecureOriginFlag" class="wgpu-note" data-testid="webgpu-flag-unsupported-note">
-          <strong>{{ profile.displayName }}</strong><ng-container *ngIf="profile.os === 'ios'"> on iOS</ng-container>
-          does not offer an insecure-origin HTTP bypass flag.
-          Use <strong>{{ profile.recommendedMethod === 'https-gateway' ? 'HTTPS Gateway' : 'Localhost Tunnel' }}</strong> instead.
+      <div *ngIf="isExpanded" class="wgpu-body" data-testid="webgpu-guide-body">
+        <div class="wgpu-tabs" role="tablist" aria-label="WebGPU bypass methods">
+          <button *ngFor="let tab of orderedTabs"
+                  type="button"
+                  role="tab"
+                  class="wgpu-tab"
+                  [class.active]="activeMethod === tab.id"
+                  [attr.aria-selected]="activeMethod === tab.id"
+                  (click)="activeMethod = tab.id"
+                  [attr.data-testid]="'webgpu-tab-' + tab.id">
+            {{ tab.label }}
+            <span *ngIf="tab.recommended" class="wgpu-rec-pill" data-testid="webgpu-recommended-pill">Recommended</span>
+          </button>
         </div>
-        <ol *ngIf="profile.supportsInsecureOriginFlag" class="wgpu-steps">
-          <li>
-            Open a new <strong>{{ profile.displayName }}</strong> tab and paste this flags URL:
+
+        <!-- Option 1: Chromium insecure-origin flag -->
+        <div *ngIf="activeMethod === 'browser-flag'" class="wgpu-panel" data-testid="webgpu-panel-browser-flag">
+          <div *ngIf="!profile.supportsInsecureOriginFlag" class="wgpu-note" data-testid="webgpu-flag-unsupported-note">
+            <strong>{{ profile.displayName }}</strong><ng-container *ngIf="profile.os === 'ios'"> on iOS</ng-container>
+            does not offer an insecure-origin HTTP bypass flag.
+            Use <strong>{{ profile.recommendedMethod === 'https-gateway' ? 'HTTPS Gateway' : 'Localhost Tunnel' }}</strong> instead.
+          </div>
+          <ol *ngIf="profile.supportsInsecureOriginFlag" class="wgpu-steps">
+            <li>
+              Open a new <strong>{{ profile.displayName }}</strong> tab and paste this flags URL:
+              <div class="wgpu-copy-row">
+                <code data-testid="webgpu-flags-url">{{ chromiumFlagsUrl }}</code>
+                <button type="button" class="wgpu-copy-btn" (click)="copy(chromiumFlagsUrl, 'flags')"
+                        data-testid="webgpu-copy-flags-btn">
+                  {{ copiedKey === 'flags' ? 'Copied' : 'Copy' }}
+                </button>
+              </div>
+            </li>
+            <li>
+              Change the dropdown from <strong>Default</strong> to <strong>Enabled</strong>.
+            </li>
+            <li>
+              Paste this exact origin into the text box below the flag:
+              <div class="wgpu-copy-row">
+                <code data-testid="webgpu-origin-value">{{ currentOrigin }}</code>
+                <button type="button" class="wgpu-copy-btn" (click)="copy(currentOrigin, 'origin')"
+                        data-testid="webgpu-copy-origin-btn">
+                  {{ copiedKey === 'origin' ? 'Copied' : 'Copy' }}
+                </button>
+              </div>
+            </li>
+            <li>
+              Click <strong>Relaunch</strong> at the bottom of {{ profile.displayName }}. When this tab reloads, WebGPU is unlocked directly on <code>{{ currentOrigin }}</code> with zero certificates.
+            </li>
+          </ol>
+          <div *ngIf="profile.supportsInsecureOriginFlag && !profile.isMobile" class="wgpu-alt">
+            <span>Prefer CLI? Apply the {{ profile.displayName }} policy automatically once:</span>
             <div class="wgpu-copy-row">
-              <code data-testid="webgpu-flags-url">{{ chromiumFlagsUrl }}</code>
-              <button type="button" class="wgpu-copy-btn" (click)="copy(chromiumFlagsUrl, 'flags')"
-                      data-testid="webgpu-copy-flags-btn">
-                {{ copiedKey === 'flags' ? 'Copied' : 'Copy' }}
+              <code data-testid="webgpu-trust-cmd">{{ trustBrowserCommand }}</code>
+              <button type="button" class="wgpu-copy-btn" (click)="copy(trustBrowserCommand, 'trust')"
+                      data-testid="webgpu-copy-trust-btn">
+                {{ copiedKey === 'trust' ? 'Copied' : 'Copy' }}
               </button>
             </div>
-          </li>
-          <li>
-            Change the dropdown from <strong>Default</strong> to <strong>Enabled</strong>.
-          </li>
-          <li>
-            Paste this exact origin into the text box below the flag:
-            <div class="wgpu-copy-row">
-              <code data-testid="webgpu-origin-value">{{ currentOrigin }}</code>
-              <button type="button" class="wgpu-copy-btn" (click)="copy(currentOrigin, 'origin')"
-                      data-testid="webgpu-copy-origin-btn">
-                {{ copiedKey === 'origin' ? 'Copied' : 'Copy' }}
-              </button>
-            </div>
-          </li>
-          <li>
-            Click <strong>Relaunch</strong> at the bottom of {{ profile.displayName }}. When this tab reloads, WebGPU is unlocked directly on <code>{{ currentOrigin }}</code> with zero certificates.
-          </li>
-        </ol>
-        <div *ngIf="profile.supportsInsecureOriginFlag && !profile.isMobile" class="wgpu-alt">
-          <span>Prefer CLI? Apply the {{ profile.displayName }} policy automatically once:</span>
-          <div class="wgpu-copy-row">
-            <code data-testid="webgpu-trust-cmd">{{ trustBrowserCommand }}</code>
-            <button type="button" class="wgpu-copy-btn" (click)="copy(trustBrowserCommand, 'trust')"
-                    data-testid="webgpu-copy-trust-btn">
-              {{ copiedKey === 'trust' ? 'Copied' : 'Copy' }}
-            </button>
+          </div>
+          <div *ngIf="profile.supportsInsecureOriginFlag && profile.os === 'linux'" class="wgpu-note" data-testid="webgpu-linux-vulkan-hint">
+            Linux note: if <code>navigator.gpu</code> is still disabled after relaunch, also enable
+            <code>{{ linuxVulkanFlagsUrl }}</code> and <code>{{ linuxUnsafeWebGpuFlagsUrl }}</code>.
           </div>
         </div>
-        <div *ngIf="profile.supportsInsecureOriginFlag && profile.os === 'linux'" class="wgpu-note" data-testid="webgpu-linux-vulkan-hint">
-          Linux note: if <code>navigator.gpu</code> is still disabled after relaunch, also enable
-          <code>{{ linuxVulkanFlagsUrl }}</code> and <code>{{ linuxUnsafeWebGpuFlagsUrl }}</code>.
-        </div>
-      </div>
 
-      <!-- Option 2: Zero-cert localhost proxy / SSH tunnel -->
-      <div *ngIf="activeMethod === 'localhost-tunnel'" class="wgpu-panel" data-testid="webgpu-panel-localhost-tunnel">
-        <div class="wgpu-note">
-          <ng-container *ngIf="profile.isMobile; else desktopLocalhostNote">
-            Mobile devices cannot run a local terminal tunnel directly — use <strong>HTTPS Gateway</strong> for {{ profile.displayName }} on {{ profile.osLabel || 'mobile' }}.
-          </ng-container>
-          <ng-template #desktopLocalhostNote>
-            <strong>{{ profile.displayName }}</strong> automatically treats <code>http://localhost</code> as a Secure Context with full WebGPU and OPFS — no certificates or browser flags needed.
-          </ng-template>
+        <!-- Option 2: Zero-cert localhost proxy / SSH tunnel -->
+        <div *ngIf="activeMethod === 'localhost-tunnel'" class="wgpu-panel" data-testid="webgpu-panel-localhost-tunnel">
+          <div class="wgpu-note">
+            <ng-container *ngIf="profile.isMobile; else desktopLocalhostNote">
+              Mobile devices cannot run a local terminal tunnel directly — use <strong>HTTPS Gateway</strong> for {{ profile.displayName }} on {{ profile.osLabel || 'mobile' }}.
+            </ng-container>
+            <ng-template #desktopLocalhostNote>
+              <strong>{{ profile.displayName }}</strong> automatically treats <code>http://localhost</code> as a Secure Context with full WebGPU and OPFS — no certificates or browser flags needed.
+            </ng-template>
+          </div>
+          <ol *ngIf="!profile.isMobile" class="wgpu-steps">
+            <li>
+              <strong>With Kompile CLI</strong> on this {{ profile.osLabel || 'machine' }} ({{ terminalName }}), run:
+              <div class="wgpu-copy-row">
+                <code data-testid="webgpu-connect-cmd">{{ connectCommand }}</code>
+                <button type="button" class="wgpu-copy-btn" (click)="copy(connectCommand, 'connect')"
+                        data-testid="webgpu-copy-connect-btn">
+                  {{ copiedKey === 'connect' ? 'Copied' : 'Copy' }}
+                </button>
+              </div>
+            </li>
+            <li>
+              <strong>Or with plain SSH</strong> (no Kompile install needed on this client), run in {{ terminalName }}:
+              <div class="wgpu-copy-row">
+                <code data-testid="webgpu-ssh-cmd">{{ sshTunnelCommand }}</code>
+                <button type="button" class="wgpu-copy-btn" (click)="copy(sshTunnelCommand, 'ssh')"
+                        data-testid="webgpu-copy-ssh-btn">
+                  {{ copiedKey === 'ssh' ? 'Copied' : 'Copy' }}
+                </button>
+              </div>
+              Then open <code>http://localhost:18081</code> in {{ profile.displayName }}.
+            </li>
+          </ol>
         </div>
-        <ol *ngIf="!profile.isMobile" class="wgpu-steps">
-          <li>
-            <strong>With Kompile CLI</strong> on this {{ profile.osLabel || 'machine' }} ({{ terminalName }}), run:
-            <div class="wgpu-copy-row">
-              <code data-testid="webgpu-connect-cmd">{{ connectCommand }}</code>
-              <button type="button" class="wgpu-copy-btn" (click)="copy(connectCommand, 'connect')"
-                      data-testid="webgpu-copy-connect-btn">
-                {{ copiedKey === 'connect' ? 'Copied' : 'Copy' }}
-              </button>
-            </div>
-          </li>
-          <li>
-            <strong>Or with plain SSH</strong> (no Kompile install needed on this client), run in {{ terminalName }}:
-            <div class="wgpu-copy-row">
-              <code data-testid="webgpu-ssh-cmd">{{ sshTunnelCommand }}</code>
-              <button type="button" class="wgpu-copy-btn" (click)="copy(sshTunnelCommand, 'ssh')"
-                      data-testid="webgpu-copy-ssh-btn">
-                {{ copiedKey === 'ssh' ? 'Copied' : 'Copy' }}
-              </button>
-            </div>
-            Then open <code>http://localhost:18081</code> in {{ profile.displayName }}.
-          </li>
-        </ol>
-      </div>
 
-      <!-- Option 3: HTTPS reverse proxy / gateway -->
-      <div *ngIf="activeMethod === 'https-gateway'" class="wgpu-panel" data-testid="webgpu-panel-https-gateway">
-        <div class="wgpu-note">
-          For zero client setup on <strong>{{ profile.displayName }}</strong><ng-container *ngIf="profile.osLabel"> ({{ profile.osLabel }})</ng-container>, laptops, phones, and VPNs, place Kompile behind any HTTPS gateway (Cloudflare Tunnel, Caddy, Nginx, Traefik, or Tailscale Serve) forwarding to <code>http://127.0.0.1:{{ currentPort }}</code>.
+        <!-- Option 3: HTTPS reverse proxy / gateway -->
+        <div *ngIf="activeMethod === 'https-gateway'" class="wgpu-panel" data-testid="webgpu-panel-https-gateway">
+          <div class="wgpu-note">
+            For zero client setup on <strong>{{ profile.displayName }}</strong><ng-container *ngIf="profile.osLabel"> ({{ profile.osLabel }})</ng-container>, laptops, phones, and VPNs, place Kompile behind any HTTPS gateway (Cloudflare Tunnel, Caddy, Nginx, Traefik, or Tailscale Serve) forwarding to <code>http://127.0.0.1:{{ currentPort }}</code>.
+          </div>
+          <ol class="wgpu-steps">
+            <li>
+              Point your HTTPS gateway to <code>http://127.0.0.1:{{ currentPort }}</code>. Kompile honors standard <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code> headers automatically.
+            </li>
+            <li>
+              Optional: save a secret in <code>~/.kompile/certs/web-gateway.token</code> (or set <code>KOMPILE_WEB_GATEWAY_TOKEN</code>) to require sign-in for tunneled requests while keeping direct LAN access prompt-free.
+            </li>
+            <li>
+              Open your <code>https://&lt;your-domain&gt;</code> URL in {{ profile.displayName }} — WebGPU unlocks automatically with zero flags or certificates.
+            </li>
+          </ol>
         </div>
-        <ol class="wgpu-steps">
-          <li>
-            Point your HTTPS gateway to <code>http://127.0.0.1:{{ currentPort }}</code>. Kompile honors standard <code>X-Forwarded-Proto</code> and <code>X-Forwarded-Host</code> headers automatically.
-          </li>
-          <li>
-            Optional: save a secret in <code>~/.kompile/certs/web-gateway.token</code> (or set <code>KOMPILE_WEB_GATEWAY_TOKEN</code>) to require sign-in for tunneled requests while keeping direct LAN access prompt-free.
-          </li>
-          <li>
-            Open your <code>https://&lt;your-domain&gt;</code> URL in {{ profile.displayName }} — WebGPU unlocks automatically with zero flags or certificates.
-          </li>
-        </ol>
       </div>
     </div>
   `,
@@ -204,15 +232,66 @@ export interface DetectedBrowserProfile {
     }
     .wgpu-guide-compact {
       margin-top: 6px;
-      padding: 10px 12px;
+      padding: 8px 10px;
       font-size: 12.5px;
+    }
+    .wgpu-guide-collapsed {
+      padding-top: 6px;
+      padding-bottom: 6px;
+      gap: 0;
     }
     .wgpu-guide-header {
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 8px;
       flex-wrap: wrap;
+    }
+    .wgpu-toggle-header {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      flex: 1 1 200px;
+      min-width: 0;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      padding: 2px 0;
+      text-align: left;
+      cursor: pointer;
+      font: inherit;
+    }
+    .wgpu-toggle-header:hover .wgpu-collapsed-hint {
+      text-decoration: underline;
+    }
+    .wgpu-chevron {
+      font-size: 18px;
+      width: 18px;
+      height: 18px;
+      flex: 0 0 auto;
+      margin-top: 1px;
+      opacity: 0.8;
+    }
+    .wgpu-title-wrap {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .wgpu-collapsed-hint {
+      font-size: 11.5px;
+      opacity: 0.75;
+    }
+    .wgpu-body {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    .wgpu-guide-compact .wgpu-body {
+      max-height: 45vh;
+      overflow-y: auto;
+      padding-right: 2px;
     }
     .wgpu-guide-title {
       display: flex;
@@ -339,6 +418,29 @@ export interface DetectedBrowserProfile {
       font-size: 12px;
       opacity: 0.9;
     }
+    @media (max-width: 640px) {
+      .wgpu-guide {
+        padding: 8px 10px;
+        font-size: 12px;
+      }
+      .wgpu-tabs {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        padding-bottom: 2px;
+      }
+      .wgpu-tab {
+        white-space: nowrap;
+        flex: 0 0 auto;
+      }
+      .wgpu-copy-row code {
+        overflow-wrap: anywhere;
+        font-size: 11px;
+      }
+      .wgpu-guide-compact .wgpu-body {
+        max-height: 38vh;
+      }
+    }
   `]
 })
 export class WebGpuSetupGuideComponent implements OnInit {
@@ -347,6 +449,8 @@ export class WebGpuSetupGuideComponent implements OnInit {
   @Input() userAgentOverride?: string;
   @Input() isBraveOverride?: boolean;
   @Input() compact = false;
+  @Input() collapsible = true;
+  @Input() expanded?: boolean;
   @Input() dismissible = false;
   @Input() showRetry = false;
 
@@ -355,6 +459,7 @@ export class WebGpuSetupGuideComponent implements OnInit {
 
   profile: DetectedBrowserProfile = detectBrowserProfile('');
   activeMethod: WebGpuBypassMethod = 'browser-flag';
+  isExpanded = false;
   copiedKey: string | null = null;
   private copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -367,6 +472,23 @@ export class WebGpuSetupGuideComponent implements OnInit {
     const brands = this.userAgentOverride !== undefined ? [] : extractBrandNames(nav);
     this.profile = detectBrowserProfile(ua, { isBrave, brands });
     this.activeMethod = this.profile.recommendedMethod;
+    if (!this.collapsible) {
+      this.isExpanded = true;
+    } else if (this.expanded !== undefined) {
+      this.isExpanded = this.expanded;
+    } else {
+      // Collapse by default inside compact chat docks and narrow/mobile viewports so
+      // instructions never crowd the composer or small windows.
+      const narrowViewport = typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth < 768;
+      this.isExpanded = !this.compact && !narrowViewport;
+    }
+  }
+
+  toggleExpanded(): void {
+    if (!this.collapsible) {
+      return;
+    }
+    this.isExpanded = !this.isExpanded;
   }
 
   get orderedTabs(): Array<{ id: WebGpuBypassMethod; label: string; recommended: boolean }> {

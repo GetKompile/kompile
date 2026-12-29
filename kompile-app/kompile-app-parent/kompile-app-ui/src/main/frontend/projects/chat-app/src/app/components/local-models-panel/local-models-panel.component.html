@@ -51,6 +51,7 @@
          data-testid="local-models-trust-ca-panel"
          style="margin-bottom: 12px;">
       <app-webgpu-setup-guide
+        [expanded]="true"
         [dismissible]="true"
         (dismissed)="tlsTrustPanelOpen = false">
       </app-webgpu-setup-guide>
