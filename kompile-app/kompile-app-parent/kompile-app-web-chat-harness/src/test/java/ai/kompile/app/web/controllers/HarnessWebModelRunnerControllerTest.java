@@ -9,6 +9,7 @@
  */
 package ai.kompile.app.web.controllers;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -272,6 +273,46 @@ class HarnessWebModelRunnerControllerTest {
         assertEquals("cancelled", cancelled.path("status").asText());
         assertFalse(cancelled.path("active").asBoolean());
         neverFinish.countDown();
+    }
+
+    @Test
+    void recordsAndRetrievesWebGpuDiagnosticsWithJsonlPersistence(@TempDir Path tempHome) {
+        ObjectMapper mapper = new ObjectMapper();
+        HarnessWebModelRunnerController controller = new HarnessWebModelRunnerController(tempHome);
+
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/agents/chat/sources/local-models/web-runner/diagnostics");
+        req.setRemoteAddr("100.64.0.12");
+        req.addHeader("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0");
+
+        ObjectNode loadEvent = mapper.createObjectNode();
+        loadEvent.put("event", "load_ready");
+        loadEvent.put("modelId", "llm-ggmls/lfm2.5-1.2b-instruct/model");
+        loadEvent.put("fusedF16GemvSteps", 94);
+        ObjectNode rec1 = controller.recordDiagnostics(loadEvent, req);
+        assertTrue(rec1.path("ok").asBoolean());
+        assertEquals(1, rec1.path("count").asInt());
+
+        ObjectNode genEvent = mapper.createObjectNode();
+        genEvent.put("event", "generation_complete");
+        genEvent.put("decodeTokPerSec", 24.5);
+        ObjectNode rec2 = controller.recordDiagnostics(genEvent, req);
+        assertTrue(rec2.path("ok").asBoolean());
+        assertEquals(2, rec2.path("count").asInt());
+
+        ObjectNode latest = controller.listDiagnostics(1);
+        assertTrue(latest.path("ok").asBoolean());
+        assertEquals(1, latest.path("count").asInt());
+        assertEquals(2, latest.path("totalStored").asInt());
+        assertEquals("generation_complete", latest.path("entries").get(0).path("event").asText());
+        assertEquals("100.64.0.12", latest.path("entries").get(0).path("remoteAddr").asText());
+        assertTrue(Files.isRegularFile(tempHome.resolve("logs").resolve("webgpu-diagnostics.jsonl")));
+
+        // Verify persistence across controller restarts.
+        HarnessWebModelRunnerController restarted = new HarnessWebModelRunnerController(tempHome);
+        ObjectNode hydrated = restarted.listDiagnostics(10);
+        assertEquals(2, hydrated.path("count").asInt());
+        assertEquals("generation_complete", hydrated.path("entries").get(0).path("event").asText());
+        assertEquals("load_ready", hydrated.path("entries").get(1).path("event").asText());
     }
 
     private static final class FakeSubprocess extends Process {

@@ -224,6 +224,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                     || path.equals(LOCAL_MODELS + "/adapters")
                     || path.equals(LOCAL_MODELS + "/diagnostics")
                     || path.equals(LOCAL_MODELS + "/web-runner/status")
+                    || path.equals(LOCAL_MODELS + "/web-runner/diagnostics")
                     || path.equals(LOCAL_MODELS + "/web-runner/model")
                     || path.equals(LOCAL_MODELS + "/web-runner/companion")
                     || path.equals(LOCAL_MODELS + "/web-runner/prepare")
@@ -250,6 +251,7 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                     || path.equals(LOCAL_MODELS + "/adapters")
                     || path.equals(LOCAL_MODELS + "/diagnostics")
                     || path.equals(LOCAL_MODELS + "/web-runner/package")
+                    || path.equals(LOCAL_MODELS + "/web-runner/diagnostics")
                     || path.equals(LOCAL_MODELS + "/web-runner/prepare")
                     || path.matches(LOCAL_MODELS + "/web-runner/prepare/" + JOB_ID + "/cancel");
             case "DELETE" -> path.matches(LOCAL_MODELS + "/adapters/" + ADAPTER_ID);

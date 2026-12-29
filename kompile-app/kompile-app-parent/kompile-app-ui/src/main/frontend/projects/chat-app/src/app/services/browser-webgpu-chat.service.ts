@@ -25,8 +25,31 @@ export interface BrowserWebGpuPlanSummary {
   numWeights: number;
   numShaders: number;
   numSteps: number;
+  allocatedGpuBytes?: number;
+  adapterDiag?: string;
+  fusedF16GemvSteps?: number;
+  eliminatedCastSteps?: number;
+  eliminatedArenaBytes?: number;
+  eliminatedTrafficBytes?: number;
+  hoistedInitSteps?: number;
+  hoistedPersistentBytes?: number;
   inputs: BrowserWebGpuBufferDesc[];
   outputs: BrowserWebGpuBufferDesc[];
+}
+
+export interface BrowserWebGpuAdapterProfile {
+  isFallbackAdapter: boolean;
+  info: Record<string, unknown>;
+  features: string[];
+  limits: Record<string, number>;
+  browser: {
+    os: string;
+    summary: string;
+    hardwareConcurrency: number | null;
+    deviceMemoryGb: number | null;
+    origin: string;
+    isSecureContext: boolean | null;
+  };
 }
 
 export interface BrowserWebGpuChatMessage {
@@ -178,6 +201,8 @@ export class BrowserWebGpuChatService {
   private tokenizer: SdxWasmTokenizerHandle | null = null;
   private usingFallbackAdapter = false;
   private loadedFromOpfsCache = false;
+  private lastAdapterProfile: BrowserWebGpuAdapterProfile | null = null;
+  private lastDiagnosticsSnapshot: Record<string, unknown> | null = null;
   private activeLoadModelId: string | null = null;
   private activeLoadPromise: Promise<BrowserWebGpuPlanSummary> | null = null;
   private activeAbortController: AbortController | null = null;
@@ -216,6 +241,112 @@ export class BrowserWebGpuChatService {
 
   get isWebGpuSupported(): boolean {
     return this.detectWebGpuSupport();
+  }
+
+  /** Latest diagnostic snapshot (adapter info/features/limits, plan fusion stats, timing breakdown). */
+  getLastDiagnosticsSnapshot(): Record<string, unknown> | null {
+    return this.lastDiagnosticsSnapshot ? { ...this.lastDiagnosticsSnapshot } : null;
+  }
+
+  private captureAdapterProfile(adapter: unknown, isFallback: boolean): BrowserWebGpuAdapterProfile {
+    const raw = (adapter || {}) as {
+      info?: Record<string, unknown>;
+      isFallbackAdapter?: boolean;
+      features?: Iterable<string>;
+      limits?: Record<string, unknown>;
+    };
+    const info: Record<string, unknown> = {};
+    if (raw.info && typeof raw.info === 'object') {
+      for (const key of ['vendor', 'architecture', 'device', 'description', 'subgroupMinSize', 'subgroupMaxSize']) {
+        const val = raw.info[key];
+        if (val !== undefined && val !== null && val !== '') {
+          info[key] = val;
+        }
+      }
+    }
+    const features: string[] = [];
+    try {
+      if (raw.features && typeof raw.features[Symbol.iterator] === 'function') {
+        for (const f of raw.features) {
+          features.push(String(f));
+        }
+        features.sort();
+      }
+    } catch {
+      // Ignore feature enumeration errors.
+    }
+    const limits: Record<string, number> = {};
+    if (raw.limits && typeof raw.limits === 'object') {
+      for (const key of [
+        'maxBufferSize',
+        'maxStorageBufferBindingSize',
+        'maxComputeWorkgroupsPerDimension',
+        'maxComputeWorkgroupStorageSize',
+        'maxComputeInvocationsPerWorkgroup',
+        'maxComputeWorkgroupSizeX',
+        'maxStorageBuffersPerShaderStage',
+        'minStorageBufferOffsetAlignment'
+      ]) {
+        const val = raw.limits[key];
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          limits[key] = val;
+        }
+      }
+    }
+    const gpuInfo = this.detectBrowserGpuInfo();
+    const nav = typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : undefined;
+    const profile: BrowserWebGpuAdapterProfile = {
+      isFallbackAdapter: Boolean(isFallback || raw.isFallbackAdapter),
+      info,
+      features,
+      limits,
+      browser: {
+        os: gpuInfo.os,
+        summary: gpuInfo.summary,
+        hardwareConcurrency: typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : null,
+        deviceMemoryGb: typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : null,
+        origin: typeof window !== 'undefined' && window.location ? window.location.origin : '',
+        isSecureContext: typeof window !== 'undefined' && typeof window.isSecureContext === 'boolean'
+          ? window.isSecureContext
+          : null
+      }
+    };
+    this.lastAdapterProfile = profile;
+    return profile;
+  }
+
+  private reportDiagnostics(event: string, extra: Record<string, unknown>): void {
+    const snap: Record<string, unknown> = {
+      event,
+      clientTime: new Date().toISOString(),
+      modelId: this.snapshot.modelId,
+      resolvedModelId: this.snapshot.resolvedModelId,
+      cachedLocally: this.loadedFromOpfsCache,
+      adapter: this.lastAdapterProfile,
+      ...extra
+    };
+    this.lastDiagnosticsSnapshot = snap;
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>)['__kompileWebGpuDiagnostics'] = snap;
+    }
+    if (this.wasmModuleLoader) {
+      // Skip live telemetry POST during unit tests using mock WASM loaders.
+      return;
+    }
+    try {
+      void Promise.resolve(
+        this.fetchImpl(`${WEB_RUNNER_BASE}/diagnostics`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(snap),
+          keepalive: true
+        })
+      ).catch(() => undefined);
+    } catch {
+      // Best-effort diagnostics beacon; never disrupt inference.
+    }
   }
 
   private detectWebGpuSupport(): boolean {
@@ -260,11 +391,13 @@ export class BrowserWebGpuChatService {
           || (await gpu.requestAdapter({ powerPreference: 'low-power' }))
           || (await gpu.requestAdapter());
         if (hwAdapter) {
+          this.captureAdapterProfile(hwAdapter, false);
           return '';
         }
         const fallbackAdapter = await gpu.requestAdapter({ forceFallbackAdapter: true });
         if (fallbackAdapter) {
           this.usingFallbackAdapter = true;
+          this.captureAdapterProfile(fallbackAdapter, true);
           return '';
         }
         const gpuInfo = this.detectBrowserGpuInfo();
@@ -373,11 +506,13 @@ export class BrowserWebGpuChatService {
 
     let loadTask: Promise<BrowserWebGpuPlanSummary> | null = null;
     loadTask = (async (): Promise<BrowserWebGpuPlanSummary> => {
+      const loadStartMs = performance.now();
       try {
         if (!this.wasmModuleLoader) {
           const diag = await this.diagnoseWebGpuUnavailable();
           if (diag) {
             this.patchState({ status: 'error', modelId: cleanId, error: diag, detail: diag });
+            this.reportDiagnostics('webgpu_unavailable', { modelId: cleanId, error: diag });
             throw new Error(diag);
           }
         }
@@ -431,6 +566,28 @@ export class BrowserWebGpuChatService {
           summary,
           error: null
         });
+        this.reportDiagnostics('load_ready', {
+          modelId: cleanId,
+          resolvedModelId: readyModelId,
+          loadMs: Math.round(performance.now() - loadStartMs),
+          hasTokenizer: !!this.tokenizer,
+          vocabSize: this.tokenizer ? this.tokenizer.vocab_size() : 0,
+          planSummary: {
+            numBuffers: summary.numBuffers,
+            numWeights: summary.numWeights,
+            numShaders: summary.numShaders,
+            numSteps: summary.numSteps,
+            flags: summary.flags,
+            allocatedGpuBytes: summary.allocatedGpuBytes ?? null,
+            adapterDiag: summary.adapterDiag ?? null,
+            fusedF16GemvSteps: summary.fusedF16GemvSteps ?? 0,
+            eliminatedCastSteps: summary.eliminatedCastSteps ?? 0,
+            eliminatedArenaBytes: summary.eliminatedArenaBytes ?? 0,
+            eliminatedTrafficBytes: summary.eliminatedTrafficBytes ?? 0,
+            hoistedInitSteps: summary.hoistedInitSteps ?? 0,
+            hoistedPersistentBytes: summary.hoistedPersistentBytes ?? 0
+          }
+        });
         return summary;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -444,6 +601,11 @@ export class BrowserWebGpuChatService {
             detail: message
           });
         }
+        this.reportDiagnostics('load_error', {
+          modelId: cleanId,
+          loadMs: Math.round(performance.now() - loadStartMs),
+          error: message
+        });
         throw err;
       } finally {
         if (this.activeLoadPromise === loadTask) {
@@ -702,6 +864,8 @@ export class BrowserWebGpuChatService {
 
       // If the plan uses a 1-token KV-cache step (seqLen === 1) with multiple prompt tokens,
       // step through the prompt prefix first before sampling new tokens.
+      const prefillStartMs = performance.now();
+      let prefillSteps = 0;
       if (singleTokenStep && effectivePromptIds.length > 1) {
         for (let p = 0; p < effectivePromptIds.length - 1; p++) {
           if (signal.aborted) {
@@ -713,6 +877,7 @@ export class BrowserWebGpuChatService {
           if (!onGpuLoopback) {
             await this.loopbackKvCache(runner, binding);
           }
+          prefillSteps++;
           if (p === 0 || (p + 1) % 8 === 0 || p + 1 === effectivePromptIds.length - 1) {
             this.patchState({
               detail: `Prefilling prompt (${p + 1}/${effectivePromptIds.length} tokens)…`
@@ -721,8 +886,19 @@ export class BrowserWebGpuChatService {
           }
         }
       }
+      const prefillMs = Math.max(0, performance.now() - prefillStartMs);
 
       const decodeStartMs = performance.now();
+      let steadyDecodeStartMs = 0;
+      let totalWriteMs = 0;
+      let totalRunMs = 0;
+      let totalSampleMs = 0;
+      let steadyWriteMs = 0;
+      let steadyRunMs = 0;
+      let steadySampleMs = 0;
+      let decodeSteps = 0;
+      let firstDecodeStepMs = 0;
+      let ttftMs = 0;
 
       for (let step = 0; step < effectiveMaxTokens; step++) {
         if (signal.aborted) {
@@ -734,11 +910,14 @@ export class BrowserWebGpuChatService {
           ? [allIds[allIds.length - 1]]
           : this.windowTokens(allIds, binding.fixedSeqLen);
 
+        const t0 = performance.now();
         this.writeStepInputs(runner, binding, stepTokens, seqPos);
+        const t1 = performance.now();
         await runner.run();
         if (!onGpuLoopback) {
           await this.loopbackKvCache(runner, binding);
         }
+        const t2 = performance.now();
 
         seed = (seed + 0x9e3779b9) >>> 0;
         const nextId = await runner.sample_logits_by_index_f32(
@@ -749,6 +928,20 @@ export class BrowserWebGpuChatService {
           topP,
           seed
         );
+        const t3 = performance.now();
+        totalWriteMs += t1 - t0;
+        totalRunMs += t2 - t1;
+        totalSampleMs += t3 - t2;
+        if (decodeSteps === 0) {
+          firstDecodeStepMs = t3 - t0;
+          ttftMs = t3 - prefillStartMs;
+          steadyDecodeStartMs = t3;
+        } else {
+          steadyWriteMs += t1 - t0;
+          steadyRunMs += t2 - t1;
+          steadySampleMs += t3 - t2;
+        }
+        decodeSteps++;
         if (eosSet.has(nextId)) {
           stoppedReason = 'eos';
           break;
@@ -763,8 +956,14 @@ export class BrowserWebGpuChatService {
           : decodedSoFar;
         emittedText = decodedSoFar;
 
-        const elapsedMs = Math.max(0.1, performance.now() - decodeStartMs);
-        const tokensPerSec = (generatedIds.length * 1000) / elapsedMs;
+        const nowMs = performance.now();
+        const elapsedMs = Math.max(0.1, nowMs - decodeStartMs);
+        const steadyElapsedMs = steadyDecodeStartMs > 0 ? Math.max(0.1, nowMs - steadyDecodeStartMs) : elapsedMs;
+        // Measure steady-state decode tok/s after token 0 so async prefill GPU queue drain
+        // does not distort the displayed decode speed.
+        const tokensPerSec = generatedIds.length > 1 && steadyDecodeStartMs > 0
+          ? ((generatedIds.length - 1) * 1000) / steadyElapsedMs
+          : (generatedIds.length * 1000) / elapsedMs;
         const stats: BrowserWebGpuGenerateStats = {
           promptTokens: promptIds.length,
           completionTokens: generatedIds.length,
@@ -778,22 +977,65 @@ export class BrowserWebGpuChatService {
         }
       }
 
-      const elapsedMs = Math.max(0.1, performance.now() - decodeStartMs);
+      const endMs = performance.now();
+      const elapsedMs = Math.max(0.1, endMs - decodeStartMs);
+      const steadySteps = Math.max(0, decodeSteps - 1);
+      const steadyElapsedMs = steadyDecodeStartMs > 0 ? Math.max(0.1, endMs - steadyDecodeStartMs) : elapsedMs;
+      const steadyTokPerSec = steadySteps > 0
+        ? (steadySteps * 1000) / steadyElapsedMs
+        : (generatedIds.length > 0 ? (generatedIds.length * 1000) / elapsedMs : 0);
       const finalStats: BrowserWebGpuGenerateStats = {
         promptTokens: promptIds.length,
         completionTokens: generatedIds.length,
         elapsedMs,
-        tokensPerSec: generatedIds.length > 0 ? (generatedIds.length * 1000) / elapsedMs : 0,
+        tokensPerSec: steadyTokPerSec,
         stoppedReason
       };
       const doneDetail = finalStats.tokensPerSec > 0
         ? `${baseReadyDetail} · ${finalStats.tokensPerSec.toFixed(1)} tok/s`
         : baseReadyDetail;
       this.patchState({ status: 'ready', detail: doneDetail, tokensPerSec: finalStats.tokensPerSec });
+      const denom = Math.max(1, decodeSteps);
+      const steadyDenom = Math.max(1, steadySteps);
+      this.reportDiagnostics('generation_complete', {
+        promptTokens: promptIds.length,
+        prefillSteps,
+        prefillMs: Number(prefillMs.toFixed(2)),
+        ttftMs: Number(ttftMs.toFixed(2)),
+        completionTokens: generatedIds.length,
+        decodeSteps,
+        decodeMs: Number(elapsedMs.toFixed(2)),
+        steadyDecodeMs: Number(steadyElapsedMs.toFixed(2)),
+        decodeTokPerSec: Number(steadyTokPerSec.toFixed(2)),
+        firstDecodeStepMs: Number(firstDecodeStepMs.toFixed(2)),
+        avgWriteMs: Number((totalWriteMs / denom).toFixed(3)),
+        avgRunMs: Number((totalRunMs / denom).toFixed(3)),
+        avgSampleMs: Number((totalSampleMs / denom).toFixed(3)),
+        steadyAvgWriteMs: steadySteps > 0 ? Number((steadyWriteMs / steadyDenom).toFixed(3)) : null,
+        steadyAvgRunMs: steadySteps > 0 ? Number((steadyRunMs / steadyDenom).toFixed(3)) : null,
+        steadyAvgSampleMs: steadySteps > 0 ? Number((steadySampleMs / steadyDenom).toFixed(3)) : null,
+        onGpuLoopback,
+        stoppedReason,
+        planSummary: {
+          numShaders: summary.numShaders,
+          numSteps: summary.numSteps,
+          allocatedGpuBytes: summary.allocatedGpuBytes ?? null,
+          adapterDiag: summary.adapterDiag ?? null,
+          fusedF16GemvSteps: summary.fusedF16GemvSteps ?? 0,
+          hoistedInitSteps: summary.hoistedInitSteps ?? 0,
+          hoistedPersistentBytes: summary.hoistedPersistentBytes ?? 0,
+          eliminatedTrafficBytes: summary.eliminatedTrafficBytes ?? 0
+        }
+      });
       return finalStats;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.patchState({ status: 'ready', detail: baseReadyDetail, error: message });
+      this.reportDiagnostics('generation_error', {
+        modelId,
+        elapsedMs: Math.round(performance.now() - startMs),
+        error: message
+      });
       throw err;
     } finally {
       if (this.activeAbortController === controller) {

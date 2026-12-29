@@ -395,18 +395,57 @@ public final class WebPlanCompileSubprocessMain {
                 }
                 inputs.put(inName, new InputSpec(inName, dt, shape, null));
             }
-            List<String> graphOutputs = sd.outputs();
-            if (graphOutputs != null) {
-                for (String outName : graphOutputs) {
-                    if (outName != null && !outName.isBlank()) {
-                        outputs.add(outName);
-                    }
-                }
-            }
+            boolean hasInPlaceKvCache = inputs.containsKey("cache_position")
+                    && inputs.keySet().stream().anyMatch(k -> k.startsWith("past_key_values."));
+            outputs.addAll(selectCompileOutputs(sd.outputs(), hasInPlaceKvCache));
         } finally {
             sd.close();
         }
         return new GraphMetadata(inputs, outputs);
+    }
+
+    /**
+     * Select the minimal required output set for WebGPU plan export:
+     * <ul>
+     *   <li>When {@code lm_logits_last} (or {@code logits_last}) is exposed, drop the redundant
+     *       full-sequence {@code lm_logits} (or {@code logits}) output so the 512 MiB LM head
+     *       projection is not compiled and executed twice per decode token.</li>
+     *   <li>When in-place static KV cache inputs ({@code past_key_values.*} + {@code cache_position})
+     *       are active, drop unused per-step {@code k_rope_*} / {@code v_heads_*} diagnostic
+     *       outputs while retaining recurrent state outputs ({@code conv_state_out_*},
+     *       {@code gdn_state_out_*}, {@code present*}) and logits.</li>
+     * </ul>
+     */
+    static List<String> selectCompileOutputs(List<String> graphOutputs, boolean hasInPlaceKvCache) {
+        if (graphOutputs == null || graphOutputs.isEmpty()) {
+            return List.of();
+        }
+        List<String> raw = new ArrayList<>();
+        for (String outName : graphOutputs) {
+            if (outName != null && !outName.isBlank() && !raw.contains(outName)) {
+                raw.add(outName);
+            }
+        }
+        if (raw.isEmpty()) {
+            return List.of();
+        }
+        boolean hasLastLmLogits = raw.contains("lm_logits_last");
+        boolean hasLastLogits = raw.contains("logits_last");
+
+        List<String> filtered = new ArrayList<>(raw.size());
+        for (String outName : raw) {
+            if (hasLastLmLogits && "lm_logits".equals(outName)) {
+                continue;
+            }
+            if (hasLastLogits && "logits".equals(outName)) {
+                continue;
+            }
+            if (hasInPlaceKvCache && (outName.startsWith("k_rope_") || outName.startsWith("v_heads_"))) {
+                continue;
+            }
+            filtered.add(outName);
+        }
+        return filtered.isEmpty() ? raw : filtered;
     }
 
     private static void populateDecoderScoringInputs(

@@ -51,8 +51,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -91,6 +93,7 @@ public class HarnessWebModelRunnerController {
     );
 
     private static final long FINISHED_PREPARE_JOB_TTL_MS = 30 * 60_000L;
+    private static final int MAX_DIAGNOSTICS_ENTRIES = 100;
 
     @FunctionalInterface
     interface PrepareProcessLauncher {
@@ -100,6 +103,9 @@ public class HarnessWebModelRunnerController {
     private final Path kompileHomeOverride;
     private final PrepareProcessLauncher prepareLauncher;
     private final Map<String, WebModelPrepareJob> prepareJobs = new ConcurrentHashMap<>();
+    private final Object diagnosticsLock = new Object();
+    private final Deque<ObjectNode> recentDiagnostics = new ArrayDeque<>();
+    private boolean diagnosticsHydrated = false;
 
     @Autowired
     public HarnessWebModelRunnerController() {
@@ -120,6 +126,140 @@ public class HarnessWebModelRunnerController {
     public record PackageWebModelRequest(String exportDir, String sourceModelId, String outputName) { }
 
     public record PrepareWebModelRequest(String modelId, Boolean allowF16, Boolean allowSubgroups, Boolean force) { }
+
+    @PostMapping("/diagnostics")
+    public ObjectNode recordDiagnostics(
+            @RequestBody(required = false) JsonNode payload,
+            HttpServletRequest request) {
+        ObjectNode entry = MAPPER.createObjectNode();
+        if (payload != null && payload.isObject()) {
+            payload.fields().forEachRemaining(f -> entry.set(f.getKey(), f.getValue()));
+        } else if (payload != null && !payload.isNull()) {
+            entry.set("payload", payload);
+        }
+        long nowMs = System.currentTimeMillis();
+        entry.put("receivedAt", Instant.ofEpochMilli(nowMs).toString());
+        entry.put("receivedAtMs", nowMs);
+        String clientAddr = extractClientAddress(request);
+        if (clientAddr != null && !clientAddr.isBlank()) {
+            entry.put("remoteAddr", clientAddr);
+        }
+        String ua = request != null ? request.getHeader("User-Agent") : null;
+        if (ua != null && !ua.isBlank()) {
+            entry.put("userAgent", ua.length() > 512 ? ua.substring(0, 512) : ua);
+        }
+
+        Path logPath = diagnosticsLogPath();
+        int count;
+        synchronized (diagnosticsLock) {
+            hydrateDiagnosticsIfNeededLocked(logPath);
+            recentDiagnostics.addFirst(entry);
+            while (recentDiagnostics.size() > MAX_DIAGNOSTICS_ENTRIES) {
+                recentDiagnostics.removeLast();
+            }
+            count = recentDiagnostics.size();
+            try {
+                if (logPath.getParent() != null) {
+                    Files.createDirectories(logPath.getParent());
+                }
+                String line = MAPPER.writeValueAsString(entry) + "\n";
+                Files.writeString(
+                        logPath,
+                        line,
+                        StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.APPEND);
+            } catch (IOException ignored) {
+                // Keep in-memory diagnostics available even if log disk write fails.
+            }
+        }
+
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("count", count);
+        out.put("logPath", logPath.toString());
+        return out;
+    }
+
+    @GetMapping("/diagnostics")
+    public ObjectNode listDiagnostics(@RequestParam(value = "limit", required = false) Integer limit) {
+        int cap = limit == null ? 25 : Math.max(1, Math.min(limit, MAX_DIAGNOSTICS_ENTRIES));
+        Path logPath = diagnosticsLogPath();
+        List<ObjectNode> snapshot;
+        int total;
+        synchronized (diagnosticsLock) {
+            hydrateDiagnosticsIfNeededLocked(logPath);
+            total = recentDiagnostics.size();
+            snapshot = new ArrayList<>(Math.min(cap, total));
+            for (ObjectNode node : recentDiagnostics) {
+                if (snapshot.size() >= cap) {
+                    break;
+                }
+                snapshot.add(node);
+            }
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("count", snapshot.size());
+        out.put("totalStored", total);
+        out.put("logPath", logPath.toString());
+        ArrayNode arr = out.putArray("entries");
+        for (ObjectNode node : snapshot) {
+            arr.add(node);
+        }
+        return out;
+    }
+
+    private Path diagnosticsLogPath() {
+        return resolveHome().resolve("logs").resolve("webgpu-diagnostics.jsonl");
+    }
+
+    private void hydrateDiagnosticsIfNeededLocked(Path logPath) {
+        if (diagnosticsHydrated) {
+            return;
+        }
+        diagnosticsHydrated = true;
+        if (!Files.isRegularFile(logPath)) {
+            return;
+        }
+        try {
+            List<String> lines = Files.readAllLines(logPath, StandardCharsets.UTF_8);
+            int start = Math.max(0, lines.size() - MAX_DIAGNOSTICS_ENTRIES);
+            for (int i = start; i < lines.size(); i++) {
+                String line = lines.get(i).trim();
+                if (line.isEmpty() || !line.startsWith("{")) {
+                    continue;
+                }
+                try {
+                    JsonNode parsed = MAPPER.readTree(line);
+                    if (parsed instanceof ObjectNode obj) {
+                        recentDiagnostics.addFirst(obj);
+                    }
+                } catch (IOException ignored) {
+                    // Ignore malformed lines.
+                }
+            }
+            while (recentDiagnostics.size() > MAX_DIAGNOSTICS_ENTRIES) {
+                recentDiagnostics.removeLast();
+            }
+        } catch (IOException ignored) {
+            // Best-effort hydration on restart.
+        }
+    }
+
+    private static String extractClientAddress(HttpServletRequest request) {
+        if (request == null) {
+            return "";
+        }
+        String forwarded = request.getHeader("X-Forwarded-For");
+        if (forwarded != null && !forwarded.isBlank()) {
+            int comma = forwarded.indexOf(',');
+            return (comma >= 0 ? forwarded.substring(0, comma) : forwarded).trim();
+        }
+        String remote = request.getRemoteAddr();
+        return remote != null ? remote.trim() : "";
+    }
 
     @GetMapping("/status")
     public ObjectNode status() {
