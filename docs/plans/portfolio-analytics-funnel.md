@@ -46,7 +46,7 @@ Add these `CNAME` records in your `getkompile.com` DNS provider:
 
 ### C. GitBook (`deeplearning4j.konduit.ai`)
 1. Open GitBook Organization or Space Settings → **Integrations** → **PostHog**.
-2. Enter Project API Key `phc_kYQfMGiQZfTCdEWA3LCcdjmxho9Z7JfErsSmYZ4KUAYc` and instance host `https://us.i.posthog.com` (or `https://konduit.ai/ph-k` once `konduit-nextjs-tailwindcss` is deployed).
+2. Enter Project API Key `phc_kYQfMGiQZfTCdEWA3LCcdjmxho9Z7JfErsSmYZ4KUAYc` and instance host **`https://www.getkompile.com/ph-k`** (or `https://www.konduit.ai/ph-k` once `konduit-nextjs-tailwindcss` is deployed). Avoid direct `https://us.i.posthog.com` where supported—ad blockers drop direct PostHog traffic on GitBook while first-party `/ph-k` preserves full funnel attribution.
 3. Enable for the published Deeplearning4j docs space. (Because GitBook serves on `deeplearning4j.konduit.ai`, cookies share automatically with `konduit.ai` and `community.konduit.ai`.)
 
 ### D. Discourse (`community.konduit.ai`)
@@ -188,22 +188,32 @@ ORDER BY unique_visitors DESC
 ```
 
 ### B. Cross-Portfolio Funnel: DL4J / Konduit → Kompile → Install or Lead
+> **HogQL Note:** Always include both apex and `www.` hosts (Vercel 308-redirects apex → `www.*`), and wrap `timestamp` in `toNullable(timestamp)` inside `minIf(...)` — ClickHouse's `minIf` on a non-nullable `DateTime` returns `1970-01-01 00:00:00` instead of `NULL` when no rows match, which would make `IS NOT NULL` always true.
+
 ```sql
 WITH journeys AS (
   SELECT
     person_id,
-    minIf(timestamp, properties.$host IN ('deeplearning4j.konduit.ai', 'community.konduit.ai', 'konduit.ai')) AS t_konduit,
-    minIf(timestamp, properties.$host IN ('getkompile.com', 'docs.getkompile.com', 'krucible.getkompile.com', 'elthoria.getkompile.com')) AS t_kompile,
-    minIf(timestamp, event = 'install_cmd_copied') AS t_install,
-    minIf(timestamp, event = 'lead_submitted') AS t_lead
+    minIf(
+      toNullable(timestamp),
+      toString(properties.$host) IN ('deeplearning4j.konduit.ai', 'community.konduit.ai', 'konduit.ai', 'www.konduit.ai')
+        OR toString(properties.portfolio) = 'konduit'
+    ) AS t_konduit,
+    minIf(
+      toNullable(timestamp),
+      toString(properties.$host) IN ('getkompile.com', 'www.getkompile.com', 'docs.getkompile.com', 'krucible.getkompile.com', 'elthoria.getkompile.com', 'library.getkompile.com')
+        OR toString(properties.portfolio) = 'kompile'
+    ) AS t_kompile,
+    minIf(toNullable(timestamp), event = 'install_cmd_copied') AS t_install,
+    minIf(toNullable(timestamp), event = 'lead_submitted') AS t_lead
   FROM events
   WHERE timestamp >= now() - INTERVAL 30 DAY
   GROUP BY person_id
 )
 SELECT
   countIf(t_konduit IS NOT NULL) AS step1_konduit_or_dl4j,
-  countIf(t_konduit IS NOT NULL AND t_kompile >= t_konduit) AS step2_reached_kompile,
-  countIf(t_kompile IS NOT NULL AND t_install >= t_kompile) AS step3_copied_install,
+  countIf(t_konduit IS NOT NULL AND t_kompile IS NOT NULL AND t_kompile >= t_konduit) AS step2_reached_kompile,
+  countIf(t_kompile IS NOT NULL AND t_install IS NOT NULL AND t_install >= t_kompile) AS step3_copied_install,
   countIf(t_lead IS NOT NULL) AS total_leads_submitted
 FROM journeys
 ```
@@ -237,4 +247,23 @@ WHERE event = 'install_cmd_copied'
   AND timestamp >= now() - INTERVAL 30 DAY
 GROUP BY site, product, surface
 ORDER BY unique_copiers DESC
+```
+
+### E. Bot-Filtered Human KPI View for Discourse (`community.konduit.ai`)
+Discourse attracts headless scrapers hitting `/u/*/profile-hidden` and `/badges/*` with missing `$browser`/`$os`. Use this query to isolate human topic readers:
+```sql
+SELECT
+  toDate(timestamp) AS day,
+  count() AS human_topic_pvs,
+  uniqExact(person_id) AS human_topic_uvs
+FROM events
+WHERE event = '$pageview'
+  AND toString(properties.$host) = 'community.konduit.ai'
+  AND properties.$browser IS NOT NULL
+  AND properties.$os IS NOT NULL
+  AND toString(properties.$pathname) NOT LIKE '/u/%/profile-hidden%'
+  AND toString(properties.$pathname) NOT LIKE '/badges/%'
+  AND timestamp >= now() - INTERVAL 30 DAY
+GROUP BY day
+ORDER BY day DESC
 ```
