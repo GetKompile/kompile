@@ -13,7 +13,28 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 
 export type WebGpuBypassMethod = 'browser-flag' | 'localhost-tunnel' | 'https-gateway';
-export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 'safari' | 'other';
+export type DetectedBrowserFamily =
+  | 'chrome'
+  | 'edge'
+  | 'brave'
+  | 'opera'
+  | 'vivaldi'
+  | 'firefox'
+  | 'safari'
+  | 'other';
+export type DetectedOsFamily = 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'other';
+
+export interface DetectedBrowserProfile {
+  family: DetectedBrowserFamily;
+  displayName: string;
+  os: DetectedOsFamily;
+  osLabel: string;
+  isMobile: boolean;
+  supportsInsecureOriginFlag: boolean;
+  flagsUrl: string | null;
+  recommendedMethod: WebGpuBypassMethod;
+  summary: string;
+}
 
 @Component({
   selector: 'app-webgpu-setup-guide',
@@ -25,9 +46,14 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
         <div class="wgpu-guide-title">
           <mat-icon class="wgpu-guide-icon">memory</mat-icon>
           <div>
-            <strong>Enable Browser WebGPU on {{ currentOrigin }}</strong>
-            <div class="wgpu-guide-sub">
-              Browsers only unlock <code>navigator.gpu</code> on <code>localhost</code>, HTTPS, or an explicitly allowed origin. Pick the fastest option for your browser:
+            <div class="wgpu-title-row">
+              <strong>Enable Browser WebGPU on {{ currentOrigin }}</strong>
+              <span class="wgpu-browser-badge" data-testid="webgpu-detected-browser">
+                {{ profile.displayName }}<ng-container *ngIf="profile.osLabel"> · {{ profile.osLabel }}</ng-container>
+              </span>
+            </div>
+            <div class="wgpu-guide-sub" data-testid="webgpu-profile-summary">
+              {{ profile.summary }}
             </div>
           </div>
         </div>
@@ -44,38 +70,29 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
       </div>
 
       <div class="wgpu-tabs" role="tablist" aria-label="WebGPU bypass methods">
-        <button type="button" role="tab" class="wgpu-tab"
-                [class.active]="activeMethod === 'browser-flag'"
-                [attr.aria-selected]="activeMethod === 'browser-flag'"
-                (click)="activeMethod = 'browser-flag'"
-                data-testid="webgpu-tab-browser-flag">
-          1. {{ chromiumLabel }} Flag (Fastest · 15s)
-        </button>
-        <button type="button" role="tab" class="wgpu-tab"
-                [class.active]="activeMethod === 'localhost-tunnel'"
-                [attr.aria-selected]="activeMethod === 'localhost-tunnel'"
-                (click)="activeMethod = 'localhost-tunnel'"
-                data-testid="webgpu-tab-localhost-tunnel">
-          2. Localhost Tunnel (Firefox / Safari / Any)
-        </button>
-        <button type="button" role="tab" class="wgpu-tab"
-                [class.active]="activeMethod === 'https-gateway'"
-                [attr.aria-selected]="activeMethod === 'https-gateway'"
-                (click)="activeMethod = 'https-gateway'"
-                data-testid="webgpu-tab-https-gateway">
-          3. HTTPS Gateway (Reverse Proxy)
+        <button *ngFor="let tab of orderedTabs"
+                type="button"
+                role="tab"
+                class="wgpu-tab"
+                [class.active]="activeMethod === tab.id"
+                [attr.aria-selected]="activeMethod === tab.id"
+                (click)="activeMethod = tab.id"
+                [attr.data-testid]="'webgpu-tab-' + tab.id">
+          {{ tab.label }}
+          <span *ngIf="tab.recommended" class="wgpu-rec-pill" data-testid="webgpu-recommended-pill">Recommended</span>
         </button>
       </div>
 
       <!-- Option 1: Chromium insecure-origin flag -->
       <div *ngIf="activeMethod === 'browser-flag'" class="wgpu-panel" data-testid="webgpu-panel-browser-flag">
-        <div *ngIf="browserFamily === 'firefox' || browserFamily === 'safari'" class="wgpu-note">
-          You appear to be using <strong>{{ browserDisplayName }}</strong>, which does not have a per-origin HTTP bypass flag.
-          Use tab <strong>2. Localhost Tunnel</strong> or <strong>3. HTTPS Gateway</strong> instead.
+        <div *ngIf="!profile.supportsInsecureOriginFlag" class="wgpu-note" data-testid="webgpu-flag-unsupported-note">
+          <strong>{{ profile.displayName }}</strong><ng-container *ngIf="profile.os === 'ios'"> on iOS</ng-container>
+          does not offer an insecure-origin HTTP bypass flag.
+          Use <strong>{{ profile.recommendedMethod === 'https-gateway' ? 'HTTPS Gateway' : 'Localhost Tunnel' }}</strong> instead.
         </div>
-        <ol class="wgpu-steps">
+        <ol *ngIf="profile.supportsInsecureOriginFlag" class="wgpu-steps">
           <li>
-            Open a new browser tab and paste this flags URL:
+            Open a new <strong>{{ profile.displayName }}</strong> tab and paste this flags URL:
             <div class="wgpu-copy-row">
               <code data-testid="webgpu-flags-url">{{ chromiumFlagsUrl }}</code>
               <button type="button" class="wgpu-copy-btn" (click)="copy(chromiumFlagsUrl, 'flags')"
@@ -98,11 +115,11 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
             </div>
           </li>
           <li>
-            Click <strong>Relaunch</strong> at the bottom of the browser window. When this page reloads, WebGPU is unlocked on <code>{{ currentOrigin }}</code> with zero certificates.
+            Click <strong>Relaunch</strong> at the bottom of {{ profile.displayName }}. When this tab reloads, WebGPU is unlocked directly on <code>{{ currentOrigin }}</code> with zero certificates.
           </li>
         </ol>
-        <div class="wgpu-alt">
-          <span>Prefer CLI? Apply the browser policy automatically once:</span>
+        <div *ngIf="profile.supportsInsecureOriginFlag && !profile.isMobile" class="wgpu-alt">
+          <span>Prefer CLI? Apply the {{ profile.displayName }} policy automatically once:</span>
           <div class="wgpu-copy-row">
             <code data-testid="webgpu-trust-cmd">{{ trustBrowserCommand }}</code>
             <button type="button" class="wgpu-copy-btn" (click)="copy(trustBrowserCommand, 'trust')"
@@ -111,16 +128,25 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
             </button>
           </div>
         </div>
+        <div *ngIf="profile.supportsInsecureOriginFlag && profile.os === 'linux'" class="wgpu-note" data-testid="webgpu-linux-vulkan-hint">
+          Linux note: if <code>navigator.gpu</code> is still disabled after relaunch, also enable
+          <code>{{ linuxVulkanFlagsUrl }}</code> and <code>{{ linuxUnsafeWebGpuFlagsUrl }}</code>.
+        </div>
       </div>
 
       <!-- Option 2: Zero-cert localhost proxy / SSH tunnel -->
       <div *ngIf="activeMethod === 'localhost-tunnel'" class="wgpu-panel" data-testid="webgpu-panel-localhost-tunnel">
         <div class="wgpu-note">
-          Every browser (Firefox, Chrome, Safari, Edge) automatically treats <code>http://localhost</code> as a Secure Context with full WebGPU and OPFS — no certificates or browser flags needed.
+          <ng-container *ngIf="profile.isMobile; else desktopLocalhostNote">
+            Mobile devices cannot run a local terminal tunnel directly — use <strong>HTTPS Gateway</strong> for {{ profile.displayName }} on {{ profile.osLabel || 'mobile' }}.
+          </ng-container>
+          <ng-template #desktopLocalhostNote>
+            <strong>{{ profile.displayName }}</strong> automatically treats <code>http://localhost</code> as a Secure Context with full WebGPU and OPFS — no certificates or browser flags needed.
+          </ng-template>
         </div>
-        <ol class="wgpu-steps">
+        <ol *ngIf="!profile.isMobile" class="wgpu-steps">
           <li>
-            <strong>With Kompile CLI</strong> on this machine, run:
+            <strong>With Kompile CLI</strong> on this {{ profile.osLabel || 'machine' }} ({{ terminalName }}), run:
             <div class="wgpu-copy-row">
               <code data-testid="webgpu-connect-cmd">{{ connectCommand }}</code>
               <button type="button" class="wgpu-copy-btn" (click)="copy(connectCommand, 'connect')"
@@ -130,7 +156,7 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
             </div>
           </li>
           <li>
-            <strong>Or with plain SSH</strong> (no Kompile install needed on this machine), forward port <code>{{ currentPort }}</code>:
+            <strong>Or with plain SSH</strong> (no Kompile install needed on this client), run in {{ terminalName }}:
             <div class="wgpu-copy-row">
               <code data-testid="webgpu-ssh-cmd">{{ sshTunnelCommand }}</code>
               <button type="button" class="wgpu-copy-btn" (click)="copy(sshTunnelCommand, 'ssh')"
@@ -138,7 +164,7 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
                 {{ copiedKey === 'ssh' ? 'Copied' : 'Copy' }}
               </button>
             </div>
-            Then open <code>http://localhost:18081</code> in this browser.
+            Then open <code>http://localhost:18081</code> in {{ profile.displayName }}.
           </li>
         </ol>
       </div>
@@ -146,7 +172,7 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
       <!-- Option 3: HTTPS reverse proxy / gateway -->
       <div *ngIf="activeMethod === 'https-gateway'" class="wgpu-panel" data-testid="webgpu-panel-https-gateway">
         <div class="wgpu-note">
-          For zero client setup across laptops, phones, and VPNs, place Kompile behind any HTTPS gateway (Cloudflare Tunnel, Caddy, Nginx, Traefik, or Tailscale Serve) forwarding to <code>http://127.0.0.1:{{ currentPort }}</code>.
+          For zero client setup on <strong>{{ profile.displayName }}</strong><ng-container *ngIf="profile.osLabel"> ({{ profile.osLabel }})</ng-container>, laptops, phones, and VPNs, place Kompile behind any HTTPS gateway (Cloudflare Tunnel, Caddy, Nginx, Traefik, or Tailscale Serve) forwarding to <code>http://127.0.0.1:{{ currentPort }}</code>.
         </div>
         <ol class="wgpu-steps">
           <li>
@@ -156,7 +182,7 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
             Optional: save a secret in <code>~/.kompile/certs/web-gateway.token</code> (or set <code>KOMPILE_WEB_GATEWAY_TOKEN</code>) to require sign-in for tunneled requests while keeping direct LAN access prompt-free.
           </li>
           <li>
-            Open your <code>https://&lt;your-domain&gt;</code> URL — WebGPU works immediately in every browser.
+            Open your <code>https://&lt;your-domain&gt;</code> URL in {{ profile.displayName }} — WebGPU unlocks automatically with zero flags or certificates.
           </li>
         </ol>
       </div>
@@ -194,6 +220,20 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
       gap: 8px;
       flex: 1 1 260px;
     }
+    .wgpu-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .wgpu-browser-badge {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      opacity: 0.85;
+      font-weight: 500;
+    }
     .wgpu-guide-icon {
       font-size: 18px;
       width: 18px;
@@ -230,12 +270,23 @@ export type DetectedBrowserFamily = 'chrome' | 'edge' | 'brave' | 'firefox' | 's
       font-size: 12px;
       cursor: pointer;
       opacity: 0.8;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
     .wgpu-tab.active {
       opacity: 1;
       font-weight: 600;
       border-color: currentColor;
       background: rgba(128, 128, 128, 0.14);
+    }
+    .wgpu-rec-pill {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(47, 129, 247, 0.22);
+      border: 1px solid rgba(47, 129, 247, 0.5);
+      font-weight: 600;
     }
     .wgpu-panel {
       display: flex;
@@ -294,6 +345,7 @@ export class WebGpuSetupGuideComponent implements OnInit {
   @Input() originOverride?: string;
   @Input() hostOverride?: string;
   @Input() userAgentOverride?: string;
+  @Input() isBraveOverride?: boolean;
   @Input() compact = false;
   @Input() dismissible = false;
   @Input() showRetry = false;
@@ -301,24 +353,51 @@ export class WebGpuSetupGuideComponent implements OnInit {
   @Output() retry = new EventEmitter<void>();
   @Output() dismissed = new EventEmitter<void>();
 
+  profile: DetectedBrowserProfile = detectBrowserProfile('');
   activeMethod: WebGpuBypassMethod = 'browser-flag';
-  browserFamily: DetectedBrowserFamily = 'chrome';
   copiedKey: string | null = null;
   private copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
   ngOnInit(): void {
-    this.browserFamily = detectBrowserFamily(this.effectiveUserAgent);
-    this.activeMethod =
-      this.browserFamily === 'firefox' || this.browserFamily === 'safari'
-        ? 'localhost-tunnel'
-        : 'browser-flag';
+    const nav = typeof navigator !== 'undefined' ? (navigator as NavigatorWithBrowserHints) : undefined;
+    const ua = this.userAgentOverride !== undefined ? this.userAgentOverride : (nav?.userAgent || '');
+    const isBrave = this.isBraveOverride !== undefined
+      ? this.isBraveOverride
+      : detectBraveBrowser(nav);
+    const brands = this.userAgentOverride !== undefined ? [] : extractBrandNames(nav);
+    this.profile = detectBrowserProfile(ua, { isBrave, brands });
+    this.activeMethod = this.profile.recommendedMethod;
   }
 
-  private get effectiveUserAgent(): string {
-    if (this.userAgentOverride !== undefined) {
-      return this.userAgentOverride;
+  get orderedTabs(): Array<{ id: WebGpuBypassMethod; label: string; recommended: boolean }> {
+    const all: Array<{ id: WebGpuBypassMethod; label: string; recommended: boolean }> = [];
+    if (this.profile.supportsInsecureOriginFlag) {
+      all.push({
+        id: 'browser-flag',
+        label: `${this.profile.displayName} Flag (15s)`,
+        recommended: this.profile.recommendedMethod === 'browser-flag'
+      });
     }
-    return typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '';
+    if (!this.profile.isMobile) {
+      all.push({
+        id: 'localhost-tunnel',
+        label: 'Localhost Tunnel (Zero Flags)',
+        recommended: this.profile.recommendedMethod === 'localhost-tunnel'
+      });
+    }
+    all.push({
+      id: 'https-gateway',
+      label: 'HTTPS Gateway',
+      recommended: this.profile.recommendedMethod === 'https-gateway'
+    });
+    if (!this.profile.supportsInsecureOriginFlag && !this.profile.isMobile) {
+      all.push({
+        id: 'browser-flag',
+        label: 'Chromium Flag',
+        recommended: false
+      });
+    }
+    return all.sort((a, b) => Number(b.recommended) - Number(a.recommended));
   }
 
   get currentOrigin(): string {
@@ -369,41 +448,25 @@ export class WebGpuSetupGuideComponent implements OnInit {
     return '8081';
   }
 
-  get chromiumLabel(): string {
-    if (this.browserFamily === 'edge') {
-      return 'Edge';
+  get terminalName(): string {
+    if (this.profile.os === 'windows') {
+      return 'PowerShell or Terminal';
     }
-    if (this.browserFamily === 'brave') {
-      return 'Brave';
-    }
-    return 'Chrome';
-  }
-
-  get browserDisplayName(): string {
-    switch (this.browserFamily) {
-      case 'firefox':
-        return 'Firefox';
-      case 'safari':
-        return 'Safari';
-      case 'edge':
-        return 'Edge';
-      case 'brave':
-        return 'Brave';
-      case 'chrome':
-        return 'Chrome';
-      default:
-        return 'this browser';
-    }
+    return 'Terminal';
   }
 
   get chromiumFlagsUrl(): string {
-    const scheme =
-      this.browserFamily === 'edge'
-        ? 'edge'
-        : this.browserFamily === 'brave'
-          ? 'brave'
-          : 'chrome';
-    return `${scheme}://flags/#unsafely-treat-insecure-origin-as-secure`;
+    return this.profile.flagsUrl || 'chrome://flags/#unsafely-treat-insecure-origin-as-secure';
+  }
+
+  get linuxVulkanFlagsUrl(): string {
+    const base = this.chromiumFlagsUrl.split('#')[0];
+    return `${base}#enable-vulkan`;
+  }
+
+  get linuxUnsafeWebGpuFlagsUrl(): string {
+    const base = this.chromiumFlagsUrl.split('#')[0];
+    return `${base}#enable-unsafe-webgpu`;
   }
 
   get trustBrowserCommand(): string {
@@ -448,27 +511,149 @@ export class WebGpuSetupGuideComponent implements OnInit {
   }
 }
 
-export function detectBrowserFamily(ua: string): DetectedBrowserFamily {
-  const lower = (ua || '').toLowerCase();
-  if (!lower) {
-    return 'other';
+interface NavigatorWithBrowserHints extends Navigator {
+  brave?: { isBrave?: () => Promise<boolean> };
+  userAgentData?: { brands?: Array<{ brand: string; version?: string }> };
+}
+
+function detectBraveBrowser(nav?: NavigatorWithBrowserHints): boolean {
+  if (!nav) {
+    return false;
   }
-  if (lower.includes('edg/')) {
+  if (typeof nav.brave !== 'undefined' && nav.brave !== null) {
+    return true;
+  }
+  const brands = extractBrandNames(nav);
+  return brands.some((b) => b.includes('brave'));
+}
+
+function extractBrandNames(nav?: NavigatorWithBrowserHints): string[] {
+  const list = nav?.userAgentData?.brands;
+  if (!Array.isArray(list)) {
+    return [];
+  }
+  return list.map((entry) => String(entry?.brand || '').toLowerCase()).filter(Boolean);
+}
+
+export function detectOsFamily(ua: string): DetectedOsFamily {
+  const lower = (ua || '').toLowerCase();
+  if (/iphone|ipad|ipod/.test(lower)) {
+    return 'ios';
+  }
+  if (lower.includes('android')) {
+    return 'android';
+  }
+  if (lower.includes('windows')) {
+    return 'windows';
+  }
+  if (lower.includes('mac os x') || lower.includes('macintosh')) {
+    return 'macos';
+  }
+  if (lower.includes('linux') || lower.includes('x11') || lower.includes('cros')) {
+    return 'linux';
+  }
+  return 'other';
+}
+
+export function detectBrowserFamily(
+  ua: string,
+  hints?: { isBrave?: boolean; brands?: string[] }
+): DetectedBrowserFamily {
+  const lower = (ua || '').toLowerCase();
+  const brands = (hints?.brands || []).map((b) => b.toLowerCase());
+  if (hints?.isBrave || lower.includes('brave') || brands.some((b) => b.includes('brave'))) {
+    return 'brave';
+  }
+  if (lower.includes('edg/') || lower.includes('edga/') || lower.includes('edgios/') || brands.some((b) => b.includes('edge'))) {
     return 'edge';
   }
-  if (lower.includes('brave')) {
-    return 'brave';
+  if (lower.includes('opr/') || lower.includes('opera') || brands.some((b) => b.includes('opera'))) {
+    return 'opera';
+  }
+  if (lower.includes('vivaldi/') || brands.some((b) => b.includes('vivaldi'))) {
+    return 'vivaldi';
   }
   if (lower.includes('firefox/') || lower.includes('fxios/')) {
     return 'firefox';
   }
-  if (lower.includes('chrome/') || lower.includes('chromium/') || lower.includes('crios/')) {
+  if (lower.includes('chrome/') || lower.includes('chromium/') || lower.includes('crios/') || brands.some((b) => b.includes('chrom'))) {
     return 'chrome';
   }
   if (lower.includes('safari/')) {
     return 'safari';
   }
   return 'other';
+}
+
+export function detectBrowserProfile(
+  ua: string,
+  hints?: { isBrave?: boolean; brands?: string[] }
+): DetectedBrowserProfile {
+  const os = detectOsFamily(ua);
+  const family = detectBrowserFamily(ua, hints);
+  const isMobile = os === 'ios' || os === 'android';
+
+  const osLabelMap: Record<DetectedOsFamily, string> = {
+    windows: 'Windows',
+    macos: 'macOS',
+    linux: 'Linux',
+    android: 'Android',
+    ios: 'iOS',
+    other: ''
+  };
+  const displayNameMap: Record<DetectedBrowserFamily, string> = {
+    chrome: 'Chrome',
+    edge: 'Edge',
+    brave: 'Brave',
+    opera: 'Opera',
+    vivaldi: 'Vivaldi',
+    firefox: 'Firefox',
+    safari: 'Safari',
+    other: 'your browser'
+  };
+  const flagsSchemeMap: Partial<Record<DetectedBrowserFamily, string>> = {
+    chrome: 'chrome',
+    edge: 'edge',
+    brave: 'brave',
+    opera: 'opera',
+    vivaldi: 'vivaldi'
+  };
+
+  const displayName = displayNameMap[family];
+  const osLabel = osLabelMap[os];
+  const flagsScheme = os === 'ios' ? undefined : flagsSchemeMap[family];
+  const supportsInsecureOriginFlag = Boolean(flagsScheme);
+  const flagsUrl = flagsScheme ? `${flagsScheme}://flags/#unsafely-treat-insecure-origin-as-secure` : null;
+
+  let recommendedMethod: WebGpuBypassMethod;
+  let summary: string;
+  if (os === 'ios') {
+    recommendedMethod = 'https-gateway';
+    summary = `iOS browsers (${displayName}) require a real HTTPS URL to expose WebGPU. Open Kompile through your HTTPS gateway.`;
+  } else if (supportsInsecureOriginFlag) {
+    recommendedMethod = 'browser-flag';
+    summary = `${displayName} can unlock WebGPU directly on this plain-HTTP LAN URL in 15 seconds using its built-in origin flag — no certificates or HTTPS needed.`;
+  } else if (family === 'firefox' || family === 'safari') {
+    recommendedMethod = isMobile ? 'https-gateway' : 'localhost-tunnel';
+    summary = isMobile
+      ? `${displayName} on ${osLabel} requires HTTPS for WebGPU. Open Kompile through your HTTPS gateway.`
+      : `${displayName} does not have a plain-HTTP LAN flag, but treats http://localhost as secure automatically. Use a 1-command localhost tunnel or an HTTPS gateway.`;
+  } else {
+    recommendedMethod = isMobile ? 'https-gateway' : 'localhost-tunnel';
+    summary = 'Browsers unlock navigator.gpu on http://localhost, HTTPS, or an explicitly allowed origin. Pick the option that fits your setup:';
+  }
+
+  return {
+    family,
+    displayName,
+    os,
+    osLabel,
+    isMobile,
+    supportsInsecureOriginFlag,
+    flagsUrl,
+    recommendedMethod,
+    summary
+  };
 }
 
 function fallbackExecCommandCopy(text: string): boolean {

@@ -20,18 +20,46 @@ function log(msg) {
   statusEl.textContent += `\n${msg}`;
 }
 
+function detectBrowserHint() {
+  const ua = (navigator.userAgent || '').toLowerCase();
+  const isIos = /iphone|ipad|ipod/.test(ua);
+  const isBrave = typeof navigator.brave !== 'undefined' && navigator.brave !== null;
+  if (isBrave) return { name: 'Brave', scheme: isIos ? null : 'brave', isIos };
+  if (ua.includes('edg/') || ua.includes('edga/') || ua.includes('edgios/')) return { name: 'Edge', scheme: isIos ? null : 'edge', isIos };
+  if (ua.includes('opr/') || ua.includes('opera')) return { name: 'Opera', scheme: isIos ? null : 'opera', isIos };
+  if (ua.includes('vivaldi/')) return { name: 'Vivaldi', scheme: isIos ? null : 'vivaldi', isIos };
+  if (ua.includes('firefox/') || ua.includes('fxios/')) return { name: 'Firefox', scheme: null, isIos };
+  if (ua.includes('chrome/') || ua.includes('chromium/') || ua.includes('crios/')) return { name: 'Chrome', scheme: isIos ? null : 'chrome', isIos };
+  if (ua.includes('safari/')) return { name: 'Safari', scheme: null, isIos };
+  return { name: 'your browser', scheme: null, isIos };
+}
+
 async function ensureInit() {
   const origin = window.location?.origin || 'this origin';
   const port = window.location?.port || '8081';
+  const browser = detectBrowserHint();
   if (window.isSecureContext === false) {
     gpuBadge.textContent = 'Insecure HTTP origin';
     gpuBadge.className = 'badge err';
     const host = window.location?.host || `localhost:${port}`;
+    const hostname = window.location?.hostname || '<host>';
+    if (browser.isIos) {
+      throw new Error(
+        `WebGPU is blocked on plain HTTP (${origin}) in ${browser.name} on iOS. `
+        + `Open Kompile through your HTTPS gateway URL (https://<your-domain>).`
+      );
+    }
+    if (browser.scheme) {
+      throw new Error(
+        `WebGPU is blocked on plain HTTP (${origin}) in ${browser.name}. `
+        + `Fastest bypass (15s): open ${browser.scheme}://flags/#unsafely-treat-insecure-origin-as-secure -> Enable -> paste ${origin} -> Relaunch. `
+        + `Or run 'kompile web connect ${host}' / 'ssh -L 18081:127.0.0.1:${port} <user>@${hostname}' and open http://localhost:18081, or use your HTTPS gateway.`
+      );
+    }
     throw new Error(
-      `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on localhost, HTTPS, or an explicitly allowed origin. `
-      + `Fastest bypass (Chrome/Edge): open chrome://flags/#unsafely-treat-insecure-origin-as-secure -> Enable -> paste ${origin} -> Relaunch. `
-      + `Any browser (Firefox/Safari/Chrome): run 'kompile web connect ${host}' or 'ssh -L 18081:127.0.0.1:${port} <user>@${window.location?.hostname || '<host>'}' and open http://localhost:18081, `
-      + `or access Kompile through your HTTPS reverse-proxy gateway.`
+      `WebGPU is blocked on plain HTTP (${origin}) in ${browser.name} (${browser.name} has no plain-HTTP LAN bypass flag). `
+      + `Run 'kompile web connect ${host}' or 'ssh -L 18081:127.0.0.1:${port} <user>@${hostname}' and open http://localhost:18081, `
+      + `or access Kompile through your HTTPS gateway.`
     );
   }
   if (!navigator.gpu) {

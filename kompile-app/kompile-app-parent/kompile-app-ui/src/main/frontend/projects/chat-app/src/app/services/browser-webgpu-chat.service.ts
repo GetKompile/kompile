@@ -9,6 +9,7 @@
  */
 import { Injectable } from '@angular/core';
 import { BehaviorSubject, Observable } from 'rxjs';
+import { detectBrowserProfile } from '../components/webgpu-setup-guide/webgpu-setup-guide.component';
 
 export interface BrowserWebGpuBufferDesc {
   id: number;
@@ -363,9 +364,11 @@ export class BrowserWebGpuChatService {
    */
   private async diagnoseWebGpuUnavailable(): Promise<string> {
     const origin = typeof window !== 'undefined' && window.location ? window.location.origin : 'this origin';
-    const port = typeof window !== 'undefined' && window.location && window.location.port ? window.location.port : '8081';
+    const ua = typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '';
+    const isBrave = typeof navigator !== 'undefined' && typeof (navigator as Navigator & { brave?: unknown }).brave !== 'undefined';
+    const browser = detectBrowserProfile(ua, { isBrave });
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
-      return `WebGPU is blocked on plain HTTP (${origin}). Follow the quick setup guide below to allow this origin in your browser (15s), use a localhost tunnel, or open via HTTPS.`;
+      return `WebGPU is blocked on plain HTTP (${origin}) in ${browser.displayName}. ${browser.summary}`;
     }
     const gpu = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { gpu?: { requestAdapter?: (opts?: unknown) => Promise<unknown> } }).gpu
@@ -380,9 +383,17 @@ export class BrowserWebGpuChatService {
       if (inIframe) {
         return `WebGPU blocked inside cross-origin iframe (${origin}): open the Web Harness directly in a top-level tab.`;
       }
-      return `Secure context OK (${origin}), but Chrome has navigator.gpu disabled on this OS/GPU. `
-        + `Check chrome://gpu and enable chrome://flags/#enable-unsafe-webgpu + chrome://flags/#enable-vulkan `
-        + `(required on Linux / AMD APU Mesa RADV), then relaunch Chrome.`;
+      if (browser.family === 'firefox') {
+        return `Secure context OK (${origin}), but Firefox has WebGPU disabled. Open about:config, set dom.webgpu.enabled = true, and restart Firefox.`;
+      }
+      if (browser.family === 'safari') {
+        return `Secure context OK (${origin}), but Safari has WebGPU disabled. Enable WebGPU in Safari Settings -> Feature Flags (Safari 18+) and reload.`;
+      }
+      const scheme = browser.flagsUrl ? browser.flagsUrl.split('://')[0] : 'chrome';
+      return `Secure context OK (${origin}), but ${browser.displayName} has navigator.gpu disabled on this OS/GPU. `
+        + `Check ${scheme}://gpu and enable ${scheme}://flags/#enable-unsafe-webgpu`
+        + (browser.os === 'linux' ? ` + ${scheme}://flags/#enable-vulkan (required on Linux)` : '')
+        + `, then relaunch ${browser.displayName}.`;
     }
     this.usingFallbackAdapter = false;
     if (typeof gpu.requestAdapter === 'function') {
@@ -403,12 +414,20 @@ export class BrowserWebGpuChatService {
         }
         const gpuInfo = this.detectBrowserGpuInfo();
         const isLinux = gpuInfo.os === 'Linux';
-        const fixHint = isLinux
-          ? `On Linux Chrome + AMD APU, verify Mesa RADV is installed (vulkaninfo --summary) and launch Chrome with `
-            + `--enable-unsafe-webgpu --enable-features=Vulkan --ignore-gpu-blocklist (or enable chrome://flags/#enable-vulkan + #enable-unsafe-webgpu + #ignore-gpu-blocklist and fully quit/relaunch Chrome).`
-          : `Check chrome://gpu, verify hardware acceleration is enabled in chrome://settings/system, and enable `
-            + `chrome://flags/#ignore-gpu-blocklist (or update AMD/GPU drivers), then fully relaunch Chrome.`;
-        return `Secure context OK (${origin}) and navigator.gpu is exposed, but Chrome returned no WebGPU adapter `
+        const scheme = browser.flagsUrl ? browser.flagsUrl.split('://')[0] : 'chrome';
+        let fixHint: string;
+        if (browser.family === 'firefox') {
+          fixHint = `In Firefox, verify hardware acceleration is enabled in Settings -> Performance and check about:support (WebGPU / Graphics).`;
+        } else if (browser.family === 'safari') {
+          fixHint = `In Safari, update to Safari 18+ and confirm WebGPU is enabled under Feature Flags.`;
+        } else if (isLinux) {
+          fixHint = `On Linux ${browser.displayName}, verify Vulkan drivers are installed (vulkaninfo --summary) and enable `
+            + `${scheme}://flags/#enable-vulkan + #enable-unsafe-webgpu + #ignore-gpu-blocklist, then fully quit and relaunch ${browser.displayName}.`;
+        } else {
+          fixHint = `Check ${scheme}://gpu, verify hardware acceleration is enabled in ${scheme}://settings/system, and enable `
+            + `${scheme}://flags/#ignore-gpu-blocklist (or update GPU drivers), then fully relaunch ${browser.displayName}.`;
+        }
+        return `Secure context OK (${origin}) and navigator.gpu is exposed, but ${browser.displayName} returned no WebGPU adapter `
           + `(hardware high-performance, low-power, default, and fallback all returned null; detected ${gpuInfo.summary}). ${fixHint}`;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
