@@ -339,6 +339,24 @@ class KompileTomcatAutoConfigurationTest {
                         openRedirectAttempt, openRedirectAttempt.length, 8081, "127.0.0.1"),
                 StandardCharsets.UTF_8);
         assertTrue(respSanitized.contains("Location: https://192.168.1.194:8081/evil.example/phish\r\n"), respSanitized);
+
+        // Raw LAN IP redirects directly to canonical Let's Encrypt hostname (zero cert mismatch)
+        byte[] rawLanIp = ("GET /chat HTTP/1.1\r\nHost: 192.168.1.194:8081\r\n\r\n")
+                .getBytes(StandardCharsets.ISO_8859_1);
+        String respCanonical = new String(
+                AutoRedirectHttp11NioProtocol.buildHttpsRedirectResponse(
+                        rawLanIp, rawLanIp.length, 8081, "127.0.0.1", "fedora.direct.getkompile.com"),
+                StandardCharsets.UTF_8);
+        assertTrue(respCanonical.contains("Location: https://fedora.direct.getkompile.com:8081/chat\r\n"), respCanonical);
+
+        // Loopback 127.0.0.1 is NOT rewritten to remote canonical host
+        byte[] loopback = ("GET /chat HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n\r\n")
+                .getBytes(StandardCharsets.ISO_8859_1);
+        String respLoopback = new String(
+                AutoRedirectHttp11NioProtocol.buildHttpsRedirectResponse(
+                        loopback, loopback.length, 8081, "127.0.0.1", "fedora.direct.getkompile.com"),
+                StandardCharsets.UTF_8);
+        assertTrue(respLoopback.contains("Location: https://127.0.0.1:8081/chat\r\n"), respLoopback);
     }
 
     private static SSLContext trustAllSslContextForTest() throws Exception {

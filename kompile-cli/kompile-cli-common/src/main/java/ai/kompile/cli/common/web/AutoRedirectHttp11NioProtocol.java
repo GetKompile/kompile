@@ -52,9 +52,28 @@ public class AutoRedirectHttp11NioProtocol extends Http11NioProtocol {
         super(new AutoRedirectNioEndpoint());
     }
 
+    public void setCanonicalHttpsHost(String canonicalHttpsHost) {
+        if (getEndpoint() instanceof AutoRedirectNioEndpoint ep) {
+            ep.setCanonicalHttpsHost(canonicalHttpsHost);
+        }
+    }
+
+    public String getCanonicalHttpsHost() {
+        return getEndpoint() instanceof AutoRedirectNioEndpoint ep ? ep.getCanonicalHttpsHost() : null;
+    }
+
     static final class AutoRedirectNioEndpoint extends NioEndpoint {
 
         private static final Log LOG = LogFactory.getLog(AutoRedirectNioEndpoint.class);
+        private volatile String canonicalHttpsHost;
+
+        void setCanonicalHttpsHost(String canonicalHttpsHost) {
+            this.canonicalHttpsHost = canonicalHttpsHost == null ? null : canonicalHttpsHost.trim();
+        }
+
+        String getCanonicalHttpsHost() {
+            return canonicalHttpsHost;
+        }
 
         @Override
         protected boolean setSocketOptions(SocketChannel socket) {
@@ -109,11 +128,13 @@ public class AutoRedirectHttp11NioProtocol extends Http11NioProtocol {
     static final class AutoRedirectSecureNioChannel extends SecureNioChannel {
 
         private static final int MAX_PLAINTEXT_HEADER_BYTES = 8192;
+        private final AutoRedirectNioEndpoint redirectEndpoint;
         private boolean readingPlaintextHttp;
         private boolean redirectPendingFlush;
 
-        AutoRedirectSecureNioChannel(SocketBufferHandler bufHandler, NioEndpoint endpoint) {
+        AutoRedirectSecureNioChannel(SocketBufferHandler bufHandler, AutoRedirectNioEndpoint endpoint) {
             super(bufHandler, endpoint);
+            this.redirectEndpoint = endpoint;
         }
 
         @Override
@@ -203,11 +224,12 @@ public class AutoRedirectHttp11NioProtocol extends Http11NioProtocol {
                 // Keep default fallbackHost/localPort
             }
 
-            byte[] response = buildHttpsRedirectResponse(raw, len, localPort, fallbackHost);
+            String canonicalHost = redirectEndpoint.getCanonicalHttpsHost();
+            byte[] response = buildHttpsRedirectResponse(raw, len, localPort, fallbackHost, canonicalHost);
             netOutBuffer.clear();
             if (response.length > netOutBuffer.capacity()) {
                 // Truncate location gracefully rather than overflowing output buffer
-                byte[] minimal = buildHttpsRedirectResponse(new byte[0], 0, localPort, fallbackHost);
+                byte[] minimal = buildHttpsRedirectResponse(new byte[0], 0, localPort, fallbackHost, canonicalHost);
                 netOutBuffer.put(minimal, 0, Math.min(minimal.length, netOutBuffer.capacity()));
             } else {
                 netOutBuffer.put(response);
@@ -243,11 +265,23 @@ public class AutoRedirectHttp11NioProtocol extends Http11NioProtocol {
         return false;
     }
 
+    static byte[] buildHttpsRedirectResponse(byte[] raw, int len, int localPort, String fallbackHost) {
+        return buildHttpsRedirectResponse(raw, len, localPort, fallbackHost, null);
+    }
+
     /**
      * Parses a plaintext HTTP request buffer and builds an RFC-compliant {@code 308 Permanent Redirect}
-     * response pointing to the equivalent {@code https://} URL on the same host and port.
+     * response pointing to the equivalent {@code https://} URL. When {@code canonicalHttpsHost} is
+     * configured and the client connected using a raw non-loopback IP address (e.g. {@code 192.168.1.194}),
+     * redirects directly to {@code https://<canonicalHttpsHost>[:port]} so the browser hits the
+     * trusted Let's Encrypt certificate hostname with zero warnings.
      */
-    static byte[] buildHttpsRedirectResponse(byte[] raw, int len, int localPort, String fallbackHost) {
+    static byte[] buildHttpsRedirectResponse(
+            byte[] raw,
+            int len,
+            int localPort,
+            String fallbackHost,
+            String canonicalHttpsHost) {
         String text = (raw == null || len <= 0)
                 ? ""
                 : new String(raw, 0, Math.min(len, raw.length), StandardCharsets.ISO_8859_1);
@@ -274,7 +308,7 @@ public class AutoRedirectHttp11NioProtocol extends Http11NioProtocol {
             }
         }
 
-        String authority = resolveAuthority(hostHeader, localPort, fallbackHost);
+        String authority = resolveAuthority(hostHeader, localPort, fallbackHost, canonicalHttpsHost);
         String location = "https://" + authority + target;
         String response = "HTTP/1.1 308 Permanent Redirect\r\n"
                 + "Location: " + location + "\r\n"
@@ -285,10 +319,24 @@ public class AutoRedirectHttp11NioProtocol extends Http11NioProtocol {
         return response.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static String resolveAuthority(String hostHeader, int localPort, String fallbackHost) {
+    private static String resolveAuthority(
+            String hostHeader,
+            int localPort,
+            String fallbackHost,
+            String canonicalHttpsHost) {
         String host = (hostHeader != null && !hostHeader.isBlank())
                 ? hostHeader
                 : sanitizeHeaderValue(fallbackHost == null || fallbackHost.isBlank() ? "localhost" : fallbackHost);
+
+        String bareHost = extractHostWithoutPort(host);
+        String cleanCanonical = sanitizeHeaderValue(canonicalHttpsHost);
+        if (!cleanCanonical.isEmpty() && isNonLoopbackIpLiteral(bareHost)) {
+            host = cleanCanonical;
+            if (localPort > 0 && localPort != 443) {
+                return host + ":" + localPort;
+            }
+            return host;
+        }
 
         boolean isIpv6Bracketed = host.startsWith("[");
         boolean hasPort;
@@ -314,6 +362,57 @@ public class AutoRedirectHttp11NioProtocol extends Http11NioProtocol {
             return host + ":" + localPort;
         }
         return host;
+    }
+
+    static String extractHostWithoutPort(String authority) {
+        if (authority == null || authority.isBlank()) {
+            return "";
+        }
+        String trimmed = authority.trim();
+        if (trimmed.startsWith("[")) {
+            int end = trimmed.indexOf(']');
+            return end > 0 ? trimmed.substring(1, end) : trimmed;
+        }
+        int firstColon = trimmed.indexOf(':');
+        int lastColon = trimmed.lastIndexOf(':');
+        if (firstColon >= 0 && firstColon == lastColon) {
+            return trimmed.substring(0, firstColon);
+        }
+        return trimmed;
+    }
+
+    static boolean isNonLoopbackIpLiteral(String host) {
+        if (host == null || host.isBlank()) {
+            return false;
+        }
+        String lower = host.trim().toLowerCase(Locale.ROOT);
+        if ("localhost".equals(lower) || "127.0.0.1".equals(lower) || "::1".equals(lower)
+                || "0:0:0:0:0:0:0:1".equals(lower)) {
+            return false;
+        }
+        // IPv4 literal check (digits and dots only, 4 parts)
+        String[] parts = lower.split("\\.");
+        if (parts.length == 4) {
+            boolean allNumeric = true;
+            for (String p : parts) {
+                if (p.isEmpty() || p.length() > 3) {
+                    allNumeric = false;
+                    break;
+                }
+                for (int i = 0; i < p.length(); i++) {
+                    if (!Character.isDigit(p.charAt(i))) {
+                        allNumeric = false;
+                        break;
+                    }
+                }
+                if (!allNumeric) break;
+            }
+            if (allNumeric) {
+                return true;
+            }
+        }
+        // Non-loopback IPv6 literal
+        return lower.contains(":");
     }
 
     private static String sanitizeTarget(String rawTarget) {
