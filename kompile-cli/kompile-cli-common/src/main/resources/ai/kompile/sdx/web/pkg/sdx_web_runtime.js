@@ -171,6 +171,31 @@ export class SdxWebRunner {
         return ret;
     }
     /**
+     * Register on-GPU state loopback copies `(output_index, input_index)` (indices into
+     * `ExternalOutput` and `ExternalInput` lists from `plan_summary_json()`). Each `run()` will
+     * encode GPU-to-GPU `copy_buffer_to_buffer` directly at the end of the final command encoder
+     * instead of stalling on `map_async` CPU readbacks.
+     * @param {Uint32Array | number[]} output_indices
+     * @param {Uint32Array | number[]} input_indices
+     */
+    set_state_loopbacks(output_indices, input_indices) {
+        let ptr0, len0, ptr1, len1;
+        try {
+            ptr0 = passArray32ToWasm0(output_indices, wasm.__wbindgen_malloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray32ToWasm0(input_indices, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 4, 4); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 4, 4); }
+            throw e;
+        }
+        const ret = wasm.sdxwebrunner_set_state_loopbacks(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {number} index
      * @param {Uint8Array | number[]} data
      */
@@ -1123,7 +1148,7 @@ function __wbg_get_imports() {
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUUncapturedErrorEvent")], shim_idx: 251, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_28);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_29);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0) {
@@ -1197,8 +1222,8 @@ function wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b(arg0, arg
     wasm.wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_28(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_28(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_29(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_29(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__h9a7296ae360459e4(arg0, arg1, arg2) {

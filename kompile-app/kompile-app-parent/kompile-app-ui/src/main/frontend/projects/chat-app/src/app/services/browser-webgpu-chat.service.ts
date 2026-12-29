@@ -90,6 +90,7 @@ export interface SdxWasmRunnerHandle {
   write_input_by_index_f32(index: number, data: Float32Array): void;
   write_input_by_index_i32(index: number, data: Int32Array): void;
   write_input_by_index_i64_from_i32(index: number, data: Int32Array): void;
+  set_state_loopbacks?(outputIndices: Uint32Array, inputIndices: Uint32Array): void;
   run(): Promise<string>;
   read_output_bytes(name: string): Promise<Uint8Array>;
   read_output_f32(name: string): Promise<Float32Array>;
@@ -625,7 +626,16 @@ export class BrowserWebGpuChatService {
       let allIds = [...effectivePromptIds];
       let emittedText = '';
       let stoppedReason: BrowserWebGpuGenerateStats['stoppedReason'] = 'max_tokens';
-      const decodeStartMs = performance.now();
+
+      // Register recurrent/conv/KV state loopbacks directly on-GPU when supported by the WASM
+      // runtime so run() copies output->input via GPU copyBufferToBuffer with zero map_async stalls.
+      const onGpuLoopback =
+        typeof runner.set_state_loopbacks === 'function' && binding.kvPairs.length > 0;
+      if (onGpuLoopback) {
+        const outIds = new Uint32Array(binding.kvPairs.map(p => p.outIdx));
+        const inIds = new Uint32Array(binding.kvPairs.map(p => p.inIdx));
+        runner.set_state_loopbacks!(outIds, inIds);
+      }
 
       // If the plan uses a 1-token KV-cache step (seqLen === 1) with multiple prompt tokens,
       // step through the prompt prefix first before sampling new tokens.
@@ -637,8 +647,10 @@ export class BrowserWebGpuChatService {
           }
           this.writeStepInputs(runner, binding, [effectivePromptIds[p]], p);
           await runner.run();
-          await this.loopbackKvCache(runner, binding);
-          if (p === 0 || (p + 1) % 4 === 0 || p + 1 === effectivePromptIds.length - 1) {
+          if (!onGpuLoopback) {
+            await this.loopbackKvCache(runner, binding);
+          }
+          if (p === 0 || (p + 1) % 8 === 0 || p + 1 === effectivePromptIds.length - 1) {
             this.patchState({
               detail: `Prefilling prompt (${p + 1}/${effectivePromptIds.length} tokens)…`
             });
@@ -646,6 +658,8 @@ export class BrowserWebGpuChatService {
           }
         }
       }
+
+      const decodeStartMs = performance.now();
 
       for (let step = 0; step < effectiveMaxTokens; step++) {
         if (signal.aborted) {
@@ -659,7 +673,9 @@ export class BrowserWebGpuChatService {
 
         this.writeStepInputs(runner, binding, stepTokens, seqPos);
         await runner.run();
-        await this.loopbackKvCache(runner, binding);
+        if (!onGpuLoopback) {
+          await this.loopbackKvCache(runner, binding);
+        }
 
         seed = (seed + 0x9e3779b9) >>> 0;
         const nextId = await runner.sample_logits_by_index_f32(
@@ -697,8 +713,6 @@ export class BrowserWebGpuChatService {
         if (delta) {
           onDelta(delta, stats);
         }
-        // Yield once per token so Angular can paint and Stop clicks respond immediately.
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
       }
 
       const elapsedMs = Math.max(0.1, performance.now() - decodeStartMs);
