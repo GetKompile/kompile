@@ -11,6 +11,7 @@ By default, Kompile installs as a lightweight CLI and browser harness. When you 
 | **1** | **Local Models & `local-runtime`** *(this page)* | Installing `local-runtime`, automatic hardware detection, `kompile local-models`, and local chat |
 | **1B** | **[Complete Picture: Small Model + Knowledge Graph Decision Support](/getting-started/small-model-local-reasoning)** | End-to-end overview connecting a small local model to crawling, `.kgraph`, hybrid reasoning, proof traces, and Contextual Intelligence (`:8083`) |
 | **2** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile runs local embeddings, semantic memory, local chat serving, OCR/vision pipelines, and worker isolation |
+| **2B** | **[Browser WebGPU Runner](./webgpu-browser-runner.md)** | Compiling `.sdz` models (`web-compile`) for in-browser WebGPU + WASM execution, direct-dequant `Q4_K_M`/`FP16` Layer 2 lowering, OPFS weight caching, and client/server diagnostics |
 | **3** | **[Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** | Inline `model_runtime` MCP workflows, model optimization, quantization, PEFT fine-tuning, distillation, alignment, and abliteration |
 | **4** | **[Model Staging](/model-staging/)** | Dedicated companion app (`:8090`) with browser UI, portable `.karch` archives, and `staging_*` MCP tools |
 | **5** | **[Docker, GPU Compose & Mobile Harnesses](/getting-started/docker)** | Official `ghcr.io/getkompile/kompile` container images, Docker Compose GPU overlays (NVIDIA CUDA, AMD ZLUDA, Vulkan, CPU), and Android/iOS mobile phone harnesses |
@@ -88,6 +89,10 @@ kompile local-models config Qwen/Qwen2.5-0.5B-Instruct-GGUF --max-prefill 16k --
 
 # 6. Remove a cached model
 kompile local-models remove Qwen/Qwen2.5-0.5B-Instruct-GGUF --yes
+
+# 7. Compile and serve a model for the in-browser WebGPU runner
+kompile local-models web-compile <model-id|path.sdz> --output ~/.kompile/models/web/<name>/model.sdz --force
+kompile local-models web-serve ~/.kompile/models/web/<name>/model.sdz --port 8088 --open
 ```
 
 *(Pass `--json` to any `kompile local-models` command for machine-readable output.)*

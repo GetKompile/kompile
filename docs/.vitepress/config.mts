@@ -436,6 +436,7 @@ export default defineConfig({
         items: [
           { text: 'Local Models & local-runtime', link: '/local-models/' },
           { text: 'Embeddings, Serving & Pipelines', link: '/local-models/workloads' },
+          { text: 'Browser WebGPU Runner', link: '/local-models/webgpu-browser-runner' },
           { text: 'Import, Optimization, Fine-Tuning & Abliteration', link: '/local-models/model-engineering' },
           { text: 'Model Staging', link: '/model-staging/' },
           { text: 'Kompile Companion Apps', link: '/server/' },

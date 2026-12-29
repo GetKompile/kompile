@@ -278,6 +278,7 @@ The Web Harness shares its slash-command catalog directly with terminal chat, dr
 - [Channels (Messaging Surfaces)](./channels.md) — Connecting Telegram, Slack, Discord, WhatsApp, and Email via `/#/channels`
 - [Integrations (Workspace, Obsidian & ERP)](./integrations.md) — Read-only connectors and NoteSync controls via `/#/integrations`
 - [Local Models & `local-runtime`](/local-models/) — Local model sizing, live load status, and template-derived thinking levels
+- [Browser WebGPU Runner](/local-models/webgpu-browser-runner) — In-browser WebGPU + WASM LLM execution, `web-compile`, OPFS weight caching, and client/server telemetry (`/web-runner/diagnostics`)
 - [Subagents & Orchestration](./subagents.md) — Durable subagents, admission caps, and failover
 - [Cost & Quota Estimation](./cost-estimation.md) — `/cost`, `/usage alarms`, and session metrics
 - [Kompile Companion Apps](../server/README.md) — How `:8080`, `:8081`, `:8082`, `:8083`, and `:8084` stay isolated

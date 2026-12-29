@@ -395,6 +395,7 @@ Kompile detects your operating system and hardware automatically and selects the
 
 - **NVIDIA & AMD GPUs (Triton + Graph Replay):** Fused kernels keep intermediate values inside fast GPU memory instead of round-tripping to VRAM, while graph replay removes per-token CPU launch overhead.
 - **Vulkan (Linux, Windows & Android):** Gives portable GPU acceleration across vendors and caches both compiled shaders and driver pipelines on disk so subsequent startups skip shader compilation.
+- **WebGPU (Browser via WASM):** Reuses the same Layer 2 KernelSpec range-fusion and Vulkan MLIR→SPIR-V lowering (`VulkanOpLowerings` + `WebPlanExporter` + `WebGpuSpirvLowering`), including direct-dequant `Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K` and mixed `FP32×FP16` GEMV, and translates the exported SPIR-V to WGSL in-browser via Naga. See **[Browser WebGPU Runner](./webgpu-browser-runner.md)**.
 - **Apple Silicon (MLX / Metal):** Uses unified memory so CPU and GPU operate on the same memory space without copy stalls.
 - **CPUs (OpenVINO, oneDNN, Arm Compute Library & CPU Compiler):** Combines broad transformer graph islands with SIMD vector instructions and a single unified thread pool so workloads don't fight over CPU cores.
 - **Mobile NPUs & TPUs (Hexagon, NNAPI, Cloud TPU):** Runs quantized models on dedicated matrix/vector silicon, with precompiled model bundles on mobile devices so phones never have to compile models on device.

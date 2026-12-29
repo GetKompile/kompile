@@ -40,5 +40,6 @@
 - [Krucible (Messy Catalogs & Ops Data)](https://docs.getkompile.com/krucible/): Plain-English analyst workbench for product catalogs, parts/SKUs, Excel, PDFs, and 11 read-only ERPs.
 - [Kronicle (Personal Brain & Knowledge Recorder)](https://docs.getkompile.com/kronicle/): Local-first voice memos, notes, clippings, and emergent personal graphs.
 - [Local Models & local-runtime](https://docs.getkompile.com/local-models/): Zero-server local embeddings, OCR/VLM, and open-weight model serving.
+- [Browser WebGPU Runner](https://docs.getkompile.com/local-models/webgpu-browser-runner): Client-side browser LLM execution via WASM + WebGPU, 3-layer DSP/Vulkan MLIR-to-SPIR-V compilation (direct-dequant Q4_K/Q6_K and mixed FP32xFP16 GEMV), OPFS caching, CLI/REST API, and diagnostics telemetry.
 - [Underneath the Hood: How the Engine Works](https://docs.getkompile.com/under-the-hood/): Underlying infrastructure: local runtime architecture, DSP compilation & backends, MCP server architecture, embeddable AOT mobile harness, app persona boundaries, distributed crawls, and .kgraph portability.
 - [Embeddable AOT Mobile Harness (Android & iOS)](https://docs.getkompile.com/concepts/mobile-embeddable-harness): Embed Kompile ahead-of-time compiled native harness (Android .so and iOS XCFramework) in your own apps via the 14-function kmh_* C ABI and poll-based hostTools bridge.
