@@ -550,9 +550,12 @@ public class ServiceManager {
 
         Process process = pb.start();
 
+        boolean httpsEnabled = appArgs != null && appArgs.stream()
+                .anyMatch(arg -> arg != null && arg.equalsIgnoreCase("--server.ssl.enabled=true"));
         InstanceInfo info = InstanceInfo.builder()
                 .name(instanceName).type(type).port(port).pid(process.pid())
                 .jarPath(jarFile.getAbsolutePath()).projectDir(workDir.getAbsolutePath())
+                .scheme(httpsEnabled ? "https" : "http")
                 .startedAt(java.time.Instant.now()).build();
         InstanceRegistry.register(info);
 

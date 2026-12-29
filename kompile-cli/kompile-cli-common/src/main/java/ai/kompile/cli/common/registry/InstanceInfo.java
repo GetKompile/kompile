@@ -44,14 +44,22 @@ public class InstanceInfo {
     private String kompileHome;
     /** Persistent UUID of the Kompile home directory (from {@code <home>/peer/home-id}). */
     private String homeId;
+    /** Transport scheme ({@code "http"} or {@code "https"}); null defaults to {@code "http"}. */
+    private String scheme;
 
     public InstanceInfo(String name, String type, int port, long pid, String jarPath,
                         String projectDir, Instant startedAt) {
-        this(name, type, port, pid, jarPath, projectDir, startedAt, null, null);
+        this(name, type, port, pid, jarPath, projectDir, startedAt, null, null, null);
+    }
+
+    public InstanceInfo(String name, String type, int port, long pid, String jarPath,
+                        String projectDir, Instant startedAt, String kompileHome, String homeId) {
+        this(name, type, port, pid, jarPath, projectDir, startedAt, kompileHome, homeId, null);
     }
 
     public String getUrl() {
-        return "http://localhost:" + port;
+        String effectiveScheme = "https".equalsIgnoreCase(scheme) ? "https" : "http";
+        return effectiveScheme + "://localhost:" + port;
     }
 
     @Override

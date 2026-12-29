@@ -69,6 +69,7 @@ class WebTlsKeystoreManagerTest {
         assertFalse(status.caFingerprintSha256().isBlank());
         assertTrue(status.trustCommands().containsKey("fedora_rhel"));
         assertTrue(status.trustCommands().containsKey("chrome_manual"));
+        assertNotNull(WebTlsKeystoreManager.createLocalWebSslContext(tempHome));
     }
 
     @Test

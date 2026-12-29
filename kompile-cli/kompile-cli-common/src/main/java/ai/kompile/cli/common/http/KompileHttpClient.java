@@ -17,12 +17,16 @@
 package ai.kompile.cli.common.http;
 
 import ai.kompile.channel.api.ChannelControlHeaders;
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.auth.IntegrationAdminCredential;
 import ai.kompile.cli.common.routing.KompileService;
 import ai.kompile.cli.common.routing.KompileServiceEndpoints;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.common.web.WebTlsKeystoreManager;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+
+import javax.net.ssl.SSLContext;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -68,6 +72,7 @@ public class KompileHttpClient {
     }
 
     private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    private static volatile boolean customDefaultSslInstalled = false;
 
     /** Lazy holders for shared CLI HttpClients (GraalVM native-image safe). */
     private static final class SharedHttpClients {
@@ -85,21 +90,26 @@ public class KompileHttpClient {
     /** Shared HttpClient keyed by connect timeout (no automatic redirects). */
     public static HttpClient sharedHttpClient(Duration connectTimeout) {
         Duration effective = connectTimeout == null ? DEFAULT_CONNECT_TIMEOUT : connectTimeout;
-        return SharedHttpClients.BY_TIMEOUT.computeIfAbsent(effective, t ->
-                HttpClient.newBuilder()
-                        .connectTimeout(t)
-                        .followRedirects(HttpClient.Redirect.NEVER)
-                        .build());
+        return SharedHttpClients.BY_TIMEOUT.computeIfAbsent(effective, t -> buildSharedClient(t, HttpClient.Redirect.NEVER));
     }
 
     /** Shared HttpClient keyed by connect timeout with {@link HttpClient.Redirect#NORMAL}. */
     public static HttpClient sharedRedirectingHttpClient(Duration connectTimeout) {
         Duration effective = connectTimeout == null ? DEFAULT_CONNECT_TIMEOUT : connectTimeout;
-        return SharedHttpClients.REDIRECTING_BY_TIMEOUT.computeIfAbsent(effective, t ->
-                HttpClient.newBuilder()
-                        .connectTimeout(t)
-                        .followRedirects(HttpClient.Redirect.NORMAL)
-                        .build());
+        return SharedHttpClients.REDIRECTING_BY_TIMEOUT.computeIfAbsent(effective, t -> buildSharedClient(t, HttpClient.Redirect.NORMAL));
+    }
+
+    private static HttpClient buildSharedClient(Duration connectTimeout, HttpClient.Redirect redirect) {
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .connectTimeout(connectTimeout)
+                .followRedirects(redirect);
+        if (!customDefaultSslInstalled) {
+            SSLContext localWebSsl = WebTlsKeystoreManager.createLocalWebSslContext(KompileHome.homeDirectory().toPath());
+            if (localWebSsl != null) {
+                builder.sslContext(localWebSsl);
+            }
+        }
+        return builder.build();
     }
 
     /**
@@ -107,9 +117,10 @@ public class KompileHttpClient {
      * Android's system CA trust store inside a GraalVM AOT mobile harness) and clears
      * cached shared {@link HttpClient} instances so subsequent requests pick it up.
      */
-    public static void installDefaultSslContext(javax.net.ssl.SSLContext sslContext) {
+    public static void installDefaultSslContext(SSLContext sslContext) {
         if (sslContext != null) {
-            javax.net.ssl.SSLContext.setDefault(sslContext);
+            customDefaultSslInstalled = true;
+            SSLContext.setDefault(sslContext);
             javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(sslContext.getSocketFactory());
         }
         SharedHttpClients.BY_TIMEOUT.clear();
@@ -310,7 +321,17 @@ public class KompileHttpClient {
         // Generated kompile apps do not ship Spring Boot Actuator, so /actuator/health 404s.
         // Probe it first (for instances that DO expose it), then fall back to a lightweight,
         // always-present backend endpoint so `kompile app ...` works against any running instance.
-        return probeOk(serviceBaseUrl + "/actuator/health") || probeOk(serviceBaseUrl + "/api/setup/status");
+        if (probeOk(serviceBaseUrl + "/actuator/health") || probeOk(serviceBaseUrl + "/api/setup/status")) {
+            return true;
+        }
+        // When a local instance was launched with --https, loopback HTTP probes get 400 TLS-required;
+        // retry on https:// using the shared client (which trusts Kompile's Local Root CA).
+        if (serviceBaseUrl != null && (serviceBaseUrl.startsWith("http://localhost:")
+                || serviceBaseUrl.startsWith("http://127.0.0.1:"))) {
+            String httpsBase = "https://" + serviceBaseUrl.substring("http://".length());
+            return probeOk(httpsBase + "/actuator/health") || probeOk(httpsBase + "/api/setup/status");
+        }
+        return false;
     }
 
     private boolean probeOk(String url) {

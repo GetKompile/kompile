@@ -13,6 +13,10 @@ import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.Inet4Address;
@@ -27,6 +31,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
@@ -149,6 +154,88 @@ public final class WebTlsKeystoreManager {
 
     public static Path rootCaCertPath(Path homeDir) {
         return certsDir(homeDir).resolve(ROOT_CA_CERT_FILENAME);
+    }
+
+    /**
+     * Builds an {@link SSLContext} that trusts the JVM default CA bundle plus Kompile's own
+     * local Root CA ({@code kompile-root-ca.crt}) and web keystore ({@code kompile-web.p12})
+     * when present. Never disables certificate verification for arbitrary remote hosts.
+     * Returns {@code null} when neither local certificate file exists.
+     */
+    public static SSLContext createLocalWebSslContext(Path homeDir) {
+        if (homeDir == null) {
+            return null;
+        }
+        Path keystorePath = webKeystorePath(homeDir);
+        Path rootCaPath = rootCaCertPath(homeDir);
+        if (!Files.isRegularFile(keystorePath) && !Files.isRegularFile(rootCaPath)) {
+            return null;
+        }
+        try {
+            TrustManagerFactory defaultTmf = TrustManagerFactory.getInstance(
+                    TrustManagerFactory.getDefaultAlgorithm());
+            defaultTmf.init((KeyStore) null);
+            X509TrustManager defaultTm = findX509TrustManager(defaultTmf.getTrustManagers());
+
+            KeyStore localKs = KeyStore.getInstance("PKCS12");
+            if (Files.isRegularFile(keystorePath)) {
+                try (InputStream in = Files.newInputStream(keystorePath)) {
+                    localKs.load(in, WEB_TLS_KEYSTORE_PASSWORD.toCharArray());
+                }
+            } else {
+                localKs.load(null, null);
+            }
+            if (Files.isRegularFile(rootCaPath)) {
+                X509Certificate caCert = readPemCertificate(rootCaPath);
+                if (caCert != null) {
+                    localKs.setCertificateEntry("kompile-local-root-ca", caCert);
+                }
+            }
+            TrustManagerFactory localTmf = TrustManagerFactory.getInstance(
+                    TrustManagerFactory.getDefaultAlgorithm());
+            localTmf.init(localKs);
+            X509TrustManager localTm = findX509TrustManager(localTmf.getTrustManagers());
+            if (defaultTm == null || localTm == null) {
+                return null;
+            }
+            X509TrustManager composite = new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    defaultTm.checkClientTrusted(chain, authType);
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    try {
+                        defaultTm.checkServerTrusted(chain, authType);
+                    } catch (CertificateException primaryFailure) {
+                        localTm.checkServerTrusted(chain, authType);
+                    }
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return defaultTm.getAcceptedIssuers();
+                }
+            };
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new TrustManager[]{composite}, null);
+            return ctx;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static X509TrustManager findX509TrustManager(TrustManager[] managers) {
+        if (managers == null) {
+            return null;
+        }
+        for (TrustManager tm : managers) {
+            if (tm instanceof X509TrustManager x509) {
+                return x509;
+            }
+        }
+        return null;
     }
 
     public static List<String> buildTlsAppArgs(WebTlsConfig tls) {
