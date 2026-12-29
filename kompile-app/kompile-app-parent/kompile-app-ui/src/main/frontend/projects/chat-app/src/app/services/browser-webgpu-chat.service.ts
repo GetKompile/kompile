@@ -60,9 +60,36 @@ export interface BrowserWebGpuState {
   progress: number;
   detail: string;
   hasTokenizer: boolean;
+  cachedLocally?: boolean;
   tokensPerSec: number;
   summary: BrowserWebGpuPlanSummary | null;
   error: string | null;
+}
+
+interface OpfsCacheMeta {
+  modelId: string;
+  totalLen: number;
+  etag: string | null;
+  lastModified: string | null;
+  complete: boolean;
+  cachedAt: number;
+}
+
+interface OpfsWritable {
+  write(data: Uint8Array | string): Promise<void>;
+  close(): Promise<void>;
+  abort?(): Promise<void>;
+}
+
+interface OpfsFileHandle {
+  getFile(): Promise<File>;
+  createWritable(): Promise<OpfsWritable>;
+}
+
+interface OpfsDirectoryHandle {
+  getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<OpfsDirectoryHandle>;
+  getFileHandle(name: string, options?: { create?: boolean }): Promise<OpfsFileHandle>;
+  removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
 }
 
 export interface BrowserWebGpuPrepareSnapshot {
@@ -150,6 +177,9 @@ export class BrowserWebGpuChatService {
   private runner: SdxWasmRunnerHandle | null = null;
   private tokenizer: SdxWasmTokenizerHandle | null = null;
   private usingFallbackAdapter = false;
+  private loadedFromOpfsCache = false;
+  private activeLoadModelId: string | null = null;
+  private activeLoadPromise: Promise<BrowserWebGpuPlanSummary> | null = null;
   private activeAbortController: AbortController | null = null;
   private activePrepareSource: EventSource | null = null;
   private activePrepareJobId: string | null = null;
@@ -172,6 +202,7 @@ export class BrowserWebGpuChatService {
     progress: 0,
     detail: '',
     hasTokenizer: false,
+    cachedLocally: false,
     tokensPerSec: 0,
     summary: null,
     error: null
@@ -324,79 +355,107 @@ export class BrowserWebGpuChatService {
     if (this.snapshot.status === 'ready' && this.snapshot.modelId === cleanId && this.runner && this.snapshot.summary) {
       return this.snapshot.summary;
     }
-
-    this.unloadModel();
-    if (!this.wasmModuleLoader) {
-      const diag = await this.diagnoseWebGpuUnavailable();
-      if (diag) {
-        this.patchState({ status: 'error', modelId: cleanId, error: diag, detail: diag });
-        throw new Error(diag);
-      }
+    if (this.activeLoadPromise && this.activeLoadModelId === cleanId) {
+      return this.activeLoadPromise;
     }
 
+    this.unloadModel();
     this.patchState({
       status: 'loading',
       modelId: cleanId,
       resolvedModelId: null,
       compileStage: null,
       compileJobId: null,
-      progress: 5,
-      detail: 'Checking WebGPU/WASM plan readiness…',
+      progress: 2,
+      detail: 'Checking WebGPU availability…',
       error: null
     });
 
-    try {
-      const readyModelId = await this.ensureModelPrepared(cleanId);
-      this.patchState({
-        status: 'loading',
-        modelId: cleanId,
-        resolvedModelId: readyModelId,
-        compileStage: null,
-        compileJobId: null,
-        progress: 10,
-        detail: 'Initializing WebGPU + WASM runtime…',
-        error: null
-      });
+    let loadTask: Promise<BrowserWebGpuPlanSummary> | null = null;
+    loadTask = (async (): Promise<BrowserWebGpuPlanSummary> => {
+      try {
+        if (!this.wasmModuleLoader) {
+          const diag = await this.diagnoseWebGpuUnavailable();
+          if (diag) {
+            this.patchState({ status: 'error', modelId: cleanId, error: diag, detail: diag });
+            throw new Error(diag);
+          }
+        }
 
-      const mod = await this.ensureWasmModule();
-      const modelUrl = `${WEB_RUNNER_BASE}/model?modelId=${encodeURIComponent(readyModelId)}`;
-      const runner = await this.openRunnerFromUrl(mod, modelUrl, readyModelId, planEntry);
-      const summary = JSON.parse(runner.plan_summary_json()) as BrowserWebGpuPlanSummary;
-      this.runner = runner;
-
-      this.patchState({ progress: 94, detail: 'Loading tokenizer & chat template…' });
-      this.tokenizer = await this.loadTokenizerForModel(mod, runner, readyModelId, cleanId);
-
-      const adapterTag = this.usingFallbackAdapter ? 'WebGPU fallback' : 'WebGPU';
-      this.patchState({
-        status: 'ready',
-        modelId: cleanId,
-        resolvedModelId: readyModelId,
-        compileStage: null,
-        compileJobId: null,
-        progress: 100,
-        detail: this.tokenizer
-          ? `Ready on ${adapterTag} (${summary.numShaders} shaders, vocab ${this.tokenizer.vocab_size().toLocaleString()})`
-          : `Ready on ${adapterTag} (${summary.numShaders} shaders, ${summary.numSteps} steps — graph plan mode)`,
-        hasTokenizer: !!this.tokenizer,
-        summary,
-        error: null
-      });
-      return summary;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (this.snapshot.status !== 'idle') {
         this.patchState({
-          status: 'error',
+          status: 'loading',
           modelId: cleanId,
+          resolvedModelId: null,
           compileStage: null,
           compileJobId: null,
-          error: message,
-          detail: message
+          progress: 5,
+          detail: 'Checking WebGPU/WASM plan readiness…',
+          error: null
         });
+
+        const readyModelId = await this.ensureModelPrepared(cleanId);
+        this.patchState({
+          status: 'loading',
+          modelId: cleanId,
+          resolvedModelId: readyModelId,
+          compileStage: null,
+          compileJobId: null,
+          progress: 10,
+          detail: 'Initializing WebGPU + WASM runtime…',
+          error: null
+        });
+
+        const mod = await this.ensureWasmModule();
+        const modelUrl = `${WEB_RUNNER_BASE}/model?modelId=${encodeURIComponent(readyModelId)}`;
+        const runner = await this.openRunnerFromUrl(mod, modelUrl, readyModelId, planEntry);
+        const summary = JSON.parse(runner.plan_summary_json()) as BrowserWebGpuPlanSummary;
+        this.runner = runner;
+
+        this.patchState({ progress: 94, detail: 'Loading tokenizer & chat template…' });
+        this.tokenizer = await this.loadTokenizerForModel(mod, runner, readyModelId, cleanId);
+
+        const adapterTag = this.usingFallbackAdapter ? 'WebGPU fallback' : 'WebGPU';
+        const cacheTag = this.loadedFromOpfsCache ? ' · cached locally' : '';
+        this.patchState({
+          status: 'ready',
+          modelId: cleanId,
+          resolvedModelId: readyModelId,
+          compileStage: null,
+          compileJobId: null,
+          progress: 100,
+          detail: this.tokenizer
+            ? `Ready on ${adapterTag} (${summary.numShaders} shaders, vocab ${this.tokenizer.vocab_size().toLocaleString()}${cacheTag})`
+            : `Ready on ${adapterTag} (${summary.numShaders} shaders, ${summary.numSteps} steps — graph plan mode${cacheTag})`,
+          hasTokenizer: !!this.tokenizer,
+          cachedLocally: this.loadedFromOpfsCache,
+          summary,
+          error: null
+        });
+        return summary;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (this.snapshot.status !== 'idle') {
+          this.patchState({
+            status: 'error',
+            modelId: cleanId,
+            compileStage: null,
+            compileJobId: null,
+            error: message,
+            detail: message
+          });
+        }
+        throw err;
+      } finally {
+        if (this.activeLoadPromise === loadTask) {
+          this.activeLoadPromise = null;
+          this.activeLoadModelId = null;
+        }
       }
-      throw err;
-    }
+    })();
+
+    this.activeLoadModelId = cleanId;
+    this.activeLoadPromise = loadTask;
+    return loadTask;
   }
 
   /** Load a `.sdz` directly from a user-selected browser File. */
@@ -506,6 +565,9 @@ export class BrowserWebGpuChatService {
     }
     this.tokenizer = null;
     this.runner = null;
+    this.loadedFromOpfsCache = false;
+    this.activeLoadModelId = null;
+    this.activeLoadPromise = null;
     this.patchState({
       status: 'idle',
       modelId: null,
@@ -515,6 +577,7 @@ export class BrowserWebGpuChatService {
       progress: 0,
       detail: '',
       hasTokenizer: false,
+      cachedLocally: false,
       tokensPerSec: 0,
       summary: null,
       error: null
@@ -742,21 +805,251 @@ export class BrowserWebGpuChatService {
     }
   }
 
+  /** Delete a locally cached OPFS `.sdz` model from browser storage. */
+  async clearCachedModel(modelId?: string): Promise<boolean> {
+    const target = (modelId || this.snapshot.resolvedModelId || this.snapshot.modelId || '').trim();
+    if (!target) {
+      return false;
+    }
+    const dir = await this.getOpfsCacheDir(false);
+    if (!dir) {
+      return false;
+    }
+    const key = this.sanitizeOpfsKey(target);
+    let removed = false;
+    for (const suffix of ['.sdz', '.meta.json']) {
+      try {
+        await dir.removeEntry(`${key}${suffix}`);
+        removed = true;
+      } catch {
+        // Ignore missing entries.
+      }
+    }
+    if (this.snapshot.resolvedModelId === target || this.snapshot.modelId === target) {
+      this.loadedFromOpfsCache = false;
+      this.patchState({ cachedLocally: false });
+    }
+    return removed;
+  }
+
+  private sanitizeOpfsKey(modelId: string): string {
+    return modelId.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 120) || 'model';
+  }
+
+  private async getOpfsCacheDir(create: boolean): Promise<OpfsDirectoryHandle | null> {
+    try {
+      if (this.wasmModuleLoader || typeof navigator === 'undefined') {
+        return null;
+      }
+      const storage = (navigator as Navigator & {
+        storage?: { getDirectory?: () => Promise<OpfsDirectoryHandle> };
+      }).storage;
+      if (!storage || typeof storage.getDirectory !== 'function') {
+        return null;
+      }
+      const root = await storage.getDirectory();
+      return await root.getDirectoryHandle('kompile-webgpu-models', { create });
+    } catch {
+      return null;
+    }
+  }
+
+  private async tryOpenCachedOpfsFile(
+    readyModelId: string,
+    expectedLen: number,
+    expectedEtag: string | null,
+    expectedLastModified: string | null
+  ): Promise<File | null> {
+    const dir = await this.getOpfsCacheDir(false);
+    if (!dir) {
+      return null;
+    }
+    const key = this.sanitizeOpfsKey(readyModelId);
+    try {
+      const metaHandle = await dir.getFileHandle(`${key}.meta.json`, { create: false });
+      const metaFile = await metaHandle.getFile();
+      const meta = JSON.parse(await metaFile.text()) as OpfsCacheMeta;
+      if (!meta || !meta.complete || meta.totalLen <= 0) {
+        return null;
+      }
+      if (expectedLen > 0 && meta.totalLen !== expectedLen) {
+        return null;
+      }
+      if (expectedEtag && meta.etag && meta.etag !== expectedEtag) {
+        return null;
+      }
+      if (!expectedEtag && expectedLastModified && meta.lastModified && meta.lastModified !== expectedLastModified) {
+        return null;
+      }
+      const dataHandle = await dir.getFileHandle(`${key}.sdz`, { create: false });
+      const file = await dataHandle.getFile();
+      if (file.size !== meta.totalLen) {
+        return null;
+      }
+      return file;
+    } catch {
+      return null;
+    }
+  }
+
+  private async fetchRangeWithRetry(
+    modelUrl: string,
+    readyModelId: string,
+    offset: number,
+    length: number,
+    totalLen: number
+  ): Promise<Uint8Array> {
+    const end = offset + length - 1;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const resp = await this.fetchImpl(modelUrl, {
+          headers: { Range: `bytes=${offset}-${end}` },
+          cache: 'no-store'
+        });
+        if (resp.status !== 206 && !(resp.status === 200 && offset === 0 && length === totalLen)) {
+          throw new Error(`HTTP ${resp.status} reading byte range ${offset}-${end} from ${readyModelId}`);
+        }
+        return new Uint8Array(await resp.arrayBuffer());
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) {
+          await new Promise<void>(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
+  private async downloadAndCacheToOpfs(
+    modelUrl: string,
+    readyModelId: string,
+    totalLen: number,
+    etag: string | null,
+    lastModified: string | null
+  ): Promise<File | null> {
+    const dir = await this.getOpfsCacheDir(true);
+    if (!dir) {
+      return null;
+    }
+    try {
+      const storage = (navigator as Navigator & {
+        storage?: {
+          estimate?: () => Promise<{ quota?: number; usage?: number }>;
+          persist?: () => Promise<boolean>;
+        };
+      }).storage;
+      if (storage?.estimate) {
+        const est = await storage.estimate();
+        const free = (est.quota ?? 0) - (est.usage ?? 0);
+        if (est.quota && free < totalLen + 64 * 1024 * 1024) {
+          return null;
+        }
+      }
+      if (storage?.persist) {
+        void storage.persist().catch(() => false);
+      }
+    } catch {
+      // Best-effort quota check; createWritable() below enforces actual browser quota.
+    }
+
+    const key = this.sanitizeOpfsKey(readyModelId);
+    const dataName = `${key}.sdz`;
+    const metaName = `${key}.meta.json`;
+    const totalMb = (totalLen / (1024 * 1024)).toFixed(0);
+    const CHUNK_BYTES = 16 * 1024 * 1024;
+
+    try {
+      // Invalidate any stale metadata first so an interrupted download can never look complete.
+      try {
+        await dir.removeEntry(metaName);
+      } catch {
+        // Ignore if absent.
+      }
+      const dataHandle = await dir.getFileHandle(dataName, { create: true });
+      const writable = await dataHandle.createWritable();
+      try {
+        let written = 0;
+        let lastPct = -1;
+        while (written < totalLen) {
+          const chunkLen = Math.min(CHUNK_BYTES, totalLen - written);
+          const chunk = await this.fetchRangeWithRetry(modelUrl, readyModelId, written, chunkLen, totalLen);
+          await writable.write(chunk);
+          written += chunk.byteLength;
+          const pct = Math.floor((written * 100) / totalLen);
+          if (pct !== lastPct) {
+            lastPct = pct;
+            const curMb = (written / (1024 * 1024)).toFixed(0);
+            this.patchState({
+              progress: 15 + Math.round(pct * 0.52),
+              detail: `Downloading & caching ${readyModelId} to browser storage (${curMb} / ${totalMb} MB)…`
+            });
+          }
+        }
+        await writable.close();
+      } catch (err) {
+        try {
+          await writable.abort?.();
+        } catch {
+          // Ignore abort errors.
+        }
+        try {
+          await dir.removeEntry(dataName);
+        } catch {
+          // Ignore cleanup errors.
+        }
+        throw err;
+      }
+
+      const file = await dataHandle.getFile();
+      if (file.size !== totalLen) {
+        try {
+          await dir.removeEntry(dataName);
+        } catch {
+          // Ignore cleanup errors.
+        }
+        return null;
+      }
+
+      const metaHandle = await dir.getFileHandle(metaName, { create: true });
+      const metaWritable = await metaHandle.createWritable();
+      const meta: OpfsCacheMeta = {
+        modelId: readyModelId,
+        totalLen,
+        etag,
+        lastModified,
+        complete: true,
+        cachedAt: Date.now()
+      };
+      await metaWritable.write(JSON.stringify(meta));
+      await metaWritable.close();
+      return file;
+    } catch {
+      // Fall back transparently to direct HTTP Range streaming if OPFS write/quota fails.
+      return null;
+    }
+  }
+
   private async openRunnerFromUrl(
     mod: SdxWasmModule,
     modelUrl: string,
     readyModelId: string,
     planEntry: string
   ): Promise<SdxWasmRunnerHandle> {
-    // Prefer bounded HTTP Range streaming (<= 16 MiB peak RAM) so multi-GB .sdz models
-    // (e.g. 2.6 GB+ LLMs) never hit V8's ~2 GiB ArrayBuffer allocation limit or WASM32 OOM.
+    this.loadedFromOpfsCache = false;
+    // Prefer bounded OPFS local SSD cache + Range streaming (<= 16 MiB peak RAM) so multi-GB .sdz
+    // models download once and reload in ~2-3s from local browser storage with 0 network traffic.
     if (typeof mod.SdxWebRunner.from_sdz_range_reader === 'function') {
       let totalLen = 0;
       let supportsRanges = false;
+      let etag: string | null = null;
+      let lastModified: string | null = null;
       try {
-        const head = await this.fetchImpl(modelUrl, { method: 'HEAD' });
+        const head = await this.fetchImpl(modelUrl, { method: 'HEAD', cache: 'no-store' });
         if (head.ok) {
           totalLen = Number(head.headers.get('content-length') || '0');
+          etag = head.headers.get('etag');
+          lastModified = head.headers.get('last-modified');
           const acceptRanges = (head.headers.get('accept-ranges') || '').toLowerCase();
           supportsRanges = totalLen > 0 && (!acceptRanges || acceptRanges.includes('bytes'));
         }
@@ -764,31 +1057,51 @@ export class BrowserWebGpuChatService {
         supportsRanges = false;
       }
 
+      // 1. Check local OPFS browser cache (also supports offline reload when HEAD fails).
+      let cachedFile = await this.tryOpenCachedOpfsFile(readyModelId, totalLen, etag, lastModified);
+      let progressBase = 15;
+      let progressSpan = 78;
+
+      // 2. On cache miss, download once sequentially into OPFS so future reloads are instant.
+      if (!cachedFile && supportsRanges && totalLen > 0) {
+        cachedFile = await this.downloadAndCacheToOpfs(modelUrl, readyModelId, totalLen, etag, lastModified);
+        if (cachedFile) {
+          progressBase = 68;
+          progressSpan = 25;
+        }
+      }
+
+      if (cachedFile && cachedFile.size > 0) {
+        this.loadedFromOpfsCache = true;
+        const mb = (cachedFile.size / (1024 * 1024)).toFixed(0);
+        this.patchState({
+          progress: progressBase,
+          detail: `Loading cached ${readyModelId} (${mb} MB) from browser storage…`
+        });
+        const localFile = cachedFile;
+        const readLocalSlice = async (offset: number, length: number): Promise<Uint8Array> => {
+          const buf = await localFile.slice(offset, offset + length).arrayBuffer();
+          return new Uint8Array(buf);
+        };
+        return mod.SdxWebRunner.from_sdz_range_reader(
+          localFile.size,
+          readLocalSlice,
+          planEntry,
+          (pct: number, detail: string) => {
+            const mapped = progressBase + Math.round(Math.max(0, Math.min(100, pct)) * (progressSpan / 100));
+            this.patchState({
+              progress: mapped,
+              detail: detail || `Loading cached ${readyModelId} (${pct}%)…`
+            });
+          }
+        );
+      }
+
       if (supportsRanges && totalLen > 0) {
         const mb = (totalLen / (1024 * 1024)).toFixed(0);
         this.patchState({ progress: 15, detail: `Streaming ${readyModelId} (${mb} MB) into WebGPU…` });
-        const readRange = async (offset: number, length: number): Promise<Uint8Array> => {
-          const end = offset + length - 1;
-          let lastErr: unknown = null;
-          for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-              const resp = await this.fetchImpl(modelUrl, {
-                headers: { Range: `bytes=${offset}-${end}` },
-                cache: 'no-store'
-              });
-              if (resp.status !== 206 && !(resp.status === 200 && offset === 0 && length === totalLen)) {
-                throw new Error(`HTTP ${resp.status} reading byte range ${offset}-${end} from ${readyModelId}`);
-              }
-              return new Uint8Array(await resp.arrayBuffer());
-            } catch (err) {
-              lastErr = err;
-              if (attempt < 2) {
-                await new Promise<void>(resolve => setTimeout(resolve, 150 * (attempt + 1)));
-              }
-            }
-          }
-          throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
-        };
+        const readRange = (offset: number, length: number): Promise<Uint8Array> =>
+          this.fetchRangeWithRetry(modelUrl, readyModelId, offset, length, totalLen);
         return mod.SdxWebRunner.from_sdz_range_reader(
           totalLen,
           readRange,

@@ -206,6 +206,7 @@ public class HarnessWebModelRunnerController {
 
         try {
             long totalLen = Files.size(modelPath);
+            long lastModifiedMillis = Files.getLastModifiedTime(modelPath).toMillis();
             long start = 0L;
             long end = totalLen > 0 ? totalLen - 1 : 0L;
             HttpStatus status = HttpStatus.OK;
@@ -234,6 +235,8 @@ public class HarnessWebModelRunnerController {
             HttpHeaders headers = subresourceSecurityHeaders();
             headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
             headers.set(HttpHeaders.ACCEPT_RANGES, "bytes");
+            headers.setLastModified(lastModifiedMillis);
+            headers.setETag("\"" + totalLen + "-" + lastModifiedMillis + "\"");
             headers.setContentLength(length);
             if (status == HttpStatus.PARTIAL_CONTENT) {
                 headers.set(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + totalLen);

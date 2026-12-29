@@ -572,6 +572,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.cdr.markForCheck();
   }
 
+  async clearBrowserWebGpuCache(): Promise<void> {
+    const target = this.browserWebGpuState?.resolvedModelId || this.browserWebGpuModelId || undefined;
+    const removed = await this.browserWebGpuChat?.clearCachedModel(target);
+    this.snackBar?.open(
+      removed ? 'Cleared locally cached WebGPU weights from browser storage.' : 'No local WebGPU cache found.',
+      'Dismiss',
+      { duration: 3500 }
+    );
+    this.cdr.markForCheck();
+  }
+
   browserWebGpuRunnerUrl(modelId: string): string {
     const modelUrl = `/api/agents/chat/sources/local-models/web-runner/model?modelId=${encodeURIComponent(modelId)}`;
     return `/api/agents/chat/sources/local-models/web-runner/app/?model=${encodeURIComponent(modelUrl)}`;

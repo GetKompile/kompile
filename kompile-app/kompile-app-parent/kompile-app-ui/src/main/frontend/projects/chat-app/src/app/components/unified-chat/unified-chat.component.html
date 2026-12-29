@@ -2477,6 +2477,13 @@
              title="Open standalone WebGPU inspector/runner tab">
             Runner
           </a>
+          <button type="button" class="local-pill-btn"
+                  *ngIf="browserWebGpuState?.cachedLocally && browserWebGpuState?.status !== 'compiling' && browserWebGpuState?.status !== 'loading'"
+                  (click)="clearBrowserWebGpuCache()"
+                  data-testid="chat-browser-webgpu-clear-cache-btn"
+                  title="Remove cached WebGPU weights from local browser storage">
+            Clear cache
+          </button>
           <button type="button" class="local-pill-btn local-pill-btn-warn"
                   (click)="exitBrowserWebGpuMode(true)"
                   data-testid="chat-browser-webgpu-unload-btn"
