@@ -28,6 +28,8 @@ import org.springframework.boot.web.servlet.context.ServletWebServerApplicationC
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
 import javax.net.ssl.SSLContext;
@@ -67,6 +69,11 @@ class KompileTomcatAutoConfigurationTest {
             @GetMapping("/ping")
             String ping() {
                 return "pong";
+            }
+
+            @PostMapping("/echo")
+            String echo(@RequestBody String body) {
+                return "echo:" + body;
             }
         }
     }
@@ -317,6 +324,70 @@ class KompileTomcatAutoConfigurationTest {
             assertEquals("pong", httpsResp.body());
             assertTrue(httpsResp.headers().firstValue("Strict-Transport-Security").orElse("")
                     .contains("max-age=31536000"));
+        } finally {
+            context.close();
+        }
+    }
+
+    @Test
+    void primaryDualProtocolServesBothPlainHttpAndHttpsOnSamePortWithoutRedirect() throws Exception {
+        Path homeDir = tempDir.resolve("kompile-home-dual");
+        Path tomcatRoot = tempDir.resolve("kompile-tomcat-dual");
+        WebTlsConfig tls = WebTlsKeystoreManager.ensureWebTlsKeystore(homeDir, false);
+
+        ConfigurableApplicationContext context = startApp(
+                MinimalWebApp.class,
+                "--server.port=0",
+                "--server.address=127.0.0.1",
+                "--" + WebTlsKeystoreManager.COMPANION_HTTPS_KEYSTORE_PROPERTY + "=" + tls.keystorePath().toAbsolutePath(),
+                "--" + WebTlsKeystoreManager.COMPANION_HTTPS_PASSWORD_PROPERTY + "=" + tls.password(),
+                "--" + WebTlsKeystoreManager.COMPANION_HTTPS_ALIAS_PROPERTY + "=" + tls.alias(),
+                "--" + WebTlsKeystoreManager.COMPANION_HTTPS_REDIRECT_PROPERTY + "=false",
+                "--spring.application.name=test-dual-protocol",
+                "--" + KompileTomcatAutoConfiguration.TOMCAT_TMP_ROOT_PROPERTY + "=" + tomcatRoot);
+
+        try {
+            int port = ((ServletWebServerApplicationContext) context).getWebServer().getPort();
+            HttpClient plainClient = HttpClient.newBuilder()
+                    .followRedirects(Redirect.NEVER)
+                    .build();
+            HttpClient tlsClient = HttpClient.newBuilder()
+                    .sslContext(trustAllSslContextForTest())
+                    .followRedirects(Redirect.NEVER)
+                    .build();
+
+            // 1. Plain HTTP GET on primary port returns 200 OK directly with ZERO redirect.
+            HttpResponse<String> httpGet1 = plainClient.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/ping")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, httpGet1.statusCode());
+            assertEquals("pong", httpGet1.body());
+            assertTrue(httpGet1.headers().firstValue("Location").isEmpty());
+
+            // 2. Keep-alive plain HTTP POST with body on the same port succeeds.
+            HttpResponse<String> httpPost = plainClient.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/echo"))
+                            .POST(HttpRequest.BodyPublishers.ofString("hello-http"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, httpPost.statusCode());
+            assertEquals("echo:hello-http", httpPost.body());
+
+            // 3. Real HTTPS GET on the EXACT SAME port succeeds with zero SSL protocol errors.
+            HttpResponse<String> httpsGet = tlsClient.send(
+                    HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/ping")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, httpsGet.statusCode());
+            assertEquals("pong", httpsGet.body());
+
+            // 4. Real HTTPS POST with body on the exact same port succeeds.
+            HttpResponse<String> httpsPost = tlsClient.send(
+                    HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/echo"))
+                            .POST(HttpRequest.BodyPublishers.ofString("hello-https"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, httpsPost.statusCode());
+            assertEquals("echo:hello-https", httpsPost.body());
         } finally {
             context.close();
         }

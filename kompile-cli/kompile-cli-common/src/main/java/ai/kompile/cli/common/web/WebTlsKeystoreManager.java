@@ -253,6 +253,7 @@ public final class WebTlsKeystoreManager {
     public static final String COMPANION_HTTPS_PASSWORD_PROPERTY = "kompile.web.ssl.key-store-password";
     public static final String COMPANION_HTTPS_ALIAS_PROPERTY = "kompile.web.ssl.key-alias";
     public static final String COMPANION_HTTPS_REDIRECT_PROPERTY = "kompile.web.https-redirect-remote";
+    public static final String DUAL_PROTOCOL_PRIMARY_PROPERTY = "kompile.web.dual-protocol-primary";
 
     /**
      * Returns the default loopback-only HTTP companion port for a given HTTPS port

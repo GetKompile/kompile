@@ -435,6 +435,7 @@ public class KompileTomcatAutoConfiguration {
 
             factory.addConnectorCustomizers(primaryConnector::set);
             configurePrimaryTlsAutoRedirect(factory);
+            configurePrimaryDualProtocolConnector(factory);
             configureOptionalLoopbackHttpConnector(factory);
             configureOptionalHttpRedirectConnector(factory);
             configureOptionalCompanionHttpsConnector(factory);
@@ -452,6 +453,47 @@ public class KompileTomcatAutoConfiguration {
             }
             factory.setProtocol(AutoRedirectHttp11NioProtocol.class.getName());
             log.debug("Enabled same-port HTTP->HTTPS 308 auto-redirect on primary TLS connector");
+        }
+
+        private void configurePrimaryDualProtocolConnector(TomcatServletWebServerFactory factory) {
+            boolean primarySsl = Boolean.parseBoolean(environment.getProperty("server.ssl.enabled", "false"));
+            if (primarySsl) {
+                return;
+            }
+            boolean productMode = Boolean.parseBoolean(environment.getProperty("kompile.product-chat.enabled", "false"));
+            if (productMode) {
+                return;
+            }
+            boolean enabled = Boolean.parseBoolean(
+                    environment.getProperty(WebTlsKeystoreManager.DUAL_PROTOCOL_PRIMARY_PROPERTY, "true"));
+            if (!enabled) {
+                return;
+            }
+            String keystoreFile = environment.getProperty(WebTlsKeystoreManager.COMPANION_HTTPS_KEYSTORE_PROPERTY, "");
+            if (keystoreFile.isBlank() || !Files.isRegularFile(Path.of(keystoreFile))) {
+                return;
+            }
+            String password = environment.getProperty(
+                    WebTlsKeystoreManager.COMPANION_HTTPS_PASSWORD_PROPERTY,
+                    WebTlsKeystoreManager.WEB_TLS_KEYSTORE_PASSWORD);
+            String alias = environment.getProperty(
+                    WebTlsKeystoreManager.COMPANION_HTTPS_ALIAS_PROPERTY,
+                    WebTlsKeystoreManager.WEB_TLS_KEY_ALIAS);
+            String keystoreAbsPath = Path.of(keystoreFile).toAbsolutePath().toString();
+            factory.setProtocol(DualProtocolHttp11NioProtocol.class.getName());
+            factory.addConnectorCustomizers(connector -> {
+                connector.setProperty("SSLEnabled", "true");
+                SSLHostConfig sslHostConfig = new SSLHostConfig();
+                SSLHostConfigCertificate cert = new SSLHostConfigCertificate(
+                        sslHostConfig, SSLHostConfigCertificate.Type.UNDEFINED);
+                cert.setCertificateKeystoreFile(keystoreAbsPath);
+                cert.setCertificateKeystoreType("PKCS12");
+                cert.setCertificateKeystorePassword(password);
+                cert.setCertificateKeyAlias(alias);
+                sslHostConfig.addCertificate(cert);
+                connector.addSslHostConfig(sslHostConfig);
+            });
+            log.info("Enabled same-port dual-protocol HTTP+HTTPS on primary connector (keystore {})", keystoreAbsPath);
         }
 
         private void configureOptionalHttpRedirectConnector(TomcatServletWebServerFactory factory) {

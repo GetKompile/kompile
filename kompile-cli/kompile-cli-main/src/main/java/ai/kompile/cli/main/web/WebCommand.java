@@ -1156,13 +1156,13 @@ public class WebCommand implements Callable<Integer> {
             }
         } else {
             int companionHttpsPort = WebTlsKeystoreManager.defaultCompanionHttpsPort(port);
-            System.out.println("  TLS:     dual-stack (HTTP on :" + port + ", companion HTTPS on :" + companionHttpsPort + " — no forced redirect) — " + trustLabel);
+            System.out.println("  TLS:     same-port dual-protocol HTTP+HTTPS on :" + port + " (plus HTTPS :" + companionHttpsPort + ", no forced redirect) — " + trustLabel);
             System.out.println("  Local:   http://localhost:" + port + "  (zero-warning localhost SecureContext)");
             if (tls.primaryHost() != null && !tls.primaryHost().isBlank() && !"localhost".equalsIgnoreCase(tls.primaryHost())) {
-                System.out.println("  HTTPS:   https://" + tls.primaryHost() + ":" + companionHttpsPort
+                System.out.println("  HTTPS:   https://" + tls.primaryHost() + ":" + port
                         + "  (browser-trusted SecureContext for WebGPU)");
             } else {
-                System.out.println("  HTTPS:   https://localhost:" + companionHttpsPort);
+                System.out.println("  HTTPS:   https://localhost:" + port);
             }
         }
         if (tls.mode() == WebTlsKeystoreManager.TlsMode.LOCAL_CA) {
