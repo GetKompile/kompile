@@ -81,16 +81,16 @@ public final class McpCommand implements Callable<Integer> {
                 description = "Stdio command and arguments, or one HTTP/SSE URL. Use -- before command flags.")
         List<String> targetAndArgs = new ArrayList<>();
 
-        @CommandLine.Option(names = {"--transport", "-t"}, defaultValue = "stdio",
-                description = "Transport: stdio, http, or sse (default: stdio).")
+        @CommandLine.Option(names = {"--transport", "-t"},
+                description = "Transport: stdio, http, or sse (default: http for http(s) URLs, otherwise stdio).")
         String transport;
 
         @CommandLine.Option(names = {"--env", "-e"}, paramLabel = "KEY=VALUE",
                 description = "Environment entry for a stdio server; repeatable. Prefer VALUE=$ENV_VAR for secrets.")
         List<String> environment = new ArrayList<>();
 
-        @CommandLine.Option(names = {"--header", "-H"}, paramLabel = "NAME=VALUE",
-                description = "HTTP header; repeatable. Prefer --header-env for secrets.")
+        @CommandLine.Option(names = {"--header", "-H"}, paramLabel = "NAME: VALUE",
+                description = "HTTP header (NAME: VALUE or NAME=VALUE); repeatable. Prefer --header-env for secrets.")
         List<String> headers = new ArrayList<>();
 
         @CommandLine.Option(names = "--header-env", paramLabel = "NAME=ENV_VAR",
@@ -136,7 +136,7 @@ public final class McpCommand implements Callable<Integer> {
         @Override
         public Integer call() {
             try {
-                McpConfigStore.Transport selectedTransport = parseTransport(transport);
+                McpConfigStore.Transport selectedTransport = resolveTransport(transport, targetAndArgs);
                 ObjectNode config = buildConfig(selectedTransport);
                 store().put(name, config, scope(), replace);
                 System.out.println((replace ? "Configured" : "Installed") + " MCP server '"
@@ -145,6 +145,10 @@ public final class McpCommand implements Callable<Integer> {
                 System.out.println("Restart active chat/passthrough sessions to load the server.");
                 if (selectedTransport == McpConfigStore.Transport.STDIO) {
                     System.out.println("The configured command is launched on first use; package managers such as npx/uvx perform their normal installation then.");
+                } else if (headers.isEmpty() && environmentHeaders.isEmpty()
+                        && (bearerTokenEnvironmentVariable == null
+                        || bearerTokenEnvironmentVariable.isBlank())) {
+                    System.out.println("If this server uses OAuth, run: kompile mcp auth login " + name);
                 }
                 return 0;
             } catch (Exception e) {
@@ -185,7 +189,7 @@ public final class McpCommand implements Callable<Integer> {
                 }
                 validateUrl(targetAndArgs.get(0));
                 config.put("url", targetAndArgs.get(0));
-                putMap(config, "headers", parsePairs(headers, "header"));
+                putMap(config, "headers", parseHeaders(headers));
                 putMap(config, "envHeaders", parsePairs(environmentHeaders, "header environment"));
                 if (bearerTokenEnvironmentVariable != null
                         && !bearerTokenEnvironmentVariable.isBlank()) {
@@ -479,6 +483,22 @@ public final class McpCommand implements Callable<Integer> {
         }
     }
 
+    private static McpConfigStore.Transport resolveTransport(String explicit, List<String> targetAndArgs) {
+        if (explicit != null && !explicit.isBlank()) {
+            return parseTransport(explicit);
+        }
+        if (targetAndArgs != null && targetAndArgs.size() == 1) {
+            String target = targetAndArgs.get(0);
+            if (target != null) {
+                String lower = target.trim().toLowerCase(Locale.ROOT);
+                if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                    return McpConfigStore.Transport.HTTP;
+                }
+            }
+        }
+        return McpConfigStore.Transport.STDIO;
+    }
+
     private static McpConfigStore.Transport parseTransport(String value) {
         return switch (value == null ? "stdio" : value.trim().toLowerCase(Locale.ROOT)) {
             case "stdio", "local" -> McpConfigStore.Transport.STDIO;
@@ -487,6 +507,42 @@ public final class McpCommand implements Callable<Integer> {
             default -> throw new IllegalArgumentException(
                     "Unsupported MCP transport '" + value + "'. Use stdio, http, or sse.");
         };
+    }
+
+    /**
+     * Parse HTTP headers in either standard {@code Name: Value} (matching curl and
+     * {@code claude mcp add --header}) or legacy {@code Name=Value} form.
+     */
+    private static Map<String, String> parseHeaders(List<String> entries) {
+        Map<String, String> result = new LinkedHashMap<>();
+        if (entries == null) return result;
+        for (String entry : entries) {
+            if (entry == null) {
+                throw new IllegalArgumentException("header entries must use NAME: VALUE or NAME=VALUE: null");
+            }
+            int colon = entry.indexOf(':');
+            int equals = entry.indexOf('=');
+            int separator;
+            boolean isColon;
+            if (colon > 0 && (equals < 0 || colon < equals)) {
+                separator = colon;
+                isColon = true;
+            } else if (equals > 0) {
+                separator = equals;
+                isColon = false;
+            } else {
+                throw new IllegalArgumentException(
+                        "header entries must use NAME: VALUE or NAME=VALUE: " + entry);
+            }
+            String name = entry.substring(0, separator).trim();
+            String value = entry.substring(separator + 1);
+            if (isColon) value = value.stripLeading();
+            if (name.isBlank()) {
+                throw new IllegalArgumentException("header name cannot be blank");
+            }
+            result.put(name, value);
+        }
+        return result;
     }
 
     private static Map<String, String> parsePairs(List<String> entries, String label) {
@@ -541,15 +597,17 @@ public final class McpCommand implements Callable<Integer> {
         if (entries == null) return;
         for (String entry : entries) {
             if (entry == null) continue;
-            int separator = entry.indexOf('=');
+            int colon = entry.indexOf(':');
+            int equals = entry.indexOf('=');
+            int separator = (colon > 0 && (equals < 0 || colon < equals)) ? colon : equals;
             if (separator <= 0) continue;
-            String name = entry.substring(0, separator).toUpperCase(Locale.ROOT);
-            String value = entry.substring(separator + 1);
+            String name = entry.substring(0, separator).trim().toUpperCase(Locale.ROOT);
+            String value = entry.substring(separator + 1).trim();
             boolean sensitive = name.contains("TOKEN") || name.contains("SECRET")
                     || name.contains("PASSWORD") || name.contains("KEY")
                     || name.contains("AUTH") || name.contains("CREDENTIAL");
-            boolean reference = value.startsWith("$")
-                    || (value.startsWith("%") && value.endsWith("%"));
+            boolean reference = value.contains("$")
+                    || (value.contains("%") && value.endsWith("%"));
             if (sensitive && !reference) {
                 System.err.println("Warning: " + name
                         + " appears to contain a literal secret. Prefer an environment reference.");

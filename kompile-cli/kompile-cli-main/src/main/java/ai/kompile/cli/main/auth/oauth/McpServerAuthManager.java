@@ -8,6 +8,7 @@ package ai.kompile.cli.main.auth.oauth;
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.auth.CredentialStore;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
@@ -15,9 +16,11 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * OAuth 2.1 client for arbitrary custom MCP servers.
@@ -33,24 +36,34 @@ import java.util.concurrent.TimeUnit;
  */
 public final class McpServerAuthManager {
     public static final String PROVIDER_PREFIX = "mcp-server-";
+    private static final String CALLBACK_PATH = "/mcp/oauth/callback";
     private static final long REFRESH_SKEW_MILLIS = TimeUnit.MINUTES.toMillis(5);
 
     private final CredentialStore store;
     private final OAuthSupport.HttpTransport http;
     private final String callbackHost;
     private final boolean httpsOnly;
+    private final Consumer<URI> browserOpener;
 
     public McpServerAuthManager(CredentialStore store) {
-        this(store, OAuthSupport.defaultTransport(), OAuthSupport.callbackHost(), true);
+        this(store, OAuthSupport.defaultTransport(), OAuthSupport.callbackHost(), true,
+                McpServerAuthManager::openBrowserBestEffort);
     }
 
     McpServerAuthManager(CredentialStore store, OAuthSupport.HttpTransport http,
                          String callbackHost, boolean httpsOnly) {
+        this(store, http, callbackHost, httpsOnly, uri -> { });
+    }
+
+    McpServerAuthManager(CredentialStore store, OAuthSupport.HttpTransport http,
+                         String callbackHost, boolean httpsOnly,
+                         Consumer<URI> browserOpener) {
         this.store = java.util.Objects.requireNonNull(store, "store");
         this.http = java.util.Objects.requireNonNull(http, "http");
         this.callbackHost = callbackHost == null || callbackHost.isBlank()
                 ? "127.0.0.1" : callbackHost.trim();
         this.httpsOnly = httpsOnly;
+        this.browserOpener = browserOpener == null ? uri -> { } : browserOpener;
     }
 
     public static String providerIdFor(String serverName) {
@@ -85,20 +98,31 @@ public final class McpServerAuthManager {
         if (refresh == null || refresh.isBlank()) {
             return credential.getAccess();
         }
-        String registrationEndpoint = credential.getMetadata("registrationEndpoint");
+        String tokenEndpoint = credential.getMetadata("tokenEndpoint");
         String clientId = credential.getMetadata("clientId");
-        if (clientId == null || clientId.isBlank() || registrationEndpoint == null) {
+        String clientSecret = credential.getMetadata("clientSecret");
+        String redirectUri = credential.getMetadata("redirectUri");
+        String resource = credential.getMetadata("resource");
+        String registrationEndpoint = credential.getMetadata("registrationEndpoint");
+        if (clientId == null || clientId.isBlank() || tokenEndpoint == null || tokenEndpoint.isBlank()) {
             return credential.getAccess();
         }
         try {
+            Map<String, String> fields = new LinkedHashMap<>();
+            fields.put("grant_type", "refresh_token");
+            fields.put("client_id", clientId);
+            fields.put("refresh_token", refresh);
+            if (clientSecret != null && !clientSecret.isBlank()) {
+                fields.put("client_secret", clientSecret);
+            }
+            if (resource != null && !resource.isBlank()) {
+                fields.put("resource", resource);
+            }
             OAuthSupport.Response response = http.send(new OAuthSupport.Request(
                     "POST",
-                    URI.create(registrationEndpoint),
+                    URI.create(tokenEndpoint),
                     Map.of("Content-Type", "application/x-www-form-urlencoded"),
-                    OAuthSupport.form(Map.of(
-                            "grant_type", "refresh_token",
-                            "client_id", clientId,
-                            "refresh_token", refresh))));
+                    OAuthSupport.form(fields)));
             OAuthSupport.requireSuccess(response, serverName + " token refresh");
             JsonNode body = OAuthSupport.json(response, serverName + " token refresh");
             String access = OAuthSupport.requiredText(body, "access_token",
@@ -111,8 +135,9 @@ public final class McpServerAuthManager {
                                     serverName + " token refresh"),
                             REFRESH_SKEW_MILLIS)
                     : Long.MAX_VALUE;
-            ManagedCredential refreshed = credential(serverName, access, nextRefresh,
-                    expires, clientId, registrationEndpoint);
+            ManagedCredential refreshed = credential(access, nextRefresh, expires,
+                    clientId, clientSecret, tokenEndpoint, registrationEndpoint,
+                    redirectUri, resource);
             store.put(providerId, refreshed);
             return access;
         } catch (InterruptedException e) {
@@ -124,16 +149,17 @@ public final class McpServerAuthManager {
 
     /**
      * Run the browser Authorization Code + PKCE flow against the server's
-     * authorization metadata. Discovers metadata relative to the server URL
-     * (falling back to {@code /.well-known/oauth-authorization-server} at the
-     * URL origin), registers a client when the metadata advertises a
-     * registration endpoint, and stores the resulting tokens.
+     * authorization metadata. Discovers RFC 9728 Protected Resource Metadata
+     * and RFC 8414 Authorization Server Metadata, registers a client when a
+     * registration endpoint is advertised (using the exact bound callback
+     * redirect URI), and stores the resulting tokens.
      */
     public ManagedCredential login(String serverName, String serverUrl,
                                    String scopeOverride, boolean manual,
                                    java.io.PrintStream out)
             throws IOException, InterruptedException {
-        JsonNode metadata = discoverAuthorizationMetadata(serverUrl);
+        DiscoveredMetadata discovered = discoverMetadata(serverUrl);
+        JsonNode metadata = discovered.authServer();
         String authorizationEndpoint = text(metadata, "authorization_endpoint");
         String tokenEndpoint = text(metadata, "token_endpoint");
         if (authorizationEndpoint == null || tokenEndpoint == null) {
@@ -141,55 +167,52 @@ public final class McpServerAuthManager {
                     + " did not include authorization/token endpoints");
         }
         String registrationEndpoint = text(metadata, "registration_endpoint");
-        String scope = scopeOverride != null && !scopeOverride.isBlank()
-                ? scopeOverride.trim()
-                : text(metadata, "scopes_supported") == null
-                        ? "mcp:read mcp:write"
-                        : String.join(" ", stringList(metadata, "scopes_supported"));
-
-        String clientId;
-        String clientSecret = null;
-        String stored = null;
-        ManagedCredential existing = store.read(providerIdFor(serverName));
-        if (existing != null && existing.getMetadata("clientId") != null) {
-            clientId = existing.getMetadata("clientId");
-            stored = registrationEndpoint;
-        } else if (registrationEndpoint != null) {
-            String previewRedirect = manual
-                    ? "http://127.0.0.1:1456" + "/mcp/oauth/callback/register"
-                    : "http://" + callbackHost + ":0/mcp/oauth/callback/register";
-            ObjectNode registration = registerClient(
-                    registrationEndpoint, serverName, previewRedirect, scope);
-            clientId = text(registration, "client_id");
-            clientSecret = text(registration, "client_secret");
-            if (clientId == null || clientId.isBlank()) {
-                throw new IOException("Dynamic client registration for " + serverName
-                        + " returned no client_id");
-            }
-        } else {
-            throw new IOException("Server " + serverUrl + " advertises no registration_endpoint"
-                    + " and no client is registered for '" + serverName
-                    + "'. Register a client manually or use --bearer-token-env-var.");
-        }
+        String scope = resolveScope(scopeOverride, discovered);
 
         OAuthSupport.Pkce pkce = OAuthSupport.generatePkce();
         String state = OAuthSupport.randomState();
-        String callbackPath = "/mcp/oauth/callback/" + OAuthSupport.randomPathToken();
         String redirectUri;
         OAuthSupport.CallbackServer callback = null;
         if (manual) {
-            redirectUri = "http://127.0.0.1:1456" + callbackPath;
+            redirectUri = "http://127.0.0.1:" + OAuthSupport.FIXED_CALLBACK_PORT + CALLBACK_PATH;
         } else {
             callback = OAuthSupport.CallbackServer.start(callbackHost, callbackHost,
-                    0, callbackPath, state);
+                    0, CALLBACK_PATH, state);
             redirectUri = callback.redirectUri().toString();
         }
         try {
+            String clientId;
+            String clientSecret = null;
+            ManagedCredential existing = store.read(providerIdFor(serverName));
+            boolean canReuseExisting = existing != null
+                    && existing.getMetadata("clientId") != null
+                    && !existing.getMetadata("clientId").isBlank()
+                    && (registrationEndpoint == null
+                            || redirectUri.equals(existing.getMetadata("redirectUri")));
+            if (canReuseExisting) {
+                clientId = existing.getMetadata("clientId");
+                clientSecret = existing.getMetadata("clientSecret");
+            } else if (registrationEndpoint != null) {
+                ObjectNode registration = registerClient(
+                        registrationEndpoint, serverName, redirectUri, scope);
+                clientId = text(registration, "client_id");
+                clientSecret = text(registration, "client_secret");
+                if (clientId == null || clientId.isBlank()) {
+                    throw new IOException("Dynamic client registration for " + serverName
+                            + " returned no client_id");
+                }
+            } else {
+                throw new IOException("Server " + serverUrl + " advertises no registration_endpoint"
+                        + " and no client is registered for '" + serverName
+                        + "'. Register a client manually or use --bearer-token-env-var.");
+            }
+
             URI authorizeUri = OAuthSupport.uriWithQuery(authorizationEndpoint, mapOf(
                     "response_type", "code",
                     "client_id", clientId,
                     "redirect_uri", redirectUri,
                     "scope", scope,
+                    "resource", discovered.resourceUri(),
                     "state", state,
                     "code_challenge", pkce.challenge(),
                     "code_challenge_method", "S256"));
@@ -203,14 +226,16 @@ public final class McpServerAuthManager {
                         .readLine();
                 OAuthSupport.AuthorizationInput input =
                         OAuthSupport.parseAuthorizationInput(line);
-                return exchangeAndStore(serverName, tokenEndpoint, clientId, clientSecret,
-                        input.code(), pkce.verifier(), redirectUri, registrationEndpoint, stored);
+                return exchangeAndStore(serverName, tokenEndpoint, registrationEndpoint,
+                        clientId, clientSecret, input.code(), pkce.verifier(),
+                        redirectUri, discovered.resourceUri());
             }
+            browserOpener.accept(authorizeUri);
             OAuthSupport.AuthorizationInput authorization =
                     callback.await(java.time.Duration.ofMinutes(5));
-            return exchangeAndStore(serverName, tokenEndpoint, clientId, clientSecret,
-                    authorization.code(), pkce.verifier(), redirectUri,
-                    registrationEndpoint, stored);
+            return exchangeAndStore(serverName, tokenEndpoint, registrationEndpoint,
+                    clientId, clientSecret, authorization.code(), pkce.verifier(),
+                    redirectUri, discovered.resourceUri());
         } finally {
             if (callback != null) callback.close();
         }
@@ -223,9 +248,9 @@ public final class McpServerAuthManager {
     }
 
     private ManagedCredential exchangeAndStore(
-            String serverName, String tokenEndpoint, String clientId, String clientSecret,
-            String code, String verifier, String redirectUri, String registrationEndpoint,
-            String fallbackRegistrationEndpoint) throws IOException, InterruptedException {
+            String serverName, String tokenEndpoint, String registrationEndpoint,
+            String clientId, String clientSecret, String code, String verifier,
+            String redirectUri, String resource) throws IOException, InterruptedException {
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("grant_type", "authorization_code");
         fields.put("client_id", clientId);
@@ -234,6 +259,9 @@ public final class McpServerAuthManager {
         fields.put("redirect_uri", redirectUri);
         if (clientSecret != null && !clientSecret.isBlank()) {
             fields.put("client_secret", clientSecret);
+        }
+        if (resource != null && !resource.isBlank()) {
+            fields.put("resource", resource);
         }
         OAuthSupport.Response response = http.send(new OAuthSupport.Request(
                 "POST", URI.create(tokenEndpoint),
@@ -248,43 +276,98 @@ public final class McpServerAuthManager {
                 ? OAuthSupport.expiryFromNow(OAuthSupport.requiredPositiveLong(
                         body, "expires_in", serverName + " token exchange"), REFRESH_SKEW_MILLIS)
                 : Long.MAX_VALUE;
-        ManagedCredential credential = credential(serverName, access,
-                refresh == null ? "" : refresh, expires, clientId,
-                registrationEndpoint != null ? registrationEndpoint : fallbackRegistrationEndpoint);
+        ManagedCredential credential = credential(access,
+                refresh == null ? "" : refresh, expires, clientId, clientSecret,
+                tokenEndpoint, registrationEndpoint, redirectUri, resource);
         store.put(providerIdFor(serverName), credential);
         return credential;
     }
 
-    private JsonNode discoverAuthorizationMetadata(String serverUrl) throws IOException {
-        // Try the well-known at the server origin first, then under the URL path,
-        // per RFC 9728 resource metadata followed by RFC 8414 authorization metadata.
+    private record DiscoveredMetadata(
+            JsonNode authServer, List<String> resourceScopes, String resourceUri) {
+    }
+
+    private static String resolveScope(String scopeOverride, DiscoveredMetadata discovered) {
+        if (scopeOverride != null && !scopeOverride.isBlank()) {
+            return scopeOverride.trim();
+        }
+        if (discovered.resourceScopes() != null && !discovered.resourceScopes().isEmpty()) {
+            return String.join(" ", discovered.resourceScopes());
+        }
+        List<String> asScopes = stringList(discovered.authServer(), "scopes_supported");
+        if (!asScopes.isEmpty()) {
+            return String.join(" ", asScopes);
+        }
+        return null;
+    }
+
+    private DiscoveredMetadata discoverMetadata(String serverUrl) throws IOException {
         URI uri = URI.create(serverUrl);
         String origin = uri.getScheme() + "://" + uri.getRawAuthority();
-        String[] candidates = {
-                origin + "/.well-known/oauth-authorization-server",
-                origin + "/.well-known/openid-configuration",
-                origin + (uri.getRawPath() == null ? "" : stripTrailingSlash(uri.getRawPath()))
-                        + "/.well-known/oauth-authorization-server"
-        };
+        String rawPath = uri.getRawPath() == null ? "" : stripTrailingSlash(uri.getRawPath());
+        if ("/".equals(rawPath)) rawPath = "";
+
         IOException lastFailure = null;
-        for (String candidate : candidates) {
+        // 1. RFC 9728 Protected Resource Metadata (path-scoped first, then origin root).
+        List<String> prmCandidates = new java.util.ArrayList<>();
+        if (!rawPath.isEmpty()) {
+            prmCandidates.add(origin + "/.well-known/oauth-protected-resource" + rawPath);
+        }
+        prmCandidates.add(origin + "/.well-known/oauth-protected-resource");
+
+        for (String candidate : prmCandidates) {
+            try {
+                OAuthSupport.Response response = http.send(
+                        new OAuthSupport.Request("GET", URI.create(candidate), Map.of(), null));
+                if (response.success()) {
+                    JsonNode prm = OAuthSupport.json(response, "protected resource metadata");
+                    String authorizationServer = firstString(prm, "authorization_servers");
+                    if (authorizationServer != null) {
+                        JsonNode asMeta = fetchAuthorizationServerMetadata(authorizationServer);
+                        if (asMeta != null) {
+                            return new DiscoveredMetadata(
+                                    asMeta,
+                                    stringList(prm, "scopes_supported"),
+                                    text(prm, "resource"));
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                lastFailure = e;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted during MCP protected resource discovery", e);
+            }
+        }
+
+        // 2. Fallback: RFC 8414 / OIDC authorization server metadata directly on the server.
+        List<String> asCandidates = new java.util.ArrayList<>();
+        if (!rawPath.isEmpty()) {
+            asCandidates.add(origin + "/.well-known/oauth-authorization-server" + rawPath);
+        }
+        asCandidates.add(origin + "/.well-known/oauth-authorization-server");
+        asCandidates.add(origin + "/.well-known/openid-configuration");
+        if (!rawPath.isEmpty()) {
+            asCandidates.add(origin + rawPath + "/.well-known/oauth-authorization-server");
+        }
+
+        for (String candidate : asCandidates) {
             try {
                 OAuthSupport.Response response = http.send(
                         new OAuthSupport.Request("GET", URI.create(candidate), Map.of(), null));
                 if (response.success()) {
                     JsonNode body = OAuthSupport.json(response, "authorization metadata");
-                    if (body.has("authorization_endpoint")) return body;
-                    // Resource metadata (RFC 9728) points at the authorization server.
-                    String authorizationServer = text(body, "authorization_servers") != null
-                            ? firstString(body, "authorization_servers") : null;
+                    if (body.has("authorization_endpoint")) {
+                        return new DiscoveredMetadata(body, List.of(), null);
+                    }
+                    String authorizationServer = firstString(body, "authorization_servers");
                     if (authorizationServer != null) {
-                        OAuthSupport.Response asResponse = http.send(new OAuthSupport.Request(
-                                "GET",
-                                URI.create(stripTrailingSlash(authorizationServer)
-                                        + "/.well-known/oauth-authorization-server"),
-                                Map.of(), null));
-                        if (asResponse.success()) {
-                            return OAuthSupport.json(asResponse, "authorization metadata");
+                        JsonNode asMeta = fetchAuthorizationServerMetadata(authorizationServer);
+                        if (asMeta != null) {
+                            return new DiscoveredMetadata(
+                                    asMeta,
+                                    stringList(body, "scopes_supported"),
+                                    text(body, "resource"));
                         }
                     }
                 }
@@ -299,16 +382,49 @@ public final class McpServerAuthManager {
                 + (lastFailure == null ? "" : ": " + lastFailure.getMessage()), lastFailure);
     }
 
+    private JsonNode fetchAuthorizationServerMetadata(String authorizationServer)
+            throws IOException, InterruptedException {
+        URI asUri = URI.create(stripTrailingSlash(authorizationServer));
+        String asOrigin = asUri.getScheme() + "://" + asUri.getRawAuthority();
+        String asPath = asUri.getRawPath() == null ? "" : stripTrailingSlash(asUri.getRawPath());
+        if ("/".equals(asPath)) asPath = "";
+
+        List<String> candidates = new java.util.ArrayList<>();
+        if (!asPath.isEmpty()) {
+            candidates.add(asOrigin + "/.well-known/oauth-authorization-server" + asPath);
+            candidates.add(asOrigin + "/.well-known/openid-configuration" + asPath);
+            candidates.add(asOrigin + asPath + "/.well-known/openid-configuration");
+        }
+        candidates.add(asOrigin + "/.well-known/oauth-authorization-server");
+        candidates.add(asOrigin + "/.well-known/openid-configuration");
+
+        for (String candidate : candidates) {
+            OAuthSupport.Response response = http.send(
+                    new OAuthSupport.Request("GET", URI.create(candidate), Map.of(), null));
+            if (response.success()) {
+                JsonNode body = OAuthSupport.json(response, "authorization metadata");
+                if (body.has("authorization_endpoint")) {
+                    return body;
+                }
+            }
+        }
+        return null;
+    }
+
     private ObjectNode registerClient(String registrationEndpoint, String serverName,
                                       String redirectUri, String scope)
             throws IOException, InterruptedException {
         ObjectNode request = OAuthSupport.MAPPER.createObjectNode();
         request.put("client_name", "Kompile CLI (" + serverName + ")");
         request.putArray("redirect_uris").add(redirectUri);
-        request.put("grant_types", "authorization_code refresh_token");
-        request.put("response_types", "code");
+        ArrayNode grantTypes = request.putArray("grant_types");
+        grantTypes.add("authorization_code");
+        grantTypes.add("refresh_token");
+        request.putArray("response_types").add("code");
         request.put("token_endpoint_auth_method", "none");
-        request.put("scope", scope);
+        if (scope != null && !scope.isBlank()) {
+            request.put("scope", scope);
+        }
         OAuthSupport.Response response = http.send(new OAuthSupport.Request(
                 "POST", URI.create(registrationEndpoint),
                 Map.of("Content-Type", "application/json"),
@@ -319,12 +435,37 @@ public final class McpServerAuthManager {
     }
 
     private static ManagedCredential credential(
-            String serverName, String access, String refresh, long expires,
-            String clientId, String registrationEndpoint) {
+            String access, String refresh, long expires, String clientId,
+            String clientSecret, String tokenEndpoint, String registrationEndpoint,
+            String redirectUri, String resource) {
         Map<String, String> metadata = new LinkedHashMap<>();
-        if (clientId != null) metadata.put("clientId", clientId);
-        if (registrationEndpoint != null) metadata.put("registrationEndpoint", registrationEndpoint);
+        if (clientId != null && !clientId.isBlank()) metadata.put("clientId", clientId);
+        if (clientSecret != null && !clientSecret.isBlank()) metadata.put("clientSecret", clientSecret);
+        if (tokenEndpoint != null && !tokenEndpoint.isBlank()) metadata.put("tokenEndpoint", tokenEndpoint);
+        if (registrationEndpoint != null && !registrationEndpoint.isBlank()) {
+            metadata.put("registrationEndpoint", registrationEndpoint);
+        }
+        if (redirectUri != null && !redirectUri.isBlank()) metadata.put("redirectUri", redirectUri);
+        if (resource != null && !resource.isBlank()) metadata.put("resource", resource);
         return ManagedCredential.oauth(access, refresh, expires, metadata);
+    }
+
+    private static void openBrowserBestEffort(URI uri) {
+        if (uri == null) return;
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        ProcessBuilder pb;
+        if (os.contains("mac")) {
+            pb = new ProcessBuilder("open", uri.toString());
+        } else if (os.contains("win")) {
+            pb = new ProcessBuilder("cmd", "/c", "start", "", uri.toString());
+        } else {
+            pb = new ProcessBuilder("xdg-open", uri.toString());
+        }
+        try {
+            pb.redirectErrorStream(true).start();
+        } catch (IOException ignored) {
+            // Headless environment or missing browser helper; the URL is already printed.
+        }
     }
 
     private static String stripTrailingSlash(String value) {

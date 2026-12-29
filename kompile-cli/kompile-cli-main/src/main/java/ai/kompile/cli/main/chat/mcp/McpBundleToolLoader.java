@@ -414,14 +414,23 @@ public final class McpBundleToolLoader implements AutoCloseable {
                 throw new IOException("Product play requires a private stdio MCP child; shared transports are not enabled");
             }
             Map<String, String> headers = httpHeaders(config);
-            String storedToken = productPolicy == null ? storedAccessToken(serverId) : null;
-            if (storedToken != null && transport != McpConfigStore.Transport.STDIO) {
-                headers.put("Authorization", "Bearer " + storedToken);
+            boolean hasExplicitAuth = headers.keySet().stream()
+                    .anyMatch(name -> "authorization".equalsIgnoreCase(name));
+            McpStreamableHttpClient.TokenSupplier tokenSupplier = null;
+            if (productPolicy == null && transport != McpConfigStore.Transport.STDIO && !hasExplicitAuth) {
+                if (transport == McpConfigStore.Transport.HTTP) {
+                    tokenSupplier = () -> storedAccessToken(serverId);
+                } else {
+                    String storedToken = storedAccessToken(serverId);
+                    if (storedToken != null) {
+                        headers.put("Authorization", "Bearer " + storedToken);
+                    }
+                }
             }
             client = switch (transport) {
                 case HTTP -> new HttpEndpoint(new McpStreamableHttpClient(
                         mapper, McpConfigStore.endpointOf(config),
-                        headers, timeoutSeconds));
+                        headers, tokenSupplier, timeoutSeconds));
                 case SSE -> {
                     if (!headers.isEmpty()) {
                         throw new IOException("legacy SSE headers are not supported; use --transport http");

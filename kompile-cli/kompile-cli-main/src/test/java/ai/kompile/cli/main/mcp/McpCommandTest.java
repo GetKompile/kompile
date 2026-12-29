@@ -203,6 +203,30 @@ class McpCommandTest {
         });
     }
 
+    @Test
+    void infersHttpTransportFromUrlAndAcceptsColonStyleHeaders() throws Exception {
+        withIsolatedHome(() -> {
+            Path workspace = Files.createDirectories(tempDir.resolve("colon-http-workspace"));
+            CommandLine cli = new CommandLine(new McpCommand());
+
+            assertEquals(0, cli.execute("add", "--work-dir", workspace.toString(),
+                    "--scope", "user",
+                    "--header", "Authorization: Bearer $POSTHOG_PERSONAL_API_KEY",
+                    "--header", "x-posthog-read-only: true",
+                    "posthog", "https://mcp.posthog.com/mcp"));
+
+            Path userConfig = tempDir.resolve("home/.kompile/config/mcp-servers.json");
+            JsonNode server = mapper.readTree(userConfig.toFile())
+                    .path("mcpServers").path("posthog");
+            assertEquals("http", server.path("type").asText());
+            assertEquals("https://mcp.posthog.com/mcp", server.path("url").asText());
+            assertEquals("Bearer $POSTHOG_PERSONAL_API_KEY",
+                    server.path("headers").path("Authorization").asText());
+            assertEquals("true",
+                    server.path("headers").path("x-posthog-read-only").asText());
+        });
+    }
+
     private static void assertNull(Object value) throws AssertionError {
         if (value != null) {
             throw new AssertionError("expected null but was: " + value);

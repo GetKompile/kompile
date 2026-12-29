@@ -43,10 +43,16 @@ final class McpStreamableHttpClient implements AutoCloseable {
             "accept", "content-type", "content-length", "host",
             "mcp-session-id", "mcp-protocol-version");
 
+    @FunctionalInterface
+    interface TokenSupplier {
+        String get() throws IOException;
+    }
+
     private final ObjectMapper mapper;
     private final HttpClient httpClient;
     private final URI endpoint;
     private final Map<String, String> headers;
+    private final TokenSupplier bearerTokenSupplier;
     private final Duration timeout;
     private final AtomicLong nextId = new AtomicLong(1L);
     private final ExecutorService bodyReaders = Executors.newCachedThreadPool(runnable -> {
@@ -60,6 +66,12 @@ final class McpStreamableHttpClient implements AutoCloseable {
 
     McpStreamableHttpClient(ObjectMapper mapper, String url,
                             Map<String, String> headers, long timeoutSeconds) throws IOException {
+        this(mapper, url, headers, null, timeoutSeconds);
+    }
+
+    McpStreamableHttpClient(ObjectMapper mapper, String url,
+                            Map<String, String> headers, TokenSupplier bearerTokenSupplier,
+                            long timeoutSeconds) throws IOException {
         this.mapper = mapper;
         try {
             this.endpoint = URI.create(url);
@@ -76,6 +88,7 @@ final class McpStreamableHttpClient implements AutoCloseable {
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
         this.headers = headers == null ? Map.of() : Map.copyOf(headers);
+        this.bearerTokenSupplier = bearerTokenSupplier;
     }
 
     void initialize() throws IOException, InterruptedException {
@@ -347,13 +360,25 @@ final class McpStreamableHttpClient implements AutoCloseable {
         return candidate;
     }
 
-    private void addHeaders(HttpRequest.Builder builder) {
-        headers.forEach((name, value) -> {
+    private void addHeaders(HttpRequest.Builder builder) throws IOException {
+        boolean hasAuthorization = false;
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            String name = entry.getKey();
+            String value = entry.getValue();
             if (name != null && value != null
                     && !MANAGED_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
+                if ("authorization".equalsIgnoreCase(name)) {
+                    hasAuthorization = true;
+                }
                 builder.header(name, value);
             }
-        });
+        }
+        if (!hasAuthorization && bearerTokenSupplier != null) {
+            String token = bearerTokenSupplier.get();
+            if (token != null && !token.isBlank()) {
+                builder.header("Authorization", "Bearer " + token);
+            }
+        }
         if (sessionId != null && !sessionId.isBlank()) {
             builder.header("Mcp-Session-Id", sessionId);
         }
