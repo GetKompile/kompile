@@ -236,7 +236,10 @@ public class KompileTomcatAutoConfiguration {
                 return false;
             }
             String host = extractRequestHost(req);
-            return host != null && !host.isBlank() && !isLoopbackHost(host);
+            return host != null
+                    && !host.isBlank()
+                    && !isLoopbackHost(host)
+                    && !isIpLiteralOrMdnsHost(host);
         }
 
         static String extractRequestHost(HttpServletRequest req) {
@@ -253,6 +256,32 @@ public class KompileTomcatAutoConfiguration {
                 return colon >= 0 ? trimmed.substring(0, colon) : trimmed;
             }
             return req.getServerName();
+        }
+
+        private static boolean isIpLiteralOrMdnsHost(String host) {
+            String lower = host.trim().toLowerCase(Locale.ROOT);
+            if (lower.startsWith("[") && lower.endsWith("]")) {
+                lower = lower.substring(1, lower.length() - 1);
+            }
+            if (lower.isEmpty()) {
+                return false;
+            }
+            if (lower.indexOf(':') >= 0) {
+                return true;
+            }
+            if (lower.endsWith(".local")) {
+                return true;
+            }
+            boolean hasDot = false;
+            for (int i = 0; i < lower.length(); i++) {
+                char c = lower.charAt(i);
+                if (c == '.') {
+                    hasDot = true;
+                } else if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+            return hasDot;
         }
 
         private static boolean isLoopbackHost(String host) {

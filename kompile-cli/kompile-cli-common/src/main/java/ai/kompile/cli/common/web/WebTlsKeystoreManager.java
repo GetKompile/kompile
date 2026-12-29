@@ -289,7 +289,7 @@ public final class WebTlsKeystoreManager {
                 "--" + COMPANION_HTTPS_KEYSTORE_PROPERTY + "=" + tls.keystorePath().toAbsolutePath(),
                 "--" + COMPANION_HTTPS_PASSWORD_PROPERTY + "=" + tls.password(),
                 "--" + COMPANION_HTTPS_ALIAS_PROPERTY + "=" + tls.alias(),
-                "--" + COMPANION_HTTPS_REDIRECT_PROPERTY + "=true");
+                "--" + COMPANION_HTTPS_REDIRECT_PROPERTY + "=false");
     }
 
     public static List<String> buildTlsAppArgs(WebTlsConfig tls) {

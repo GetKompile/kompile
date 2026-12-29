@@ -46,7 +46,23 @@ class KompileRemoteHttpsRedirectFilterTest {
     }
 
     @Test
-    void remoteLanAndTailscaleHttpRequestsRedirectToCompanionHttps() throws Exception {
+    void lanIpLiteralsAndMdnsHostsPassThroughWithoutRedirect() throws Exception {
+        KompileTomcatAutoConfiguration.RemoteHttpsRedirectFilter filter =
+                new KompileTomcatAutoConfiguration.RemoteHttpsRedirectFilter(8443);
+
+        for (String host : new String[]{"192.168.1.194:8081", "10.0.0.5:8081", "[fd00::1]:8081", "fedora.local:8081"}) {
+            HttpServletRequest req = fakeRequest("GET", "http", false, "/", null, Map.of("host", host));
+            ResponseCapture cap = new ResponseCapture();
+            AtomicBoolean passed = new AtomicBoolean(false);
+
+            filter.doFilter(req, cap.proxy(), (r, s) -> passed.set(true));
+            assertTrue(passed.get(), "IP literal / .local host must never redirect to mismatched HTTPS cert: " + host);
+            assertNull(cap.header("Location"));
+        }
+    }
+
+    @Test
+    void remoteDnsHttpRequestsRedirectToCompanionHttpsWhenEnabled() throws Exception {
         KompileTomcatAutoConfiguration.RemoteHttpsRedirectFilter filter =
                 new KompileTomcatAutoConfiguration.RemoteHttpsRedirectFilter(8443);
 
@@ -54,14 +70,14 @@ class KompileRemoteHttpsRedirectFilterTest {
                 "GET", "http", false,
                 "/api/agents/chat/sources/local-models/web-runner/app/",
                 "model=web%2Ftest",
-                Map.of("host", "192.168.1.194:8081"));
+                Map.of("host", "fedora.direct.getkompile.com:8081"));
         ResponseCapture cap = new ResponseCapture();
         AtomicBoolean passed = new AtomicBoolean(false);
 
         filter.doFilter(req, cap.proxy(), (r, s) -> passed.set(true));
-        assertFalse(passed.get(), "Remote LAN HTTP GET must redirect to HTTPS");
+        assertFalse(passed.get(), "Remote DNS HTTP GET redirects to HTTPS when filter is explicitly enabled");
         assertEquals(307, cap.status.get());
-        assertEquals("https://192.168.1.194:8443/api/agents/chat/sources/local-models/web-runner/app/?model=web%2Ftest",
+        assertEquals("https://fedora.direct.getkompile.com:8443/api/agents/chat/sources/local-models/web-runner/app/?model=web%2Ftest",
                 cap.header("Location"));
     }
 

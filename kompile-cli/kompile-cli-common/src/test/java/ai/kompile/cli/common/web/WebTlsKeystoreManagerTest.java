@@ -84,7 +84,7 @@ class WebTlsKeystoreManagerTest {
         assertEquals(8447, WebTlsKeystoreManager.defaultCompanionHttpsPort(8085));
         List<String> companionArgs = WebTlsKeystoreManager.buildCompanionHttpsAppArgs(tls, 8443);
         assertTrue(companionArgs.contains("--kompile.web.https-port=8443"));
-        assertTrue(companionArgs.contains("--kompile.web.https-redirect-remote=true"));
+        assertTrue(companionArgs.contains("--kompile.web.https-redirect-remote=false"));
 
         byte[] der = WebTlsKeystoreManager.buildDerCertificate(caCert);
         assertTrue(der.length > 256);
