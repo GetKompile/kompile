@@ -2478,6 +2478,12 @@
           </button>
         </div>
       </div>
+      <app-webgpu-setup-guide
+        *ngIf="browserWebGpuState?.status === 'error' && isInsecureWebGpuOrigin()"
+        [compact]="true"
+        [showRetry]="true"
+        (retry)="activateBrowserWebGpuModel(browserWebGpuModelId, true)">
+      </app-webgpu-setup-guide>
     </div>
 
     <!-- Chat configuration dock moved below the message composer -->
@@ -2551,6 +2557,12 @@
           </button>
         </div>
       </div>
+      <app-webgpu-setup-guide
+        *ngIf="browserWebGpuModelId && browserWebGpuState?.status === 'error' && isInsecureWebGpuOrigin()"
+        [compact]="true"
+        [showRetry]="true"
+        (retry)="activateBrowserWebGpuModel(browserWebGpuModelId, true)">
+      </app-webgpu-setup-guide>
 
       <div class="chat-active-local-bar" *ngIf="activeLocalServers.length > 0" data-testid="chat-active-local-model-bar">
         <div class="local-model-pill" *ngFor="let srv of activeLocalServers" data-testid="chat-active-local-model-pill">

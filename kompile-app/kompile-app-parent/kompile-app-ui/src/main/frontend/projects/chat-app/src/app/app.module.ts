@@ -96,6 +96,7 @@ import { ChatModelSelectorComponent } from './components/chat-model-selector/cha
 import { CostReportComponent } from './components/cost-report/cost-report.component';
 import { DashboardReportComponent } from './components/dashboard-report/dashboard-report.component';
 import { StickyBottomScrollDirective } from './components/unified-chat/sticky-bottom-scroll.directive';
+import { WebGpuSetupGuideComponent } from './components/webgpu-setup-guide/webgpu-setup-guide.component';
 
 /**
  * Root module of the Kompile chat app.
@@ -181,7 +182,8 @@ import { StickyBottomScrollDirective } from './components/unified-chat/sticky-bo
     ChatModelSelectorComponent,
     CostReportComponent,
     DashboardReportComponent,
-    StickyBottomScrollDirective
+    StickyBottomScrollDirective,
+    WebGpuSetupGuideComponent
   ],
   providers: [
     { provide: CURRENT_SERVICE_PERSONA, useValue: 'chat' },

@@ -60,7 +60,7 @@ import java.util.Set;
  *
  * <p>Gives any user who installs Kompile a real, browser-trusted Let's Encrypt wildcard certificate
  * ({@code *.<node-id>.direct.getkompile.com}) and private LAN {@code A} records
- * ({@code 192-168-1-194.<node-id>.direct.getkompile.com -> 192.168.1.194}) with zero domain
+ * ({@code <ip-dashes>.<node-id>.direct.getkompile.com -> <lan-ip>}) with zero domain
  * purchase, zero Cloudflare setup, zero Tailscale requirement, and zero local Root CA installs.
  * The node's TLS private key is generated locally and never leaves the user's machine.</p>
  */

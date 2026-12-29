@@ -612,6 +612,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.cdr.markForCheck();
   }
 
+  isInsecureWebGpuOrigin(): boolean {
+    return typeof window !== 'undefined' && window.isSecureContext === false;
+  }
+
   browserWebGpuRunnerUrl(modelId: string): string {
     const modelUrl = `/api/agents/chat/sources/local-models/web-runner/model?modelId=${encodeURIComponent(modelId)}`;
     return `/api/agents/chat/sources/local-models/web-runner/app/?model=${encodeURIComponent(modelUrl)}`;

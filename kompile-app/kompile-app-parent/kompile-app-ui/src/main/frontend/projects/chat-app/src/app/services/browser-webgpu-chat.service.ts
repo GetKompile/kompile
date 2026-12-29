@@ -365,11 +365,7 @@ export class BrowserWebGpuChatService {
     const origin = typeof window !== 'undefined' && window.location ? window.location.origin : 'this origin';
     const port = typeof window !== 'undefined' && window.location && window.location.port ? window.location.port : '8081';
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
-      const host = window.location?.host || `localhost:${port}`;
-      return `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on http://localhost, Chrome-trusted LAN origins, or HTTPS. `
-        + `Zero-cert options: run 'kompile web connect ${host}' (works in Firefox/Chrome/Safari via http://*.localhost), `
-        + `or run 'kompile web trust-browser ${origin}' (Chrome/Edge policy override), `
-        + `or start the server with 'kompile web start --acme-domain <domain>' for Let's Encrypt HTTPS.`;
+      return `WebGPU is blocked on plain HTTP (${origin}). Follow the quick setup guide below to allow this origin in your browser (15s), use a localhost tunnel, or open via HTTPS.`;
     }
     const gpu = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { gpu?: { requestAdapter?: (opts?: unknown) => Promise<unknown> } }).gpu

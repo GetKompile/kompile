@@ -50,6 +50,8 @@ import {
   LocalModelsStatusResponse
 } from '../sources-page/sources-page.service';
 
+import { WebGpuSetupGuideComponent } from '../webgpu-setup-guide/webgpu-setup-guide.component';
+
 @Component({
   selector: 'app-local-models-panel',
   standalone: true,
@@ -65,7 +67,8 @@ import {
     MatProgressBarModule,
     MatProgressSpinnerModule,
     MatSelectModule,
-    MatSnackBarModule
+    MatSnackBarModule,
+    WebGpuSetupGuideComponent
   ],
   templateUrl: './local-models-panel.component.html',
   styleUrls: ['./local-models-panel.component.css']
@@ -1734,16 +1737,17 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   currentOrigin(): string {
-    return typeof window !== 'undefined' && window.location ? window.location.origin : 'http://192.168.1.194:8081';
+    return typeof window !== 'undefined' && window.location ? window.location.origin : '';
   }
 
   connectCommand(): string {
-    const host = typeof window !== 'undefined' && window.location ? window.location.host : '192.168.1.194:8081';
-    return `kompile web connect ${host}`;
+    const host = typeof window !== 'undefined' && window.location ? window.location.host : '';
+    return host ? `kompile web connect ${host}` : 'kompile web connect <host:port>';
   }
 
   trustBrowserCommand(): string {
-    return `kompile web trust-browser ${this.currentOrigin()}`;
+    const origin = this.currentOrigin();
+    return origin ? `kompile web trust-browser ${origin}` : 'kompile web trust-browser <origin>';
   }
 
   showLocalCaTrustHelper(): boolean {

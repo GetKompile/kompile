@@ -2229,7 +2229,7 @@ public class WebCommand implements Callable<Integer> {
     public static class TrustBrowserCommand implements Callable<Integer> {
 
         @Parameters(arity = "0..*",
-                description = "Optional explicit origins or hosts (e.g. http://192.168.1.194:8081 192.168.1.174). Defaults to local LAN/Tailscale IPs + registered peers.")
+                description = "Optional explicit origins or hosts (e.g. http://<lan-ip>:8081). Defaults to local LAN/Tailscale IPs + registered peers.")
         private List<String> origins;
 
         @Option(names = {"--port", "-p"},

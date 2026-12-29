@@ -26,10 +26,12 @@ async function ensureInit() {
   if (window.isSecureContext === false) {
     gpuBadge.textContent = 'Insecure HTTP origin';
     gpuBadge.className = 'badge err';
+    const host = window.location?.host || `localhost:${port}`;
     throw new Error(
-      `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on HTTPS or http://localhost. `
-      + `Run 'kompile web --https' (or 'tailscale serve https / http://127.0.0.1:${port}'), open http://localhost:${port}, `
-      + `or allow ${origin} in chrome://flags/#unsafely-treat-insecure-origin-as-secure.`
+      `WebGPU blocked by insecure HTTP origin (${origin}): browsers only expose navigator.gpu on localhost, HTTPS, or an explicitly allowed origin. `
+      + `Fastest bypass (Chrome/Edge): open chrome://flags/#unsafely-treat-insecure-origin-as-secure -> Enable -> paste ${origin} -> Relaunch. `
+      + `Any browser (Firefox/Safari/Chrome): run 'kompile web connect ${host}' or 'ssh -L 18081:127.0.0.1:${port} <user>@${window.location?.hostname || '<host>'}' and open http://localhost:18081, `
+      + `or access Kompile through your HTTPS reverse-proxy gateway.`
     );
   }
   if (!navigator.gpu) {

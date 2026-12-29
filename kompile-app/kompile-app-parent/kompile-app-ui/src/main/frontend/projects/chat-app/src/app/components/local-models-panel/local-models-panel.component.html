@@ -48,24 +48,12 @@
     </div>
 
     <div *ngIf="tlsTrustPanelOpen && showLanWebGpuHelper()"
-         class="row-title drift-banner"
-         data-testid="local-models-trust-ca-panel">
-      <div class="small" style="display:flex;flex-direction:column;gap:8px;width:100%;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <span>
-            <strong>Enable LAN WebGPU with zero certificates:</strong>
-            Browsers require <code>http://localhost</code>, a Chrome policy override, or Let's Encrypt HTTPS for <code>navigator.gpu</code>.
-          </span>
-          <button mat-icon-button type="button" aria-label="Close LAN WebGPU help" (click)="tlsTrustPanelOpen = false">
-            <mat-icon>close</mat-icon>
-          </button>
-        </div>
-        <div class="muted" style="display:flex;flex-direction:column;gap:4px;">
-          <span><strong>Any browser (Firefox, Chrome, Safari) — zero certs:</strong> run <code>{{ connectCommand() }}</code> on your client to open <code>http://*.localhost</code></span>
-          <span><strong>Chrome / Edge direct LAN HTTP — zero certs:</strong> run <code>{{ trustBrowserCommand() }}</code> once (or add <code>{{ currentOrigin() }}</code> in <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>)</span>
-          <span><strong>All browsers &amp; phones (real Let's Encrypt HTTPS):</strong> start host with <code>kompile web start --acme-domain &lt;your-domain&gt;</code></span>
-        </div>
-      </div>
+         data-testid="local-models-trust-ca-panel"
+         style="margin-bottom: 12px;">
+      <app-webgpu-setup-guide
+        [dismissible]="true"
+        (dismissed)="tlsTrustPanelOpen = false">
+      </app-webgpu-setup-guide>
     </div>
 
     <div *ngIf="staleLoggingServers.length > 0"

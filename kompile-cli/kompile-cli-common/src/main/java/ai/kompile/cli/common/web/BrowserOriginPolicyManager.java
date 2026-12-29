@@ -225,7 +225,7 @@ public final class BrowserOriginPolicyManager {
         Objects.requireNonNull(homeDir, "homeDir");
         List<String> cleanOrigins = origins == null ? List.of() : List.copyOf(new LinkedHashSet<>(origins));
         if (cleanOrigins.isEmpty()) {
-            throw new IOException("No LAN/Tailscale HTTP origins found to trust. Pass explicit origins, e.g. http://192.168.1.194:8081");
+            throw new IOException("No LAN/Tailscale HTTP origins found to trust. Pass explicit origins, e.g. http://<host>:8081");
         }
         Map<String, String> manual = buildManualCommands(cleanOrigins);
         String policyJson = buildPolicyJson(cleanOrigins, null);
