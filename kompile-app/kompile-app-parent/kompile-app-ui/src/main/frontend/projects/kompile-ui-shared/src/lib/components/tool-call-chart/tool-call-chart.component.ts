@@ -293,8 +293,13 @@ function drawSeries(host: HTMLElement, view: SeriesView): void {
       .tickFormat(index => clip(view.labels[index], 12)).tickSizeOuter(0))
     .selectAll<SVGGElement, number>('.tick').append('title').text(index => view.labels[index]);
   const [bottom, top] = y.domain();
+  const useCompactAxis = Math.max(-bottom, top) >= 1000;
+  const axisFormat = d3.format(useCompactAxis ? '~s' : '~g');
   plot.append('g').attr('class', 'axis y')
-    .call(d3.axisLeft(y).ticks(4).tickFormat(d3.format(Math.max(-bottom, top) >= 1000 ? '~s' : '~g')));
+    .call(d3.axisLeft(y).ticks(4).tickFormat(d => {
+      const formatted = axisFormat(Number(d));
+      return useCompactAxis ? formatted.replace(/G$/, 'B') : formatted;
+    }));
   // The axes take the card's font rather than d3's sans-serif.
   plot.selectAll('.axis').attr('font-family', null).attr('font-size', null);
 }

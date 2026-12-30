@@ -129,17 +129,47 @@ public final class KompileGatewayAuthFilter implements Filter {
     }
 
     static boolean requiresGatewayAuth(HttpServletRequest req) {
-        if (hasHeader(req, "CF-Connecting-IP")
-                || hasHeader(req, "CF-Ray")
-                || hasHeader(req, "X-Forwarded-For")
-                || hasHeader(req, "X-Forwarded-Host")) {
+        if (hasHeader(req, "CF-Connecting-IP") || hasHeader(req, "CF-Ray")) {
             return true;
         }
         String host = KompileTomcatAutoConfiguration.RemoteHttpsRedirectFilter.extractRequestHost(req);
+        if (hasHeader(req, "X-Forwarded-For") || hasHeader(req, "X-Forwarded-Host")) {
+            // Tailscale Serve / private Tailnet proxies forward requests for *.ts.net hosts
+            // already authenticated by WireGuard; do not gate them behind a public tunnel token.
+            String forwardedHost = extractForwardedHost(req);
+            if (hasHeader(req, "Tailscale-User-Login")
+                    || (forwardedHost != null && isTailscaleHost(forwardedHost))
+                    || (host != null && isTailscaleHost(host))) {
+                return false;
+            }
+            return true;
+        }
         if (host == null || host.isBlank()) {
             return false;
         }
         return !isLocalOrLanHost(host);
+    }
+
+    private static String extractForwardedHost(HttpServletRequest req) {
+        String raw = req.getHeader("X-Forwarded-Host");
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        int comma = raw.indexOf(',');
+        String first = (comma >= 0 ? raw.substring(0, comma) : raw).trim();
+        int colon = first.startsWith("[") ? first.indexOf("]:") : first.indexOf(':');
+        if (colon > 0) {
+            first = first.startsWith("[") ? first.substring(0, colon + 1) : first.substring(0, colon);
+        }
+        return first;
+    }
+
+    private static boolean isTailscaleHost(String host) {
+        if (host == null || host.isBlank()) {
+            return false;
+        }
+        String lower = host.trim().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".ts.net");
     }
 
     static boolean isLocalOrLanHost(String host) {
@@ -150,6 +180,7 @@ public final class KompileGatewayAuthFilter implements Filter {
         if ("localhost".equals(lower)
                 || lower.endsWith(".localhost")
                 || lower.endsWith(".local")
+                || lower.endsWith(".ts.net")
                 || "127.0.0.1".equals(lower)
                 || "::1".equals(lower)
                 || "0:0:0:0:0:0:0:1".equals(lower)) {

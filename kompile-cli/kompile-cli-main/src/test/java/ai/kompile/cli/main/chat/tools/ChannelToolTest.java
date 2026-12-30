@@ -63,6 +63,14 @@ class ChannelToolTest {
                 "workstation.tail883e56.ts.net\n",
                 StandardCharsets.UTF_8);
         assertEquals("workstation.tail883e56.ts.net", ChannelTool.resolveRoutableWebHost(home, "fedora"));
+
+        // Even when local/ACME TLS keystores exist, Web Harness reply links stay plain http:// on :8081
+        Files.writeString(certsDir.resolve("kompile-web.p12"), "stub", StandardCharsets.UTF_8);
+        Files.writeString(certsDir.resolve("kompile-web-acme.p12"), "stub", StandardCharsets.UTF_8);
+        String httpUrlWithCerts = ChannelTool.buildWebHarnessReplyUrl(
+                home, "fedora", "kourier-ksc-12345678", home, "Digest");
+        assertTrue(httpUrlWithCerts.startsWith("http://workstation.tail883e56.ts.net:8081/#/chat?"),
+                httpUrlWithCerts);
     }
 
     @Test

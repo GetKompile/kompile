@@ -845,7 +845,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         }
       }
       this.registerSessionConfigOpener();
-      this.stickyScroll?.scrollIfPinned();
+      if (this.stickyScroll?.isPinned) {
+        this.stickyScroll.pinToBottom();
+      }
       if (!this.managedEmbedding && !this.harnessViewDestroyed && this.sessionChat
           && !this.workspaceTranscriptLoading && !this.isStreaming
           && !this.liveTranscriptSource) {
@@ -854,6 +856,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     } else {
       this.wasViewActiveForBudget = false;
       this.unregisterSessionConfigOpener();
+      if (this.liveTranscriptSource) {
+        this.closeLiveTranscriptStream();
+        if (!this.managedEmbedding && !this.harnessViewDestroyed && this.sessionChat && !this.isStreaming) {
+          this.scheduleTranscriptPoll(this.sessionChat.id, 12_000);
+        }
+      }
     }
   }
 
@@ -1780,13 +1788,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    */
   private checkAndLoadOlderMessages(): void {
     if (!this.conversationArea) return;
-    if (this.shouldScrollToBottom || this.workspaceTranscriptLoading || this.isStreaming || this.lifecycleBusy) return;
+    if (this.shouldScrollToBottom || this.scrollForcePin || this.workspaceTranscriptLoading || this.isStreaming || this.lifecycleBusy) return;
     if (!this.hasMoreAbove || this.isLoadingMore || this.messages.length === 0) return;
 
     const el = this.conversationArea.nativeElement;
+    if (el.clientHeight === 0) return;
     const scrollTop = el.scrollTop;
     const scrollHeight = el.scrollHeight;
     const clientHeight = el.clientHeight;
+    if (this.stickyScroll?.isPinned && scrollHeight > clientHeight + VIEWPORT_FILL_TOLERANCE_PX) {
+      return;
+    }
 
     // Track scroll direction
     if (scrollTop < this.lastScrollTop) {
@@ -2179,6 +2191,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   private attachLiveTranscriptStream(sessionId: string, dir: string, revision: number): void {
     if (this.managedEmbedding || this.harnessViewDestroyed || this.isStreaming
+        || this.viewActive === false
         || !this.sessionChat || this.sessionChat.id !== sessionId
         || typeof EventSource === 'undefined') {
       return;
@@ -2343,7 +2356,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
               && typeof this.agentChatService.discoverRun === 'function') {
             void this.discoverCurrentRun();
           }
-          if (typeof EventSource !== 'undefined') {
+          if (this.viewActive !== false && typeof EventSource !== 'undefined') {
             this.attachLiveTranscriptStream(sessionId, dir, revision);
             return;
           }
@@ -2397,7 +2410,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.transcriptMetadata = transcript.metadata;
     }
     const container = this.conversationArea?.nativeElement;
-    const wasNearBottom = !container
+    const wasPinned = this.shouldScrollToBottom
+      || this.scrollForcePin
+      || Boolean(this.stickyScroll?.isPinned)
+      || !container
+      || container.clientHeight === 0
       || (container.scrollHeight - container.scrollTop - container.clientHeight) < 80;
     const prevScrollTop = container ? container.scrollTop : 0;
 
@@ -2442,11 +2459,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.currentSession.messages = [...this.messages];
       this.currentSession.messageCount = totalTurns;
     }
-    if (wasNearBottom) {
+    if (wasPinned) {
       this.shouldScrollToBottom = true;
     }
     this.cdr.markForCheck();
-    if (container && !wasNearBottom) {
+    if (container && container.clientHeight > 0 && !wasPinned) {
       container.scrollTop = prevScrollTop;
     }
   }
@@ -2720,15 +2737,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.shouldScrollToBottom = true;
         this.scrollForcePin = true;
         this.cdr.markForCheck();
+        // Also pin immediately so even if an active /transcript/live snapshot or layout
+        // reflow arrives before the next Angular view check, the viewport stays pinned.
+        this.stickyScroll?.pinToBottom();
         this.emitHostEvent({ type: 'session', status: 'ready' });
         if (!this.harnessViewDestroyed) {
           this.resumeSavedRun();
           if (!this.managedEmbedding) {
             const dir = this.agentWorkingDirectory();
-            if (effectiveExternallyActive && dir && !this.isStreaming && typeof EventSource !== 'undefined') {
+            if (effectiveExternallyActive && dir && !this.isStreaming && this.viewActive !== false && typeof EventSource !== 'undefined') {
               this.attachLiveTranscriptStream(chat.id, dir, revision);
             } else {
-              this.scheduleTranscriptPoll(chat.id, 3_000);
+              this.scheduleTranscriptPoll(chat.id, this.viewActive === false ? 12_000 : 3_000);
             }
           }
         }
@@ -4288,7 +4308,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.updateCurrentSession();
         this.cdr.detectChanges();
         const dir = this.agentWorkingDirectory();
-        if (this.sessionChat && dir && typeof EventSource !== 'undefined') {
+        if (this.sessionChat && dir && this.viewActive !== false && typeof EventSource !== 'undefined') {
           this.attachLiveTranscriptStream(this.sessionChat.id, dir, this.lifecycleRevision);
         } else if (this.sessionChat) {
           this.scheduleTranscriptPoll(this.sessionChat.id, 300);

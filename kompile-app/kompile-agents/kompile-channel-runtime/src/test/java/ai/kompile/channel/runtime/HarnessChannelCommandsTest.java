@@ -694,7 +694,7 @@ class HarnessChannelCommandsTest {
                         "harness-live-1",
                         sessionId,
                         workDir,
-                        "https://fedora.tail883e56.ts.net:8081/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=" + sessionId);
+                        "http://fedora.tail883e56.ts.net:8081/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=" + sessionId);
             });
 
             ChannelAdapter.IncomingMessage digestReply = new ChannelAdapter.IncomingMessage(
@@ -709,7 +709,7 @@ class HarnessChannelCommandsTest {
             assertEquals(0, tempExecCalls.get(), "Should launch persistent chat instead of temp kompile exec");
             assertEquals(1, replies.size(), "Should immediately reply with running persistent chat link");
             assertTrue(replies.get(0).contains("running persistent chat"));
-            assertTrue(replies.get(0).contains("https://fedora.tail883e56.ts.net:8081/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=kourier-ksc-52a83bd7"));
+            assertTrue(replies.get(0).contains("http://fedora.tail883e56.ts.net:8081/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=kourier-ksc-52a83bd7"));
             assertTrue(replies.get(0).contains("no timeout"));
             assertNotNull(completionHook.get());
 

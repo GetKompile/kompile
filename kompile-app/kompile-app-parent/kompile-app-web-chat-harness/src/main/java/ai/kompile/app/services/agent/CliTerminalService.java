@@ -29,6 +29,8 @@ import java.util.regex.Pattern;
 @Service
 public class CliTerminalService implements AutoCloseable {
     static final int REPLAY_LIMIT = 512 * 1024;
+    static final int MAX_TERMINALS_TOTAL = 64;
+    static final int MAX_TERMINALS_PER_OWNER = 32;
     static final String ACTION_CHAT = "chat";
     static final String ACTION_AUTH_LOGIN = "auth-login";
     static final String ACTION_AUTH_LIST = "auth-list";
@@ -58,7 +60,9 @@ public class CliTerminalService implements AutoCloseable {
     private final Starter starter;
     private final KompileAdapter transcripts;
     private final Map<String, Terminal> terminals = new ConcurrentHashMap<>();
-    private final ExecutorService readers = Executors.newFixedThreadPool(32, r -> daemon(r, "cli-terminal-reader"));
+    private final ExecutorService readers = new ThreadPoolExecutor(
+            0, MAX_TERMINALS_TOTAL, 60L, TimeUnit.SECONDS,
+            new SynchronousQueue<>(), r -> daemon(r, "cli-terminal-reader"));
     private final ScheduledExecutorService reaper = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "cli-terminal-reaper"));
     private boolean closed;
 
@@ -91,7 +95,8 @@ public class CliTerminalService implements AutoCloseable {
         dimensions(request.cols(), request.rows());
         String action = normalizeAction(request.action());
         String provider = normalizeProvider(action, request.provider());
-        if (terminals.size() >= 32 || terminals.values().stream().filter(t -> t.owner.equals(owner)).count() >= 8)
+        if (terminals.size() >= MAX_TERMINALS_TOTAL
+                || terminals.values().stream().filter(t -> t.owner.equals(owner)).count() >= MAX_TERMINALS_PER_OWNER)
             throw new IllegalStateException("Terminal limit reached; stop and remove an existing terminal");
         Path directory = directory(request.workingDirectory());
         String sessionId = ACTION_CHAT.equals(action) ? UUID.randomUUID().toString() : null;

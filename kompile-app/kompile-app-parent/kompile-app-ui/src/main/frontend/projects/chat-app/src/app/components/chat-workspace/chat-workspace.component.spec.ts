@@ -1010,4 +1010,62 @@ describe('Chat workspace', () => {
     });
     expect(ws.activeId).toBe('resumed-remote-7');
   });
+
+  it('opens and restores more than 8 panes up to MAX_OPEN_PANES without hitting the old 8-pane cap', () => {
+    const ws = fixture.componentInstance;
+    const manyChats = Array.from({ length: ChatWorkspaceComponent.MAX_OPEN_PANES + 1 }, (_, i) => ({
+      id: `many-${i + 1}`,
+      name: `Chat ${i + 1}`
+    }));
+    const bigProject: WorkspaceProject = {
+      id: 'p-many',
+      name: 'many',
+      workingDirectory: '/projects/many',
+      chats: manyChats,
+      available: true
+    };
+    ws.projects = [bigProject];
+    ws.opened = [];
+
+    for (let i = 0; i < 16; i++) {
+      ws.open(bigProject, manyChats[i]);
+    }
+    expect(ws.opened.length).toBe(16);
+    expect(ws.error).toBe('');
+    expect(ws.activeId).toBe('many-16');
+
+    // Reloading restores all 16 saved tabs and lazily hydrates only the front pane.
+    const reloaded = TestBed.createComponent(ChatWorkspaceComponent);
+    reloaded.detectChanges();
+    http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({
+      enabled: true,
+      workingDirectory: '/projects/many',
+      projects: [bigProject]
+    });
+    http.match(r => r.url.endsWith('/native-sources') || r.url.endsWith('/peer-sources'))
+      .forEach(req => req.flush([]));
+    expect(reloaded.componentInstance.opened.length).toBe(16);
+    expect(reloaded.componentInstance.activeId).toBe('many-16');
+    expect(reloaded.componentInstance.isHydrated('many-16')).toBeTrue();
+    expect(reloaded.componentInstance.isHydrated('many-1')).toBeFalse();
+    reloaded.destroy();
+
+    // Opening up to MAX_OPEN_PANES succeeds; opening one more shows the cap message.
+    for (let i = 16; i < ChatWorkspaceComponent.MAX_OPEN_PANES; i++) {
+      ws.open(bigProject, manyChats[i]);
+    }
+    expect(ws.opened.length).toBe(ChatWorkspaceComponent.MAX_OPEN_PANES);
+    expect(ws.error).toBe('');
+
+    ws.open(bigProject, manyChats[ChatWorkspaceComponent.MAX_OPEN_PANES]);
+    expect(ws.opened.length).toBe(ChatWorkspaceComponent.MAX_OPEN_PANES);
+    expect(ws.error).toContain(`${ChatWorkspaceComponent.MAX_OPEN_PANES} open panes maximum`);
+
+    // Closing one pane allows opening the next and clears the error.
+    ws.close('many-1');
+    ws.open(bigProject, manyChats[ChatWorkspaceComponent.MAX_OPEN_PANES]);
+    expect(ws.opened.length).toBe(ChatWorkspaceComponent.MAX_OPEN_PANES);
+    expect(ws.activeId).toBe(`many-${ChatWorkspaceComponent.MAX_OPEN_PANES + 1}`);
+    expect(ws.error).toBe('');
+  });
 });

@@ -309,6 +309,15 @@ describe('CLI /cost report chart view', () => {
     // The four smallest: 1M + 2M + 3M + 4M.
     expect(bars.bars[MAX_BARS - 1]).toEqual(jasmine.objectContaining({ label: 'Other (4)', value: 10e6, display: '10.0M' }));
     expect(bars.bars[1].detail).toBe('14 req');
+
+    const billionRows = Array.from({ length: 15 }, (_, k) =>
+      ['session-' + k, String(k + 1), '', '1', '1', '1', '0', `${(k + 1) * 400}.0M`, '-']);
+    const billionText = ['By session',
+      tableLine(24, false, 'SESSION', ['REQ', '', 'INPUT', 'OUTPUT', 'CACHE R', 'CACHE W', 'TOTAL', 'QUOTA']),
+      ...billionRows.map(([label, ...values]) => tableLine(24, false, label, values))].join('\n');
+    const [billionBars] = of(charts(billionText), 'bars');
+    // The four smallest: 400M + 800M + 1200M + 1600M = 4.0B.
+    expect(billionBars.bars[MAX_BARS - 1]).toEqual(jasmine.objectContaining({ label: 'Other (4)', value: 4e9, display: '4.0B' }));
   });
 
   it('draws the quota report\'s single-window shares, but not several windows side by side', () => {

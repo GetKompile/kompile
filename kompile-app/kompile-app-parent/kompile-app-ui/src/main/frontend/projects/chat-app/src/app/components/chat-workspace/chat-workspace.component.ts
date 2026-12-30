@@ -1221,6 +1221,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private readonly collapsedVendors: Record<string, Record<string, boolean>> = {};
   private readonly collapsedProjects: Record<string, boolean> = {};
   readonly showEmptyVendors: Record<string, boolean> = {};
+  static readonly MAX_OPEN_PANES = 64;
   private static readonly DEFAULT_VISIBLE_CHATS = 40;
   private static readonly VISIBLE_CHATS_STEP = 50;
   private readonly folderVisibleLimits: Record<string, number> = {};
@@ -2181,7 +2182,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   }
   beginChat(project: WorkspaceProject): void {
     if (!this.enabled || this.saving || this.newChatProject) return;
-    if (this.opened.length >= 8) { this.error = 'Close a chat tab before opening another (limit 8).'; return; }
+    if (this.opened.length >= ChatWorkspaceComponent.MAX_OPEN_PANES) {
+      this.error = `Close a chat tab before opening another (limit ${ChatWorkspaceComponent.MAX_OPEN_PANES}).`;
+      return;
+    }
     this.newChatProject = project.id; this.error = '';
     const dialog = this.dialogs.open(NewChatDialogComponent, {
       width: '880px', maxWidth: '96vw', maxHeight: '94vh', autoFocus: 'first-heading',
@@ -2215,9 +2219,13 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     this.peerPreviewLoading = false;
     const alreadyOpen = this.opened.some(item => item.chat.id === chat.id);
     if (!alreadyOpen) {
-      if (this.opened.length >= 8) { this.error = 'Close an idle chat before opening another (8 open panes maximum).'; return; }
+      if (this.opened.length >= ChatWorkspaceComponent.MAX_OPEN_PANES) {
+        this.error = `Close an idle chat before opening another (${ChatWorkspaceComponent.MAX_OPEN_PANES} open panes maximum).`;
+        return;
+      }
       this.opened = [...this.opened, { project, chat }];
     }
+    this.error = '';
     const alreadyHydrated = this.hydratedIds.has(chat.id);
     this.hydratedIds.add(chat.id);
     if (alreadyOpen && alreadyHydrated) {
@@ -2309,7 +2317,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     const restored: OpenChat[] = [];
     for (const id of ids) {
       const found = find(id);
-      if (found && !restored.some(item => item.chat.id === found.chat.id) && restored.length < 8) {
+      if (found && !restored.some(item => item.chat.id === found.chat.id) && restored.length < ChatWorkspaceComponent.MAX_OPEN_PANES) {
         restored.push(found);
       }
     }

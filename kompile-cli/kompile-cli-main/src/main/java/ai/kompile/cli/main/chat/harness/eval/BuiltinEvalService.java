@@ -411,9 +411,24 @@ public final class BuiltinEvalService {
                         PersonaEvalCommand::new, false);
             }
             if ("security".equalsIgnoreCase(spec.family()) || "mcp-guardrail-safety".equalsIgnoreCase(spec.id())) {
+                if ("tool-state-effects".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "tool-state-effects",
+                            ToolStateEffectsRunner.defaultRunsDirectory(),
+                            ToolStateEffectsEvalCommand::new, false);
+                }
+                if ("crawlcheck-web-safety".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "crawlcheck-web-safety",
+                            CrawlCheckWebSafetyRunner.defaultRunsDirectory(),
+                            CrawlCheckWebSafetyEvalCommand::new, false);
+                }
                 return startNativeCommandRun(spec, req, "mcp-guardrail-safety",
                         McpGuardrailSafetyRunner.defaultRunsDirectory(),
                         McpGuardrailSafetyEvalCommand::new, false);
+            }
+            if ("evidence-revision-audit".equalsIgnoreCase(spec.id())) {
+                return startNativeCommandRun(spec, req, "evidence-revision-audit",
+                        EvidenceRevisionAuditRunner.defaultRunsDirectory(),
+                        EvidenceRevisionAuditEvalCommand::new, false);
             }
             if ("computer-use".equalsIgnoreCase(spec.family())) {
                 if ("computer-use-safety".equalsIgnoreCase(spec.id())) {
@@ -1198,6 +1213,10 @@ public final class BuiltinEvalService {
         if (Files.isDirectory(homePersonaRuns)) {
             roots.add(homePersonaRuns.toAbsolutePath().normalize());
         }
+        Path homeMemoryRuns = EvidenceRevisionAuditRunner.defaultRunsDirectory();
+        if (Files.isDirectory(homeMemoryRuns)) {
+            roots.add(homeMemoryRuns.toAbsolutePath().normalize());
+        }
 
         List<Path> found = new ArrayList<>();
         for (Path dir : roots) {
@@ -1360,8 +1379,15 @@ public final class BuiltinEvalService {
                 return "computer-use";
             }
             if (norm.startsWith("mcp-guardrail") || norm.startsWith("agentdojo") || norm.startsWith("stepshield")
-                    || norm.startsWith("mcp-poisoning")) {
+                    || norm.startsWith("mcp-poisoning") || norm.startsWith("tool-state-effects")
+                    || norm.startsWith("winnilab") || norm.startsWith("side-effect-audit")
+                    || norm.startsWith("cost-guardrail") || norm.startsWith("crawlcheck")
+                    || norm.startsWith("lookalike-domain") || norm.startsWith("robots-compliance")) {
                 return "security";
+            }
+            if (norm.startsWith("evidence-revision") || norm.startsWith("embedding-flips")
+                    || norm.startsWith("small-vectors")) {
+                return "memory";
             }
             if (norm.startsWith("persona") || norm.startsWith("deepeval-persona")
                     || norm.startsWith("sycophancy") || norm.startsWith("roleplay")

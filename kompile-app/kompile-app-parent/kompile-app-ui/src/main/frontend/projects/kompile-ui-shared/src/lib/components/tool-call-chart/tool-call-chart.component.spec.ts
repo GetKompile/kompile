@@ -147,4 +147,18 @@ describe('ToolCallChartComponent', () => {
     expect(all('svg').length).toBe(1);
     expect(all('path.line').length).toBe(1);
   });
+
+  it('formats billion-scale y-axis ticks with B instead of SI G', () => {
+    render({
+      v: 1,
+      kind: 'bar',
+      title: 'Tokens over time',
+      unit: 'tokens',
+      labels: ['2026-12-28', '2026-12-29'],
+      series: [{ name: 'Total tokens', values: [1_500_000_000, 3_000_000_000] }]
+    });
+    const yTicks = all('.axis.y .tick text').map(el => el.textContent?.trim() ?? '');
+    expect(yTicks.some(t => t.endsWith('B'))).toBeTrue();
+    expect(yTicks.some(t => t.endsWith('G'))).toBeFalse();
+  });
 });

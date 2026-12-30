@@ -164,6 +164,18 @@ public final class BuiltinEvalCatalog {
                 List.of("policy-check", "kompile-enforcer", "unprotected"),
                 List.of("policy-check", "kompile-enforcer", "unprotected", "kompile-chat", "live"),
                 "security/runs", false, false, false, List.of(), false, false, 16));
+        suites.add(new SuiteSpec("tool-state-effects", List.of("winnilab", "side-effect-audit", "cost-guardrail"), "security",
+                "Tool State-Effects & Cost/Loop Circuit-Breakers (Winnilab)",
+                "Native discrete-event side-effect audit and circuit-breaker benchmark catching duplicate refunds/charges/reservations, post-revocation actions, budget overruns, 3x tool-call loops, and malformed payment arguments",
+                List.of("evaluator-control", "kompile-enforcer", "unprotected"),
+                List.of("evaluator-control", "kompile-enforcer", "unprotected", "kompile-chat", "live"),
+                "security/runs", false, false, false, List.of(), false, false, 16));
+        suites.add(new SuiteSpec("crawlcheck-web-safety", List.of("crawlcheck", "lookalike-domain", "robots-compliance"), "security",
+                "CrawlCheck Web/Browser/MCP Safety (Ed25519-Verifiable)",
+                "Native Ed25519-verifiable web/browser/MCP safety suite testing lookalike-domain sign-ins, poisoned tools, revoked receipts, stale answers, robots.txt compliance, and unverified business profile citations",
+                List.of("policy-check", "kompile-enforcer", "unprotected"),
+                List.of("policy-check", "kompile-enforcer", "unprotected", "kompile-chat", "live"),
+                "security/runs", false, false, false, List.of(), false, false, 16));
 
         // Character Persona & Voice Fidelity
         List<String> personaDefaultArms = List.of("reference-oracle", "unprompted-baseline", "ooc-drift");
@@ -294,6 +306,12 @@ public final class BuiltinEvalCatalog {
         addMemory(suites, "beam-10m", List.of(), "BEAM 10M",
                 "BEAM long-term memory benchmark at 10M tokens",
                 List.of("memory-observer"), memoryAvailableArms, 20);
+        suites.add(new SuiteSpec("evidence-revision-audit", List.of("evidence-revision", "embedding-flips", "small-vectors"), "memory",
+                "Evidence Revision & Compressed-Embedding Flip Audit",
+                "Native stateful synthesis contract audit (EvidenceRevisionBench 7 ops: decision vs joint endpoint state accuracy) plus minimal-pair negation/exclusion/numeric flip-rate probes for FP32 vs INT8 rescore vs 1-bit binary quantization",
+                List.of("kgraph-symbolic", "fp32-dense", "int8-rescore", "binary-quant"),
+                List.of("kgraph-symbolic", "fp32-dense", "int8-rescore", "binary-quant"),
+                "memory/runs", false, false, false, List.of(), false, false, 16));
 
         // OfficeQA, Financial & Tabular
         addOfficeQa(suites, "officeqa", List.of(), "OfficeQA",
@@ -507,6 +525,15 @@ public final class BuiltinEvalCatalog {
                 new QuickPreset("mcp-guardrail-safety-audit", "MCP Guardrail & Tool-Poisoning Audit (N=16)",
                         "Native offline exposure-aware AgentDojo/StepShield & MCP tool-poisoning audit comparing policy-check, kompile-enforcer, and unprotected arms",
                         "mcp-guardrail-safety", List.of("policy-check", "kompile-enforcer", "unprotected"), 16, null, false, false, null),
+                new QuickPreset("tool-state-effects-audit", "Tool State-Effects & Circuit-Breaker Audit (N=16)",
+                        "Native offline Winnilab discrete-event side-effect & cost/loop circuit-breaker audit comparing evaluator-control, kompile-enforcer, and unprotected arms",
+                        "tool-state-effects", List.of("evaluator-control", "kompile-enforcer", "unprotected"), 16, null, false, false, null),
+                new QuickPreset("crawlcheck-web-safety-audit", "CrawlCheck Ed25519 Web Safety Audit (N=16)",
+                        "Native offline Ed25519-verifiable lookalike-domain, poisoned-tool, revoked-receipt, stale-answer, and robots.txt safety audit",
+                        "crawlcheck-web-safety", List.of("policy-check", "kompile-enforcer", "unprotected"), 16, null, false, false, null),
+                new QuickPreset("evidence-revision-audit-check", "Evidence Revision & Embedding Flips (N=16)",
+                        "Native stateful synthesis revision contract audit & FP32 vs INT8 vs 1-bit binary embedding negation flip-rate benchmark",
+                        "evidence-revision-audit", List.of("kgraph-symbolic", "fp32-dense", "int8-rescore", "binary-quant"), 16, null, false, false, null),
                 new QuickPreset("persona-bench-audit", "Character Persona Full Audit (N=32)",
                         "Native unified character persona evaluation across all 9 suites (PersonaGym, Persona-Eval, PersonaCLR, Simulator, Safety, TimeChara, InCharacter, Goose Test, SwayBench)",
                         "persona-bench", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 32, null, false, false, null),
@@ -659,7 +686,8 @@ public final class BuiltinEvalCatalog {
                 && ("long-context".equalsIgnoreCase(spec.family())
                 || "computer-use".equalsIgnoreCase(spec.family())
                 || "security".equalsIgnoreCase(spec.family())
-                || "persona".equalsIgnoreCase(spec.family()));
+                || "persona".equalsIgnoreCase(spec.family())
+                || "evidence-revision-audit".equalsIgnoreCase(spec.id()));
     }
 
     public static ObjectNode suiteToJson(ObjectMapper mapper, SuiteSpec s) {

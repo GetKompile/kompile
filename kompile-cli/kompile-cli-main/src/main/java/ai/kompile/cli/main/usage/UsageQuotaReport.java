@@ -1163,8 +1163,9 @@ final class UsageQuotaReport {
     }
 
     private static String compact(double value) {
-        if (value >= 1_000_000) return String.format(Locale.ROOT, "%.1fM", value / 1_000_000);
-        if (value >= 1_000) return String.format(Locale.ROOT, "%.0fk", value / 1_000);
+        if (Math.abs(value) >= 1_000_000_000.0) return String.format(Locale.ROOT, "%.1fB", value / 1_000_000_000.0);
+        if (Math.abs(value) >= 1_000_000.0) return String.format(Locale.ROOT, "%.1fM", value / 1_000_000.0);
+        if (Math.abs(value) >= 1_000.0) return String.format(Locale.ROOT, "%.0fk", value / 1_000.0);
         return String.format(Locale.ROOT, "%.0f", value);
     }
 

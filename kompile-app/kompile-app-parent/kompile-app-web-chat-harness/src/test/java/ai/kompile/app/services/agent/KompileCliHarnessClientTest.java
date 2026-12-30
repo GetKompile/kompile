@@ -260,20 +260,22 @@ class KompileCliHarnessClientTest {
         assertEquals(1, KompileCliHarnessClient.configuredMaxConcurrentRuns());
         System.setProperty("kompile.web.chat.harness.maxConcurrent", "4");
         assertEquals(4, KompileCliHarnessClient.configuredMaxConcurrentRuns());
+        System.setProperty("kompile.web.chat.harness.maxConcurrent", "16");
+        assertEquals(16, KompileCliHarnessClient.configuredMaxConcurrentRuns());
         System.setProperty("kompile.web.chat.harness.maxConcurrent", "99");
-        assertEquals(8, KompileCliHarnessClient.configuredMaxConcurrentRuns());
+        assertEquals(KompileCliHarnessClient.MAX_ALLOWED_CONCURRENT_RUNS, KompileCliHarnessClient.configuredMaxConcurrentRuns());
         System.setProperty("kompile.web.chat.harness.maxConcurrent", "0");
         assertEquals(1, KompileCliHarnessClient.configuredMaxConcurrentRuns());
     }
 
     @Test
-    void configuredConcurrencyStartsEveryAllowedWorkerAndKeepsOnlyTwoQueuedTurns() {
-        System.setProperty("kompile.web.chat.harness.maxConcurrent", "4");
+    void configuredConcurrencyStartsEveryAllowedWorkerAndQueuesExtraTurns() {
+        System.setProperty("kompile.web.chat.harness.maxConcurrent", "16");
         ThreadPoolExecutor configured = KompileCliHarnessClient.newRunExecutor();
         try {
-            assertEquals(4, configured.getCorePoolSize());
-            assertEquals(4, configured.getMaximumPoolSize());
-            assertEquals(2, configured.getQueue().remainingCapacity());
+            assertEquals(16, configured.getCorePoolSize());
+            assertEquals(16, configured.getMaximumPoolSize());
+            assertEquals(KompileCliHarnessClient.MAX_QUEUED_RUNS, configured.getQueue().remainingCapacity());
         } finally {
             configured.shutdownNow();
         }
@@ -677,7 +679,8 @@ class KompileCliHarnessClientTest {
             System.setProperty(WebChatContext.MODE, "workspace");
             System.setProperty(WebChatContext.WORKING_DIRECTORY, tempDir.toString());
             System.clearProperty("kompile.web.chat.harness.maxConcurrent");
-            assertEquals(4, KompileCliHarnessClient.configuredMaxConcurrentRuns());
+            assertEquals(KompileCliHarnessClient.DEFAULT_WORKSPACE_MAX_CONCURRENT_RUNS,
+                    KompileCliHarnessClient.configuredMaxConcurrentRuns());
             Path first = Files.createDirectory(tempDir.resolve("one"));
             Path second = Files.createDirectory(tempDir.resolve("two"));
             var store = new ai.kompile.cli.common.ChatWorkspaceStore();

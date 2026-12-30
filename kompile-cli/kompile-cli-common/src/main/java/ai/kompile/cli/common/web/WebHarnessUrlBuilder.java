@@ -13,7 +13,6 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Enumeration;
 import java.util.List;
@@ -21,7 +20,7 @@ import java.util.Locale;
 
 /**
  * Shared builder for unambiguous, network-routable Kompile Web Harness deep links
- * ({@code https://<fqdn-or-ip>:<port>/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=...}).
+ * ({@code http://<fqdn-or-ip>:<port>/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=...}).
  */
 public final class WebHarnessUrlBuilder {
 
@@ -43,7 +42,6 @@ public final class WebHarnessUrlBuilder {
         } else {
             String host = resolveRoutableWebHost(kompileHome, peerHost);
             int port = 8081;
-            boolean https = isHttpsConfigured(kompileHome);
             try {
                 if (kompileHome != null) {
                     List<InstanceInfo> live = InstanceRegistry.listLive(kompileHome);
@@ -52,18 +50,15 @@ public final class WebHarnessUrlBuilder {
                         String type = info.getType() == null ? "" : info.getType().toLowerCase(Locale.ROOT);
                         if (("chat".equals(type) || type.contains("chat-harness")) && info.getPort() > 0) {
                             port = info.getPort();
-                            if (info.getUrl() != null && info.getUrl().startsWith("https://")) {
-                                https = true;
-                            }
                             break;
                         }
                     }
                 }
             } catch (Exception ignored) {
             }
-            String scheme = https ? "https" : "http";
+            // Primary :8081 serves plain HTTP directly with zero TLS cert mismatches on LAN/Tailscale hosts.
             String formattedHost = (host.contains(":") && !host.startsWith("[")) ? "[" + host + "]" : host;
-            origin = scheme + "://" + formattedHost + ':' + port;
+            origin = "http://" + formattedHost + ':' + port;
         }
         StringBuilder sb = new StringBuilder();
         sb.append(origin)
@@ -129,21 +124,6 @@ public final class WebHarnessUrlBuilder {
         }
         String ifaceIp = detectLocalRoutableIpv4();
         return ifaceIp != null ? ifaceIp : "localhost";
-    }
-
-    private static boolean isHttpsConfigured(Path kompileHome) {
-        if (kompileHome == null) return false;
-        Path certs = kompileHome.resolve("certs");
-        if (Files.isRegularFile(certs.resolve("kompile-web.p12"))
-                || Files.isRegularFile(certs.resolve("kompile-web-acme.p12"))) {
-            return true;
-        }
-        try {
-            WebTlsKeystoreManager.TlsStatus tls = WebTlsKeystoreManager.inspectStatus(kompileHome, false);
-            return tls != null && tls.tlsConfigured();
-        } catch (Exception ignored) {
-            return false;
-        }
     }
 
     private static boolean isUnambiguousHost(String host) {

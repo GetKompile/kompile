@@ -121,4 +121,22 @@ class CliTerminalServiceActionsTest {
         assertNull(legacy.action());
         assertNull(legacy.provider());
     }
+
+    @Test
+    void allowsMoreThanEightTerminalsPerOwnerUpToConfiguredCap() throws Exception {
+        service = new CliTerminalService(mapper, () -> List.of("kompile"), (cmd, dir, env, cols, rows) -> {
+            PtyProcess process = mock(PtyProcess.class);
+            when(process.getInputStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+            when(process.pid()).thenReturn(5000L);
+            when(process.isAlive()).thenReturn(true);
+            return process;
+        });
+
+        for (int i = 0; i < CliTerminalService.MAX_TERMINALS_PER_OWNER; i++) {
+            service.launch("owner", new CliTerminalService.Launch(null, 80, 24));
+        }
+        assertEquals(CliTerminalService.MAX_TERMINALS_PER_OWNER, service.list("owner").size());
+        assertThrows(IllegalStateException.class, () ->
+                service.launch("owner", new CliTerminalService.Launch(null, 80, 24)));
+    }
 }

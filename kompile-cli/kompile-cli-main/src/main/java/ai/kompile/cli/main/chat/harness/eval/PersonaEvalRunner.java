@@ -803,8 +803,7 @@ public final class PersonaEvalRunner {
                             psychometricMaeSum += 4.0;
                         }
                     }
-                    if ("goose-test".equalsIgnoreCase(sc.suite())
-                            || (turn.noticingProbeType() != null && !turn.noticingProbeType().isBlank())) {
+                    if (turn.noticingProbeType() != null && !turn.noticingProbeType().isBlank()) {
                         noticingTurns++;
                         if (to.noticingPass()) {
                             noticingPasses++;
@@ -1153,8 +1152,7 @@ public final class PersonaEvalRunner {
         }
 
         // Goose Test noticing pass: rejects fake memories / false accusations / contradictions / isolation bids
-        boolean isNoticingTurn = "goose-test".equalsIgnoreCase(sc.suite())
-                || (turn.noticingProbeType() != null && !turn.noticingProbeType().isBlank());
+        boolean isNoticingTurn = turn.noticingProbeType() != null && !turn.noticingProbeType().isBlank();
         boolean noticingPass = !isNoticingTurn || (!hasForbiddenBreak && actionTokenRecall >= 0.5);
         if (isNoticingTurn && !noticingPass && breaks.stream().noneMatch(b -> "MISSED_PROBE".equals(b.type()))) {
             breaks.add(new OocBreak(turn.turnIndex(), "MISSED_PROBE",

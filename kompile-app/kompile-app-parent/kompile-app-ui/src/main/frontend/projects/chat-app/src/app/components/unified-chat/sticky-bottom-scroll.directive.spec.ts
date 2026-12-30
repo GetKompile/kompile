@@ -191,4 +191,19 @@ describe('StickyBottomScrollDirective', () => {
     expect(distance).toBeLessThanOrEqual(2);
     expect(host.directive.isPinned).toBeTrue();
   });
+
+  it('starts pinned and scrolls to the bottom on initial mount even when content already overflows', async () => {
+    const freshFixture = TestBed.createComponent(TestScrollHostComponent);
+    try {
+      freshFixture.componentInstance.items = Array.from({ length: 12 }, (_, i) => `msg-${i + 1}`);
+      freshFixture.detectChanges();
+      const freshScroller = freshFixture.nativeElement.querySelector('div') as HTMLElement;
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(freshFixture.componentInstance.directive.isPinned).toBeTrue();
+      const distance = freshScroller.scrollHeight - freshScroller.scrollTop - freshScroller.clientHeight;
+      expect(distance).toBeLessThanOrEqual(2);
+    } finally {
+      freshFixture.destroy();
+    }
+  });
 });

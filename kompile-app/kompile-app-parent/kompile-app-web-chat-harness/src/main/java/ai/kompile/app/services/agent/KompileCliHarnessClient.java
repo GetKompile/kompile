@@ -68,9 +68,10 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private static final Logger log = LoggerFactory.getLogger(KompileCliHarnessClient.class);
 
     private static final int DEFAULT_MAX_CONCURRENT_RUNS = 1;
-    private static final int MAX_ALLOWED_CONCURRENT_RUNS = 8;
-    private static final int MAX_QUEUED_RUNS = 2;
-    private static final int MAX_BACKGROUND_CONCURRENT_RUNS = 8;
+    static final int DEFAULT_WORKSPACE_MAX_CONCURRENT_RUNS = 16;
+    static final int MAX_ALLOWED_CONCURRENT_RUNS = 64;
+    static final int MAX_QUEUED_RUNS = 32;
+    private static final int MAX_BACKGROUND_CONCURRENT_RUNS = 32;
     private static final int MAX_BACKGROUND_QUEUED_RUNS = 128;
     private static final int MAX_TIMEOUT_SECONDS = 1_800;
     private static final int DEFAULT_TIMEOUT_SECONDS = 300;
@@ -134,7 +135,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private final Map<String, Consumer<String>> timelineFollows = new ConcurrentHashMap<>();
     private boolean timelineFollowsClosed; // guarded by timelineFollows
     /** Each follow is a CLI process; this bounds how many browsers can hold one open at once. */
-    static final int MAX_TIMELINE_FOLLOWS = 16;
+    static final int MAX_TIMELINE_FOLLOWS = 64;
     static final int MAX_TIMELINE_LINE_CHARS = 512 * 1024;
     private final Map<String, CompletableFuture<JsonNode>> insightReports = new ConcurrentHashMap<>();
 
@@ -672,7 +673,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
      * back to the transcript the browser reloads on 410.
      */
     static final long FINISHED_REPLAY_RETENTION_MINUTES = 35;
-    static final int MAX_FINISHED_REPLAYS = 32;
+    static final int MAX_FINISHED_REPLAYS = 128;
 
     private void expireReplay(ActiveRun run) {
         HarnessReplayBuffer replay = replays.get(run.runId);
@@ -2802,7 +2803,8 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
 
     static int configuredMaxConcurrentRuns() {
         int configured = Integer.getInteger(
-                "kompile.web.chat.harness.maxConcurrent", WebChatContext.workspace() ? 4 : DEFAULT_MAX_CONCURRENT_RUNS);
+                "kompile.web.chat.harness.maxConcurrent",
+                WebChatContext.workspace() ? DEFAULT_WORKSPACE_MAX_CONCURRENT_RUNS : DEFAULT_MAX_CONCURRENT_RUNS);
         return Math.max(1, Math.min(MAX_ALLOWED_CONCURRENT_RUNS, configured));
     }
 

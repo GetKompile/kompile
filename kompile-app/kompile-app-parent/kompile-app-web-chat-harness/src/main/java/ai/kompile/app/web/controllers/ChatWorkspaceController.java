@@ -76,7 +76,7 @@ public class ChatWorkspaceController {
     private static final long LIVE_MAX_DURATION_MS = 10L * 60_000L;
 
     private final ExecutorService liveStreamExecutor = new ThreadPoolExecutor(
-            0, 16, 30L, TimeUnit.SECONDS,
+            0, 64, 30L, TimeUnit.SECONDS,
             new SynchronousQueue<>(),
             runnable -> {
                 Thread t = new Thread(runnable, "chat-transcript-live");
@@ -85,7 +85,7 @@ public class ChatWorkspaceController {
             });
 
     private final ExecutorService nativeFolderExecutor = new ThreadPoolExecutor(
-            0, 8, 30L, TimeUnit.SECONDS,
+            0, 16, 30L, TimeUnit.SECONDS,
             new SynchronousQueue<>(),
             runnable -> {
                 Thread t = new Thread(runnable, "chat-native-folder");

@@ -18,6 +18,7 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
   private wasHidden = false;
   private lastScrollTop = 0;
   private lastMaxScrollTop = 0;
+  private settleFramesRemaining = 0;
   private rafId: number | null = null;
   private mutationObserver: MutationObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -49,13 +50,16 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
 
     if (distanceFromBottom <= StickyBottomScrollDirective.BOTTOM_THRESHOLD_PX) {
       this.pinned = true;
-    } else if (this.pinned && (scrollTop >= this.lastScrollTop - 1 || maxScroll < this.lastMaxScrollTop - 1)) {
+    } else if (this.pinned && (scrollTop >= this.lastScrollTop - 1
+        || maxScroll < this.lastMaxScrollTop - 1
+        || (this.settleFramesRemaining > 0 && scrollTop === 0 && this.lastScrollTop === 0))) {
       // Content grew, container shrank (e.g. active local-model bar appeared), content briefly
       // shrank (browser clamped scrollTop downward), or a programmatic scroll landed while more
       // content was appended; the user did not scroll upward, so stay pinned and catch up.
       this.scheduleScrollToBottom();
     } else {
       this.pinned = false;
+      this.settleFramesRemaining = 0;
     }
     this.lastScrollTop = scrollTop;
     this.lastMaxScrollTop = maxScroll;
@@ -71,8 +75,13 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
     this.lastScrollTop = el.scrollTop;
     this.lastMaxScrollTop = this.maxScrollTop(el);
     this.wasHidden = el.clientHeight === 0;
-    this.pinned = this.wasHidden
-      || (this.lastMaxScrollTop - el.scrollTop) <= StickyBottomScrollDirective.BOTTOM_THRESHOLD_PX;
+    // A freshly mounted chat transcript always starts pinned to the bottom, even if
+    // cached messages already populated scrollHeight > clientHeight before ngOnInit ran.
+    this.pinned = true;
+    if (!this.wasHidden && this.lastMaxScrollTop > 0) {
+      this.settleFramesRemaining = 2;
+      this.scrollToBottomNow();
+    }
 
     this.ngZone.runOutsideAngular(() => {
       el.addEventListener('scroll', this.onScroll, { passive: true });
@@ -130,6 +139,7 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
   /** Explicitly re-pin and jump to the bottom (e.g. user sent a message or switched sessions). */
   pinToBottom(): void {
     this.pinned = true;
+    this.settleFramesRemaining = 2;
     this.scrollToBottomNow();
   }
 
@@ -179,7 +189,10 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
     if (typeof requestAnimationFrame !== 'function' || this.rafId !== null) return;
     this.rafId = requestAnimationFrame(() => {
       this.rafId = null;
-      if (!this.pinned) return;
+      if (!this.pinned) {
+        this.settleFramesRemaining = 0;
+        return;
+      }
       const el = this.elRef.nativeElement;
       if (el.clientHeight === 0) {
         this.wasHidden = true;
@@ -191,6 +204,10 @@ export class StickyBottomScrollDirective implements OnInit, OnDestroy {
         this.lastScrollTop = el.scrollTop;
       }
       this.lastMaxScrollTop = this.maxScrollTop(el);
+      if (this.settleFramesRemaining > 0) {
+        this.settleFramesRemaining--;
+        this.scheduleScrollToBottom();
+      }
     });
   }
 }

@@ -621,6 +621,42 @@ describe('Browser conversation lifecycle', () => {
     expect(attachSpy).toHaveBeenCalled();
   });
 
+  it('keeps auto-scroll pinned when an active chat live snapshot arrives while scrollTop is still 0 on initial load', () => {
+    spyOn<any>(component, 'attachLiveTranscriptStream');
+    const fakeEl = {
+      scrollHeight: 4000,
+      clientHeight: 600,
+      scrollTop: 0
+    };
+    (component as any).conversationArea = { nativeElement: fakeEl };
+    (component as any).stickyScroll = {
+      isPinned: true,
+      pinToBottom: jasmine.createSpy('pinToBottom'),
+      scrollIfPinned: jasmine.createSpy('scrollIfPinned')
+    };
+
+    openWorkspace().flush({
+      sessionId: workspaceId,
+      turns: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'thinking...' }],
+      totalTurns: 2,
+      externallyActive: true,
+      activeReason: 'CLI responding'
+    });
+
+    // Simulate live SSE snapshot arriving immediately after initial load while scrollTop is still 0.
+    fakeEl.scrollTop = 0;
+    (component as any).applyTranscriptSnapshot({
+      sessionId: workspaceId,
+      turns: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'thinking... more tokens' }],
+      totalTurns: 2,
+      externallyActive: true,
+      activeReason: 'CLI responding'
+    }, workspaceId);
+
+    expect((component as any).shouldScrollToBottom).toBeTrue();
+    expect((component as any).stickyScroll.pinToBottom).toHaveBeenCalled();
+  });
+
   it('preserves local error diagnostics when disk only persisted a partial streamed prefix', () => {
     openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
     component.messages = [
@@ -674,5 +710,35 @@ describe('Browser conversation lifecycle', () => {
     expect(component.messages[1].isStreaming).toBeFalse();
     expect(component.messages[1].errorDiagnostics?.summary).toBe('Stream aborted');
     expect(component.messages[1].content).toBe('Stream aborted');
+  });
+
+  it('closes passive live transcript EventSource when a pane becomes hidden and avoids opening one while hidden', () => {
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    const closeSpy = jasmine.createSpy('close');
+    (component as any).liveTranscriptSource = { close: closeSpy };
+    (component as any).liveTranscriptSessionId = workspaceId;
+
+    component.viewActive = false;
+    component.ngOnChanges();
+
+    expect(closeSpy).toHaveBeenCalled();
+    expect((component as any).liveTranscriptSource).toBeUndefined();
+
+    // While hidden, an externally active status poll stays on lightweight polling instead of holding an EventSource.
+    const attachSpy = spyOn<any>(component, 'attachLiveTranscriptStream');
+    (component as any).lastTranscriptFingerprint = 'k:1:0';
+    (component as any).pollTranscriptStatus(workspaceId);
+    const statusReq = http.expectOne(request => request.url.endsWith('/agents/chat/workspace/transcript/status'));
+    statusReq.flush({
+      sessionId: workspaceId,
+      source: 'kompile',
+      fingerprint: 'k:1:0',
+      lastModifiedMillis: Date.now(),
+      externallyActive: true,
+      activeReason: 'CLI active'
+    });
+
+    expect(attachSpy).not.toHaveBeenCalled();
+    expect(component.externalUpdateLabel).toBe('CLI active');
   });
 });
