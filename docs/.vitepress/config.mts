@@ -260,6 +260,7 @@ export default defineConfig({
           { text: 'Building Support Bots With Channels', link: '/getting-started/support-bot-tutorials' },
           { text: 'Connecting Integrations (Google, Notion, Obsidian, ERP)', link: '/getting-started/integrations-walkthrough' },
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
+          { text: 'Flat Markdown vs. Harness Memory Stack', link: '/getting-started/markdown-memory-to-harness-walkthrough' },
           { text: 'Hermes Agent Memory Layer', link: '/getting-started/hermes-memory-layer' },
           { text: 'Crawling PDFs & Knowledge Graphs', link: '/getting-started/pdf-crawl-graph-walkthrough' },
           { text: 'Packaging a Kompile Spin', link: '/getting-started/spin-walkthrough' },

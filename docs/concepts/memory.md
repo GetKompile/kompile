@@ -127,6 +127,7 @@ Long-lived repositories accumulate hundreds of memories over months. Kompile pre
 
 ## Next steps
 
+- **[From Flat Markdown "Memory" to a Full Harness Memory Stack](../getting-started/markdown-memory-to-harness-walkthrough.md)** — side-by-side comparison of `AGENTS.md`/`MEMORY.md` vs. a harness memory stack, plus a 5-stage walkthrough
 - **[Long-Term Memory Benchmarks (LongMemEval, LoCoMo, BEAM 100K–10M)](./memory-benchmarks.md)** — full official dataset standings (`500/500` LongMemEval-S, `1,986/1,986` LoCoMo), BEAM `100K–10M` scale curve, methodological disclaimers, and reproducible commands
 - **[Using Kompile as a Memory Layer for Other Harnesses](./memory-layer-for-other-harnesses.md)** — exposing Kompile memory, `.kgraph` facts, and workspace connectors to external harnesses over standard MCP
 - **[Connecting Hermes Agent to Kompile](../getting-started/hermes-memory-layer.md)** — step-by-step Hermes `config.yaml`, `kompile serve --port`, and verification prompts
