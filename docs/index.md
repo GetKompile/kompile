@@ -144,35 +144,35 @@ Run open-weight models directly on your own hardware — with no mandatory cloud
 
 ---
 
-## Start light — three ways in, escalate one component at a time
+## Start light — three ways in, all starting on one machine
 
-You do **not** need the full stack on day one — and you do **not** have to give up your current harness or `tmux` workflow. Enter through whichever door fits today, then add modules only when a real bottleneck shows up:
+You do **not** need the full stack on day one — and you do **not** have to configure networking or give up your current harness. Start on one machine (the **[Web Harness on `:8081`](/concepts/web-harness)** is the easiest point-and-click way to begin), then add companions or a second machine only when a real bottleneck shows up:
 
-| Entry Path | Who It’s For | Start In 60 Seconds |
+| Entry Path | Who It’s For | Start In 60 Seconds (Single Machine) |
 | --- | --- | --- |
-| **[1. Complete Workspace](/getting-started/gradual-onboarding#path-1-complete-workspace-chat-kourier-use-case-tracks)** | Teams & solo builders who want one local-first CLI & browser workspace (`:8081`) with built-in guardrails, **Kourier (`:8085`)** async scheduling/inbox, and optional companion apps | `kompile onboard && kompile chat --web` → `kompile install kourier` |
-| **[2. Build a Fork / Keep Your Harness](/getting-started/gradual-onboarding#path-2-build-a-fork-or-keep-your-own-harness)** | Harness-hoppers (Claude Code / Codex / OpenCode / agy), founders forking **Hermes** or custom loops, **`tmux` + local-model** power users, and vertical **Spins** (`Krucible`, `Kronicle`, `Elthoria`) | `kompile mcp-stdio` (`tools.include`), `kompile peer listen --allow-models`, `kompile eval`, or `kompile.spin.yaml` |
+| **[1. Complete Workspace](/getting-started/gradual-onboarding#path-1-complete-workspace-web-or-cli-chat-kourier-use-case-tracks)** | Teams & solo builders who want the easiest local browser workspace (**Web Harness `:8081`**) or CLI with built-in guardrails, **Kourier (`:8085`)** async scheduling/inbox, and one-click companion apps | `kompile onboard && kompile chat --web` → `kompile install kourier` |
+| **[2. Build a Fork / Keep Your Harness](/getting-started/gradual-onboarding#path-2-build-a-fork-or-keep-your-own-harness)** | Harness-hoppers (Claude Code / Codex / OpenCode / agy), founders forking **Hermes** or custom loops, **`tmux` + local-model** users, and vertical **Spins** (`Krucible`, `Kronicle`, `Elthoria`) | `kompile chat --web` *(side-by-side CLIs)* or `kompile mcp-stdio` (`tools.include`) / `kompile eval` *(Step 2: add a second machine/phone via `/#/sources` or `kompile peer pair`)* |
 | **[3. Add Complementary Reasoning & Grounding](/getting-started/gradual-onboarding#path-3-add-complementary-reasoning-grounding)** | Anyone with an existing agent or small local model who needs deterministic `.kgraph` verification (`SUPPORTED` / `REFUTED` / `UNKNOWN`), fuzzy types, and walkable proof traces | `kompile install local-runtime` → `crawl_source` → `ask_graph_verify` / `ask_graph_explain` (optional `:8083` / `:8082`) |
 
 ```text
-  Path 1 · Complete Workspace      Chat (:8081) → Memory & Guardrails → Kourier (:8085) → Branch by Use Case
-  Path 2 · Fork / Keep Harness     Your CLI / Hermes / tmux / Spin ──► Filtered MCP · Peer Models · Evals · Kourier Watcher
+  Path 1 · Complete Workspace      Web Harness (:8081) or CLI → Guardrails → Kourier (:8085) → Branch by Use Case
+  Path 2 · Fork / Keep Harness     Step 1 (1 machine): Web Hub / Filtered MCP / tmux Evals / Spins
+                                   Step 2 (2+ devices): /#/sources or kompile peer pair (sync memory + lease GPU models)
   Path 3 · Complementary Grounding Any Agent or Local Model ──► local-runtime (.kgraph) → Contextual Intelligence (:8083) → Crawl Manager (:8082)
 ```
 
 ![Kompile Web Harness multi-project workspace](/images/web-harness/workspace-landing.png)
 
 ```bash
-# Base install (Apache-2.0, lightweight, zero background servers)
+# Base install (Apache-2.0, lightweight, single-machine, zero background servers)
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
 
-# Path 1 (Complete Workspace): Chat -> Kourier
+# Path 1 (Complete Workspace — easiest visual start): Web Harness (:8081) -> Kourier (:8085)
 kompile onboard && kompile chat --web
 kompile install kourier && kompile web --app kourier --daemon
 
-# Path 2 (Keep Your Harness / Fork): filtered MCP sidecar or zero-tunnel peer model leasing
+# Path 2 (Keep Your Harness / Fork): filtered MCP sidecar on one machine (Step 2: add a 2nd machine in /#/sources or `kompile peer pair`)
 kompile mcp-stdio --work-dir /path/to/my-project
-kompile peer listen --allow-models
 
 # Path 3 (Complementary Reasoning & Grounding): folder-local .kgraph + optional visual Graph Explorer
 kompile install local-runtime                   # .kgraph, OCR & hybrid reasoning (SUPPORTED / REFUTED / UNKNOWN)

@@ -101,35 +101,35 @@ Run open-weight models directly on your own hardware — with no mandatory cloud
 
 ---
 
-## Start light — three ways in, escalate one component at a time
+## Start light — three ways in, all starting on one machine
 
-You do **not** need the full stack on day one — and you do **not** have to give up your current harness or `tmux` workflow. Enter through whichever door fits today, then add modules only when a real bottleneck shows up:
+You do **not** need the full stack on day one — and you do **not** have to configure networking or give up your current harness. Start on one machine (the **[Web Harness on `:8081`](/concepts/web-harness)** is the easiest point-and-click way to begin), then add companions or a second machine only when a real bottleneck shows up:
 
-| Entry Path | Who It’s For | Start In 60 Seconds |
+| Entry Path | Who It’s For | Start In 60 Seconds (Single Machine) |
 | --- | --- | --- |
-| **[1. Complete Workspace](/getting-started/gradual-onboarding#path-1-complete-workspace-chat-kourier-use-case-tracks)** | Teams & solo builders who want one local-first CLI & browser workspace (`:8081`) with built-in guardrails, **Kourier (`:8085`)** async scheduling/inbox, and optional companion apps | `kompile onboard && kompile chat --web` → `kompile install kourier` |
-| **[2. Build a Fork / Keep Your Harness](/getting-started/gradual-onboarding#path-2-build-a-fork-or-keep-your-own-harness)** | Harness-hoppers (Claude Code / Codex / OpenCode / agy), founders forking **Hermes** or custom loops, **`tmux` + local-model** power users, and vertical **Spins** (`Krucible`, `Kronicle`, `Elthoria`) | `kompile mcp-stdio` (`tools.include`), `kompile peer listen --allow-models`, `kompile eval`, or `kompile.spin.yaml` |
+| **[1. Complete Workspace](/getting-started/gradual-onboarding#path-1-complete-workspace-web-or-cli-chat-kourier-use-case-tracks)** | Teams & solo builders who want the easiest local browser workspace (**Web Harness `:8081`**) or CLI with built-in guardrails, **Kourier (`:8085`)** async scheduling/inbox, and one-click companion apps | `kompile onboard && kompile chat --web` → `kompile install kourier` |
+| **[2. Build a Fork / Keep Your Harness](/getting-started/gradual-onboarding#path-2-build-a-fork-or-keep-your-own-harness)** | Harness-hoppers (Claude Code / Codex / OpenCode / agy), founders forking **Hermes** or custom loops, **`tmux` + local-model** users, and vertical **Spins** (`Krucible`, `Kronicle`, `Elthoria`) | `kompile chat --web` *(side-by-side CLIs)* or `kompile mcp-stdio` (`tools.include`) / `kompile eval` *(Step 2: add a second machine/phone via `/#/sources` or `kompile peer pair`)* |
 | **[3. Add Complementary Reasoning & Grounding](/getting-started/gradual-onboarding#path-3-add-complementary-reasoning-grounding)** | Anyone with an existing agent or small local model who needs deterministic `.kgraph` verification (`SUPPORTED` / `REFUTED` / `UNKNOWN`), fuzzy types, and walkable proof traces | `kompile install local-runtime` → `crawl_source` → `ask_graph_verify` / `ask_graph_explain` (optional `:8083` / `:8082`) |
 
 ```text
-  Path 1 · Complete Workspace      Chat (:8081) → Memory & Guardrails → Kourier (:8085) → Branch by Use Case
-  Path 2 · Fork / Keep Harness     Your CLI / Hermes / tmux / Spin ──► Filtered MCP · Peer Models · Evals · Kourier Watcher
+  Path 1 · Complete Workspace      Web Harness (:8081) or CLI → Guardrails → Kourier (:8085) → Branch by Use Case
+  Path 2 · Fork / Keep Harness     Step 1 (1 machine): Web Hub / Filtered MCP / tmux Evals / Spins
+                                   Step 2 (2+ devices): /#/sources or kompile peer pair (sync memory + lease GPU models)
   Path 3 · Complementary Grounding Any Agent or Local Model ──► local-runtime (.kgraph) → Contextual Intelligence (:8083) → Crawl Manager (:8082)
 ```
 
 ![Kompile Web Harness multi-project workspace](/images/web-harness/workspace-landing.png)
 
 ```bash
-# Base install (Apache-2.0, lightweight, zero background servers)
+# Base install (Apache-2.0, lightweight, single-machine, zero background servers)
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
 
-# Path 1 (Complete Workspace): Chat -> Kourier
+# Path 1 (Complete Workspace — easiest visual start): Web Harness (:8081) -> Kourier (:8085)
 kompile onboard && kompile chat --web
 kompile install kourier && kompile web --app kourier --daemon
 
-# Path 2 (Keep Your Harness / Fork): filtered MCP sidecar or zero-tunnel peer model leasing
+# Path 2 (Keep Your Harness / Fork): filtered MCP sidecar on one machine (Step 2: add a 2nd machine in /#/sources or `kompile peer pair`)
 kompile mcp-stdio --work-dir /path/to/my-project
-kompile peer listen --allow-models
 
 # Path 3 (Complementary Reasoning & Grounding): folder-local .kgraph + optional visual Graph Explorer
 kompile install local-runtime                   # .kgraph, OCR & hybrid reasoning (SUPPORTED / REFUTED / UNKNOWN)
@@ -377,38 +377,38 @@ Solo coding, folder-based persistence, the slim browser UI (`kompile chat --web`
 
 # Gradual Onboarding: Choose Your Path & Escalate One Component at a Time
 
-You do **not** need to install every Kompile module — and you do **not** need to replace your current coding CLI, agent loop, or `tmux` workflow — to get value on day one.
+You do **not** need to install every Kompile module, configure networking, or replace your current coding CLI or `tmux` workflow to get value on day one.
 
-Start through whichever of the **three doors** matches how you actually work today, then add components only when a real bottleneck shows up. Everything stays in plain `~/.kompile/` and `<project>/.kompile/` folders so you can move between paths or step back down at any time without migrating databases.
+Every path below starts on **one machine** in plain `~/.kompile/` and `<project>/.kompile/` folders — and if you prefer clicking over memorizing flags or editing YAML, the **[Web Harness (`kompile chat --web` on `:8081`)](../concepts/web-harness.md)** gives you a local browser workspace where you can open projects, run Claude Code / Codex / OpenCode / Antigravity / local models side by side, configure channels & integrations, and start companion apps from the header bar.
 
 ---
 
-## Pick Your Entry Path
+## Pick Your Entry Path (All Start on One Machine)
 
-| Entry Path | Best For | Start In 60 Seconds | Natural Next Step |
+| Entry Path | Best For | Start In 60 Seconds (Single Machine) | Natural Step 2 |
 |---|---|---|---|
-| **[Path 1 · Complete Workspace](#path-1-complete-workspace-chat-kourier-use-case-tracks)** | Teams and solo builders who want one local-first CLI & browser workspace (`:8081`) with built-in memory, guardrails, scheduling, and companion apps | `kompile onboard && kompile chat --web` | Add **Kourier (`:8085`)** for async scheduling & inbox triage, then branch by use case |
-| **[Path 2 · Build a Fork / Keep Your Harness](#path-2-build-a-fork-or-keep-your-own-harness)** | Harness-hoppers (Claude Code / Codex / OpenCode / agy), founders forking **Hermes** or custom loops, **`tmux` + local-model** power users, and teams shipping vertical **Spins** | `kompile mcp-stdio` / `kompile serve --port` (`tools.include`), `kompile peer listen --allow-models`, or `kompile.spin.yaml` | Layer in cross-harness memory, `kompile eval`, Kourier as a read-only watcher, or package your own Spin |
-| **[Path 3 · Add Complementary Reasoning & Grounding](#path-3-add-complementary-reasoning-grounding)** | Anyone who already has an agent or model (frontier **or** small local) and needs verifiable `.kgraph` facts, fuzzy types, proof traces, and multi-hop QA without switching chat UIs | `kompile install local-runtime` → `crawl_source` → `ask_graph_verify` / `ask_graph_explain` | Add **Contextual Intelligence (`:8083`)** for visual graph/ontology editing and **Crawl Manager (`:8082`)** for scheduled connectors |
+| **[Path 1 · Complete Workspace](#path-1-complete-workspace-web-or-cli-chat-kourier-use-case-tracks)** | Teams and solo builders who want the easiest all-in-one local workspace (**Web Harness `:8081`** or terminal `kompile chat`) with memory, guardrails, and scheduling | `kompile onboard && kompile chat --web` *(easiest visual start)* | Add **Kourier (`:8085`)** for async scheduling & inbox triage, then branch by use case |
+| **[Path 2 · Build a Fork / Keep Your Harness](#path-2-build-a-fork-or-keep-your-own-harness)** | Harness-hoppers (Claude Code / Codex / OpenCode / agy), founders forking **Hermes** or custom loops, **`tmux` + local-model** users, and vertical **Spins** | `kompile chat --web` *(side-by-side CLIs in browser)* **or** `kompile mcp-stdio` (`tools.include`) / `kompile eval` / `kompile.spin.yaml` | **Add a second machine or phone** (`/#/sources` or `kompile peer pair` — sync memory/transcripts & lease GPU models with zero cloud SaaS) or add Kourier as a read-only watcher |
+| **[Path 3 · Add Complementary Reasoning & Grounding](#path-3-add-complementary-reasoning-grounding)** | Anyone who already has an agent or model (frontier **or** small local) and needs verifiable `.kgraph` facts, fuzzy types, proof traces, and multi-hop QA | `kompile install local-runtime` → `crawl_source` → `ask_graph_verify` / `ask_graph_explain` | Add **Contextual Intelligence (`:8083`)** for visual graph/ontology editing and **Crawl Manager (`:8082`)** for scheduled connectors |
 
 ```mermaid
 flowchart TD
-    START["How do you want to enter Kompile?"]
+    START["How do you want to start on your machine today?"]
 
-    START -->|"Run Kompile as my<br/>primary workspace"| P1
-    START -->|"Keep my own loop, tmux,<br/>Hermes, or build a Spin"| P2
+    START -->|"Easiest all-in-one workspace<br/>(Web Harness :8081 or CLI)"| P1
+    START -->|"Keep my own CLI, Hermes,<br/>tmux, or build a Spin"| P2
     START -->|"Keep my agent/model,<br/>add verifiable grounding"| P3
 
     subgraph Path1["Path 1 · Complete Workspace"]
-        P1["Level 0–1 · Chat &amp; Guardrails<br/>kompile chat · Web Harness (:8081)<br/>.kompile/ · /memory · /enforcer · /judge"]
-        P1B["Level 2 · Kourier (:8085)<br/>Shared Inbox · Calendar · Recurring Tasks<br/>Optional: Channels &amp; Encrypted Peers"]
+        P1["Level 0–1 · Web Harness (:8081) or CLI Chat<br/>kompile chat --web · .kompile/ memory · /enforcer · /judge"]
+        P1B["Level 2 · Kourier (:8085)<br/>Shared Inbox · Calendar · Recurring Tasks<br/>Optional: Channels &amp; Second Machine/Phone"]
         P1C["Level 3 · Branch by Use Case<br/>Graph Grounding · Coding Tools (:8084)<br/>Local Models (:8090) · Full Server (:8080)"]
         P1 --> P1B --> P1C
     end
 
     subgraph Path2["Path 2 · Build a Fork / Keep Your Harness"]
-        P2["Pick the ONE primitive you need<br/>• Filtered MCP sidecar (Hermes / Claude / Codex / custom fork)<br/>• Headless CLI &amp; tmux primitives (peer --allow-models · resume-all · eval)<br/>• Vertical Spin or AOT Mobile Library (Krucible · Kronicle · Elthoria)"]
-        P2B["Optional Escalation<br/>Kourier (:8085) read-only multi-CLI watcher<br/>or attach Path 3 Graph Grounding over MCP"]
+        P2["Step 1 · Single Machine (Zero Networking)<br/>• Web Harness (:8081) side-by-side CLIs &amp; /#/dashboard cost<br/>• Filtered MCP sidecar (Hermes / Claude / Codex / custom fork)<br/>• Headless tmux primitives (eval · exec · resume-all) or Spins"]
+        P2B["Step 2 · Add a Second Machine or Phone<br/>/#/sources (Web UI) or kompile peer pair<br/>Sync memory &amp; transcripts · lease GPU models · Kourier watcher"]
         P2 --> P2B
     end
 
@@ -422,11 +422,11 @@ flowchart TD
 
 ---
 
-## Path 1: Complete Workspace (`Chat → Kourier → Use-Case Tracks`)
+## Path 1: Complete Workspace (`Web or CLI Chat → Kourier → Use-Case Tracks`)
 
 Use this path when you want Kompile as your primary local-first coding and operations workspace, escalating one layer at a time.
 
-### Level 0: Start with Plain Chat (Terminal or Browser `:8081`)
+### Level 0: Start with the Web Harness (`:8081`) — or Terminal Chat
 
 Start with the lightweight default install (`cli-harness`). Zero background services, zero databases, zero eager model downloads.
 
@@ -437,17 +437,16 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 # 2. Sign in to any provider you already use (Claude, Codex/OpenAI, Gemini/agy, Copilot, OpenRouter...)
 kompile onboard
 
-# 3. Open any folder and start chatting
+# 3. Launch the local browser workspace on http://localhost:8081 (easiest way to explore everything visually)
 cd /path/to/my-project
-kompile chat            # Terminal REPL
-# or open the multi-project browser workspace on http://localhost:8081:
 kompile chat --web
+# Prefer pure terminal? Run `kompile chat` against the exact same folder and sessions.
 ```
 
-**What you have at Level 0:**
-- Interactive coding & research sessions persisted in `<project>/.kompile/` (see **[Projects](./projects.md)**).
-- Seamless switching between terminal (`kompile chat`) and browser (`kompile chat --web` — see **[CLI vs. Web Harness](./cli-vs-web.md)**).
-- Managed file editing, code search, and fail-closed LSP checks out of the box.
+**Why most users start with `kompile chat --web` (`:8081`):**
+- **Point-and-click setup with zero config files:** Switch projects, pick providers/models, browse imported sessions from Claude Code / Codex / OpenCode / Antigravity, inspect live **`/#/dashboard`** spend, open the embedded terminal, and configure **`/#/channels`** or **`/#/integrations`** visually (see **[The Web Harness](../concepts/web-harness.md)** and **[CLI vs. Web Harness](./cli-vs-web.md)**).
+- **One-click companion discovery:** As you add companions later, the header bar automatically shows one-click **Start / Open** links for Kourier (`:8085`), Contextual Intelligence (`:8083`), and Coding Tools (`:8084`).
+- **Same local state as the CLI:** Everything lives in `<project>/.kompile/` (see **[Projects](./projects.md)**), so you can jump between browser and terminal anytime.
 
 ---
 
@@ -469,7 +468,7 @@ Before adding any companion apps, get leverage out of the harness primitives alr
 **The trigger:** You are no longer sitting in one chat waiting turn-by-turn. You want agents to:
 - wake up on a schedule (morning digests, nightly test sweeps, recurring data pulls, follow-up reminders),
 - run in the background without blocking your terminal, and
-- surface **blocked** (needs approval/answer) or **concluded** sessions across one or more machines in a single inbox — with one-click jump back into the live Web Harness chat (`:8081`).
+- surface **blocked** (needs approval/answer) or **concluded** sessions in a single inbox — with one-click jump back into the live Web Harness chat (`:8081`).
 
 ```bash
 # 1. Install the Kourier companion app
@@ -480,16 +479,16 @@ kompile web --app kourier --daemon
 ```
 
 **What changes immediately when you add Kourier:**
-- **Shared Inbox & Live Agent Event Cards:** Kourier tails active sessions (locally and across paired peers) and classifies them into **Active**, **Blocked** (`APPROVAL`, `QUESTION`, `STALLED`, `ERROR`, `COORDINATION_WAIT`), and **Concluded** cards. Triage them (`READ`, `ACKED`, `SNOOZED`, `ARCHIVED`) or reply directly into the session.
+- **Shared Inbox & Live Agent Event Cards:** Kourier tails active sessions and classifies them into **Active**, **Blocked** (`APPROVAL`, `QUESTION`, `STALLED`, `ERROR`, `COORDINATION_WAIT`), and **Concluded** cards. Triage them (`READ`, `ACKED`, `SNOOZED`, `ARCHIVED`) or reply directly into the session.
 - **Calendar & Recurring Agent Tasks:** Every scheduled job runs a real persistent chat turn (`RUN_PROMPT`) — reusing a dedicated `kourier-<id>` session (or a chat you pick) so you can open the thread in Web Harness (`:8081`) anytime and keep talking in full context.
 - **Agent-native scheduling via the `kourier` MCP tool:** Schedule work straight from chat:
   - *"Create a recurring Kourier task every weekday at 08:30 to check open PRs and failed tests and summarize blockers."* (`kourier action=create_recurring_task schedule="30 8 * * 1-5"`)
   - *"Remind me tomorrow at 09:00 to review the supplier pricing update."* (`kourier action=create_reminder`)
-  - *"Show me the Kourier snapshot across all paired peers."* (`kourier action=snapshot peer="all"`)
+  - *"Show me the Kourier snapshot across all hosts."* (`kourier action=snapshot peer="all"`)
 
-**Optional Level 2 companions (add only if you need remote reach):**
-- **Messaging Channels (`kompile auth channel login` or `/#/channels`):** Talk to your agents from **Email, Slack, Telegram, Discord, or WhatsApp**. Inbound messages launch a persistent running Web Harness chat with no forced timeout and reply immediately with a clickable link to watch or join live (see **[Connecting Channels Walkthrough](./channel-walkthroughs.md)**).
-- **Encrypted Machine Pairing (`kompile peer`):** Pair a laptop, workstation, or GPU box over pinned TLS so Kourier aggregates events, schedules, and memories across all of them with no central cloud server (see **[Connecting Peers & Remote Storage](./peer-walkthroughs.md)**).
+**Optional Level 2 companions (add only when you need remote reach):**
+- **Messaging Channels (`/#/channels` in Web Harness or `kompile auth channel login`):** Talk to your agents from **Email, Slack, Telegram, Discord, or WhatsApp**. Inbound messages launch a persistent running Web Harness chat with no forced timeout and reply immediately with a clickable link to watch or join live (see **[Connecting Channels Walkthrough](./channel-walkthroughs.md)**).
+- **Add a Second Machine or Phone (`/#/sources` in Web Harness or `kompile peer pair`):** Once you work across a laptop + desktop/GPU box/phone, pair them directly over LAN or Tailscale so Kourier aggregates events, schedules, and memories across all of them with no cloud server (see **[Connecting Peers & Remote Storage](./peer-walkthroughs.md)**).
 
 ---
 
@@ -502,7 +501,7 @@ Once Chat + Kourier are running smoothly, escalate **only along the track your w
   ```bash
   kompile install coding-tools && kompile web --app coding-tools
   ```
-  Gives you browser views over **Pull Requests**, **Staged Drafts** (`.kompile/drafts.git`), **Diff Index**, **Code Explorer**, **Builds**, and **Test Milestones** — paired cleanly with `kompile peer` across build/GPU boxes (see **[Coding Tools Overview](../coding/README.md)** and **[24/7 Software Factories](./software-factories.md)**).
+  Gives you browser views over **Pull Requests**, **Staged Drafts** (`.kompile/drafts.git`), **Diff Index**, **Code Explorer**, **Builds**, and **Test Milestones** (see **[Coding Tools Overview](../coding/README.md)** and **[24/7 Software Factories](./software-factories.md)**).
 - **Need offline inference, `.sdz` model conversion, or repeatable extraction pipelines?** → Add **Local Runtime**, **Model Staging (`:8090`)**, and **Pipeline Serving**:
   ```bash
   kompile install local-runtime && kompile local-models
@@ -516,27 +515,18 @@ Once Chat + Kourier are running smoothly, escalate **only along the track your w
 
 ## Path 2: Build a Fork (or Keep Your Own Harness)
 
-Already love your own agent loop, fork **Hermes**, hop between **Claude Code / Codex / OpenCode / Antigravity**, or live inside **`tmux` + local models**? You do **not** have to switch to `kompile chat`. Treat Kompile as an **Apache-2.0 composable backend** and steal only the layers you don't want to maintain yourself.
+Already love your own agent loop, fork **Hermes**, hop between **Claude Code / Codex / OpenCode / Antigravity**, or live inside **`tmux` + local models**? You do **not** have to switch to `kompile chat`. Start on **one machine** with zero lock-in — using either the **Web Harness** as a visual multi-CLI hub or pure headless **MCP / CLI primitives** — and only add multi-machine sync in Step 2 once you need it.
 
-### 2A. Harness-Hoppers & Custom Forks (Hermes, Claude Code, Codex, OpenCode, agy)
+### Step 1 (Single Machine): Keep Your Harness, Stop Rebuilding the Hard 90%
 
-**The pain:** Every time you switch harnesses — or fork a lean agent loop like Hermes — you lose shared memory, searchable transcripts, workspace/ERP connectors, and deterministic grounding, or spend months rebuilding them.
+Pick whichever style fits how you work:
 
-**Plug Kompile in as a filtered MCP / ACP sidecar (zero UI lock-in):**
-
-```bash
-# Install the slim binary once (no background server required)
-curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
-
-# Expose Kompile tools to any MCP client (stdio or local HTTP):
-kompile mcp-stdio --work-dir /path/to/my-project
-# or HTTP:
-kompile serve --port 8787
-```
-
-In **Hermes** (`~/.hermes/config.yaml`) or any MCP-capable fork, use `tools.include` to expose **only** the slices you want (for example memory, transcripts, and `.kgraph` verification) without bloating your prompt:
+#### 2A. Easiest for Harness-Hoppers — Visual Hub (`kompile chat --web`) or Filtered MCP Sidecar
+- **Want zero YAML/config?** Run `kompile chat --web` (`http://localhost:8081`). Open sessions from **Claude Code, Codex, OpenCode, Antigravity, or local models** side by side in one browser tab, search imported transcripts across all of them, and watch real-time spend in **`/#/dashboard`** — without giving up any external CLI.
+- **Want pure MCP inside Hermes or your own fork?** Expose **only** the slices you want (memory, transcripts, diff history, `.kgraph`) via `kompile mcp-stdio` or `kompile serve --port 8787` using `tools.include`:
 
 ```yaml
+# Example: ~/.hermes/config.yaml (or any MCP-capable fork)
 mcp_servers:
   kompile:
     command: "kompile"
@@ -549,43 +539,31 @@ mcp_servers:
         - "diff_index"
         - "ask_graph_*"
         - "crawl_source"
-        - "peer"
 ```
 
-- **Cross-harness continuity:** Search and import transcripts across 11+ external CLIs (`transcript_search`, `kompile resume-all`) while sharing `.kompile/memory/` across every tool you hop between.
-- **Bidirectional ACP v1:** Connect custom agent loops cleanly over standard ACP (`kompile acp`).
+- **Cross-harness continuity:** Every CLI you hop between reads the same `.kompile/memory/` and searchable history (`transcript_search`, `kompile resume-all`). Custom loops can also speak bidirectional **ACP v1** (`kompile acp`).
 
 *(Deep dives: **[Connecting Hermes Agent to Kompile](./hermes-memory-layer.md)** · **[Peer-Synced Recall & Local Search](../concepts/memory-layer-for-other-harnesses.md)** · **[Quickstarts by Audience](./quickstarts.md)** · **[ACP v1](../concepts/acp.md)**)*
 
-### 2B. `tmux` & Local-Model Power Users (Keep Your Own Orchestration)
-
-**The pain:** Juggling `llama.cpp`/vLLM + SSH tunnels between a laptop and a GPU workstation, babysitting background `tmux` panes, and testing whether a small local model actually holds up on your tasks.
-
-Use Kompile's headless Unix primitives inside your existing `tmux` workflow — no web workspace required:
+#### 2B. `tmux` & Local-Model Power Users (Keep Your Own Orchestration)
+Drop Kompile's headless Unix primitives directly into your existing `tmux` panes and shell scripts — no web UI required:
 
 ```bash
-# 1. Lease local models & zero-copy search from your GPU workstation to your laptop over pinned mTLS (no SSH tunnels)
-# On GPU box:
-kompile peer listen --allow-models
-# On laptop:
-kompile peer pair <gpu-host-or-tailscale-name>
-
-# 2. Run reproducible local benchmarks against your own models/harnesses
+# 1. Run reproducible local benchmarks against your own models/harnesses
 kompile eval --help
 
-# 3. One-shot scriptable agent turns or window recovery inside tmux scripts
+# 2. One-shot scriptable agent turns or crashed-window recovery across CLIs
 kompile exec "summarize failing tests in target/surefire-reports"
 kompile resume-all
 
-# 4. Optional: run Kourier (:8085) purely as a read-only watcher across your external CLI sessions
+# 3. Optional: add Kourier (:8085) purely as a read-only watcher across your external CLI sessions
 kompile install kourier && kompile web --app kourier --daemon
 ```
 
-*(Deep dives: **[Connecting Peers & Remote Storage](./peer-walkthroughs.md)** · **[Running Evaluations (`kompile eval`)](../concepts/running-evals.md)** · **[Streaming & Headless CLI](../cli/streaming-and-headless.md)**)*
+*(Deep dives: **[Running Evaluations (`kompile eval`)](../concepts/running-evals.md)** · **[Streaming & Headless CLI](../cli/streaming-and-headless.md)**)*
 
-### 2C. Ship Your Own Vertical Harness (Kompile Spins & Embeddable Libraries)
-
-Building a focused vertical product or custom internal harness? Kompile is designed to be forked, composed, and packaged as a standalone **Spin** — three completely different vertical products already ship on the exact same foundation:
+#### 2C. Ship Your Own Vertical Harness (Kompile Spins & Embeddable Libraries)
+Building a focused vertical product or custom internal harness? Kompile is designed to be forked, composed, and packaged as a standalone **Spin** — three completely different vertical products already ship on the exact same core:
 - **[Krucible](/krucible/)** — plain-English analyst workbench for messy SKU/parts catalogs, spreadsheets, PDFs, and 11 read-only ERPs.
 - **[Kronicle](/kronicle/)** — local-first personal brain, voice/note recorder, and emergent personal graph.
 - **Elthoria** — standalone tabletop/narrative harness with its own isolated install root (`~/.elthoria`).
@@ -593,6 +571,28 @@ Building a focused vertical product or custom internal harness? Kompile is desig
 Package your own curated prompts, skills, tool filters, and optional models with `kompile.spin.yaml`, depend on `kompile-app-main` as a thin Maven library, or embed the ahead-of-time compiled native mobile harness on Android/iOS via the 14-function `kmh_*` C ABI.
 
 *(Deep dives: **[Building a Kompile Spin](./spin-walkthrough.md)** · **[Spins CLI Reference](../cli/spins.md)** · **[Embeddable AOT Mobile Harness](../concepts/mobile-embeddable-harness.md)**)*
+
+---
+
+### Step 2 (When You Add a Second Machine or Phone): Sync Across Devices Without a Cloud SaaS
+
+**The trigger:** Once your memory, transcripts, and local models work cleanly across every CLI on your laptop, the next annoyance hits when you sit down at a **desktop GPU box, build server, or phone** and want the exact same context — without uploading private code to a cloud memory vendor or nursing SSH tunnels.
+
+Pair two machines directly over LAN or Tailscale (pinned mutual TLS, zero central relay):
+
+- **Easiest way (Web Harness):** Open **`http://localhost:8081/#/sources`** → **Peers** tab to pair a second machine or phone, inspect remote sessions/models, and sync memory with a few clicks.
+- **Terminal / `tmux` way:**
+  ```bash
+  # On your GPU box / second machine (add --allow-models to lease its local models to your laptop):
+  kompile peer listen --allow-models
+
+  # On your laptop:
+  kompile peer pair <gpu-host-or-tailscale-name>
+  ```
+
+Now every harness on your laptop can search remote memories and transcripts (`include_peers=true`), lease local models from your GPU box, and let **Kourier (`:8085`)** watch active/blocked sessions across all paired devices.
+
+*(Deep dive: **[Connecting Peers & Remote Storage Walkthrough](./peer-walkthroughs.md)** · **[Peers & Sources](../concepts/peers-and-sources.md)**)*
 
 ---
 
@@ -613,7 +613,7 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 kompile install local-runtime
 ```
 
-Expose the grounding tools to **any** agent (Kompile chat, Hermes, Claude Code, Codex, or your custom fork via `kompile mcp-stdio` / `kompile serve --port`) and follow the 4-step golden path:
+Expose the grounding tools to **any** agent (Web Harness, CLI chat, Hermes, Claude Code, Codex, or your custom fork via `kompile mcp-stdio` / `kompile serve --port`) and follow the 4-step golden path:
 
 1. **Ingest:** `crawl_source path="./docs/supplier-spec.pdf"` (or `crawl_documents` across a folder of PDFs, CSVs, Office docs, or Markdown — pass `dryRun=true` first to preview extraction without persisting). Writes a portable `.kgraph` container under `<project>/data/crawls/`.
 2. **Discover predicates:** `knowledge_graph list_predicates` — inspect extracted relations and fact counts.
@@ -651,18 +651,18 @@ kompile web --app crawl-manager
 
 Only add the next component when you actually hit its trigger:
 
-| Current Pain Point / Trigger | Next Component to Add | Command | Don't Escalate Yet If… |
+| Current Pain Point / Trigger | Next Component to Add | Command / UI | Don't Escalate Yet If… |
 |---|---|---|---|
-| *"I want a complete local-first chat & coding workspace."* | **Path 1 · CLI & Web Chat (`:8081`)** *(default)* | `kompile onboard && kompile chat --web` | You prefer keeping your existing CLI/fork (use **Path 2**) |
-| *"I switch harnesses or fork Hermes/custom loops and keep losing memory/transcripts."* | **Path 2A · Filtered MCP Sidecar & Recall** *(included)* | `kompile mcp-stdio --work-dir .` (`tools.include`) | You already use Kompile as your main chat harness |
-| *"I run `tmux` + local models on a GPU box and want zero-tunnel leasing & evals."* | **Path 2B · Headless Peer & Eval Primitives** *(included)* | `kompile peer listen --allow-models` / `kompile eval` | Everything runs on one single laptop with cloud APIs |
-| *"I have multiple background agents, want scheduled recurring tasks/digests, or keep missing blocked sessions."* | **Level 2 · Kourier (`:8085`)** *(works for Path 1 & Path 2)* | `kompile install kourier && kompile web --app kourier --daemon` | One interactive terminal tab at a time is plenty |
+| *"I want the easiest local workspace for chat, cost tracking, and multiple projects."* | **Path 1 · Web Harness (`:8081`)** *(default)* | `kompile onboard && kompile chat --web` | You only want a headless CLI or MCP sidecar |
+| *"I switch harnesses or fork Hermes/custom loops and keep losing memory/transcripts."* | **Path 2 (Step 1) · Web Hub or Filtered MCP Sidecar** *(included)* | `kompile chat --web` or `kompile mcp-stdio --work-dir .` | You already run a single Kompile workspace |
+| *"Now I also work on a second machine (GPU box / build server) or phone."* | **Path 2 (Step 2) · Device Sync & Model Leasing** *(included)* | **`/#/sources` → Peers** or `kompile peer pair` | Everything stays on one single laptop |
+| *"I have multiple background agents, want scheduled recurring tasks/digests, or keep missing blocked sessions."* | **Level 2 · Kourier (`:8085`)** *(works for Path 1 & Path 2)* | `kompile install kourier && kompile web --app kourier --daemon` | One interactive session at a time is plenty |
 | *"Plain chat or vector RAG misses multi-hop facts across PDFs/CSVs/policies or hallucinates."* | **Path 3.1 · Folder-Local `.kgraph` (`local-runtime`)** | `kompile install local-runtime` | Answers live in a single clean file or small repo |
 | *"I need to visually inspect entities, resolve fuzzy types, edit ontologies/Fact Sheets, or audit proof traces."* | **Path 3.2 · Contextual Intelligence (`:8083`)** | `kompile install contextual-intelligence && kompile web --app ci` | MCP `ask_graph_verify` and `ask_graph_explain` are already enough |
 | *"Multiple connectors (Drive, Slack, Jira, ERP, shared folders) need scheduled crawls feeding one shared graph."* | **Path 3.3 · Crawl Manager (`:8082`)** | `kompile install crawl-manager && kompile web --app crawl-manager` | Occasional local folder crawls are enough |
 | *"Parallel coding agents produce lots of diffs, drafts, and test runs I want to review cleanly."* | **Coding Tools (`:8084`)** | `kompile install coding-tools && kompile web --app coding-tools` | Terminal `git diff` is sufficient |
 | *"I want offline `.sdz` model conversion/quantization or repeatable OCR/extraction pipelines."* | **Model Staging (`:8090`) / Pipeline Serving** | `kompile install model-staging` / `kompile install pipeline-serving` | Default `local-runtime` or cloud APIs already cover you |
-| *"A whole team needs a central `:8080` admin console and external DBs (`pgvector`, Neo4j, Vespa)."* | **Full Platform (`:8080`)** | `install.sh --variant full` | Local folders + encrypted `kompile peer` sync already cover your team |
+| *"A whole team needs a central `:8080` admin console and external DBs (`pgvector`, Neo4j, Vespa)."* | **Full Platform (`:8080`)** | `install.sh --variant full` | Local folders + direct device pairing already cover your team |
 
 ---
 
@@ -681,9 +681,9 @@ kompile uninstall <component>      # Remove any companion you no longer need (e.
 
 ## Next Steps
 
+- **[The Web Harness (`:8081`)](../concepts/web-harness.md)** — visual tour of the local browser workspace (multi-project chat, side-by-side external CLIs, cost dashboard, channels, integrations, and peers)
 - **[Quick Start](/getting-started/)** — 5-minute install and two-folder mental model (`~/.kompile/` and `<project>/.kompile/`)
 - **[Modular Companion Apps Quickstart](./companion-modules.md)** — side-by-side table, ports, and automatic discovery rules for every companion
-- **[Worked Examples & Test Cases](./worked-examples.md)** — concrete end-to-end runs across large SKU catalogs, invoice reconciliation, and 24/7 software factories
 - **[118-Suite Graph & RAG Benchmarks](../concepts/graph-benchmarks.md)** — reproducible evaluation results across multi-hop, table, legal, medical, and memory suites
 
 ---
