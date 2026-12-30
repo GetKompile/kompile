@@ -330,7 +330,7 @@ final class HarnessGatewayContractTests: XCTestCase {
                 [
                     "id": "spark/Qwen2.5-7B",
                     "qualifiedId": "spark/Qwen2.5-7B",
-                    "remoteModelId": "Qwen2.5-7B",
+                    "peerModelId": "Qwen2.5-7B",
                     "name": "Qwen2.5-7B",
                     "peer": "spark",
                     "contextWindow": 32768,
@@ -395,7 +395,7 @@ private final class StubHarnessGateway: MobileHarnessGateway {
     func deleteProviderAccount(provider: String, account: String) async -> Result<Void, Error> { .success(()) }
     func discoverModels(provider: String) async -> [HarnessModel] {
         if provider == "kompile-peer" {
-            return [HarnessModel(id: "workstation/Qwen2.5-7B", name: "Qwen2.5-7B", contextWindow: 32768, peer: "workstation", remoteModelId: "Qwen2.5-7B")]
+            return [HarnessModel(id: "workstation/Qwen2.5-7B", name: "Qwen2.5-7B", contextWindow: 32768, peer: "workstation", peerModelId: "Qwen2.5-7B")]
         }
         return []
     }

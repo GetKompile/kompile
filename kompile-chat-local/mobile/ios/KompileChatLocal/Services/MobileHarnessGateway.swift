@@ -20,7 +20,7 @@ struct HarnessModel: Identifiable, Equatable, Codable {
     let name: String
     let contextWindow: Int
     var peer: String = ""
-    var remoteModelId: String = ""
+    var peerModelId: String = ""
     var variants: [String] = []
 }
 
@@ -2282,21 +2282,21 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         let items = (data["models"] as? [[String: Any]]) ?? []
         let models: [HarnessModel] = items.compactMap { item in
             let peer = str(item, "peer")
-            let remoteId = str(item, "remoteModelId", fallback: str(item, "id"))
+            let rawModelId = str(item, "peerModelId", fallback: str(item, "name", fallback: str(item, "id")))
             var id = str(item, "qualifiedId", fallback: str(item, "id"))
             if id.isEmpty {
-                id = (!peer.isEmpty && !remoteId.isEmpty) ? "\(peer)/\(remoteId)" : remoteId
+                id = (!peer.isEmpty && !rawModelId.isEmpty) ? "\(peer)/\(rawModelId)" : rawModelId
             }
             guard !id.isEmpty else { return nil }
             let resolvedPeer = peer.isEmpty && id.contains("/") ? String(id.split(separator: "/", maxSplits: 1).first ?? "") : peer
-            let resolvedRemote = remoteId.isEmpty && id.contains("/") ? String(id.split(separator: "/", maxSplits: 1).last ?? "") : remoteId
+            let resolvedModel = rawModelId.isEmpty && id.contains("/") ? String(id.split(separator: "/", maxSplits: 1).last ?? "") : rawModelId
             let variants = (item["variants"] as? [String]) ?? (item["thinkingVariants"] as? [String]) ?? []
             return HarnessModel(
                 id: id,
-                name: str(item, "name", fallback: resolvedRemote.isEmpty ? id : resolvedRemote),
+                name: str(item, "name", fallback: resolvedModel.isEmpty ? id : resolvedModel),
                 contextWindow: int(item, "contextWindow", fallback: 0),
                 peer: resolvedPeer,
-                remoteModelId: resolvedRemote.isEmpty ? id : resolvedRemote,
+                peerModelId: resolvedModel.isEmpty ? id : resolvedModel,
                 variants: variants
             )
         }

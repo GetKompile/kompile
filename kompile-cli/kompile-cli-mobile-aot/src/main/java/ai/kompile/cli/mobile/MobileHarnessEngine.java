@@ -641,6 +641,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
             item.put("id", qualifiedId);
             item.put("qualifiedId", qualifiedId);
             item.put("remoteModelId", remoteId);
+            item.put("peerModelId", remoteId);
             item.put("name", remoteId);
             if (!peer.isEmpty()) item.put("peer", peer);
             item.put("provider", "kompile-peer");
