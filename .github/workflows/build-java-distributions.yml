@@ -24,11 +24,11 @@ on:
         type: string
         default: 0.1.0-SNAPSHOT
       distribution:
-        description: Java distribution shape to build (cli, cli-harness, local-runtime, contextual-intelligence, coding-tools, crawl-manager, model-staging, pipeline-serving, full, or both)
+        description: Java distribution shape to build (cli, cli-harness, local-runtime, contextual-intelligence, coding-tools, kourier, crawl-manager, model-staging, pipeline-serving, full, or both)
         type: string
         default: cli
       platforms:
-        description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness/contextual-intelligence/coding-tools)
+        description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness/contextual-intelligence/coding-tools/kourier)
         type: string
         default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64
       backend_profile:
@@ -69,6 +69,7 @@ on:
           - local-runtime
           - contextual-intelligence
           - coding-tools
+          - kourier
           - crawl-manager
           - model-staging
           - pipeline-serving
@@ -144,7 +145,7 @@ jobs:
             exit 2
           fi
           case "${REQUESTED_DISTRIBUTION}" in
-            cli|cli-harness|local-runtime|contextual-intelligence|coding-tools|crawl-manager|model-staging|pipeline-serving|full|both) ;;
+            cli|cli-harness|local-runtime|contextual-intelligence|coding-tools|kourier|crawl-manager|model-staging|pipeline-serving|full|both) ;;
             *) echo "Invalid distribution: ${REQUESTED_DISTRIBUTION}" >&2; exit 2 ;;
           esac
           allowed=",linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64,any,"
@@ -158,8 +159,8 @@ jobs:
               echo "Unsupported platform: ${platform}" >&2
               exit 2
             fi
-            if [ "${platform}" = "any" ] && [ "${REQUESTED_DISTRIBUTION}" != "cli-harness" ] && [ "${REQUESTED_DISTRIBUTION}" != "contextual-intelligence" ] && [ "${REQUESTED_DISTRIBUTION}" != "coding-tools" ]; then
-              echo "Platform 'any' is supported only for distribution=cli-harness, contextual-intelligence, or coding-tools" >&2
+            if [ "${platform}" = "any" ] && [ "${REQUESTED_DISTRIBUTION}" != "cli-harness" ] && [ "${REQUESTED_DISTRIBUTION}" != "contextual-intelligence" ] && [ "${REQUESTED_DISTRIBUTION}" != "coding-tools" ] && [ "${REQUESTED_DISTRIBUTION}" != "kourier" ]; then
+              echo "Platform 'any' is supported only for distribution=cli-harness, contextual-intelligence, coding-tools, or kourier" >&2
               exit 2
             fi
             normalized+=("${platform}")
@@ -415,6 +416,12 @@ jobs:
               test -f "${DIST_ROOT}/lib/kompile-coding-tools.jar"
               test -f "${DIST_ROOT}/bin/kompile-coding-tools"
               test -f "${DIST_ROOT}/bin/kompile-coding-tools.cmd"
+              test -f "${DIST_ROOT}/.dist-info.json"
+              ;;
+            kourier)
+              test -f "${DIST_ROOT}/lib/kompile-kourier.jar"
+              test -f "${DIST_ROOT}/bin/kompile-kourier"
+              test -f "${DIST_ROOT}/bin/kompile-kourier.cmd"
               test -f "${DIST_ROOT}/.dist-info.json"
               ;;
             crawl-manager)

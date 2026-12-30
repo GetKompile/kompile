@@ -163,6 +163,7 @@ $OverlayVariants = @(
     "local-runtime",
     "contextual-intelligence",
     "coding-tools",
+    "kourier",
     "crawl-manager",
     "model-staging",
     "pipeline-serving"
@@ -170,7 +171,7 @@ $OverlayVariants = @(
 
 function Select-Download([string]$Ver, [string]$Var, [string]$RelPlatform, [string]$Tier) {
     $lanes = @($RelPlatform)
-    if (($Var -eq "contextual-intelligence" -or $Var -eq "coding-tools") -and [string]::IsNullOrWhiteSpace($BackendProfile)) {
+    if (($Var -eq "contextual-intelligence" -or $Var -eq "coding-tools" -or $Var -eq "kourier") -and [string]::IsNullOrWhiteSpace($BackendProfile)) {
         $lanes = @("any", $RelPlatform)
     }
     elseif ($Var -eq "cli-harness" -and [string]::IsNullOrWhiteSpace($BackendProfile)) {
@@ -432,6 +433,10 @@ try {
         "coding-tools" {
             Write-Host "Installed Coding Tools companion overlay (lib\kompile-coding-tools.jar)."
             Write-Host "  kompile-coding-tools              # launch Coding Tools (:8084)"
+        }
+        "kourier" {
+            Write-Host "Installed Kourier companion overlay (lib\kompile-kourier.jar)."
+            Write-Host "  kompile-kourier                   # launch Kourier (:8085)"
         }
         "crawl-manager" {
             Write-Host "Installed Crawl Manager companion overlay (lib\kompile-crawl-manager.jar)."
