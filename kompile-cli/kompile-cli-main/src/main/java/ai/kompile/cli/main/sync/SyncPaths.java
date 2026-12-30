@@ -258,6 +258,14 @@ final class SyncPaths {
      * underlying OS/JDK provider supports {@link java.nio.file.SecureDirectoryStream} (Linux),
      * or returns {@code null} on platforms without it (macOS, Windows) after verifying no
      * untrusted symlinks exist along {@code target}.
+     *
+     * <p>On sandboxed mobile OSes (Android {@code untrusted_app}, iOS App Sandbox) and multi-user
+     * Unix hosts with traverse-only ({@code 0711}/{@code 0111}) ancestor directories such as
+     * {@code /} or {@code /data/user/0}, {@code opendir()} on an ancestor fails with
+     * {@link java.nio.file.AccessDeniedException} even though {@code lstat()} and direct access to
+     * the app/user-owned parent directory succeed. In that case we fall back to opening a
+     * {@link java.nio.file.SecureDirectoryStream} directly on the verified parent directory, or
+     * return {@code null} so the caller uses direct {@code NOFOLLOW_LINKS} file operations.</p>
      */
     static java.nio.file.SecureDirectoryStream<Path> openSecureParentIfSupported(Path target) throws IOException {
         Path absolute = ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
@@ -265,21 +273,52 @@ final class SyncPaths {
         if (disableSecureHandlesForTests) {
             return null;
         }
-        var rootStream = Files.newDirectoryStream(absolute.getRoot());
-        if (!(rootStream instanceof java.nio.file.SecureDirectoryStream<Path> current)) {
-            rootStream.close();
+        Path parentDir = absolute.getParent();
+        if (parentDir == null) {
             return null;
         }
         try {
-            for (Path segment : absolute.getRoot().relativize(absolute.getParent())) {
-                var next = current.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS);
-                current.close();
-                current = next;
+            var rootStream = Files.newDirectoryStream(absolute.getRoot());
+            if (!(rootStream instanceof java.nio.file.SecureDirectoryStream<Path> current)) {
+                rootStream.close();
+                return null;
             }
-            return current;
-        } catch (IOException | RuntimeException e) {
-            current.close();
-            throw e;
+            try {
+                for (Path segment : absolute.getRoot().relativize(parentDir)) {
+                    var next = current.newDirectoryStream(segment, LinkOption.NOFOLLOW_LINKS);
+                    current.close();
+                    current = next;
+                }
+                return current;
+            } catch (IOException | RuntimeException e) {
+                current.close();
+                throw e;
+            }
+        } catch (java.nio.file.AccessDeniedException | SecurityException unreadableAncestor) {
+            return openDirectSecureParentIfSupported(parentDir);
+        }
+    }
+
+    private static java.nio.file.SecureDirectoryStream<Path> openDirectSecureParentIfSupported(Path parentDir)
+            throws IOException {
+        ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                parentDir, "Symlinks are not allowed in sync paths");
+        try {
+            var parentStream = Files.newDirectoryStream(parentDir);
+            if (parentStream instanceof java.nio.file.SecureDirectoryStream<Path> secure) {
+                try {
+                    ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(
+                            parentDir, "Symlinks are not allowed in sync paths");
+                    return secure;
+                } catch (IOException | RuntimeException e) {
+                    secure.close();
+                    throw e;
+                }
+            }
+            parentStream.close();
+            return null;
+        } catch (java.nio.file.AccessDeniedException | SecurityException unreadableParent) {
+            return null;
         }
     }
 

@@ -84,14 +84,38 @@ public final class WebModelCatalog {
      * which lists with the transient key before anything is persisted.
      */
     public static ModelDiscovery.Result discover(ChatConfig config, String transientApiKey) {
-        if (transientApiKey == null || transientApiKey.isBlank() || discovery != LIVE || config == null
-                || "passthrough".equals(config.getChatMode()) || emptyToNull(config.getProvider()) == null) {
-            return discover(config);
+        return discover(config, transientApiKey, true);
+    }
+
+    /**
+     * Discovery with optional cache reuse ({@code forceRefresh == false}) so short-lived
+     * {@code --web-setup} catalog and create calls reuse a recently verified model list instead
+     * of repeatedly spawning vendor CLI probes.
+     */
+    public static ModelDiscovery.Result discover(ChatConfig config, String transientApiKey, boolean forceRefresh) {
+        if (discovery != LIVE) {
+            return discovery.apply(config);
+        }
+        if (config == null) {
+            return ModelDiscovery.Result.failure(ModelDiscovery.Status.UNSUPPORTED,
+                    "No chat configuration found; run `kompile chat --setup`.", List.of());
+        }
+        if ("passthrough".equals(config.getChatMode())) {
+            ModelDiscovery.Result result = ModelDiscoveryHttp.discoverPassthroughAgent(
+                    config.getPassthroughAgent(), forceRefresh);
+            return !forceRefresh && ModelCatalogSelection.transientFailure(result)
+                    ? ModelDiscoveryHttp.discoverPassthroughAgent(config.getPassthroughAgent(), true)
+                    : result;
         }
         String provider = config.getProvider();
-        ModelDiscovery.Result result = SetupWizard.modelDiscovery(provider, transientApiKey, config);
+        if (provider == null || provider.isBlank()) {
+            return ModelDiscovery.Result.failure(ModelDiscovery.Status.UNSUPPORTED,
+                    "No provider is configured; run `kompile chat --setup`.", List.of());
+        }
+        String key = transientApiKey == null || transientApiKey.isBlank() ? null : transientApiKey;
+        ModelDiscovery.Result result = SetupWizard.modelDiscovery(provider, key, config, forceRefresh);
         return ModelCatalogSelection.transientFailure(result)
-                ? SetupWizard.refreshModelDiscovery(provider, transientApiKey, config) : result;
+                ? SetupWizard.refreshModelDiscovery(provider, key, config) : result;
     }
 
     /** Test seam: replace live discovery; null restores it. */

@@ -131,6 +131,63 @@ class KompileCliHarnessClientTest {
     }
 
     @Test
+    void setupCatalogCachesSuccessfulResponsesAndHonorsRefreshAndInvalidation() throws Exception {
+        var starts = new java.util.concurrent.atomic.AtomicInteger();
+        var mapper = new ObjectMapper();
+        client = new KompileCliHarnessClient(
+                mapper,
+                () -> List.of("/opt/kompile/bin/kompile"),
+                (command, workDir) -> {
+                    int n = starts.incrementAndGet();
+                    return new FakeProcess("{\"available\":true,\"ok\":true,\"errors\":[],\"seq\":" + n + "}\n", "", 0);
+                },
+                executor, scheduler);
+
+        var catalogReq = mapper.createObjectNode().put("action", "catalog");
+        catalogReq.putObject("selection").put("mode", "standard").put("vendor", "gemini");
+
+        var first = client.setupChat(tempDir.toString(), catalogReq);
+        var second = client.setupChat(tempDir.toString(), catalogReq);
+        assertEquals(1, starts.get(), "Identical catalog request within TTL should hit setupCatalogCache");
+        assertEquals(1, first.path("seq").asInt());
+        assertEquals(1, second.path("seq").asInt());
+
+        // Session-only create does not invalidate cached new-chat options.
+        var sessionCreate = mapper.createObjectNode().put("action", "create").put("sessionId", "s-1");
+        sessionCreate.putObject("selection").put("mode", "standard").put("saveScope", "session");
+        client.setupChat(tempDir.toString(), sessionCreate);
+        assertEquals(2, starts.get());
+        var afterSessionCreate = client.setupChat(tempDir.toString(), catalogReq);
+        assertEquals(2, starts.get(), "Session-only create should keep catalog cache warm");
+        assertEquals(1, afterSessionCreate.path("seq").asInt());
+
+        // Explicit refresh bypasses and updates cache.
+        var refreshReq = catalogReq.deepCopy().put("refresh", true);
+        var refreshed = client.setupChat(tempDir.toString(), refreshReq);
+        assertEquals(3, starts.get());
+        assertEquals(3, refreshed.path("seq").asInt());
+        assertEquals(3, client.setupChat(tempDir.toString(), catalogReq).path("seq").asInt());
+        assertEquals(3, starts.get());
+
+        // Requests carrying a transient apiKey are never served from or stored in cache.
+        var keyReq = catalogReq.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) keyReq.path("selection")).put("apiKey", "ephemeral-secret");
+        var withKey = client.setupChat(tempDir.toString(), keyReq);
+        assertEquals(4, starts.get());
+        assertEquals(4, withKey.path("seq").asInt());
+        assertEquals(3, client.setupChat(tempDir.toString(), catalogReq).path("seq").asInt());
+
+        // Project-scoped create invalidates directory catalog cache.
+        var projectCreate = mapper.createObjectNode().put("action", "create").put("sessionId", "s-2");
+        projectCreate.putObject("selection").put("mode", "standard").put("saveScope", "project");
+        client.setupChat(tempDir.toString(), projectCreate);
+        assertEquals(5, starts.get());
+        var afterProjectCreate = client.setupChat(tempDir.toString(), catalogReq);
+        assertEquals(6, starts.get(), "Project-scoped save must invalidate setupCatalogCache");
+        assertEquals(6, afterProjectCreate.path("seq").asInt());
+    }
+
+    @Test
     void contextBudgetForwardsSessionIdToCapabilities() throws Exception {
         client = clientWith(new FakeProcess(
                 "{\"engine\":\"kompile-cli-main\",\"available\":true,\"provider\":\"kompile-local\","

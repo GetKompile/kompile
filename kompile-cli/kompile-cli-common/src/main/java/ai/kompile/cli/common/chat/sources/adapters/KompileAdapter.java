@@ -46,12 +46,14 @@ import java.util.concurrent.ConcurrentHashMap;
 public class KompileAdapter implements ChatSourceAdapter {
 
     public static final String ID = "kompile";
-    private static final int MAX_TURNS_CACHE_ENTRIES = 6;
+    private static final int MAX_TURNS_CACHE_ENTRIES = 16;
 
     private record CachedSummary(long mtimeMillis, long sizeBytes, long titleOverrideMtimeMillis,
                                  ChatSessionSummary summary) { }
 
     private record CachedTurns(long mtimeMillis, long sizeBytes, SoftReference<List<ChatTurn>> turnsRef) { }
+
+    private record CachedRichTurns(long mtimeMillis, long sizeBytes, SoftReference<List<RichTurn>> turnsRef) { }
 
     private final Path conversationsDirectory;
     private final ConcurrentHashMap<Path, CachedSummary> summaryCache = new ConcurrentHashMap<>();
@@ -59,6 +61,12 @@ public class KompileAdapter implements ChatSourceAdapter {
     private final Map<Path, CachedTurns> turnsCache = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<Path, CachedTurns> eldest) {
+            return size() > MAX_TURNS_CACHE_ENTRIES;
+        }
+    };
+    private final Map<Path, CachedRichTurns> richTurnsCache = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Path, CachedRichTurns> eldest) {
             return size() > MAX_TURNS_CACHE_ENTRIES;
         }
     };
@@ -167,12 +175,8 @@ public class KompileAdapter implements ChatSourceAdapter {
         String safe = ChatAdapterSupport.safeSessionId(sessionId)
                 .orElseThrow(() -> new IOException("Invalid session id: " + sessionId));
         Path file = conversationsDir().resolve(safe + ".txt");
-        List<RichTurn> persisted = Files.isRegularFile(file)
-                ? KompileTranscriptFormat.readRichTurns(file)
-                : Collections.emptyList();
-        List<RichTurn> turns = new ArrayList<>(persisted.stream()
-                .map(KompileAdapter::toDisplayRichTurn)
-                .toList());
+        List<RichTurn> displayPersisted = readCachedPersistedRichTurns(file);
+        List<RichTurn> turns = new ArrayList<>(displayPersisted);
         boolean liveOwner = ChatTranscriptRetention.isLiveCliSession(conversationsDirectory, sessionId);
         Optional<CliLiveEventLog.LiveTurnSnapshot> snapOpt =
                 CliLiveEventLog.readSnapshot(conversationsDirectory, sessionId, liveOwner);
@@ -212,6 +216,34 @@ public class KompileAdapter implements ChatSourceAdapter {
                     false));
         }
         return turns;
+    }
+
+    private List<RichTurn> readCachedPersistedRichTurns(Path file) throws IOException {
+        if (!Files.isRegularFile(file)) {
+            synchronized (turnsCacheLock) {
+                richTurnsCache.remove(file);
+            }
+            return Collections.emptyList();
+        }
+        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+        long mtime = attrs.lastModifiedTime().toMillis();
+        long size = attrs.size();
+        synchronized (turnsCacheLock) {
+            CachedRichTurns cached = richTurnsCache.get(file);
+            if (cached != null && cached.mtimeMillis() == mtime && cached.sizeBytes() == size) {
+                List<RichTurn> turns = cached.turnsRef().get();
+                if (turns != null) {
+                    return turns;
+                }
+            }
+        }
+        List<RichTurn> parsed = KompileTranscriptFormat.readRichTurns(file).stream()
+                .map(KompileAdapter::toDisplayRichTurn)
+                .toList();
+        synchronized (turnsCacheLock) {
+            richTurnsCache.put(file, new CachedRichTurns(mtime, size, new SoftReference<>(parsed)));
+        }
+        return parsed;
     }
 
     private static RichTurn toDisplayRichTurn(RichTurn turn) {

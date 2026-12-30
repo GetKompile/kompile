@@ -136,7 +136,22 @@ const VIEWPORT_FILL_TOLERANCE_PX = 50;
 const SESSION_PREVIEW_MAX_CHARS = 50;
 const MAX_RENDER_CACHE_ENTRIES = 500;
 const MAX_RENDER_CACHE_CEILING = 4_000;
-const WORKSPACE_TRANSCRIPT_PAGE_SIZE = 50;
+const INITIAL_WORKSPACE_TRANSCRIPT_PAGE_SIZE = 15;
+const OLDER_WORKSPACE_TRANSCRIPT_PAGE_SIZE = 25;
+const MAX_CLIENT_TRANSCRIPT_CACHE_ENTRIES = 24;
+
+interface CachedWorkspaceTranscriptPage {
+  fingerprint: string;
+  messages: UnifiedMessage[];
+  startIndex: number;
+  totalTurns: number;
+  hasMore: boolean;
+  metadata: any;
+  liveCliAcceptingInput: boolean;
+  liveQueuedMessages: string[];
+  externallyActive: boolean;
+  activeReason: string | null;
+}
 const MAX_ATTACHMENTS_PER_TURN = 8;
 const MAX_ATTACHMENT_MIB = 5;
 const MAX_TOTAL_ATTACHMENT_MIB = 20;
@@ -1819,6 +1834,42 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
+  private static readonly transcriptPageCache = new Map<string, CachedWorkspaceTranscriptPage>();
+
+  static clearTranscriptCache(): void {
+    UnifiedChatComponent.transcriptPageCache.clear();
+  }
+
+  private transcriptCacheKey(dir: string | undefined, sessionId: string | undefined): string | null {
+    if (!dir || !sessionId) return null;
+    return `${dir}\0${sessionId}`;
+  }
+
+  private saveTranscriptCache(dir: string | undefined, sessionId: string | undefined): void {
+    if (this.managedEmbedding) return;
+    const key = this.transcriptCacheKey(dir, sessionId);
+    const fingerprint = this.lastTranscriptFingerprint;
+    if (!key || !fingerprint) return;
+    UnifiedChatComponent.transcriptPageCache.delete(key);
+    UnifiedChatComponent.transcriptPageCache.set(key, {
+      fingerprint,
+      messages: [...this.messages],
+      startIndex: this.workspaceTranscriptStartIndex,
+      totalTurns: this.workspaceTranscriptTotalTurns,
+      hasMore: this.hasMoreAbove,
+      metadata: this.transcriptMetadata,
+      liveCliAcceptingInput: this.liveCliAcceptingInput,
+      liveQueuedMessages: [...this.liveCliQueuedMessages],
+      externallyActive: Boolean(this.externalUpdateLabel),
+      activeReason: this.externalUpdateLabel
+    });
+    while (UnifiedChatComponent.transcriptPageCache.size > MAX_CLIENT_TRANSCRIPT_CACHE_ENTRIES) {
+      const oldest = UnifiedChatComponent.transcriptPageCache.keys().next().value;
+      if (oldest === undefined) break;
+      UnifiedChatComponent.transcriptPageCache.delete(oldest);
+    }
+  }
+
   /**
    * Load the next older page of workspace transcript turns and prepend them
    * while preserving the user's current scroll position.
@@ -1851,7 +1902,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         params: {
           workingDirectory: this.agentWorkingDirectory()!,
           sessionId: chat.id,
-          limit: String(WORKSPACE_TRANSCRIPT_PAGE_SIZE),
+          limit: String(OLDER_WORKSPACE_TRANSCRIPT_PAGE_SIZE),
           before: String(before),
           rich: 'true'
         }
@@ -1885,6 +1936,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.workspaceTranscriptStartIndex = nextStart;
         this.hasMoreAbove = Boolean(transcript.hasMore) && nextStart > 0 && older.length > 0;
         this.isLoadingMore = false;
+        this.saveTranscriptCache(this.agentWorkingDirectory(), chat.id);
         this.cdr.detectChanges();
         if (container && older.length > 0) {
           const delta = container.scrollHeight - prevScrollHeight;
@@ -2204,12 +2256,15 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       clearTimeout(this.transcriptPollTimer);
       this.transcriptPollTimer = undefined;
     }
-    const loadedWindow = Math.min(Math.max(WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 50), 500);
+    const loadedWindow = Math.min(Math.max(INITIAL_WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + OLDER_WORKSPACE_TRANSCRIPT_PAGE_SIZE), 500);
     const params = new URLSearchParams({
       workingDirectory: dir,
       sessionId,
       limit: String(loadedWindow)
     });
+    if (this.lastTranscriptFingerprint) {
+      params.set('sinceFingerprint', this.lastTranscriptFingerprint);
+    }
     const rawUrl = `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript/live?${params.toString()}`;
     const url = this.endpointRouter ? this.endpointRouter.resolve(rawUrl) : rawUrl;
     this.ngZone.runOutsideAngular(() => {
@@ -2459,6 +2514,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.currentSession.messages = [...this.messages];
       this.currentSession.messageCount = totalTurns;
     }
+    this.saveTranscriptCache(this.agentWorkingDirectory(), sessionId);
     if (wasPinned) {
       this.shouldScrollToBottom = true;
     }
@@ -2486,7 +2542,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private refreshTranscriptSilently(sessionId: string, dir: string, revision: number, externallyActive: boolean): void {
-    const loadedWindow = Math.max(WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 10);
+    const loadedWindow = Math.max(INITIAL_WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 10);
     this.http.get<{
       sessionId: string;
       turns: Array<ProductDisplayTurn & { thinking?: string | null; toolUses?: ToolUseEvent[]; streaming?: boolean; timestamp?: string | null }>;
@@ -2617,7 +2673,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   workspaceTranscriptFailed = false;
 
   /** The CLI transcript owns workspace history; browser storage only supplies UI metadata. */
-  refreshWorkspaceTranscript(): void {
+  refreshWorkspaceTranscript(forceFetch = false): void {
     if (!this.sessionChat || !this.agentWorkingDirectory() || this.lifecycleBusy || this.harnessViewDestroyed) return;
     const chat = this.sessionChat;
     const revision = this.invalidateLifecycle();
@@ -2651,6 +2707,37 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.renderedMarkdownCache.clear();
       this.segmentCache.clear();
     }
+    const cacheKey = this.transcriptCacheKey(this.agentWorkingDirectory(), chat.id);
+    const cachedPage = !this.managedEmbedding && cacheKey
+      ? UnifiedChatComponent.transcriptPageCache.get(cacheKey)
+      : undefined;
+    if (cachedPage && !forceFetch) {
+      this.messages = [...cachedPage.messages];
+      this.transcriptMetadata = cachedPage.metadata ?? null;
+      this.workspaceTranscriptTotalTurns = cachedPage.totalTurns;
+      this.workspaceTranscriptStartIndex = cachedPage.startIndex;
+      this.hasMoreAbove = cachedPage.hasMore && cachedPage.startIndex > 0;
+      this.isLoadingMore = false;
+      this.lastTranscriptFingerprint = cachedPage.fingerprint;
+      this.liveCliAcceptingInput = cachedPage.liveCliAcceptingInput;
+      this.liveCliQueuedMessages = [...cachedPage.liveQueuedMessages];
+      this.externalUpdateLabel = cachedPage.externallyActive ? cachedPage.activeReason : null;
+      this.workspaceTranscriptLoading = false;
+      this.workspaceTranscriptFailed = false;
+      session.messages = [...this.messages];
+      session.messageCount = cachedPage.totalTurns;
+      this.shouldScrollToBottom = true;
+      this.scrollForcePin = true;
+      this.updateMonitorSubscription();
+      this.cdr.markForCheck();
+      this.stickyScroll?.pinToBottom();
+      this.emitHostEvent({ type: 'session', status: 'ready' });
+      this.resumeSavedRun();
+      // Validate cached fingerprint via O(1) /transcript/status; only fetch fresh turns if changed.
+      this.scheduleTranscriptPoll(chat.id, 0);
+      return;
+    }
+
     this.workspaceTranscriptLoading = true;
     this.workspaceTranscriptFailed = false;
     this.updateMonitorSubscription();
@@ -2666,7 +2753,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       sessionId: chat.id
     };
     if (!this.managedEmbedding) {
-      params['limit'] = String(WORKSPACE_TRANSCRIPT_PAGE_SIZE);
+      params['limit'] = String(INITIAL_WORKSPACE_TRANSCRIPT_PAGE_SIZE);
       params['rich'] = 'true';
     }
     this.http.get<{
@@ -2734,6 +2821,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         session.messages = [...this.messages];
         session.messageCount = totalTurns;
         this.saveSessions();
+        this.saveTranscriptCache(this.agentWorkingDirectory(), chat.id);
         this.shouldScrollToBottom = true;
         this.scrollForcePin = true;
         this.cdr.markForCheck();
@@ -3404,7 +3492,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (this.reconnectBookmark) { this.transcriptAfterAbsence = false; this.reconnectCurrentRun(); return; }
     if (this.transcriptAfterAbsence && this.sessionChat) {
       this.transcriptAfterAbsence = false;
-      this.refreshWorkspaceTranscript();
+      this.refreshWorkspaceTranscript(true);
       return;
     }
     if (this.currentSession && typeof this.agentChatService.discoverRun === 'function') void this.discoverCurrentRun();
@@ -3441,7 +3529,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     // After the terminal handlers have released the streaming state.
     setTimeout(() => {
       if (this.harnessViewDestroyed || this.currentSession?.id !== sessionId || this.lifecycleBusy) return;
-      if (this.sessionChat?.id === sessionId) { this.refreshWorkspaceTranscript(); return; }
+      if (this.sessionChat?.id === sessionId) { this.refreshWorkspaceTranscript(true); return; }
       this.messages.push({ id: this.generateId(), role: 'system', kind: 'notice', timestamp: new Date(),
         content: 'Some live output was missed while this page was away; the full reply is in the CLI transcript.' });
       this.updateCurrentSession();

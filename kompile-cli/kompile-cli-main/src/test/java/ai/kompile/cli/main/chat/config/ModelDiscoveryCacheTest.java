@@ -81,6 +81,41 @@ class ModelDiscoveryCacheTest {
         assertEquals(128, cache.size());
     }
 
+    @Test
+    void diskBackedCachePersistsAcrossInstancesAndExpires(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        java.nio.file.Path file = dir.resolve("model-discovery-cache.json");
+        MutableClock clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+        ModelDiscoveryCache writer = ModelDiscoveryCache.diskBacked(clock, Duration.ofMinutes(5), file);
+        LiveModelDiscovery.Model model = new LiveModelDiscovery.Model(
+                "gemini-4-neon-high",
+                List.of("gemini-4-neon-high"),
+                java.util.Map.of("gemini-4-neon-high", "Gemini Neon (High)"),
+                "gemini-4-neon-high",
+                false,
+                "agy:acp",
+                1_000_000,
+                65_536);
+        writer.put("gemini", "native:agy", "own-login",
+                ModelDiscovery.Result.success(List.of(model), List.of("native:agy")));
+
+        ModelDiscoveryCache reader = ModelDiscoveryCache.diskBacked(clock, Duration.ofMinutes(5), file);
+        var loaded = reader.fresh("gemini", "native:agy", "own-login");
+        assertTrue(loaded.isPresent());
+        assertEquals(1, loaded.get().models().size());
+        LiveModelDiscovery.Model restored = loaded.get().models().get(0);
+        assertEquals("gemini-4-neon-high", restored.id());
+        assertEquals(List.of("gemini-4-neon-high"), restored.variants());
+        assertEquals("Gemini Neon (High)", restored.variantLabels().get("gemini-4-neon-high"));
+        assertEquals(1_000_000, restored.contextWindow());
+        assertEquals(65_536, restored.maxOutputTokens());
+
+        clock.advance(Duration.ofMinutes(6));
+        assertFalse(reader.fresh("gemini", "native:agy", "own-login").isPresent());
+
+        reader.clear();
+        assertFalse(java.nio.file.Files.exists(file));
+    }
+
     private static final class MutableClock extends Clock {
         private Instant current;
 

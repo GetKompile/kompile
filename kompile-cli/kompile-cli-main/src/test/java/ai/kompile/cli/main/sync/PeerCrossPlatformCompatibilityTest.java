@@ -111,6 +111,66 @@ class PeerCrossPlatformCompatibilityTest {
     }
 
     @Test
+    void peerTlsAndSensitiveSyncWorkBeneathExecuteOnlyAncestorDirectory() throws Exception {
+        // Reproduces Android untrusted_app / iOS App Sandbox / 0711 /data/user/0 where
+        // opendir() on an ancestor fails with AccessDeniedException while lstat() and direct
+        // access to the app-owned leaf directory succeed.
+        if (!PeerTls.supportsPosix(temp)) {
+            return;
+        }
+        Path traverseOnlyAncestor = temp.resolve("sandbox-ancestor");
+        Path userHome = traverseOnlyAncestor.resolve("app-user");
+        Path scopeRoot = userHome.resolve(".kompile");
+        Path identityDir = scopeRoot.resolve("peer/identity");
+        Files.createDirectories(scopeRoot);
+        PeerTls.init(identityDir);
+
+        var executeOnly = java.nio.file.attribute.PosixFilePermissions.fromString("--x--x--x");
+        var restored = java.nio.file.attribute.PosixFilePermissions.fromString("rwx------");
+        Files.setPosixFilePermissions(traverseOnlyAncestor, executeOnly);
+        try {
+            Path p12 = identityDir.resolve("identity.p12");
+            Path password = identityDir.resolve("password");
+            Path tokenFile = identityDir.resolve("token");
+
+            // PeerTls.readSecret / fingerprint / serverContext must succeed via direct parent anchor.
+            String token = PeerTls.readSecret(tokenFile);
+            assertEquals(64, token.length());
+            assertEquals(64, PeerTls.fingerprint(p12, password).length());
+            assertNotNull(PeerTls.serverContext(p12, password));
+
+            // Sensitive SyncPaths write / read / delete must succeed beneath execute-only ancestor.
+            SyncPaths paths = new SyncPaths(scopeRoot, SyncScope.GLOBAL, userHome);
+            SyncEntry cred = new SyncEntry(
+                    SyncCatalog.HARNESS_CREDENTIALS,
+                    "codex/auth.json",
+                    "sha",
+                    15L,
+                    SyncEntry.Kind.FILE,
+                    "codex/auth.json");
+            byte[] payload = "{\"token\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+            paths.write(cred, payload);
+            assertArrayEquals(payload, paths.read(cred));
+
+            // Symlinks must still be rejected even when root-walk fell back to direct parent anchor.
+            Path outside = userHome.resolve("outside.json");
+            Files.writeString(outside, "secret", StandardCharsets.UTF_8);
+            Path credFile = userHome.resolve(".codex/auth.json");
+            Files.delete(credFile);
+            Files.createSymbolicLink(credFile, outside);
+            assertThrows(IOException.class, () -> paths.read(cred));
+            assertThrows(IOException.class, () -> paths.write(cred, payload));
+
+            Files.delete(credFile);
+            paths.write(cred, payload);
+            paths.delete(cred);
+            assertFalse(Files.exists(credFile));
+        } finally {
+            Files.setPosixFilePermissions(traverseOnlyAncestor, restored);
+        }
+    }
+
+    @Test
     void bootstrapHttpServerServesInstallPs1AlongsideInstallSh() throws Exception {
         Path work = temp.resolve("bootstrap");
         Files.createDirectories(work);

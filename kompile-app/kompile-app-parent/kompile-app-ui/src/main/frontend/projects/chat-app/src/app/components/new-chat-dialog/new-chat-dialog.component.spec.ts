@@ -130,4 +130,30 @@ describe('NewChatDialogComponent', () => {
     request.flush({...catalog(), defaults: {mode: 'passthrough', passthroughManaged: true, passthroughAgent: 'opencode'}});
     expect(c.nativeMode).toBeTrue(); expect(c.selection.passthroughAgent).toBe('opencode');
   });
+  it('switches model thinking options locally without re-querying setup options when precomputed', () => {
+    const c = fixture.componentInstance;
+    c.catalog = {
+      ...catalog(),
+      models: [
+        {id: 'model-a', label: 'Model A', thinkingOptions: [{value: 'high', label: 'High'}], fastModeSupported: true},
+        {id: 'model-b', label: 'Model B', thinkingOptions: [{value: 'low', label: 'Low'}], fastModeSupported: false}
+      ]
+    };
+    c.selection.model = 'model-b';
+    c.selection.thinking = 'high';
+    c.selection.fastMode = true;
+    c.change('model');
+    http.expectNone('/workspace/projects/p1/chat-setup/options');
+    expect(c.catalog.thinkingOptions).toEqual([{value: 'low', label: 'Low'}]);
+    expect(c.catalog.fastModeSupported).toBeFalse();
+    expect(c.selection.fastMode).toBeFalse();
+    expect(c.selection.thinking).toBeUndefined();
+  });
+  it('sends refresh=true only when explicit refresh is requested', () => {
+    const c = fixture.componentInstance;
+    c.reload(true);
+    const request = http.expectOne('/workspace/projects/p1/chat-setup/options');
+    expect(request.request.body.refresh).toBeTrue();
+    request.flush(catalog());
+  });
 });

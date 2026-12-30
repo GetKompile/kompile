@@ -46,7 +46,8 @@ public final class WebChatSetup {
         validateFields(selection);
         // An existing chat's wizard starts from the route its next turn runs, not the folder defaults.
         if ("catalog".equals(action))
-            return catalog(directory, selection, sessionId == null ? null : sessionRoute(directory, sessionId));
+            return catalog(directory, selection, sessionId == null ? null : sessionRoute(directory, sessionId),
+                    request.path("refresh").asBoolean(false));
         if ("judge".equals(action)) {
             applyJudges(directory, request.path("judges"));
             return success();
@@ -331,7 +332,7 @@ public final class WebChatSetup {
             boolean newModel = config.getModel() != null && !config.getModel().equalsIgnoreCase(savedModel);
             boolean standardThinking = !"passthrough".equals(mode) && config.getThinking() != null;
             ModelDiscovery.Result discovery = newModel || standardThinking
-                    ? WebModelCatalog.discover(config, text(input, "apiKey", null)) : null;
+                    ? WebModelCatalog.discover(config, text(input, "apiKey", null), false) : null;
             if (newModel && ModelCatalogSelection.decisionFor(discovery,
                     "passthrough".equals(mode) ? config.getPassthroughAgent() : config.getProvider(), config.getModel())
                     == ModelCatalogSelection.SelectionDecision.UNKNOWN)
@@ -344,7 +345,7 @@ public final class WebChatSetup {
         return config;
     }
 
-    private static ObjectNode catalog(Path directory, JsonNode input, ChatConfig session) throws IOException {
+    private static ObjectNode catalog(Path directory, JsonNode input, ChatConfig session, boolean refresh) throws IOException {
         ObjectNode out = JsonUtils.standardMapper().createObjectNode();
         out.put("available", true);
         out.put("session", session != null);
@@ -435,11 +436,28 @@ public final class WebChatSetup {
         String catalogKey = nativeLead ? config.getPassthroughAgent() : config.getProvider();
         try {
             if (!nativeLead || catalogKey != null) {
-                discovery = WebModelCatalog.discover(config, text(input, "apiKey", null));
+                discovery = WebModelCatalog.discover(config, text(input, "apiKey", null), refresh);
                 discovered = discovery.models();
                 var catalog = ModelCatalogSelection.listForPicker(discovery, catalogKey);
+                var mapper = JsonUtils.standardMapper();
+                boolean passthroughThinking = nativeLead
+                        && SetupWizard.supportsPassthroughThinking(config.getPassthroughAgent(), config.isPassthroughManaged());
                 // Models are only ever chosen from this list; the browser offers no free-text model entry.
-                for (String id : catalog.models()) models.addObject().put("id", id).put("label", id);
+                for (String id : catalog.models()) {
+                    var item = models.addObject().put("id", id).put("label", id);
+                    if (nativeLead) {
+                        var modelThinking = item.putArray("thinkingOptions");
+                        if (passthroughThinking) {
+                            discovered.stream().filter(m -> m.id().equals(id)).findFirst().ifPresent(m ->
+                                    m.thinkingVariants().forEach(v -> modelThinking.addObject().put("value", v.value()).put("label", v.label())));
+                        }
+                        item.put("fastModeSupported", false);
+                    } else {
+                        item.set("thinkingOptions", mapper.valueToTree(
+                                SetupWizard.thinkingOptions(config.getProvider(), id, null, config, discovery)));
+                        item.put("fastModeSupported", config.fastModeCapabilities().supports(id));
+                    }
+                }
                 if (config.isBrowserWebGpu() && !defaults.has("model") && !catalog.models().isEmpty()) {
                     defaults.put("model", catalog.models().get(0));
                 }

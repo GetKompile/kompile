@@ -50,7 +50,7 @@ public final class ModelDiscoveryHttp {
     private static final int MAX_PAGES = 20;
     private static final int MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
     private static final ObjectMapper MAPPER = ai.kompile.cli.common.util.JsonUtils.standardMapper();
-    private static final ModelDiscoveryCache CACHE = new ModelDiscoveryCache();
+    private static final ModelDiscoveryCache CACHE = ModelDiscoveryCache.diskBacked();
     /** Attempted-endpoint marker of a catalog read through the Claude Code login. */
     static final String CLAUDE_CODE_ENDPOINT = "native:claude";
     private ModelDiscoveryHttp() {}
@@ -87,6 +87,10 @@ public final class ModelDiscoveryHttp {
      * its selected Claude Code credential, else on Claude Code's own login.
      */
     public static ModelDiscovery.Result discoverClaudeCliResult(ChatConfig route) {
+        return discoverClaudeCliResult(route, true);
+    }
+
+    public static ModelDiscovery.Result discoverClaudeCliResult(ChatConfig route, boolean forceRefresh) {
         String setupToken;
         try {
             setupToken = route == null ? null : route.resolveClaudeCodeToken();
@@ -94,10 +98,21 @@ public final class ModelDiscoveryHttp {
             return ModelDiscovery.Result.failure(credentialStatus(error.failure()), error.getMessage(),
                     List.of(CLAUDE_CODE_ENDPOINT));
         }
+        String cacheIdentity = authIdentity(setupToken, null);
+        if (!forceRefresh) {
+            Optional<ModelDiscovery.Result> fresh = CACHE.fresh("anthropic", CLAUDE_CODE_ENDPOINT, cacheIdentity);
+            if (fresh.isPresent()) {
+                return fresh.get();
+            }
+        }
         StringBuilder reason = new StringBuilder();
         List<LiveModelDiscovery.Model> models =
                 LiveModelDiscovery.discoverClaudeCliModels(setupToken, null, reason::append);
-        return claudeCliResult(models, reason.toString());
+        ModelDiscovery.Result result = claudeCliResult(models, reason.toString());
+        if (result.isUsable()) {
+            CACHE.put("anthropic", CLAUDE_CODE_ENDPOINT, cacheIdentity, result);
+        }
+        return result;
     }
 
     /**
@@ -106,19 +121,34 @@ public final class ModelDiscoveryHttp {
      * Codex's subscription catalog). Never an API substitute for an agent with neither.
      */
     public static ModelDiscovery.Result discoverPassthroughAgent(String agent) {
+        return discoverPassthroughAgent(agent, true);
+    }
+
+    public static ModelDiscovery.Result discoverPassthroughAgent(String agent, boolean forceRefresh) {
         if (agent == null || agent.isBlank()) {
             return ModelDiscovery.Result.failure(ModelDiscovery.Status.UNSUPPORTED,
                     "No CLI agent selected.", List.of());
         }
+        String trimmed = agent.trim().toLowerCase(Locale.ROOT);
+        String cacheProvider = "passthrough:" + trimmed;
+        String cacheBase = "native:" + trimmed;
+        if (!forceRefresh) {
+            Optional<ModelDiscovery.Result> fresh = CACHE.fresh(cacheProvider, cacheBase);
+            if (fresh.isPresent()) {
+                return fresh.get();
+            }
+        }
         List<LiveModelDiscovery.Model> models = LiveModelDiscovery.discoverNative(agent);
         if (!models.isEmpty()) {
-            return ModelDiscovery.Result.success(models, List.of("native:" + agent));
+            ModelDiscovery.Result result = ModelDiscovery.Result.success(models, List.of(cacheBase));
+            CACHE.put(cacheProvider, cacheBase, result);
+            return result;
         }
         String provider = NativeChatModels.normalizeProvider(agent);
         if (provider != null && ChatProviderRegistry.find(provider) != null) {
             return ChatConfig.isClaudeCliNativeProvider(provider)
-                    ? discoverClaudeCliResult()
-                    : refreshResultWithAuth(provider, null, null);
+                    ? discoverClaudeCliResult(null, forceRefresh)
+                    : discoverResult(provider, null, null, null, forceRefresh);
         }
         return ModelDiscovery.Result.failure(ModelDiscovery.Status.UNSUPPORTED,
                 "This CLI agent publishes no model list; the chat runs on its default model.",
@@ -1090,18 +1120,43 @@ public final class ModelDiscoveryHttp {
 final class ModelDiscoveryCache {
     static final Duration DEFAULT_FRESH_AGE = Duration.ofMinutes(5);
     private static final int MAX_ENTRIES = 128;
+    private static final int DISK_SCHEMA_VERSION = 1;
+    private static final ObjectMapper DISK_MAPPER = ai.kompile.cli.common.util.JsonUtils.standardMapper();
 
     private final Clock clock;
     private final Duration freshAge;
+    private final java.util.function.Supplier<java.nio.file.Path> diskPathSupplier;
+    private final Object diskLock = new Object();
     private final Map<Key, Entry> entries = new ConcurrentHashMap<>();
+    private java.nio.file.Path loadedPath;
+    private long loadedMtime = Long.MIN_VALUE;
 
     ModelDiscoveryCache() {
-        this(Clock.systemUTC(), DEFAULT_FRESH_AGE);
+        this(Clock.systemUTC(), DEFAULT_FRESH_AGE, null);
     }
 
     ModelDiscoveryCache(Clock clock, Duration freshAge) {
+        this(clock, freshAge, null);
+    }
+
+    private ModelDiscoveryCache(Clock clock, Duration freshAge,
+                                java.util.function.Supplier<java.nio.file.Path> diskPathSupplier) {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.freshAge = requirePositive(freshAge, "freshAge");
+        this.diskPathSupplier = diskPathSupplier;
+    }
+
+    /** Disk-backed cache shared across short-lived CLI subprocesses under {@code ~/.kompile/cache}. */
+    static ModelDiscoveryCache diskBacked() {
+        return new ModelDiscoveryCache(Clock.systemUTC(), DEFAULT_FRESH_AGE,
+                () -> ai.kompile.cli.common.KompileHome.homeDirectory().toPath()
+                        .resolve("cache").resolve("model-discovery-cache.json"));
+    }
+
+    /** Test seam for deterministic disk-backed cache tests. */
+    static ModelDiscoveryCache diskBacked(Clock clock, Duration freshAge, java.nio.file.Path file) {
+        Objects.requireNonNull(file, "file");
+        return new ModelDiscoveryCache(clock, freshAge, () -> file);
     }
 
     Optional<ModelDiscovery.Result> fresh(String provider, String baseUrl) {
@@ -1122,6 +1177,18 @@ final class ModelDiscoveryCache {
             return;
         }
         Key key = new Key(provider, baseUrl, authIdentity);
+        if (diskPathSupplier != null) {
+            synchronized (diskLock) {
+                syncFromDiskLocked();
+                putEntry(key, result);
+                persistToDiskLocked();
+            }
+            return;
+        }
+        putEntry(key, result);
+    }
+
+    private void putEntry(Key key, ModelDiscovery.Result result) {
         if (!entries.containsKey(key) && entries.size() >= MAX_ENTRIES) {
             entries.keySet().stream().findFirst().ifPresent(entries::remove);
         }
@@ -1130,6 +1197,11 @@ final class ModelDiscoveryCache {
 
     /** Metadata remains the last verified snapshot after picker freshness expires; it grants no model access. */
     Optional<LiveModelDiscovery.Model> knownModel(String provider, String baseUrl, String authIdentity, String model) {
+        if (diskPathSupplier != null) {
+            synchronized (diskLock) {
+                syncFromDiskLocked();
+            }
+        }
         Entry entry = entries.get(new Key(provider, baseUrl, authIdentity));
         if (entry == null || model == null) return Optional.empty();
         return entry.result().models().stream().filter(candidate -> model.equals(candidate.id())).findFirst();
@@ -1141,6 +1213,11 @@ final class ModelDiscoveryCache {
      */
     Optional<LiveModelDiscovery.Model> knownAgyFamilyModel(
             String provider, String baseUrl, String authIdentity, String family) {
+        if (diskPathSupplier != null) {
+            synchronized (diskLock) {
+                syncFromDiskLocked();
+            }
+        }
         Entry entry = entries.get(new Key(provider, baseUrl, authIdentity));
         if (entry == null || family == null || family.isBlank()) return Optional.empty();
         String prefix = family.trim() + "-";
@@ -1161,14 +1238,43 @@ final class ModelDiscoveryCache {
     }
 
     void remove(String provider, String baseUrl, String authIdentity) {
-        entries.remove(new Key(provider, baseUrl, authIdentity));
+        Key key = new Key(provider, baseUrl, authIdentity);
+        if (diskPathSupplier != null) {
+            synchronized (diskLock) {
+                syncFromDiskLocked();
+                if (entries.remove(key) != null) {
+                    persistToDiskLocked();
+                }
+            }
+            return;
+        }
+        entries.remove(key);
     }
 
     void clear() {
+        if (diskPathSupplier != null) {
+            synchronized (diskLock) {
+                entries.clear();
+                java.nio.file.Path path = diskPathSupplier.get();
+                loadedPath = path;
+                loadedMtime = Long.MIN_VALUE;
+                try {
+                    java.nio.file.Files.deleteIfExists(path);
+                } catch (IOException ignored) {
+                    // Best-effort cache cleanup.
+                }
+            }
+            return;
+        }
         entries.clear();
     }
 
     int size() {
+        if (diskPathSupplier != null) {
+            synchronized (diskLock) {
+                syncFromDiskLocked();
+            }
+        }
         return entries.size();
     }
 
@@ -1176,6 +1282,11 @@ final class ModelDiscoveryCache {
             String provider, String baseUrl, String authIdentity, Duration maxAge) {
         if (provider == null || provider.isBlank() || baseUrl == null || baseUrl.isBlank()) {
             return Optional.empty();
+        }
+        if (diskPathSupplier != null) {
+            synchronized (diskLock) {
+                syncFromDiskLocked();
+            }
         }
         Entry entry = entries.get(new Key(provider, baseUrl, authIdentity));
         if (entry == null) {
@@ -1186,6 +1297,160 @@ final class ModelDiscoveryCache {
             return Optional.empty();
         }
         return Optional.of(entry.result());
+    }
+
+    private void syncFromDiskLocked() {
+        java.nio.file.Path path = diskPathSupplier.get();
+        if (!Objects.equals(path, loadedPath)) {
+            entries.clear();
+            loadedPath = path;
+            loadedMtime = Long.MIN_VALUE;
+        }
+        try {
+            if (!java.nio.file.Files.isRegularFile(path)) {
+                if (loadedMtime != Long.MIN_VALUE) {
+                    entries.clear();
+                    loadedMtime = Long.MIN_VALUE;
+                }
+                return;
+            }
+            long mtime = java.nio.file.Files.getLastModifiedTime(path).toMillis();
+            if (mtime == loadedMtime) {
+                return;
+            }
+            JsonNode root = DISK_MAPPER.readTree(path.toFile());
+            if (root == null || root.path("schemaVersion").asInt(0) != DISK_SCHEMA_VERSION) {
+                loadedMtime = mtime;
+                return;
+            }
+            entries.clear();
+            JsonNode list = root.path("entries");
+            if (list.isArray()) {
+                for (JsonNode item : list) {
+                    String provider = item.path("provider").asText("");
+                    String baseUrl = item.path("baseUrl").asText("");
+                    String authIdentity = item.path("authIdentity").asText("");
+                    String createdAtRaw = item.path("createdAt").asText("");
+                    if (provider.isBlank() || baseUrl.isBlank() || createdAtRaw.isBlank()) continue;
+                    Instant createdAt;
+                    try {
+                        createdAt = Instant.parse(createdAtRaw);
+                    } catch (RuntimeException badTime) {
+                        continue;
+                    }
+                    List<String> endpoints = new ArrayList<>();
+                    JsonNode epNode = item.path("attemptedEndpoints");
+                    if (epNode.isArray()) {
+                        for (JsonNode ep : epNode) {
+                            if (ep.isTextual() && !ep.asText().isBlank()) endpoints.add(ep.asText());
+                        }
+                    }
+                    List<LiveModelDiscovery.Model> models = new ArrayList<>();
+                    JsonNode modelsNode = item.path("models");
+                    if (modelsNode.isArray()) {
+                        for (JsonNode m : modelsNode) {
+                            String id = m.path("id").asText("");
+                            if (id.isBlank()) continue;
+                            List<String> variants = new ArrayList<>();
+                            JsonNode vNode = m.path("variants");
+                            if (vNode.isArray()) {
+                                for (JsonNode v : vNode) {
+                                    if (v.isTextual() && !v.asText().isBlank()) variants.add(v.asText());
+                                }
+                            }
+                            Map<String, String> variantLabels = new LinkedHashMap<>();
+                            JsonNode lNode = m.path("variantLabels");
+                            if (lNode.isObject()) {
+                                lNode.fields().forEachRemaining(e -> {
+                                    if (e.getValue().isTextual()) variantLabels.put(e.getKey(), e.getValue().asText());
+                                });
+                            }
+                            models.add(new LiveModelDiscovery.Model(
+                                    id,
+                                    variants,
+                                    variantLabels,
+                                    m.path("defaultVariant").asText(""),
+                                    m.path("reasoningMandatory").asBoolean(false),
+                                    m.path("capabilitySource").asText(""),
+                                    m.path("contextWindow").asInt(0),
+                                    m.path("maxOutputTokens").asInt(0)));
+                        }
+                    }
+                    if (!models.isEmpty() && entries.size() < MAX_ENTRIES) {
+                        entries.put(new Key(provider, baseUrl, authIdentity),
+                                new Entry(ModelDiscovery.Result.success(models, endpoints), createdAt));
+                    }
+                }
+            }
+            loadedMtime = mtime;
+        } catch (IOException | RuntimeException ignored) {
+            // Corrupt or concurrent cache file is non-fatal; live discovery will repopulate it.
+        }
+    }
+
+    private void persistToDiskLocked() {
+        java.nio.file.Path path = diskPathSupplier.get();
+        try {
+            java.nio.file.Path parent = path.getParent();
+            if (parent != null) {
+                java.nio.file.Files.createDirectories(parent);
+            }
+            Instant now = Instant.now(clock);
+            var root = DISK_MAPPER.createObjectNode();
+            root.put("schemaVersion", DISK_SCHEMA_VERSION);
+            var list = root.putArray("entries");
+            int written = 0;
+            for (Map.Entry<Key, Entry> mapEntry : entries.entrySet()) {
+                if (written >= MAX_ENTRIES) break;
+                Entry value = mapEntry.getValue();
+                Duration age = Duration.between(value.createdAt(), now);
+                if (age.isNegative() || age.compareTo(freshAge) > 0) continue;
+                Key key = mapEntry.getKey();
+                var item = list.addObject();
+                item.put("provider", key.provider());
+                item.put("baseUrl", key.baseUrl());
+                item.put("authIdentity", key.authIdentity());
+                item.put("createdAt", value.createdAt().toString());
+                var epArray = item.putArray("attemptedEndpoints");
+                for (String ep : value.result().attemptedEndpoints()) epArray.add(ep);
+                var modelsArray = item.putArray("models");
+                for (LiveModelDiscovery.Model m : value.result().models()) {
+                    var mObj = modelsArray.addObject();
+                    mObj.put("id", m.id());
+                    if (!m.variants().isEmpty()) {
+                        var vArr = mObj.putArray("variants");
+                        for (String v : m.variants()) vArr.add(v);
+                    }
+                    if (!m.variantLabels().isEmpty()) {
+                        var lObj = mObj.putObject("variantLabels");
+                        m.variantLabels().forEach(lObj::put);
+                    }
+                    if (!m.defaultVariant().isEmpty()) mObj.put("defaultVariant", m.defaultVariant());
+                    if (m.reasoningMandatory()) mObj.put("reasoningMandatory", true);
+                    if (!m.capabilitySource().isEmpty()) mObj.put("capabilitySource", m.capabilitySource());
+                    if (m.contextWindow() > 0) mObj.put("contextWindow", m.contextWindow());
+                    if (m.maxOutputTokens() > 0) mObj.put("maxOutputTokens", m.maxOutputTokens());
+                }
+                written++;
+            }
+            java.nio.file.Path tmp = java.nio.file.Files.createTempFile(parent, "model-discovery-cache-", ".tmp");
+            try {
+                java.nio.file.Files.writeString(tmp, DISK_MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+                try {
+                    java.nio.file.Files.move(tmp, path,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicUnsupported) {
+                    java.nio.file.Files.move(tmp, path, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            } finally {
+                java.nio.file.Files.deleteIfExists(tmp);
+            }
+            loadedPath = path;
+            loadedMtime = java.nio.file.Files.getLastModifiedTime(path).toMillis();
+        } catch (IOException | RuntimeException ignored) {
+            // Disk cache persistence is strictly best-effort.
+        }
     }
 
     private static Duration requirePositive(Duration value, String name) {

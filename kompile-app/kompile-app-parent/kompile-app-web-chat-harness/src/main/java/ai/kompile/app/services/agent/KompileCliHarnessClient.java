@@ -126,6 +126,8 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private final Map<String, CompletableFuture<JsonNode>> capabilityProbes = new ConcurrentHashMap<>();
     private final Map<String, CachedCapabilities> configSnapshotCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<JsonNode>> configSnapshotProbes = new ConcurrentHashMap<>();
+    private final Map<String, CachedCapabilities> setupCatalogCache = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<JsonNode>> setupCatalogProbes = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<JsonNode>> insightProbes = new ConcurrentHashMap<>();
     /**
      * One timeline follow per harness session, by the call that stops it with the end reason its
@@ -775,11 +777,13 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     public void invalidateAllCaches() {
         capabilityCache.clear();
         configSnapshotCache.clear();
+        setupCatalogCache.clear();
     }
 
     private void invalidateSessionCaches(Path workDir, String browserSessionId) {
         if (workDir == null) return;
         String dirPrefix = workDir + "\0";
+        setupCatalogCache.keySet().removeIf(key -> key.startsWith(dirPrefix));
         if (browserSessionId == null || browserSessionId.isBlank()) {
             capabilityCache.keySet().removeIf(key -> key.startsWith(dirPrefix));
             configSnapshotCache.keySet().removeIf(key -> key.startsWith(dirPrefix));
@@ -808,8 +812,110 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         }
     }
 
+    private static boolean hasTransientApiKey(JsonNode payload) {
+        if (payload == null) return false;
+        JsonNode apiKey = payload.path("selection").path("apiKey");
+        return apiKey.isTextual() && !apiKey.asText("").isBlank();
+    }
+
+    private String setupCatalogCacheKey(Path directory, JsonNode payload) {
+        String sessionId = payload.path("sessionId").asText("").trim();
+        JsonNode selection = payload.path("selection");
+        String selectionJson = "";
+        if (selection != null && selection.isObject()) {
+            try {
+                java.util.TreeMap<String, JsonNode> sorted = new java.util.TreeMap<>();
+                selection.fields().forEachRemaining(e -> {
+                    if (!"apiKey".equals(e.getKey()) && e.getValue() != null && !e.getValue().isNull()) {
+                        sorted.put(e.getKey(), e.getValue());
+                    }
+                });
+                selectionJson = mapper.writeValueAsString(sorted);
+            } catch (Exception ignored) {
+                selectionJson = selection.toString();
+            }
+        }
+        return directory + "\0" + sessionId + "\0" + selectionJson;
+    }
+
     @Override
     public JsonNode setupChat(String workingDirectory, JsonNode payload) {
+        String action = payload == null ? "" : payload.path("action").asText("catalog");
+        boolean isCatalog = "catalog".equals(action);
+        boolean refresh = payload != null && payload.path("refresh").asBoolean(false);
+        boolean cacheable = isCatalog && !hasTransientApiKey(payload);
+        if (cacheable) {
+            Path directory;
+            try {
+                directory = resolveWorkingDirectory(workingDirectory);
+            } catch (IOException invalid) {
+                return mapper.createObjectNode().put("available", false).put("ok", false)
+                        .put("status", "Chat setup failed: " + bounded(invalid.getMessage(), 300));
+            }
+            String cacheKey = setupCatalogCacheKey(directory, payload);
+            if (refresh) {
+                setupCatalogCache.remove(cacheKey);
+            } else {
+                CachedCapabilities cached = setupCatalogCache.get(cacheKey);
+                if (cached != null && System.currentTimeMillis() < cached.expiresAtMs) {
+                    return cached.value.deepCopy();
+                }
+            }
+            CompletableFuture<JsonNode> probe = new CompletableFuture<>();
+            CompletableFuture<JsonNode> existing = refresh ? null : setupCatalogProbes.putIfAbsent(cacheKey, probe);
+            if (existing != null) {
+                try {
+                    return existing.join().deepCopy();
+                } catch (Exception ignored) {
+                    // Fall through to a fresh probe if the joined one failed exceptionally.
+                }
+            }
+            try {
+                JsonNode result = executeSetupChatSubprocess(directory, payload);
+                if (result.path("available").asBoolean(false) && result.path("errors").size() == 0) {
+                    evictIfOversized(setupCatalogCache);
+                    setupCatalogCache.put(cacheKey,
+                            new CachedCapabilities(result.deepCopy(), System.currentTimeMillis() + CAPABILITY_TTL_MS));
+                }
+                probe.complete(result);
+                return result.deepCopy();
+            } catch (RuntimeException failure) {
+                probe.completeExceptionally(failure);
+                throw failure;
+            } finally {
+                setupCatalogProbes.remove(cacheKey, probe);
+            }
+        }
+        Path directory;
+        try {
+            directory = resolveWorkingDirectory(workingDirectory);
+        } catch (IOException invalid) {
+            return mapper.createObjectNode().put("available", false).put("ok", false)
+                    .put("status", "Chat setup failed: " + bounded(invalid.getMessage(), 300));
+        }
+        JsonNode result = executeSetupChatSubprocess(directory, payload);
+        if (!isCatalog) {
+            JsonNode selection = payload == null ? null : payload.path("selection");
+            String saveScope = selection == null ? "" : selection.path("saveScope").asText("session");
+            boolean savesProfile = selection != null && !selection.path("saveProfile").asText("").isBlank();
+            boolean updatesJudges = selection != null && selection.path("judges").isArray() && selection.path("judges").size() > 0;
+            boolean sessionOnlyCreate = "create".equals(action)
+                    && "session".equalsIgnoreCase(saveScope)
+                    && !savesProfile
+                    && !updatesJudges;
+            if (!sessionOnlyCreate) {
+                if ("global".equalsIgnoreCase(saveScope) || "judge".equals(action)) {
+                    setupCatalogCache.clear();
+                } else {
+                    String dirPrefix = directory + "\0";
+                    setupCatalogCache.keySet().removeIf(key -> key.startsWith(dirPrefix));
+                }
+            }
+        }
+        return result;
+    }
+
+    private JsonNode executeSetupChatSubprocess(Path directory, JsonNode payload) {
         Process child = null;
         Thread reader = null;
         Thread errors = null;
@@ -817,7 +923,6 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         StringBuffer discarded = new StringBuffer();
         boolean launched = false;
         try {
-            Path directory = resolveWorkingDirectory(workingDirectory);
             byte[] input = mapper.writeValueAsBytes(payload);
             if (input.length > 65536) throw new IllegalArgumentException("Setup request too large");
             List<String> command = new ArrayList<>(launcherResolver.resolve());

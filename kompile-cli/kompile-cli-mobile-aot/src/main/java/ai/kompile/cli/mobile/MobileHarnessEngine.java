@@ -576,7 +576,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 peersOut.add(single);
                 appendPeerModels(single.path("models"), peerFilter, modelsOut);
             } catch (Exception e) {
-                String msg = (e.getMessage() == null || e.getMessage().isBlank()) ? e.toString() : e.getMessage();
+                String msg = formatError(e);
                 errorsOut.add(peerFilter + ": " + msg);
                 ObjectNode errPeer = peersOut.addObject();
                 errPeer.put("ok", false);
@@ -2072,8 +2072,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
                     }
                 });
             } catch (Exception e) {
-                String msg = e.getMessage() == null || e.getMessage().isBlank()
-                        ? e.getClass().getSimpleName() : e.getMessage();
+                String msg = formatError(e);
                 emit("error", n -> n.put("error", msg));
             } finally {
                 finished = true;
@@ -2089,7 +2088,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
                         : tool.execute(effectiveArgs, ctx);
                 return fromLocalToolResult(callId, tool.id(), res);
             } catch (Exception e) {
-                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                String msg = formatError(e);
                 return new ToolCallResultInput(callId, tool.id(), "Tool error: " + msg, true);
             }
         }
@@ -2511,9 +2510,18 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 .put("error", message == null ? "Unknown error" : message);
     }
 
-    private static String errorJson(Throwable t) {
+    private static String formatError(Throwable t) {
+        if (t == null) return "Unknown error";
         String msg = t.getMessage();
-        if (msg == null || msg.isBlank()) msg = t.getClass().getSimpleName();
+        if (msg == null || msg.isBlank()) return t.getClass().getSimpleName();
+        if (t instanceof java.nio.file.FileSystemException) {
+            return t.getClass().getSimpleName() + ": " + msg;
+        }
+        return msg;
+    }
+
+    private static String errorJson(Throwable t) {
+        String msg = formatError(t);
         try {
             return MAPPER.writeValueAsString(errorNode(msg));
         } catch (Exception e) {

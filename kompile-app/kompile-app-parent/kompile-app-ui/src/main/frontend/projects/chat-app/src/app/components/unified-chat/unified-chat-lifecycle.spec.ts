@@ -42,6 +42,7 @@ describe('Browser conversation lifecycle', () => {
     component.newChat();
   });
   afterEach(() => {
+    UnifiedChatComponent.clearTranscriptCache();
     service.detachStreaming();
     for (const store of [localStorage, sessionStorage]) store.removeItem('kompile-live-run:' + workspaceId);
     (component as any).cleanupStreaming();
@@ -362,16 +363,17 @@ describe('Browser conversation lifecycle', () => {
     expect(request.chatHistory).toEqual([{ role: 'USER', content: 'before' }, { role: 'ASSISTANT', content: 'answer' }]);
   });
 
-  it('loads workspace transcripts tail-first, pages older turns on demand, and omits message bodies from workspace localStorage', () => {
+  it('loads workspace transcripts tail-first, pages older turns on demand, caches loaded pages, and omits message bodies from workspace localStorage', () => {
     const first = openWorkspace();
-    expect(first.request.params.get('limit')).toBe('50');
+    expect(first.request.params.get('limit')).toBe('15');
     expect(first.request.params.get('before')).toBeNull();
     first.flush({
       sessionId: workspaceId,
       turns: [{ role: 'user', content: 'turn-8' }, { role: 'assistant', content: 'turn-9' }],
       totalTurns: 10,
       startIndex: 8,
-      hasMore: true
+      hasMore: true,
+      fingerprint: 'fp-1'
     });
     expect(component.messages.map(m => m.content)).toEqual(['turn-8', 'turn-9']);
     expect(component.hasMoreAbove).toBeTrue();
@@ -385,7 +387,7 @@ describe('Browser conversation lifecycle', () => {
     // Request older turns via loadOlderMessages() and prepend them cleanly.
     component.loadOlderMessages();
     const older = http.expectOne(request => request.url.endsWith('/agents/chat/workspace/transcript'));
-    expect(older.request.params.get('limit')).toBe('50');
+    expect(older.request.params.get('limit')).toBe('25');
     expect(older.request.params.get('before')).toBe('8');
     older.flush({
       sessionId: workspaceId,
@@ -397,6 +399,14 @@ describe('Browser conversation lifecycle', () => {
     expect(component.messages.map(m => m.content)).toEqual(['turn-0', 'turn-1', 'turn-8', 'turn-9']);
     expect(component.hasMoreAbove).toBeFalse();
     expect(component.remainingOlderTurns).toBe(0);
+
+    // Reopening the same workspace chat serves the cached window immediately without a full /transcript GET.
+    const pollSpy = spyOn<any>(component, 'scheduleTranscriptPoll');
+    component.refreshWorkspaceTranscript();
+    http.expectNone(request => request.url.endsWith('/agents/chat/workspace/transcript'));
+    expect(component.workspaceTranscriptLoading).toBeFalse();
+    expect(component.messages.map(m => m.content)).toEqual(['turn-0', 'turn-1', 'turn-8', 'turn-9']);
+    expect(pollSpy).toHaveBeenCalledWith(workspaceId, 0);
   });
 
   it('persists active ad-hoc local chats (including failed turns and bounded diagnostics) across reloads', () => {

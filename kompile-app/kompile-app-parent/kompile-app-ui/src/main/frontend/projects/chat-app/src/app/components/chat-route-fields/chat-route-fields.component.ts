@@ -5,7 +5,8 @@ import { MatButtonModule } from '@angular/material/button';
 import { suggestedCliAuthProvider } from '../cli-terminal-console/cli-terminal-console.component';
 
 export interface Choice { id: string; label: string; available?: boolean; webSupported?: boolean; authMethods?: Choice[];
-  endpointRequired?: boolean; acceptsKey?: boolean; signIn?: boolean; }
+  endpointRequired?: boolean; acceptsKey?: boolean; signIn?: boolean;
+  thinkingOptions?: { value: string; label: string }[]; fastModeSupported?: boolean; }
 export interface Profile { name: string; label: string; mode?: string; provider?: string; vendor?: string; model?: string; }
 export interface ChatSetupSelection {
   [key: string]: string | boolean | undefined;

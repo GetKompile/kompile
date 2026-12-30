@@ -38,7 +38,7 @@ export interface NewChatDialogResult { chat?: { id: string; name: string; framew
           Browser-form selections are not submitted to this separate wizard.</p>
         <app-cli-terminal-console [workingDirectory]="data.workingDirectory" [visible]="fullWizard"
           [launchRequest]="terminalLaunchRequest" (commandExited)="onTerminalExited($event)"></app-cli-terminal-console>
-        <button mat-button type="button" (click)="reload()" [disabled]="loading || saving">Reload saved profiles and teams</button>
+        <button mat-button type="button" (click)="reload(true)" [disabled]="loading || saving">Reload saved profiles and teams</button>
       </section>
       <form [hidden]="fullWizard" (ngSubmit)="create()">
         <label>Chat title<input name="title" [(ngModel)]="name" required maxlength="256" [disabled]="saving"></label>
@@ -57,7 +57,7 @@ export interface NewChatDialogResult { chat?: { id: string; name: string; framew
           </select></label>
         </fieldset>
         <app-chat-route-fields *ngIf="!resumeMode" [catalog]="catalog" [selection]="selection" [disabled]="loading || saving"
-          [nativeMode]="nativeMode" [firstStep]="2" (fieldChange)="change($event)" (refresh)="reload()"
+          [nativeMode]="nativeMode" [firstStep]="2" (fieldChange)="change($event)" (refresh)="reload(true)"
           (wizard)="openWizard()" (authLogin)="openAuthLogin($event)"></app-chat-route-fields>
         <fieldset *ngIf="selection.mode === 'workflow'" [disabled]="loading || saving || !catalog">
           <legend>4 · Workflow</legend>
@@ -126,7 +126,7 @@ export class NewChatDialogComponent implements OnInit, OnDestroy {
         width: '760px',
         maxWidth: '95vw'
       }).afterClosed().subscribe(result => {
-        if (result?.changed) this.reload();
+        if (result?.changed) this.reload(true);
       });
       return;
     }
@@ -138,24 +138,37 @@ export class NewChatDialogComponent implements OnInit, OnDestroy {
     };
   }
   onTerminalExited(view: CliTerminalView): void {
-    if (view.action === 'auth-login' && view.exitCode === 0) this.reload();
+    if (view.action === 'auth-login' && view.exitCode === 0) this.reload(true);
   }
   close(): void { this.dialog.close(this.wizardMounted ? {refresh: true} : undefined); }
   change(field: string): void {
     if (field === 'mode' && this.resumeMode) { this.catalogRequest?.unsubscribe(); this.loading = false; return; }
     clearRouteDependents(this.selection, field);
+    if (field === 'model' && this.catalog) {
+      const selectedModel = this.catalog.models.find(m => m.id === this.selection.model);
+      if (selectedModel?.thinkingOptions) {
+        const fastModeSupported = selectedModel.fastModeSupported ?? this.catalog.fastModeSupported;
+        this.catalog = { ...this.catalog, thinkingOptions: selectedModel.thinkingOptions, fastModeSupported };
+        if (!fastModeSupported) this.selection.fastMode = false;
+        if (this.selection.thinking && !selectedModel.thinkingOptions.some(t => t.value === this.selection.thinking)) {
+          delete this.selection.thinking;
+        }
+        return;
+      }
+    }
     if (field === 'profile' && this.selection.profile) {
       const profile = this.catalog?.profiles.find(p => p.name === this.selection.profile);
       if (profile && this.selection.mode !== 'workflow') this.selection.mode = profile.mode;
     }
     this.reload();
   }
-  reload(): void {
+  reload(refresh = false): void {
     if (this.saving || this.resumeMode) return;
     this.catalogRequest?.unsubscribe(); this.loading = true; this.error = '';
     // Discovery never receives a newly typed secret. Only create submits it over the request body.
     const {apiKey, judges, saveProfile, replaceProfile, ...selection} = this.selection;
-    this.catalogRequest = this.http.post<ChatSetupCatalog>(`${this.data.url}/chat-setup/options`, {selection}).subscribe({
+    const body: { selection: typeof selection; refresh?: boolean } = refresh ? { selection, refresh: true } : { selection };
+    this.catalogRequest = this.http.post<ChatSetupCatalog>(`${this.data.url}/chat-setup/options`, body).subscribe({
       next: catalog => {
         this.loading = false;
         if (!catalog.available) { this.error = catalog.status || 'CLI setup is unavailable. Check the local CLI installation.'; return; }

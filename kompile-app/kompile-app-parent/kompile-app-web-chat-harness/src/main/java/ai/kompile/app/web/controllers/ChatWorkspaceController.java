@@ -69,6 +69,7 @@ public class ChatWorkspaceController {
     private static final long NATIVE_FOLDER_CACHE_TTL_MS = 60_000L;
     private static final long NATIVE_FOLDER_TIMEOUT_MS = 12_000L;
     private static final int MAX_NATIVE_FOLDER_CACHE_ENTRIES = 128;
+    private static final int MAX_RICH_TRANSCRIPT_CACHE_ENTRIES = 32;
     /** Non-active recency window for showing a muted "Recently active" badge on idle chats. */
     private static final long RECENTLY_ACTIVE_WINDOW_MS = 5L * 60_000L;
     private static final long LIVE_POLL_INTERVAL_MS = 400L;
@@ -102,19 +103,34 @@ public class ChatWorkspaceController {
 
     private record CachedNativeFolder(NativeFolder folder, long expiresAtMs) { }
 
+    private record CachedRichTranscript(String sessionId, String fingerprint,
+                                        java.lang.ref.SoftReference<List<RichTurn>> turnsRef,
+                                        ChatMetadata metadata) { }
+
     private final ChatWorkspaceStore store;
     private final KompileAdapter transcripts;
     private final ChatSourceRegistry sources;
     private final Path kompileHome;
     private final Map<String, CachedNativeFolder> nativeFolderCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<NativeFolder>> nativeFolderInFlight = new ConcurrentHashMap<>();
+    private final Object richTranscriptCacheLock = new Object();
+    private final Map<String, CachedRichTranscript> richTranscriptCache = new LinkedHashMap<>(32, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, CachedRichTranscript> eldest) {
+            return size() > MAX_RICH_TRANSCRIPT_CACHE_ENTRIES;
+        }
+    };
     private final Object remoteTranscriptTargetLock = new Object();
     private volatile long remoteTranscriptTargetCheckedAtMs;
     private volatile long remoteTranscriptTargetFileMtime = Long.MIN_VALUE;
     private volatile String remoteTranscriptTarget = "";
     @Autowired private ai.kompile.app.services.agent.ChatHarnessClient harness;
     @Autowired(required = false) private ai.kompile.app.services.agent.HarnessSourcesWebService sourcesWebService;
-    public record SetupRequest(String name, com.fasterxml.jackson.databind.JsonNode selection) { }
+    public record SetupRequest(String name, com.fasterxml.jackson.databind.JsonNode selection, Boolean refresh) {
+        public SetupRequest(String name, com.fasterxml.jackson.databind.JsonNode selection) {
+            this(name, selection, null);
+        }
+    }
     private static final java.util.Map<String, String> NATIVE_FRAMEWORKS = ChatWorkspaceStore.NATIVE_FRAMEWORKS;
     public record NativeFolder(String source, String name, List<ChatSessionSummary> chats, String error,
                                String resolvedPath, String configuredPath,
@@ -858,14 +874,21 @@ public class ChatWorkspaceController {
                 throw new IllegalArgumentException("Select a native chat session");
             var adapter = nativeAdapter(request.source());
             Path fallbackDir = resolveNativeFallbackDirectory(request);
-            // Prefer project-scoped listing when a project directory is supplied so we avoid
-            // scanning unrelated projects, falling back to global listing if needed.
-            var session = (fallbackDir != null
-                    ? adapter.list(fallbackDir).stream()
-                            .filter(s -> s.sessionId().equals(request.sessionId())
-                                    && !s.sessionId().startsWith("subagent-"))
-                            .findFirst()
-                    : Optional.<ChatSessionSummary>empty())
+            // Fast path: reuse an already-cached sidebar folder summary or direct O(1) session probe
+            // so opening a fresh native chat does not re-scan the entire vendor directory/DB on disk.
+            ChatSessionSummary session = findCachedNativeSession(adapter.id(), request.sessionId(), fallbackDir)
+                    .or(() -> probeDirectNativeSession(adapter, request.sessionId(), fallbackDir))
+                    .or(() -> {
+                        if (fallbackDir == null) return Optional.empty();
+                        try {
+                            return adapter.list(fallbackDir).stream()
+                                    .filter(s -> s.sessionId().equals(request.sessionId())
+                                            && !s.sessionId().startsWith("subagent-"))
+                                    .findFirst();
+                        } catch (IOException ignored) {
+                            return Optional.empty();
+                        }
+                    })
                     .or(() -> {
                         try {
                             return adapter.list().stream()
@@ -901,6 +924,52 @@ public class ChatWorkspaceController {
             return new NativeSelection(project, chat);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        }
+    }
+
+    private Optional<ChatSessionSummary> findCachedNativeSession(String source, String sessionId, Path fallbackDir) {
+        if (sessionId == null || sessionId.isBlank() || sessionId.startsWith("subagent-")) {
+            return Optional.empty();
+        }
+        String prefix = fallbackDir != null ? (fallbackDir + "\0" + source + "\0") : null;
+        ChatSessionSummary fallbackMatch = null;
+        for (Map.Entry<String, CachedNativeFolder> entry : nativeFolderCache.entrySet()) {
+            NativeFolder folder = entry.getValue().folder();
+            if (folder == null || !source.equals(folder.source()) || folder.chats() == null) continue;
+            for (ChatSessionSummary summary : folder.chats()) {
+                if (sessionId.equals(summary.sessionId())) {
+                    if (prefix != null && entry.getKey().startsWith(prefix)) {
+                        return Optional.of(summary);
+                    }
+                    if (fallbackMatch == null) fallbackMatch = summary;
+                }
+            }
+        }
+        return Optional.ofNullable(fallbackMatch);
+    }
+
+    private Optional<ChatSessionSummary> probeDirectNativeSession(ChatSourceAdapter adapter,
+                                                                  String sessionId,
+                                                                  Path fallbackDir) {
+        if (sessionId == null || sessionId.isBlank() || sessionId.startsWith("subagent-")) {
+            return Optional.empty();
+        }
+        try {
+            Optional<ChatSourceAdapter.SessionFingerprint> fp = adapter.sessionFingerprint(sessionId);
+            if (fp.isEmpty()) {
+                return Optional.empty();
+            }
+            Path resolvedDir = adapter.resolveWorkingDirectory(sessionId).orElse(fallbackDir);
+            if (resolvedDir == null) {
+                return Optional.empty();
+            }
+            String title = adapter.resolveTitle(sessionId);
+            if (title == null || title.isBlank()) title = sessionId;
+            return Optional.of(new ChatSessionSummary(
+                    sessionId, adapter.id(), title, adapter.id(), 0,
+                    fp.get().lastModifiedMillis(), resolvedDir.toString()));
+        } catch (IOException | RuntimeException ignored) {
+            return Optional.empty();
         }
     }
 
@@ -1398,6 +1467,7 @@ public class ChatWorkspaceController {
             Path directory = setupDirectory(projectId);
             var payload = ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode().put("action", "catalog");
             if (request != null && request.selection() != null) payload.set("selection", request.selection());
+            if (request != null && Boolean.TRUE.equals(request.refresh())) payload.put("refresh", true);
             return harness.setupChat(directory.toString(), payload);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid chat setup project", invalid);
@@ -1525,6 +1595,20 @@ public class ChatWorkspaceController {
         try {
             Path directory = store.resolveRegisteredDirectory(workingDirectory);
             TranscriptStatus status = transcriptStatus(workingDirectory, sessionId);
+            String fingerprint = status != null ? status.fingerprint() : null;
+            String cacheKey = directory + "\0" + sessionId;
+            if (fingerprint != null && !fingerprint.isBlank()) {
+                CachedRichTranscript cached;
+                synchronized (richTranscriptCacheLock) {
+                    cached = richTranscriptCache.get(cacheKey);
+                }
+                if (cached != null && fingerprint.equals(cached.fingerprint())) {
+                    List<RichTurn> cachedTurns = cached.turnsRef().get();
+                    if (cachedTurns != null) {
+                        return paginateRichTranscript(cached.sessionId(), cachedTurns, limit, before, status, cached.metadata());
+                    }
+                }
+            }
             var reference = store.findChat(directory, sessionId);
             if (reference != null && reference.nativeSource() != null) {
                 boolean carriedOver = transcripts.carriesOver(
@@ -1539,30 +1623,45 @@ public class ChatWorkspaceController {
                     }
                 }
                 List<RichTurn> turns = adapter.readRichTurns(reference.nativeSessionId());
+                List<RichTurn> resolvedTurns;
                 if (turns.isEmpty() && carriedOver) {
-                    return paginateRichTranscript(reference.id(), transcripts.readRichTurns(reference.id()),
-                            limit, before, status, metadata);
+                    resolvedTurns = transcripts.readRichTurns(reference.id());
+                } else {
+                    List<RichTurn> own = (!carriedOver && transcripts.carriesOverAny(reference.id()))
+                            ? List.of() : unmirroredOwnRichTurns(turns, transcripts.readRichTurns(reference.id()));
+                    if (own.isEmpty()) {
+                        resolvedTurns = turns;
+                    } else {
+                        List<RichTurn> merged = new ArrayList<>(turns);
+                        if (!carriedOver) {
+                            merged.add(RichTurn.fromChatTurn(new ChatTurn("system", "Turns taken in Kompile chat:")));
+                        }
+                        merged.addAll(own);
+                        resolvedTurns = List.copyOf(merged);
+                    }
                 }
-                List<RichTurn> own = (!carriedOver && transcripts.carriesOverAny(reference.id()))
-                        ? List.of() : unmirroredOwnRichTurns(turns, transcripts.readRichTurns(reference.id()));
-                if (own.isEmpty()) {
-                    return paginateRichTranscript(reference.id(), turns, limit, before, status, metadata);
-                }
-                List<RichTurn> merged = new ArrayList<>(turns);
-                if (!carriedOver) {
-                    merged.add(RichTurn.fromChatTurn(new ChatTurn("system", "Turns taken in Kompile chat:")));
-                }
-                merged.addAll(own);
-                return paginateRichTranscript(reference.id(), merged, limit, before, status, metadata);
+                cacheRichTranscript(cacheKey, reference.id(), fingerprint, resolvedTurns, metadata);
+                return paginateRichTranscript(reference.id(), resolvedTurns, limit, before, status, metadata);
             }
             String id = transcripts.resolveSessionId(directory, sessionId);
             if (id.startsWith("subagent-")) {
                 throw new IllegalArgumentException("Select a top-level chat session");
             }
             ChatMetadata metadata = resolveChatMetadata(reference, null, null, id);
-            return paginateRichTranscript(id, readRichTurnsWithRemoteFallback(id), limit, before, status, metadata);
+            List<RichTurn> resolvedTurns = readRichTurnsWithRemoteFallback(id);
+            cacheRichTranscript(cacheKey, id, fingerprint, resolvedTurns, metadata);
+            return paginateRichTranscript(id, resolvedTurns, limit, before, status, metadata);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        }
+    }
+
+    private void cacheRichTranscript(String cacheKey, String resolvedSessionId, String fingerprint,
+                                     List<RichTurn> turns, ChatMetadata metadata) {
+        if (fingerprint == null || fingerprint.isBlank() || turns == null) return;
+        synchronized (richTranscriptCacheLock) {
+            richTranscriptCache.put(cacheKey, new CachedRichTranscript(
+                    resolvedSessionId, fingerprint, new java.lang.ref.SoftReference<>(turns), metadata));
         }
     }
 
@@ -1576,10 +1675,16 @@ public class ChatWorkspaceController {
     public SseEmitter liveTranscript(
             @RequestParam String workingDirectory,
             @RequestParam String sessionId,
-            @RequestParam(required = false) Integer limit) {
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) String sinceFingerprint) {
         requireWorkspace();
         // Validate eagerly before opening the SSE stream so bad requests return HTTP 400.
-        RichTranscript initial = richTranscript(workingDirectory, sessionId, limit, null);
+        TranscriptStatus status = transcriptStatus(workingDirectory, sessionId);
+        boolean skipInitialSnapshot = sinceFingerprint != null && !sinceFingerprint.isBlank()
+                && Objects.equals(sinceFingerprint, status.fingerprint());
+        RichTranscript initial = skipInitialSnapshot
+                ? null
+                : richTranscript(workingDirectory, sessionId, limit, null);
         SseEmitter emitter = new SseEmitter(0L);
         AtomicBoolean closed = new AtomicBoolean(false);
         emitter.onCompletion(() -> closed.set(true));
@@ -1588,12 +1693,14 @@ public class ChatWorkspaceController {
 
         try {
             liveStreamExecutor.execute(() -> streamLiveTranscript(
-                    emitter, closed, workingDirectory, sessionId, limit, initial));
+                    emitter, closed, workingDirectory, sessionId, limit, initial, status));
         } catch (RejectedExecutionException saturated) {
-            // Stream pool saturated: deliver the initial snapshot and complete cleanly so
+            // Stream pool saturated: deliver the initial snapshot (if needed) and complete cleanly so
             // the client falls back to periodic polling without error noise.
             try {
-                emitter.send(SseEmitter.event().name("snapshot").data(initial));
+                if (initial != null) {
+                    emitter.send(SseEmitter.event().name("snapshot").data(initial));
+                }
                 emitter.complete();
             } catch (IOException ignored) {
                 emitter.completeWithError(ignored);
@@ -1602,17 +1709,29 @@ public class ChatWorkspaceController {
         return emitter;
     }
 
+    /** Backwards-compatible overload for direct Java callers and tests. */
+    public SseEmitter liveTranscript(String workingDirectory, String sessionId, Integer limit) {
+        return liveTranscript(workingDirectory, sessionId, limit, null);
+    }
+
     private void streamLiveTranscript(SseEmitter emitter,
                                       AtomicBoolean closed,
                                       String workingDirectory,
                                       String sessionId,
                                       Integer limit,
-                                      RichTranscript initial) {
+                                      RichTranscript initial,
+                                      TranscriptStatus initialStatus) {
         try {
-            emitter.send(SseEmitter.event().name("snapshot").data(initial));
-            String lastFingerprint = initial.fingerprint();
-            boolean lastActive = initial.externallyActive();
-            String lastReason = initial.activeReason();
+            if (initial != null) {
+                emitter.send(SseEmitter.event().name("snapshot").data(initial));
+            }
+            String lastFingerprint = initial != null && initial.fingerprint() != null
+                    ? initial.fingerprint()
+                    : (initialStatus != null ? initialStatus.fingerprint() : null);
+            boolean lastActive = initial != null ? initial.externallyActive()
+                    : (initialStatus != null && initialStatus.externallyActive());
+            String lastReason = initial != null ? initial.activeReason()
+                    : (initialStatus != null ? initialStatus.activeReason() : null);
             long startedAt = System.currentTimeMillis();
             long lastHeartbeatAt = startedAt;
             long idleSince = lastActive ? 0L : startedAt;

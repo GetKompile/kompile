@@ -1051,7 +1051,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
           RELEASE_TAG: v${{ inputs.version }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
         run: |
@@ -1070,9 +1070,11 @@ jobs:
                 echo "Keeping prerelease tag ${RELEASE_TAG} at newer commit ${EXISTING_SHA} (not rewinding to ancestor ${GITHUB_SHA})."
               else
                 echo "Updating existing prerelease tag ${RELEASE_TAG} from ${EXISTING_SHA} to ${GITHUB_SHA}."
-                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
+                if ! gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
                   -f sha="${GITHUB_SHA}" \
-                  -F force=true >/dev/null
+                  -F force=true >/dev/null; then
+                  echo "::warning::Could not advance prerelease tag ${RELEASE_TAG} to ${GITHUB_SHA} (likely GITHUB_TOKEN cannot update refs across workflow edits); continuing to upload updated assets to existing prerelease."
+                fi
               fi
             else
               echo "ERROR: ${RELEASE_TAG} already targets ${EXISTING_SHA}, not selected commit ${GITHUB_SHA}." >&2

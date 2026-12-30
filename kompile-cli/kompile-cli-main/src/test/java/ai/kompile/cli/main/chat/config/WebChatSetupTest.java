@@ -345,4 +345,39 @@ class WebChatSetupTest {
         assertEquals(32_768, saved.path("contextWindowTokens").asInt());
         assertEquals(4_096, saved.path("maxOutputTokens").asInt());
     }
+    @Test void catalogIncludesPerModelThinkingAndCreateReusesFreshDiscoveryCache() throws Exception {
+        ModelDiscoveryHttp.clearCache();
+        List<String> authorizations = new CopyOnWriteArrayList<>();
+        HttpServer server = catalogServer(200, "{\"object\":\"list\",\"data\":[{\"id\":\"loop-model-a\"},{\"id\":\"loop-model-b\"}]}", authorizations);
+        try {
+            var baseSelection = endpoint(server).put("authMethod", "api-key").put("apiKey", "typed-key");
+            var firstCatalog = catalog(baseSelection);
+            int afterFirst = authorizations.size();
+            assertTrue(afterFirst >= 1, "Initial catalog should hit provider");
+            assertEquals(2, firstCatalog.path("models").size());
+            assertTrue(firstCatalog.path("models").get(0).has("thinkingOptions"), firstCatalog.toString());
+            assertTrue(firstCatalog.path("models").get(0).has("fastModeSupported"), firstCatalog.toString());
+
+            // Second catalog without refresh hits fresh disk-backed ModelDiscoveryCache (0 HTTP calls).
+            var secondCatalog = catalog(baseSelection);
+            assertEquals(afterFirst, authorizations.size(), "Cached catalog should not re-query provider");
+            assertEquals(List.of("loop-model-a", "loop-model-b"), values(secondCatalog.path("models"), "id"));
+
+            // Create reuses cached discovery instead of probing live a second time.
+            String id = UUID.randomUUID().toString();
+            var createReq = JsonUtils.standardMapper().createObjectNode().put("action", "create").put("sessionId", id);
+            createReq.set("selection", baseSelection.deepCopy().put("model", "loop-model-b").put("saveScope", "session"));
+            assertTrue(WebChatSetup.handle(directory, createReq).path("ok").asBoolean());
+            assertEquals(afterFirst, authorizations.size(), "Create should reuse freshly cached discovery");
+
+            // Explicit refresh=true bypasses cache and re-queries the provider.
+            var refreshReq = JsonUtils.standardMapper().createObjectNode().put("action", "catalog").put("refresh", true);
+            refreshReq.set("selection", baseSelection);
+            assertTrue(WebChatSetup.handle(directory, refreshReq).path("available").asBoolean());
+            assertTrue(authorizations.size() > afterFirst, "Explicit refresh=true should bypass cache");
+        } finally {
+            server.stop(0);
+            ModelDiscoveryHttp.clearCache();
+        }
+    }
 }

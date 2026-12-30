@@ -1813,6 +1813,16 @@ public class SetupWizard {
     /** Fetch live models with the transient credential and current endpoint. */
     public static ModelDiscovery.Result modelDiscovery(
             String provider, String transientApiKey, ChatConfig config) {
+        return modelDiscovery(provider, transientApiKey, config, true);
+    }
+
+    /**
+     * Fetch models with the transient credential and current endpoint; when {@code forceRefresh}
+     * is false, reuses a recently verified cache entry for the exact route and credential before
+     * contacting the provider or spawning a vendor CLI probe.
+     */
+    public static ModelDiscovery.Result modelDiscovery(
+            String provider, String transientApiKey, ChatConfig config, boolean forceRefresh) {
         boolean sameProvider = config != null
                 && provider != null
                 && (provider.equalsIgnoreCase(config.getProvider())
@@ -1821,14 +1831,17 @@ public class SetupWizard {
         if (sameProvider) provider = config.routeProvider();
         String baseUrl = sameProvider ? config.getBaseUrl() : null;
         if (transientApiKey != null && !transientApiKey.isBlank()) {
-            return LocalRunnerMetadataProber.enrichIfLocal(
-                    provider, baseUrl, ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl));
+            ModelDiscovery.Result result = forceRefresh
+                    ? ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl)
+                    : ModelDiscoveryHttp.discoverResult(provider, transientApiKey, baseUrl);
+            return shouldEnrichLocal(forceRefresh, result)
+                    ? LocalRunnerMetadataProber.enrichIfLocal(provider, baseUrl, result) : result;
         }
         if (sameProvider && config.isClaudeCliNative()) {
-            return ModelDiscoveryHttp.discoverClaudeCliResult(config);
+            return ModelDiscoveryHttp.discoverClaudeCliResult(config, forceRefresh);
         }
         if (sameProvider && config.isAgyCliNative()) {
-            return ModelDiscoveryHttp.discoverAgyCliResult(config);
+            return ModelDiscoveryHttp.discoverAgyCliResult(config, forceRefresh);
         }
         if (sameProvider) {
             try {
@@ -1837,15 +1850,27 @@ public class SetupWizard {
                     return ModelDiscovery.Result.failure(ModelDiscovery.Status.AUTH_REQUIRED,
                             "No API key is available for the selected authentication route.", List.of());
                 }
-                return LocalRunnerMetadataProber.enrichIfLocal(
-                        provider, baseUrl, ModelDiscoveryHttp.refreshResultWithAuth(provider, auth, baseUrl));
+                ModelDiscovery.Result result = forceRefresh
+                        ? ModelDiscoveryHttp.refreshResultWithAuth(provider, auth, baseUrl)
+                        : ModelDiscoveryHttp.discoverResultWithAuth(provider, auth, baseUrl);
+                return shouldEnrichLocal(forceRefresh, result)
+                        ? LocalRunnerMetadataProber.enrichIfLocal(provider, baseUrl, result) : result;
             } catch (ChatConfig.AuthenticationException error) {
                 return ModelDiscovery.Result.failure(ModelDiscoveryHttp.credentialStatus(error.failure()),
                         error.failure().message(), List.of());
             }
         }
-        return LocalRunnerMetadataProber.enrichIfLocal(
-                provider, baseUrl, ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl));
+        ModelDiscovery.Result result = forceRefresh
+                ? ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl)
+                : ModelDiscoveryHttp.discoverResult(provider, transientApiKey, baseUrl);
+        return shouldEnrichLocal(forceRefresh, result)
+                ? LocalRunnerMetadataProber.enrichIfLocal(provider, baseUrl, result) : result;
+    }
+
+    private static boolean shouldEnrichLocal(boolean forceRefresh, ModelDiscovery.Result result) {
+        if (forceRefresh || result == null) return true;
+        String message = result.message();
+        return message == null || !message.startsWith("Using a recently verified provider catalog cache");
     }
 
     /** Force a live provider request, bypassing and refreshing the model cache. */

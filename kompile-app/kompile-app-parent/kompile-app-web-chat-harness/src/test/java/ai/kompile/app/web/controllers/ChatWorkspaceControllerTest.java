@@ -49,7 +49,15 @@ class ChatWorkspaceControllerTest {
                 ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode().put("runtime", "direct"))));
         assertTrue(controller.workspace().projects().get(0).chats().isEmpty());
         org.mockito.Mockito.verify(harness).setupChat(org.mockito.ArgumentMatchers.eq(temp.toRealPath().toString()),
-                org.mockito.ArgumentMatchers.argThat(p -> "catalog".equals(p.path("action").asText()) && "direct".equals(p.path("selection").path("runtime").asText())));
+                org.mockito.ArgumentMatchers.argThat(p -> "catalog".equals(p.path("action").asText())
+                        && "direct".equals(p.path("selection").path("runtime").asText())
+                        && !p.path("refresh").asBoolean(false)));
+
+        controller.setupOptions(project.id(), new ChatWorkspaceController.SetupRequest(null,
+                ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode().put("runtime", "direct"), true));
+        org.mockito.Mockito.verify(harness).setupChat(org.mockito.ArgumentMatchers.eq(temp.toRealPath().toString()),
+                org.mockito.ArgumentMatchers.argThat(p -> "catalog".equals(p.path("action").asText())
+                        && p.path("refresh").asBoolean(false)));
     }
     @Test void configuredChatUsesTheSameSessionIdForCliPinsAndWorkspaceMetadata() throws Exception {
         var harness = org.mockito.Mockito.mock(ai.kompile.app.services.agent.ChatHarnessClient.class);
@@ -1260,5 +1268,77 @@ class ChatWorkspaceControllerTest {
         } finally {
             ai.kompile.cli.common.chat.SessionChannelInbox.unregisterListener(conversationsDir, chat.id());
         }
+    }
+
+    @Test void richTranscriptCachesByFingerprintAcrossPaginationAndOpenNativeSkipsVendorListScan() throws Exception {
+        Path root = Files.createDirectories(temp.resolve("cache-speed-project"));
+        Path homeDir = Files.createDirectories(temp.resolve("kompile-home-cache-speed"));
+        Path conversationsDir = Files.createDirectories(homeDir.resolve("conversations"));
+
+        var listCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var richReadCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var fingerprintToken = new java.util.concurrent.atomic.AtomicReference<>("fp-v1");
+        var turnCount = new java.util.concurrent.atomic.AtomicInteger(6);
+
+        ChatSourceAdapter countedVendor = new ChatSourceAdapter() {
+            @Override public String id() { return "claude-code"; }
+            @Override public String displayName() { return "Claude"; }
+            @Override public SourceInfo discover() {
+                return SourceInfo.available("claude-code", "Claude", temp.toString(), 1);
+            }
+            @Override public List<ChatSessionSummary> list() {
+                listCalls.incrementAndGet();
+                return List.of(new ChatSessionSummary("fast-1", "claude-code", "Fast Chat", "claude-code", 6, 100L, root.toString()));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String id) { return Optional.of(root); }
+            @Override public String resolveTitle(String id) { return "Fast Chat"; }
+            @Override public Optional<SessionFingerprint> sessionFingerprint(String id) {
+                return "fast-1".equals(id) ? Optional.of(new SessionFingerprint(fingerprintToken.get(), 100L)) : Optional.empty();
+            }
+            @Override public List<ChatTurn> readTurns(String id) { return List.of(); }
+            @Override public List<RichTurn> readRichTurns(String id) {
+                richReadCalls.incrementAndGet();
+                List<RichTurn> out = new java.util.ArrayList<>();
+                for (int i = 0; i < turnCount.get(); i++) {
+                    out.add(new RichTurn(i % 2 == 0 ? "user" : "assistant", "msg-" + i, null, List.of(), null, false));
+                }
+                return out;
+            }
+        };
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(homeDir.resolve("workspaces.json")),
+                new KompileAdapter(conversationsDir),
+                ChatSourceRegistry.of(List.of(countedVendor)),
+                homeDir);
+
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        // openNative should probe the session directly without calling adapter.list().
+        var opened = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("claude-code", "fast-1", root.toString(), project.id()));
+        assertEquals(0, listCalls.get(), "openNative should skip full adapter.list() scan when direct probe succeeds");
+
+        // Initial tail page parses once.
+        var page1 = controller.richTranscript(root.toString(), opened.chat().id(), 2, null);
+        assertEquals(1, richReadCalls.get());
+        assertEquals(2, page1.turns().size());
+        assertEquals(4, page1.startIndex());
+        assertEquals("msg-4", page1.turns().get(0).content());
+        assertTrue(page1.hasMore());
+
+        // Scroll-up older page hits the fingerprint cache (zero extra adapter parses).
+        var page2 = controller.richTranscript(root.toString(), opened.chat().id(), 2, page1.startIndex());
+        assertEquals(1, richReadCalls.get(), "Older page with unchanged fingerprint must hit richTranscriptCache");
+        assertEquals(2, page2.startIndex());
+        assertEquals("msg-2", page2.turns().get(0).content());
+
+        // Advancing fingerprint invalidates the cache and re-parses cleanly.
+        fingerprintToken.set("fp-v2");
+        turnCount.set(8);
+        var updated = controller.richTranscript(root.toString(), opened.chat().id(), 2, null);
+        assertEquals(2, richReadCalls.get(), "Changed fingerprint must invalidate richTranscriptCache");
+        assertEquals(8, updated.totalTurns());
+        assertEquals("msg-7", updated.turns().get(1).content());
     }
 }
