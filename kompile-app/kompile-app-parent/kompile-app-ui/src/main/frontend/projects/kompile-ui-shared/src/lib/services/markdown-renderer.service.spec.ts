@@ -147,4 +147,38 @@ describe('MarkdownRendererService harness tool calls', () => {
     const running: ToolUseEvent = { tool: 'read', input: '{}', status: 'started', durationMs: 500 };
     expect(renderer.renderToolCall(running, true).duration).toBeUndefined();
   });
+
+  it('normalizes raw vendor/MCP tool names even when detail.displayName is raw and derives CLI-style action', () => {
+    const polled: ToolUseEvent = {
+      tool: 'default_api:mcp_kompile_edit_coordinator',
+      toolName: 'default_api:mcp_kompile_edit_coordinator',
+      input: '{"action":"query_edits","file_path":"src/App.java"}',
+      status: 'completed',
+      ok: true,
+      detail: { displayName: 'default_api:mcp_kompile_edit_coordinator', preview: 'ok' }
+    };
+    const view = renderer.renderToolCall(polled, false);
+    expect(view.name).toBe('Edit Coordinator');
+    expect(view.action).toBe('query_edits · src/App.java');
+
+    expect(MarkdownRendererService.prettifyToolName('functions.exec_command')).toBe('Exec Command');
+    expect(MarkdownRendererService.prettifyToolName('mcp_kompile_read_batch')).toBe('Read Batch');
+    expect(MarkdownRendererService.prettifyToolName('kompile:code_search')).toBe('Code Search');
+    expect(MarkdownRendererService.prettifyToolName('Code Search')).toBe('Code Search');
+    expect(MarkdownRendererService.prettifyToolName('ToolSearch')).toBe('ToolSearch');
+
+    const startedRead: ToolUseEvent = {
+      tool: 'mcp__kompile__read',
+      input: '{"file_path":"src/app/foo.ts","limit":50}',
+      status: 'started'
+    };
+    expect(renderer.renderToolCall(startedRead, true)).toEqual(
+      jasmine.objectContaining({ name: 'Read', action: 'src/app/foo.ts', state: 'running' })
+    );
+
+    const segments = renderer.parseMessageSegments('[tool:mcp__kompile__code_search]\n{"query":"auth"}\n[/tool]');
+    expect(segments.length).toBe(1);
+    expect(segments[0].type).toBe('tool_use');
+    expect(segments[0].toolName).toBe('Code Search');
+  });
 });

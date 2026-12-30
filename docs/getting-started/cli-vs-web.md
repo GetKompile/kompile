@@ -12,7 +12,7 @@ Both ship in the default Kompile installation and share the **exact same engine,
 |---|---|---|
 | **Launch command** | `kompile chat` | `kompile chat --web --open-browser` |
 | **Best for** | Terminal-native workflows, SSH/tmux, vim/neovim side-by-side, scripts & CI pipelines, direct native passthrough TUIs | Managing multiple repos/chats in parallel, visual diffs/insights/disk auditing, zero-config browser onboarding, LAN/tablet/mobile monitoring |
-| **Multi-project concurrency** | One repo per terminal window (batch-recover all windows with `kompile resume-all`) | Up to **8 concurrent chat panes** across multiple projects (4 concurrent CLI workers by default, configurable up to 8) |
+| **Multi-project concurrency** | One repo per terminal window (batch-recover all windows with `kompile resume-all`) | Up to **64 concurrent chat panes** across multiple projects (16 concurrent CLI workers by default, configurable up to 64) |
 | **Provider setup** | `kompile auth login <provider>` or `kompile chat --setup` | Zero-config launch — configure providers, named accounts, and failover ladders in `/settings` |
 | **Live controls** | `Ctrl+B` backgrounding, queued follow-ups, `/processes`, `Escape` stop | Same controls via buttons & shortcuts, plus inline failed-turn diagnostics & live log viewer, dedicated **`/logs`** tab (local + remote peer logs with raw downloads), **Cancel wake-up**, per-child composers, and live SSE timeline **Follow** |
 | **Disconnect & reload behavior** | Runs in your terminal/tmux session | Browser reload or laptop/phone sleep detaches only the UI; **bounded SSE replay** reconnects automatically without duplicating prompts |
@@ -96,7 +96,7 @@ kompile chat --web --single-chat
 
 1. Open **`/settings`** to connect provider API keys, switch named accounts, and configure **`/subagent-config`** or **`/model failover`** ladders (draft editors validate routes atomically and never echo secrets).
 2. Your launch folder is registered automatically. Click **Add Project** in the sidebar to register additional absolute repository paths on the host (persisted in `~/.kompile/chat-workspace.json`).
-3. Open up to **8 independent chat panes** — switching tabs keeps background chats streaming in parallel.
+3. Open up to **64 independent chat panes** — switching tabs keeps background chats streaming in parallel.
 
 ### 3. Explore the Web Harness tabs
 

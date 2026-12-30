@@ -505,12 +505,8 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         }
         boolean livePid = hasLiveClaudeSessionPid(sessionId);
         long lastMod = fp.get().lastModifiedMillis();
-        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
-        boolean active = livePid || recent;
-        String reason = livePid
-                ? (recent ? "Updating in Claude" : "Claude session active")
-                : (recent ? "Updating in Claude" : null);
-        return Optional.of(new SessionLiveState(fp.get().token(), lastMod, active, reason));
+        String reason = livePid ? "Claude session active" : null;
+        return Optional.of(new SessionLiveState(fp.get().token(), lastMod, livePid, reason));
     }
 
     private boolean hasLiveClaudeSessionPid(String sessionId) {

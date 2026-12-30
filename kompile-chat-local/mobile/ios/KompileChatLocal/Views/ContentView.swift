@@ -12,32 +12,37 @@ struct ContentView: View {
     @State private var showKourierFromNotification = false
 
     var body: some View {
-        TabView {
+        TabView(selection: $harnessViewModel.selectedTab) {
             ChatView()
                 .tabItem {
                     Label("Chat", systemImage: "bubble.left.and.bubble.right.fill")
                 }
+                .tag(0)
 
             ProvidersView()
                 .tabItem {
                     Label("Providers", systemImage: "key.fill")
                 }
+                .tag(1)
 
             SourcesView()
                 .tabItem {
                     Label("Sources", systemImage: "folder.fill")
                 }
+                .tag(2)
 
             PeersView()
                 .tabItem {
                     Label("Peers", systemImage: "network")
                 }
+                .tag(3)
 
             MoreHubView()
                 .tabItem {
                     Label("More", systemImage: "ellipsis.circle.fill")
                 }
                 .badge(harnessViewModel.kourierSnapshot.unreadCount)
+                .tag(4)
         }
         .onAppear {
             graphReasoningService.initialise()

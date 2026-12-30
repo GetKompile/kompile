@@ -608,12 +608,6 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
             return Optional.empty();
         }
         SessionFingerprint fp = fpOpt.get();
-        long ageMs = System.currentTimeMillis() - fp.lastModifiedMillis();
-        boolean recentlyUpdated = ageMs >= 0L && ageMs <= 15_000L;
-        if (recentlyUpdated) {
-            return Optional.of(new SessionLiveState(
-                    fp.token(), fp.lastModifiedMillis(), true, "Updating in OpenCode"));
-        }
         return Optional.of(new SessionLiveState(
                 fp.token(), fp.lastModifiedMillis(), false, null));
     }
@@ -899,7 +893,7 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
         String status = isRunning ? "started" : "completed";
         Boolean ok = isRunning ? null : !isError;
         ToolCallDetailView detail = new ToolCallDetailView(
-                name,
+                ChatSourceAdapter.prettifyToolName(name),
                 (!isError && !result.isBlank()) ? truncateToolPreview(result) : null,
                 isError ? truncateToolPreview(error.isBlank() ? rawStatus : error) : null);
         return new ToolCallView(callId, name, name, input, status, ok, textOffset, detail);

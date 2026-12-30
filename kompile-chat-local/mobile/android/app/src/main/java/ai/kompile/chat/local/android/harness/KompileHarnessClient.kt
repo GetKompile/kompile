@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -34,7 +35,20 @@ class KompileHarnessClient(context: Context) : MobileHarnessGateway {
             override fun handleMessage(msg: Message) {
                 if (msg.what != HarnessIpc.EVENT_RESPONSE) return
                 val requestId = msg.data.getString(HarnessIpc.KEY_REQUEST_ID, "")
-                val response = msg.data.getString(HarnessIpc.KEY_RESPONSE_JSON, "")
+                val responseFile = msg.data.getString(HarnessIpc.KEY_RESPONSE_FILE, "")
+                val response = if (responseFile.isNotEmpty()) {
+                    runCatching {
+                        val file = File(responseFile)
+                        val text = file.readText(Charsets.UTF_8)
+                        runCatching { file.delete() }
+                        text
+                    }.getOrElse { err ->
+                        val escaped = (err.message ?: "Failed to read spilled IPC response").replace("\"", "'")
+                        "{\"ok\":false,\"error\":\"$escaped\"}"
+                    }
+                } else {
+                    msg.data.getString(HarnessIpc.KEY_RESPONSE_JSON, "")
+                }
                 pending.remove(requestId)?.complete(response)
             }
         }

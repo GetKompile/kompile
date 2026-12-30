@@ -69,7 +69,8 @@ public class ChatWorkspaceController {
     private static final long NATIVE_FOLDER_CACHE_TTL_MS = 60_000L;
     private static final long NATIVE_FOLDER_TIMEOUT_MS = 12_000L;
     private static final int MAX_NATIVE_FOLDER_CACHE_ENTRIES = 128;
-    private static final long EXTERNAL_ACTIVE_WINDOW_MS = 15_000L;
+    /** Non-active recency window for showing a muted "Recently active" badge on idle chats. */
+    private static final long RECENTLY_ACTIVE_WINDOW_MS = 5L * 60_000L;
     private static final long LIVE_POLL_INTERVAL_MS = 400L;
     private static final long LIVE_HEARTBEAT_INTERVAL_MS = 15_000L;
     private static final long LIVE_IDLE_COMPLETE_MS = 20_000L;
@@ -149,17 +150,24 @@ public class ChatWorkspaceController {
     }
     public record View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects,
                        List<DiscoveredProject> discoveredProjects, List<String> activeCliSessions,
-                       Map<String, Integer> activeProcessSessions, Map<String, String> activeSessionReasons) {
+                       Map<String, Integer> activeProcessSessions, Map<String, String> activeSessionReasons,
+                       Map<String, Long> recentSessionMillis) {
         public View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects) {
-            this(enabled, workingDirectory, projects, List.of(), List.of(), Map.of(), Map.of());
+            this(enabled, workingDirectory, projects, List.of(), List.of(), Map.of(), Map.of(), Map.of());
         }
         public View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects,
                     List<DiscoveredProject> discoveredProjects) {
-            this(enabled, workingDirectory, projects, discoveredProjects, List.of(), Map.of(), Map.of());
+            this(enabled, workingDirectory, projects, discoveredProjects, List.of(), Map.of(), Map.of(), Map.of());
         }
         public View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects,
                     List<DiscoveredProject> discoveredProjects, List<String> activeCliSessions) {
-            this(enabled, workingDirectory, projects, discoveredProjects, activeCliSessions, Map.of(), Map.of());
+            this(enabled, workingDirectory, projects, discoveredProjects, activeCliSessions, Map.of(), Map.of(), Map.of());
+        }
+        public View(boolean enabled, String workingDirectory, List<WorkspaceProject> projects,
+                    List<DiscoveredProject> discoveredProjects, List<String> activeCliSessions,
+                    Map<String, Integer> activeProcessSessions, Map<String, String> activeSessionReasons) {
+            this(enabled, workingDirectory, projects, discoveredProjects, activeCliSessions,
+                    activeProcessSessions, activeSessionReasons, Map.of());
         }
     }
     public record ProjectRequest(String workingDirectory) { }
@@ -525,11 +533,19 @@ public class ChatWorkspaceController {
             JsonNode toolsNode = t.path("toolUses");
             if (toolsNode.isArray()) {
                 for (JsonNode tc : toolsNode) {
+                    String rawTool = blankToNull(tc.path("tool").asText(null));
+                    String rawToolName = blankToNull(tc.path("toolName").asText(null));
                     ToolCallDetailView detail = null;
                     JsonNode d = tc.path("detail");
                     if (d.isObject()) {
+                        String rawDisplay = blankToNull(d.path("displayName").asText(null));
+                        String displayName = rawDisplay != null
+                                ? ChatSourceAdapter.prettifyToolName(rawDisplay)
+                                : (rawToolName != null || rawTool != null
+                                        ? ChatSourceAdapter.prettifyToolName(rawToolName != null ? rawToolName : rawTool)
+                                        : null);
                         detail = new ToolCallDetailView(
-                                blankToNull(d.path("displayName").asText(null)),
+                                displayName,
                                 blankToNull(d.path("preview").asText(null)),
                                 blankToNull(d.path("error").asText(null)));
                     }
@@ -538,8 +554,8 @@ public class ChatWorkspaceController {
                             ? tc.path("textOffset").asInt() : null;
                     tools.add(new ToolCallView(
                             blankToNull(tc.path("callId").asText(null)),
-                            blankToNull(tc.path("tool").asText(null)),
-                            blankToNull(tc.path("toolName").asText(null)),
+                            rawTool,
+                            rawToolName,
                             tc.path("input").asText(""),
                             blankToNull(tc.path("status").asText(null)),
                             ok,
@@ -683,6 +699,10 @@ public class ChatWorkspaceController {
             for (ChatSessionSummary summary : sessions) {
                 String sid = summary.sessionId();
                 boolean liveCli = liveCliIds.contains(sid);
+                boolean cliResponding = liveCli && CliLiveEventLog.readSnapshot(
+                                transcripts.conversationsDirectory(), sid, true)
+                        .map(CliLiveEventLog.LiveTurnSnapshot::inProgress)
+                        .orElse(false);
                 boolean activeWeb = activeWebIds.contains(sid);
                 int procCount = activeProcCounts.getOrDefault(sid, 0);
                 boolean liveVendor = false;
@@ -695,22 +715,21 @@ public class ChatWorkspaceController {
                         Optional<SessionLiveState> liveOpt = adapter.sessionLiveState(sid);
                         if (liveOpt.isPresent()) {
                             SessionLiveState live = liveOpt.get();
-                            long lm = live.lastModifiedMillis();
-                            liveVendor = live.active() || (lm > 0L && (now - lm) < EXTERNAL_ACTIVE_WINDOW_MS);
+                            liveVendor = live.active();
                             if (liveVendor) {
                                 vendorReason = (live.activeReason() != null && !live.activeReason().isBlank())
                                         ? live.activeReason()
-                                        : ("Updating in " + adapter.displayName());
+                                        : ("Running in " + adapter.displayName());
                             }
                         }
                     } catch (IOException | RuntimeException ignored) {
                         // Best-effort live check.
                     }
                 }
-                if (liveVendor || liveCli || activeWeb || procCount > 0) {
-                    String baseReason = vendorReason != null ? vendorReason : (liveCli ? "CLI active" : null);
+                if (liveVendor || cliResponding || activeWeb || procCount > 0) {
+                    String baseReason = vendorReason != null ? vendorReason : (cliResponding ? "CLI responding" : null);
                     String reason = combineActiveReason(baseReason, activeWeb, procCount);
-                    activeReasons.put(sid, reason != null ? reason : ("Updating in " + adapter.displayName()));
+                    activeReasons.put(sid, reason != null ? reason : ("Running in " + adapter.displayName()));
                 }
             }
             if (!activeReasons.isEmpty()) {
@@ -946,37 +965,47 @@ public class ChatWorkspaceController {
         Map<String, Integer> activeProcCounts = ChatTranscriptRetention.activeProcessSessionCounts(
                 kompileHome, projectDirs);
 
+        Set<String> respondingCliIds = new java.util.LinkedHashSet<>();
+        for (String id : liveCliIds) {
+            boolean responding = CliLiveEventLog.readSnapshot(transcripts.conversationsDirectory(), id, true)
+                    .map(CliLiveEventLog.LiveTurnSnapshot::inProgress).orElse(false);
+            if (responding) {
+                respondingCliIds.add(id);
+            }
+        }
+
         Set<String> allActiveIds = new java.util.LinkedHashSet<>();
-        allActiveIds.addAll(liveCliIds);
+        allActiveIds.addAll(respondingCliIds);
         allActiveIds.addAll(activeWebIds);
         allActiveIds.addAll(activeProcCounts.keySet());
 
         Map<String, String> activeReasons = new LinkedHashMap<>();
         for (String id : allActiveIds) {
-            boolean isCli = liveCliIds.contains(id);
+            boolean isRespondingCli = respondingCliIds.contains(id);
             boolean isWeb = activeWebIds.contains(id);
             int procCount = activeProcCounts.getOrDefault(id, 0);
-            String baseReason = null;
-            if (isCli) {
-                boolean responding = CliLiveEventLog.readSnapshot(transcripts.conversationsDirectory(), id, true)
-                        .map(CliLiveEventLog.LiveTurnSnapshot::inProgress).orElse(false);
-                baseReason = responding ? "CLI responding" : "CLI active";
-            }
+            String baseReason = isRespondingCli ? "CLI responding" : null;
             String combined = combineActiveReason(baseReason, isWeb, procCount);
             if (combined != null) {
                 activeReasons.put(id, combined);
             }
         }
 
+        long now = System.currentTimeMillis();
         Map<String, Long> sessionLastModified = new HashMap<>();
+        Map<String, Long> recentSessionMillis = new LinkedHashMap<>();
         for (var session : sessions) {
             long lm = session.lastModifiedMillis();
-            if (allActiveIds.contains(session.sessionId())) {
+            if (allActiveIds.contains(session.sessionId()) || liveCliIds.contains(session.sessionId())) {
                 long liveMtime = CliLiveEventLog.fingerprint(transcripts.conversationsDirectory(), session.sessionId())
                         .map(ChatSourceAdapter.SessionFingerprint::lastModifiedMillis).orElse(0L);
                 lm = Math.max(lm, liveMtime);
             }
             sessionLastModified.put(session.sessionId(), lm);
+            if (!allActiveIds.contains(session.sessionId()) && lm > 0L
+                    && (now - lm) >= 0L && (now - lm) < RECENTLY_ACTIVE_WINDOW_MS) {
+                recentSessionMillis.put(session.sessionId(), lm);
+            }
         }
 
         List<WorkspaceProject> projects = new ArrayList<>();
@@ -1013,7 +1042,8 @@ public class ChatWorkspaceController {
             }
             for (var session : sessions) {
                 if (session.sessionId().startsWith("subagent-") || session.workingDirectory() == null) continue;
-                boolean isSessionActive = allActiveIds.contains(session.sessionId());
+                boolean isSessionActive = allActiveIds.contains(session.sessionId())
+                        || liveCliIds.contains(session.sessionId());
                 if (session.messageCount() == 0 && !isSessionActive) continue;
                 try {
                     if (!Path.of(session.workingDirectory()).toRealPath().equals(root)) continue;
@@ -1077,7 +1107,7 @@ public class ChatWorkspaceController {
         }
         return new View(true, directory.toString(), List.copyOf(projects),
                 discoverCodeFolders(projects, sessions), List.copyOf(allActiveIds),
-                Map.copyOf(activeProcCounts), Map.copyOf(activeReasons));
+                Map.copyOf(activeProcCounts), Map.copyOf(activeReasons), Map.copyOf(recentSessionMillis));
     }
 
     private static boolean isChatIdActive(ChatWorkspaceStore.Chat chat, Set<String> activeIds) {
@@ -1676,10 +1706,10 @@ public class ChatWorkspaceController {
                     SessionLiveState live = liveOpt.get();
                     token = live.token();
                     lastMod = live.lastModifiedMillis();
-                    active = live.active() || (lastMod > 0L && (now - lastMod) < EXTERNAL_ACTIVE_WINDOW_MS);
-                    reason = live.activeReason();
+                    active = live.active();
+                    reason = active ? live.activeReason() : null;
                     if (active && (reason == null || reason.isBlank())) {
-                        reason = "Updating in " + adapter.displayName();
+                        reason = "Running in " + adapter.displayName();
                     }
                 } else {
                     List<ChatTurn> turns = adapter.readTurns(reference.nativeSessionId());
@@ -1696,16 +1726,9 @@ public class ChatWorkspaceController {
                     lastMod = Math.max(lastMod, own.lastModifiedMillis());
                     if (own.active()) {
                         if (!active || reason == null || reason.isBlank()) {
-                            reason = own.activeReason() != null ? own.activeReason() : "CLI active";
+                            reason = own.activeReason() != null ? own.activeReason() : "CLI responding";
                         }
                         active = true;
-                    }
-                }
-                if (!active && ChatTranscriptRetention.isLiveCliSession(
-                        transcripts.conversationsDirectory(), reference.nativeSessionId())) {
-                    active = true;
-                    if (reason == null || reason.isBlank()) {
-                        reason = "CLI active";
                     }
                 }
                 boolean activeWeb = activeWebIds.contains(reference.id())
@@ -1725,11 +1748,7 @@ public class ChatWorkspaceController {
                 SessionChannelInbox.LiveQueueSnapshot queueSnap = SessionChannelInbox.readLiveQueueSnapshot(
                         kompileHome, transcripts.conversationsDirectory(), liveQueueId);
                 if (liveCliAccepting) {
-                    active = true;
                     token = token + "|ci:1";
-                    if (reason == null || reason.isBlank()) {
-                        reason = "CLI active";
-                    }
                 }
                 if (!queueSnap.fingerprint().isEmpty()) {
                     token = token + "|q:" + queueSnap.fingerprint();
@@ -1758,15 +1777,8 @@ public class ChatWorkspaceController {
             Optional<SessionLiveState> liveOpt = transcripts.sessionLiveState(id);
             if (liveOpt.isPresent()) {
                 SessionLiveState live = liveOpt.get();
-                boolean active = live.active()
-                        || liveCliAccepting
-                        || activeWeb
-                        || runningProcs > 0
-                        || (live.lastModifiedMillis() > 0L && (now - live.lastModifiedMillis()) < EXTERNAL_ACTIVE_WINDOW_MS);
-                String reason = live.activeReason();
-                if (active && (reason == null || reason.isBlank()) && !activeWeb && runningProcs == 0) {
-                    reason = liveCliAccepting ? "CLI active" : "Updating from CLI";
-                }
+                boolean active = live.active() || activeWeb || runningProcs > 0;
+                String reason = live.active() ? live.activeReason() : null;
                 reason = combineActiveReason(reason, activeWeb, runningProcs);
                 String token = "k:" + live.token()
                         + (liveCliAccepting ? "|ci:1" : "")
@@ -1776,10 +1788,12 @@ public class ChatWorkspaceController {
                 return new TranscriptStatus(id, "kompile", token,
                         live.lastModifiedMillis(), active, reason, liveCliAccepting, queueSnap.messages());
             }
-            boolean liveCli = liveCliAccepting
+            boolean liveOwner = liveCliAccepting
                     || ChatTranscriptRetention.isLiveCliSession(transcripts.conversationsDirectory(), id);
-            boolean active = liveCli || activeWeb || runningProcs > 0;
-            String baseReason = liveCli ? "CLI active" : null;
+            boolean cliResponding = liveOwner && CliLiveEventLog.readSnapshot(transcripts.conversationsDirectory(), id, true)
+                    .map(CliLiveEventLog.LiveTurnSnapshot::inProgress).orElse(false);
+            boolean active = cliResponding || activeWeb || runningProcs > 0;
+            String baseReason = cliResponding ? "CLI responding" : null;
             String reason = combineActiveReason(baseReason, activeWeb, runningProcs);
             String token = "k:missing"
                     + (liveCliAccepting ? "|ci:1" : "")

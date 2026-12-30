@@ -381,6 +381,7 @@ class AgyAdapterTest {
         assertEquals("Let me inspect the failing test", assistant.thinking());
         assertEquals(1, assistant.toolUses().size());
         assertEquals("read_file", assistant.toolUses().get(0).toolName());
+        assertEquals("Read File", assistant.toolUses().get(0).detail().displayName());
         assertEquals("completed", assistant.toolUses().get(0).status());
         assertEquals(Boolean.TRUE, assistant.toolUses().get(0).ok());
         assertEquals("class App {}", assistant.toolUses().get(0).detail().preview());

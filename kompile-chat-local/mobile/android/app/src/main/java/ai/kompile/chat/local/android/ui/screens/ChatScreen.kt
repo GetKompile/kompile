@@ -315,6 +315,7 @@ fun ChatScreen(
     vm: ChatViewModel,
     harnessVm: HarnessViewModel? = null,
     onOpenProviders: () -> Unit = onOpenSettings,
+    onOpenPeers: () -> Unit = {},
 ) {
     val harnessConfig by (harnessVm?.activeConfig ?: remember { kotlinx.coroutines.flow.MutableStateFlow(HarnessConfigUi()) }).collectAsState()
     val useHarnessRoute = harnessVm != null && !harnessConfig.isLocalRoute
@@ -820,15 +821,30 @@ fun ChatScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            text = "Connected via ${harnessConfig.provider}",
+                            text = if (harnessConfig.isPeerRoute && harnessConfig.model.isBlank()) {
+                                "Kompile Peer route needs a model"
+                            } else {
+                                "Connected via ${harnessConfig.provider}${if (harnessConfig.model.isNotBlank()) " · ${harnessConfig.model}" else ""}"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Persistent memory, paired peers, sources, skills, roles, and local knowledge graph tools are active. Type a message or /skill below.",
+                            text = if (harnessConfig.isPeerRoute && harnessConfig.model.isBlank()) {
+                                "Pick a model exposed by one of your paired peers (<peer>/<model>) before sending a message."
+                            } else {
+                                "Persistent memory, paired peers, sources, skills, roles, and local knowledge graph tools are active. Type a message or /skill below."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (harnessConfig.isPeerRoute && harnessConfig.model.isBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = onOpenPeers) { Text("Pick Peer Model") }
+                                OutlinedButton(onClick = onOpenProviders) { Text("Providers") }
+                            }
+                        }
                     }
                 } else {
                     StartupStatePanel(
@@ -928,6 +944,13 @@ fun ChatScreen(
                             modifier = Modifier.weight(1f),
                         ) { Text("Clear Ctx") }
                     }
+                    OutlinedButton(
+                        onClick = {
+                            showSessionsDialog = false
+                            onOpenPeers()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Browse Peer Chats & Models") }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = renameTitle,

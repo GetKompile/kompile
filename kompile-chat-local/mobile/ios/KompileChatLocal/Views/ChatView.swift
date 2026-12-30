@@ -51,6 +51,24 @@ struct ChatView: View {
                     graphBannerView(overview: overview)
                 }
 
+                if harnessVm.activeConfig.isPeerRoute && harnessVm.activeConfig.model.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Pick a peer model (<peer>/<model>) before chatting via Kompile Peer.")
+                            .font(.caption)
+                        Spacer()
+                        Button("Pick Model") {
+                            harnessVm.selectedTab = 3
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .font(.caption)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.12))
+                }
+
                 if let err = errorMessage ?? harnessVm.errorBanner {
                     errorBannerView(message: err)
                 }
@@ -894,6 +912,12 @@ private struct SessionsSheetView: View {
                             newTitle = ""
                             Task { await harnessVm.createSession(title: t) }
                         }
+                    }
+                    Button {
+                        dismiss()
+                        harnessVm.selectedTab = 3
+                    } label: {
+                        Label("Browse Peer Chats & Models", systemImage: "network")
                     }
                 }
 

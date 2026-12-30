@@ -30,7 +30,7 @@ Agents and users can inspect or update `AGENTS.md`, `.mcp.json`, platform rule f
 
 When you run `kompile chat --web`, the directory where you launched is registered automatically, and you can add as many repositories as you like from **Add Project** in the sidebar:
 
-- Run up to **8 concurrent chat panes** across different repositories side by side.
+- Run up to **64 concurrent chat panes** across different repositories side by side.
 - Every project keeps its own `.kompile/` rules, memory, test milestones (`/test-milestones`), and disk breakdown in **`/storage`**.
 - See **[The Web Harness](/concepts/web-harness)** and **[Disk Space, Storage & GC (`/gc`)](/concepts/gc-and-storage)**.
 

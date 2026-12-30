@@ -48,6 +48,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +76,8 @@ fun ProvidersScreen(
     val providers by harnessVm.providers.collectAsState()
     val activeConfig by harnessVm.activeConfig.collectAsState()
     val models by harnessVm.discoveredModels.collectAsState()
+    val modelsMessage by harnessVm.modelsMessage.collectAsState()
+    val modelsErrors by harnessVm.modelsErrors.collectAsState()
     val modelsLoading by harnessVm.modelsLoading.collectAsState()
     val oauthSession by harnessVm.oauthSession.collectAsState()
     val statusBanner by harnessVm.statusBanner.collectAsState()
@@ -82,6 +85,10 @@ fun ProvidersScreen(
 
     var apiKeyTarget by remember { mutableStateOf<HarnessProviderUi?>(null) }
     var routeTarget by remember { mutableStateOf<HarnessProviderUi?>(null) }
+
+    LaunchedEffect(Unit) {
+        harnessVm.refreshProvidersAndConfig()
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -217,6 +224,8 @@ fun ProvidersScreen(
             initialModel = if (activeConfig.provider.equals(target.id, ignoreCase = true)) activeConfig.model else "",
             initialBaseUrl = if (activeConfig.provider.equals(target.id, ignoreCase = true)) activeConfig.baseUrl else "",
             models = models,
+            modelsMessage = modelsMessage,
+            modelsErrors = modelsErrors,
             loading = modelsLoading,
             onRefreshModels = { url -> harnessVm.discoverModelsForProvider(target.id, url) },
             onDismiss = { routeTarget = null },
@@ -393,6 +402,8 @@ private fun SelectProviderModelDialog(
     initialModel: String,
     initialBaseUrl: String,
     models: List<ai.kompile.chat.local.android.harness.HarnessModelUi>,
+    modelsMessage: String?,
+    modelsErrors: List<String>,
     loading: Boolean,
     onRefreshModels: (baseUrl: String) -> Unit,
     onDismiss: () -> Unit,
@@ -415,7 +426,15 @@ private fun SelectProviderModelDialog(
                 OutlinedTextField(
                     value = modelId,
                     onValueChange = { modelId = it },
-                    label = { Text("Model ID (pick below or type any model)") },
+                    label = {
+                        Text(
+                            if (provider.id == "kompile-peer") {
+                                "Peer Model ID (<peer>/<model>)"
+                            } else {
+                                "Model ID (pick below or type any model)"
+                            }
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -434,29 +453,61 @@ private fun SelectProviderModelDialog(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { onRefreshModels(baseUrl.trim()) }, enabled = !loading) {
-                        Text("Discover live models")
+                        Text(if (provider.id == "kompile-peer") "Refresh peer models" else "Discover live models")
                     }
                     if (loading) CircularProgressIndicator(modifier = Modifier.height(20.dp))
+                }
+                if (modelsErrors.isNotEmpty()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            modelsErrors.forEach { err ->
+                                Text(
+                                    err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                            }
+                        }
+                    }
                 }
                 if (models.isNotEmpty()) {
                     Text("Discovered models (${models.size}):", style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        models.take(16).forEach { m ->
+                        models.forEach { m ->
+                            val chipLabel = if (provider.id == "kompile-peer" && m.peer.isNotBlank()) {
+                                "${m.peer} / ${m.displayName}"
+                            } else {
+                                m.id
+                            }
                             FilterChip(
                                 selected = modelId == m.id,
                                 onClick = { modelId = m.id },
-                                label = { Text(m.id, maxLines = 1) },
+                                label = { Text(chipLabel, maxLines = 1) },
                             )
                         }
                     }
+                } else if (!loading) {
+                    Text(
+                        text = modelsMessage?.takeIf(String::isNotBlank)
+                            ?: if (provider.id == "kompile-peer") {
+                                "No peer models available. Start your desktop peer with `kompile peer listen --bind 0.0.0.0 --port 7337 --allow-models --only skills,memories,roles,transcripts --yes`."
+                            } else {
+                                "No models discovered yet. Tap Discover or type a model ID above."
+                            },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = { onActivate(modelId.trim(), baseUrl.trim()) },
-                enabled = modelId.isNotBlank() || provider.id == "kompile-peer",
-            ) { Text("Activate") }
+                enabled = modelId.isNotBlank(),
+            ) { Text(if (provider.id == "kompile-peer") "Use Peer Model" else "Activate") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

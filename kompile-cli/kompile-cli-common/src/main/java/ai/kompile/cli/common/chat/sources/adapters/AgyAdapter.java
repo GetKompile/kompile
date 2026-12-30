@@ -716,7 +716,7 @@ public class AgyAdapter implements ChatSourceAdapter {
                             || "completed".equalsIgnoreCase(node.path("status").asText(""));
                     Boolean ok = done ? inlineError.isBlank() : null;
                     ToolCallDetailView detail = new ToolCallDetailView(
-                            toolName,
+                            ChatSourceAdapter.prettifyToolName(toolName),
                             inlineResult.isBlank() ? null : truncatePreview(inlineResult),
                             inlineError.isBlank() ? null : truncatePreview(inlineError));
                     ToolCallView call = new ToolCallView(
@@ -756,7 +756,7 @@ public class AgyAdapter implements ChatSourceAdapter {
                         String error = node.path("error").asText("");
                         boolean isError = node.path("is_error").asBoolean(false) || !error.isBlank();
                         ToolCallDetailView detail = new ToolCallDetailView(
-                                existing.toolName(),
+                                ChatSourceAdapter.prettifyToolName(existing.toolName()),
                                 isError ? null : (output.isBlank() ? null : truncatePreview(output)),
                                 isError ? truncatePreview(error.isBlank() ? output : error) : null);
                         assistantTools.set(idx, new ToolCallView(
@@ -820,7 +820,7 @@ public class AgyAdapter implements ChatSourceAdapter {
                             ToolCallView view = new ToolCallView(
                                     callId, toolName, toolName, input,
                                     "started", null, assistantText.length(),
-                                    new ToolCallDetailView(toolName, null, null));
+                                    new ToolCallDetailView(ChatSourceAdapter.prettifyToolName(toolName), null, null));
                             toolIndexByCallId.put(callId, assistantTools.size());
                             assistantTools.add(view);
                         }
@@ -1001,11 +1001,6 @@ public class AgyAdapter implements ChatSourceAdapter {
             return Optional.empty();
         }
         SessionFingerprint fp = fpOpt.get();
-        long ageMs = System.currentTimeMillis() - fp.lastModifiedMillis();
-        if (ageMs >= 0L && ageMs <= 15_000L) {
-            return Optional.of(new SessionLiveState(
-                    fp.token(), fp.lastModifiedMillis(), true, "Updating in Antigravity"));
-        }
         return Optional.of(new SessionLiveState(
                 fp.token(), fp.lastModifiedMillis(), false, null));
     }

@@ -327,4 +327,44 @@ class MobileHarnessEngineTest {
             mockLlm.stop(0);
         }
     }
+
+    @Test
+    void peerModelDiscoveryConfigSwitchingSessionsCreateAndPromptFallbackWork() throws Exception {
+        // 1. providers.models for kompile-peer with no peers returns actionable guidance + empty list
+        JsonNode emptyPeerModels = call("providers.models", MAPPER.createObjectNode().put("provider", "kompile-peer"));
+        assertTrue(emptyPeerModels.path("ok").asBoolean(), emptyPeerModels.toPrettyString());
+        assertEquals("kompile-peer", emptyPeerModels.path("provider").asText());
+        assertEquals(0, emptyPeerModels.path("models").size());
+        assertTrue(emptyPeerModels.path("message").asText("").contains("--allow-models"), emptyPeerModels.toPrettyString());
+
+        // 2. Switching provider clears stale baseUrl from prior provider
+        call("config.set", MAPPER.createObjectNode()
+                .put("provider", "openai")
+                .put("model", "gpt-4o-mini")
+                .put("baseUrl", "https://custom.example.com/v1"));
+        JsonNode switched = call("config.set", MAPPER.createObjectNode()
+                .put("provider", "kompile-peer")
+                .put("model", ""));
+        assertTrue(switched.path("ok").asBoolean(), switched.toPrettyString());
+        assertEquals("kompile-peer", switched.path("config").path("provider").asText());
+        assertEquals("", switched.path("config").path("baseUrl").asText());
+
+        // 3. Starting a peer chat without a <peer>/<model> fails fast with actionable error
+        JsonNode missingPeerModel = MAPPER.readTree(engine.startChatTurn(MAPPER.writeValueAsString(
+                MAPPER.createObjectNode().put("prompt", "Hello peer"))));
+        assertFalse(missingPeerModel.path("ok").asBoolean());
+        assertTrue(missingPeerModel.path("error").asText("").contains("<peer>/<model>"), missingPeerModel.toPrettyString());
+
+        // 4. Normalizing "local" -> "kompile-local"
+        JsonNode localSwitch = call("config.set", MAPPER.createObjectNode().put("provider", "local"));
+        assertTrue(localSwitch.path("ok").asBoolean(), localSwitch.toPrettyString());
+        assertEquals("kompile-local", localSwitch.path("config").path("provider").asText());
+
+        // 5. sessions.create creates a session with title
+        JsonNode created = call("sessions.create", MAPPER.createObjectNode().put("title", "Peer Follow-Up"));
+        assertTrue(created.path("ok").asBoolean(), created.toPrettyString());
+        String sid = created.path("id").asText();
+        assertFalse(sid.isBlank());
+        assertEquals("Peer Follow-Up", created.path("title").asText());
+    }
 }

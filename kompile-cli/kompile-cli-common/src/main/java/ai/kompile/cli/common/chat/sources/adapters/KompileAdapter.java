@@ -123,11 +123,8 @@ public class KompileAdapter implements ChatSourceAdapter {
                 CliLiveEventLog.readSnapshot(conversationsDirectory, sessionId, liveOwner);
         boolean inProgress = liveSnap.isPresent() && liveSnap.get().inProgress();
         long lastMod = fp.get().lastModifiedMillis();
-        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
-        boolean active = inProgress || liveOwner || recent;
-        String reason = inProgress ? "CLI responding"
-                : (liveOwner ? "CLI active" : (recent ? "Updating from CLI" : null));
-        return Optional.of(new SessionLiveState(fp.get().token(), lastMod, active, reason));
+        return Optional.of(new SessionLiveState(
+                fp.get().token(), lastMod, inProgress, inProgress ? "CLI responding" : null));
     }
 
     @Override

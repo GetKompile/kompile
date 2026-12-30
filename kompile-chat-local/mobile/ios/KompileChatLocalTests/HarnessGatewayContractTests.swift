@@ -259,6 +259,107 @@ final class HarnessGatewayContractTests: XCTestCase {
         let second = KourierNotificationPlanner.plan(snapshot: snap, alreadySeenIds: first.updatedSeenIds, seeded: true)
         XCTAssertTrue(second.notifications.isEmpty)
     }
+
+    @MainActor
+    func testProvidersConfigPeerModelDiscoveryAndResumeParsing() async {
+        let providers = KompileHarnessGateway.parseProviders([
+            "ok": true,
+            "providers": [
+                [
+                    "id": "kompile-local",
+                    "label": "On-Device Local Model (SDX)",
+                    "kind": "local",
+                    "supportsApiKey": false,
+                    "interactiveLogin": false,
+                    "connected": true,
+                    "statusText": "On-device hardware-accelerated inference"
+                ],
+                [
+                    "id": "kompile-peer",
+                    "label": "Kompile Peer Models",
+                    "kind": "peer",
+                    "supportsApiKey": false,
+                    "interactiveLogin": false,
+                    "connected": true,
+                    "statusText": "1 paired peer"
+                ],
+                [
+                    "id": "openai",
+                    "label": "OpenAI",
+                    "kind": "cloud",
+                    "supportsApiKey": true,
+                    "interactiveLogin": true,
+                    "connected": true,
+                    "activeAccount": "work",
+                    "credentials": [["name": "work"], ["name": "personal"]]
+                ]
+            ]
+        ])
+        XCTAssertEqual(providers.count, 3)
+        XCTAssertEqual(providers[1].name, "kompile-peer")
+        XCTAssertEqual(providers[1].displayName, "Kompile Peer Models")
+        XCTAssertTrue(providers[1].hasCredentials)
+        XCTAssertFalse(providers[1].supportsApiKey)
+        XCTAssertEqual(providers[2].accounts, ["work", "personal"])
+
+        let cfg = KompileHarnessGateway.parseActiveConfig([
+            "ok": true,
+            "config": [
+                "provider": "kompile-peer",
+                "model": "spark/Qwen2.5-7B",
+                "thinking": "medium"
+            ]
+        ])
+        XCTAssertEqual(cfg.provider, "kompile-peer")
+        XCTAssertEqual(cfg.model, "spark/Qwen2.5-7B")
+        XCTAssertFalse(cfg.isLocalRoute)
+        XCTAssertTrue(cfg.isPeerRoute)
+
+        let localCfg = KompileHarnessGateway.parseActiveConfig([
+            "ok": true,
+            "config": ["provider": "kompile-local", "model": ""]
+        ])
+        XCTAssertTrue(localCfg.isLocalRoute)
+
+        let discovery = KompileHarnessGateway.parseModelDiscovery([
+            "ok": true,
+            "provider": "kompile-peer",
+            "status": "SUCCESS",
+            "message": "Found 1 peer model.",
+            "models": [
+                [
+                    "id": "spark/Qwen2.5-7B",
+                    "qualifiedId": "spark/Qwen2.5-7B",
+                    "remoteModelId": "Qwen2.5-7B",
+                    "name": "Qwen2.5-7B",
+                    "peer": "spark",
+                    "contextWindow": 32768,
+                    "variants": ["off", "high"]
+                ]
+            ],
+            "peerErrors": ["laptop: Remote local-model serving is disabled on this peer."]
+        ])
+        XCTAssertEqual(discovery.models.count, 1)
+        XCTAssertEqual(discovery.models[0].id, "spark/Qwen2.5-7B")
+        XCTAssertEqual(discovery.models[0].peer, "spark")
+        XCTAssertEqual(discovery.models[0].name, "Qwen2.5-7B")
+        XCTAssertEqual(discovery.peerErrors.count, 1)
+
+        let stub = StubHarnessGateway()
+        let vm = HarnessViewModel(gateway: stub)
+        await vm.refreshPeerModels()
+        XCTAssertEqual(vm.peerModels.count, 1)
+        XCTAssertEqual(vm.peerModels[0].id, "workstation/Qwen2.5-7B")
+
+        await vm.startPeerChat(model: vm.peerModels[0], startNewSession: true)
+        XCTAssertEqual(vm.selectedTab, 0)
+        XCTAssertEqual(vm.activeConfig.provider, "kompile-peer")
+        XCTAssertEqual(vm.activeConfig.model, "workstation/Qwen2.5-7B")
+
+        await vm.resumePeerChat(peer: "workstation", sessionId: "sess-1", source: "kompile")
+        XCTAssertEqual(vm.selectedTab, 0)
+        XCTAssertEqual(vm.activeSessionId, "resumed-sess-1")
+    }
 }
 
 private final class StubHarnessGateway: MobileHarnessGateway {
@@ -282,12 +383,33 @@ private final class StubHarnessGateway: MobileHarnessGateway {
         (true, "Tokens: 42", nil)
     }
 
+    private var currentConfig = HarnessActiveConfig()
+
     func fetchProviders() async -> [HarnessProvider] { [] }
-    func fetchActiveConfig() async -> HarnessActiveConfig { HarnessActiveConfig() }
-    func setActiveRoute(provider: String, model: String, credentialName: String) async -> Result<Void, Error> { .success(()) }
+    func fetchActiveConfig() async -> HarnessActiveConfig { currentConfig }
+    func setActiveRoute(provider: String, model: String, credentialName: String) async -> Result<Void, Error> {
+        currentConfig = HarnessActiveConfig(provider: provider, model: model, credentialName: credentialName)
+        return .success(())
+    }
     func saveProviderCredential(provider: String, account: String, secret: String) async -> Result<Void, Error> { .success(()) }
     func deleteProviderAccount(provider: String, account: String) async -> Result<Void, Error> { .success(()) }
-    func discoverModels(provider: String) async -> [HarnessModel] { [] }
+    func discoverModels(provider: String) async -> [HarnessModel] {
+        if provider == "kompile-peer" {
+            return [HarnessModel(id: "workstation/Qwen2.5-7B", name: "Qwen2.5-7B", contextWindow: 32768, peer: "workstation", remoteModelId: "Qwen2.5-7B")]
+        }
+        return []
+    }
+    func resumePeerChat(peerName: String, sessionId: String, source: String, forceNew: Bool) async -> Result<HarnessPeerChatResumeResponse, Error> {
+        .success(HarnessPeerChatResumeResponse(
+            peer: peerName,
+            remoteSessionId: sessionId,
+            localSessionId: "resumed-\(sessionId)",
+            title: "Resumed \(sessionId)",
+            source: source,
+            turnsImported: 4,
+            reused: false
+        ))
+    }
     func startOAuth(provider: String) async -> Result<HarnessOAuthSession, Error> {
         .failure(HarnessGatewayError.rpcFailed("not configured"))
     }

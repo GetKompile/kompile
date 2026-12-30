@@ -28,6 +28,8 @@ internal object HarnessIpc {
     const val KEY_TIMEOUT_MS = "timeout_ms"
     const val KEY_IS_ERROR = "is_error"
     const val KEY_RESPONSE_JSON = "response_json"
+    const val KEY_RESPONSE_FILE = "response_file"
+    const val MAX_INLINE_BINDER_CHARS = 128_000
 }
 
 /**
@@ -105,16 +107,43 @@ class KompileHarnessService : Service() {
     }
 
     private fun sendReply(replyTo: Messenger, requestId: String, responseJson: String) {
-        val reply = Message.obtain(null, HarnessIpc.EVENT_RESPONSE).apply {
-            data = Bundle().apply {
-                putString(HarnessIpc.KEY_REQUEST_ID, requestId)
-                putString(HarnessIpc.KEY_RESPONSE_JSON, responseJson)
+        val bundle = Bundle().apply {
+            putString(HarnessIpc.KEY_REQUEST_ID, requestId)
+        }
+        if (responseJson.length > HarnessIpc.MAX_INLINE_BINDER_CHARS) {
+            val spillResult = runCatching {
+                val spillDir = File(cacheDir, "harness-ipc").apply { mkdirs() }
+                val spillFile = File(spillDir, "resp-$requestId.json")
+                spillFile.writeText(responseJson, Charsets.UTF_8)
+                spillFile.absolutePath
             }
+            if (spillResult.isSuccess) {
+                bundle.putString(HarnessIpc.KEY_RESPONSE_FILE, spillResult.getOrThrow())
+            } else {
+                val err = escapeJson(spillResult.exceptionOrNull()?.message ?: "Failed to spill large IPC response")
+                bundle.putString(HarnessIpc.KEY_RESPONSE_JSON, "{\"ok\":false,\"error\":\"$err\"}")
+            }
+        } else {
+            bundle.putString(HarnessIpc.KEY_RESPONSE_JSON, responseJson)
+        }
+        val reply = Message.obtain(null, HarnessIpc.EVENT_RESPONSE).apply {
+            data = bundle
         }
         try {
             replyTo.send(reply)
         } catch (e: Exception) {
             Log.w("KompileHarnessService", "Failed to send IPC reply for $requestId", e)
+            // Fallback: notify client with error JSON so caller does not hang until IPC timeout.
+            val fallback = Message.obtain(null, HarnessIpc.EVENT_RESPONSE).apply {
+                data = Bundle().apply {
+                    putString(HarnessIpc.KEY_REQUEST_ID, requestId)
+                    putString(
+                        HarnessIpc.KEY_RESPONSE_JSON,
+                        "{\"ok\":false,\"error\":\"IPC reply delivery failed: ${escapeJson(e.message ?: e.javaClass.simpleName)}\"}"
+                    )
+                }
+            }
+            runCatching { replyTo.send(fallback) }
         }
     }
 

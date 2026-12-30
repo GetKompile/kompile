@@ -1068,4 +1068,85 @@ describe('Chat workspace', () => {
     expect(ws.activeId).toBe(`many-${ChatWorkspaceComponent.MAX_OPEN_PANES + 1}`);
     expect(ws.error).toBe('');
   });
+
+  it('shows active chat count and vendor locations in each top-level project header and keeps recently modified idle chats non-active', () => {
+    const now = Date.now();
+    const project: WorkspaceProject = {
+      id: 'proj-status',
+      name: 'kompile',
+      workingDirectory: '/projects/kompile',
+      chats: [
+        { id: 'k-running', name: 'Build running' },
+        { id: 'k-recent', name: 'Just finished' },
+        { id: 'k-old', name: 'Old idle' }
+      ]
+    };
+    const fixture = TestBed.createComponent(ChatWorkspaceComponent);
+    const ws = fixture.componentInstance;
+    fixture.detectChanges();
+
+    http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({
+      enabled: true,
+      workingDirectory: '/projects/kompile',
+      projects: [project],
+      activeCliSessions: ['k-running'],
+      activeProcessSessions: { 'k-running': 1 },
+      activeSessionReasons: { 'k-running': '1 active process' },
+      recentSessionMillis: { 'k-recent': now - 30_000 }
+    });
+    http.expectOne(r => r.url.endsWith('/native-sources')).flush([
+      { source: 'claude-code', name: 'Claude' }
+    ]);
+    http.expectOne(r => r.url.endsWith('/peer-sources')).flush([]);
+    http.expectOne(r => r.url.endsWith('/projects/proj-status/native-folders/claude-code')).flush({
+      source: 'claude-code',
+      name: 'Claude',
+      chats: [
+        { sessionId: 'cl-live', title: 'Live Claude', lastModifiedMillis: now - 5_000 },
+        { sessionId: 'cl-recent', title: 'Recent Claude', lastModifiedMillis: now - 60_000 },
+        { sessionId: 'cl-old', title: 'Old Claude', lastModifiedMillis: now - 3_600_000 }
+      ],
+      error: null,
+      activeSessionReasons: { 'cl-live': 'Claude session active' }
+    });
+    fixture.detectChanges();
+
+    // Total chats = 3 Kompile + 3 Claude = 6; Active = 1 Kompile + 1 Claude = 2.
+    expect(ws.projectTotalChatCount(project)).toBe(6);
+    const breakdown = ws.projectActiveBreakdown(project);
+    expect(breakdown.total).toBe(2);
+    expect(breakdown.sources).toEqual([
+      { source: 'kompile', name: 'Kompile', count: 1 },
+      { source: 'claude-code', name: 'Claude', count: 1 }
+    ]);
+
+    const el: HTMLElement = fixture.nativeElement;
+    const activeBadge = el.querySelector('[data-testid="project-active-count-proj-status"]');
+    expect(activeBadge?.textContent?.trim()).toContain('2 active');
+    const locations = el.querySelector('[data-testid="project-active-locations-proj-status"]');
+    expect(locations?.textContent).toContain('Kompile (1)');
+    expect(locations?.textContent).toContain('Claude (1)');
+
+    // Recently modified chats with nothing running are NOT active — they show a non-active Recently active label.
+    expect(ws.isChatActive('k-recent')).toBeFalse();
+    expect(ws.activity('k-recent')).toEqual({ active: false, label: 'Recently active', tone: 'recent' });
+    expect(ws.activity('k-old')).toEqual(IDLE_CHAT_ACTIVITY);
+
+    const claudeFolder = ws.nativeFolders['proj-status'][0];
+    expect(ws.nativeChatActivity(claudeFolder, claudeFolder.chats[0]).active).toBeTrue();
+    expect(ws.nativeChatActivity(claudeFolder, claudeFolder.chats[1])).toEqual({
+      active: false, label: 'Recently active', tone: 'recent'
+    });
+    expect(ws.nativeChatActivity(claudeFolder, claudeFolder.chats[2])).toEqual(IDLE_CHAT_ACTIVITY);
+
+    // Clicking a location chip expands the project and that specific vendor folder.
+    const claudeChip = Array.from(locations!.querySelectorAll('button'))
+      .find(btn => btn.textContent?.includes('Claude')) as HTMLButtonElement;
+    expect(claudeChip).toBeTruthy();
+    claudeChip.click();
+    expect(ws.projectCollapsed(project)).toBeFalse();
+    expect(ws.vendorCollapsed('proj-status', 'claude-code')).toBeFalse();
+
+    fixture.destroy();
+  });
 });

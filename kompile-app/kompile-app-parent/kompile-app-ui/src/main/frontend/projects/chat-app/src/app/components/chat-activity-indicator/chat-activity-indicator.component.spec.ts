@@ -12,7 +12,9 @@ describe('CLI-style chat activity indicator', () => {
     expect(chatActivity({ streaming: true, message: { content: '<thinking>Plan', isStreaming: true } }).label).toBe('Thinking');
     expect(chatActivity({ streaming: true, message: { content: '<thinking>Plan</thinking>Reply', isStreaming: true } }).label).toBe('Responding');
     expect(chatActivity({ streaming: true, message: { content: 'Reply', isStreaming: true,
-      toolUses: [{ tool: 'bash', status: 'started' }] } }).label).toBe('Running bash');
+      toolUses: [{ tool: 'bash', status: 'started' }] } }).label).toBe('Running Bash');
+    expect(chatActivity({ streaming: true, message: { content: 'Reply', isStreaming: true,
+      toolUses: [{ tool: 'mcp__kompile__code_search', status: 'started' }] } }).label).toBe('Running Code Search');
     expect(chatActivity({ streaming: true, compacting: true }).label).toBe('Compacting');
     expect(chatActivity({ streaming: false, transcriptLoading: true }).label).toBe('Loading chat');
     expect(chatActivity({ streaming: false, loading: true }).label).toBe('Working');
@@ -51,7 +53,7 @@ describe('CLI-style chat activity indicator', () => {
       streaming: true,
       runStatus: { phase: 'loading_model', message: 'Loading...' },
       message: { content: '', isStreaming: true, toolUses: [{ tool: 'read', status: 'started' }] }
-    }).label).toBe('Running read');
+    }).label).toBe('Running Read');
   });
 
   it('ignores tool history rather than treating an old invocation as live', () => {
@@ -96,6 +98,12 @@ describe('CLI-style chat activity indicator', () => {
     fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('.spinner')).toBeNull();
     expect(fixture.nativeElement.textContent.trim()).toBe('Idle');
+
+    fixture.componentRef.setInput('activity', { active: false, label: 'Recently active', tone: 'recent' });
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.spinner')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.activity.recent')).not.toBeNull();
+    expect(fixture.nativeElement.textContent.trim()).toBe('Recently active');
     fixture.destroy();
   });
 });

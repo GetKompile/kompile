@@ -779,31 +779,44 @@ class ChatWorkspaceControllerTest {
                 ChatSourceRegistry.of(List.of(liveVendor)));
         var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
 
-        // 1. Kompile CLI chat: fingerprint advances when transcript grows, and live owner.pid marks CLI active.
+        // 1. Kompile CLI chat: fingerprint advances when transcript grows. An idle owner.pid with
+        // no turn or background process running stays idle (surfaced only via recentSessionMillis);
+        // starting a live turn marks it active ("CLI responding").
         var cliChat = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Monitored CLI"));
         Path cliTranscript = conversations.resolve(cliChat.id() + ".txt");
         Files.writeString(cliTranscript, "CWD: " + root.toRealPath() + "\n> hello\n");
         var beforeCli = controller.transcriptStatus(root.toString(), cliChat.id());
         assertEquals("kompile", beforeCli.source());
 
-        // Write a live owner.pid marker for our current JVM process so CLI ownership is detected.
+        // Write a live owner.pid marker for our current JVM process with no active turn yet.
         Path markerDir = Files.createDirectories(conversations.resolve(cliChat.id()));
         Files.writeString(markerDir.resolve("owner.pid"), Long.toString(ProcessHandle.current().pid()));
         Files.writeString(cliTranscript, "CWD: " + root.toRealPath() + "\n> hello\n\n< streaming from terminal CLI\n");
 
+        var idleCli = controller.transcriptStatus(root.toString(), cliChat.id());
+        assertNotEquals(beforeCli.fingerprint(), idleCli.fingerprint());
+        assertFalse(idleCli.externallyActive(), "Idle CLI prompt with no running turn/process must not be marked active");
+        assertNull(idleCli.activeReason());
+        var idleView = controller.workspace();
+        assertFalse(idleView.activeCliSessions().contains(cliChat.id()));
+        assertTrue(idleView.recentSessionMillis().containsKey(cliChat.id()),
+                "Recently modified idle chat should be surfaced via recentSessionMillis");
+
+        // Once a live turn starts, the CLI chat becomes active.
+        ai.kompile.cli.common.chat.sources.CliLiveEventLog.turnStart(conversations, cliChat.id(), "run checks");
         var afterCli = controller.transcriptStatus(root.toString(), cliChat.id());
-        assertNotEquals(beforeCli.fingerprint(), afterCli.fingerprint());
         assertTrue(afterCli.externallyActive());
-        assertEquals("CLI active", afterCli.activeReason());
+        assertEquals("CLI responding", afterCli.activeReason());
         assertTrue(controller.workspace().activeCliSessions().contains(cliChat.id()));
 
-        // 2. External vendor chat: fingerprint advances when vendor transcript file grows.
+        // 2. External vendor chat: fingerprint advances when vendor transcript file grows,
+        // and file mtime alone does not mark it active without a live process/turn.
         var openedVendor = controller.openNative(
                 new ChatWorkspaceController.NativeRequest("codex", "codex-live-1", root.toString(), project.id()));
         var beforeVendor = controller.transcriptStatus(root.toString(), openedVendor.chat().id());
         assertEquals("codex", beforeVendor.source());
-        assertTrue(beforeVendor.externallyActive());
-        assertEquals("Updating in Codex", beforeVendor.activeReason());
+        assertFalse(beforeVendor.externallyActive());
+        assertNull(beforeVendor.activeReason());
 
         Files.writeString(vendorFile, "turn 1\nturn 2 appended externally");
         var afterVendor = controller.transcriptStatus(root.toString(), openedVendor.chat().id());
@@ -1175,10 +1188,11 @@ class ChatWorkspaceControllerTest {
         Files.setLastModifiedTime(cliFile, java.nio.file.attribute.FileTime.fromMillis(now - 300_000L));
         Files.setLastModifiedTime(idleFile, java.nio.file.attribute.FileTime.fromMillis(now - 60_000L));
 
-        // Mark cliChat active via owner.pid and procChat active via a running background process in project .kompile
+        // Mark cliChat active via live responding CLI turn and procChat active via a running background process
         long alivePid = ProcessHandle.current().pid();
         Files.createDirectories(conversations.resolve(cliChat.id()));
         Files.writeString(conversations.resolve(cliChat.id()).resolve("owner.pid"), Long.toString(alivePid));
+        ai.kompile.cli.common.chat.sources.CliLiveEventLog.turnStart(conversations, cliChat.id(), "check");
         Path coordProcs = Files.createDirectories(root.resolve(".kompile/coordination/processes"));
         new com.fasterxml.jackson.databind.ObjectMapper().writeValue(
                 coordProcs.resolve(procChat.id() + "-bg1.proc.json").toFile(),
@@ -1225,7 +1239,8 @@ class ChatWorkspaceControllerTest {
         ai.kompile.cli.common.chat.SessionChannelInbox.registerListener(conversationsDir, chat.id());
         try {
             var beforeQueue = controller.transcriptStatus(root.toString(), chat.id());
-            assertTrue(beforeQueue.externallyActive());
+            assertFalse(beforeQueue.externallyActive(),
+                    "Idle listening CLI with no running turn or process must remain idle");
             assertTrue(beforeQueue.liveCliAcceptingInput());
             assertTrue(beforeQueue.liveQueuedMessages().isEmpty());
 

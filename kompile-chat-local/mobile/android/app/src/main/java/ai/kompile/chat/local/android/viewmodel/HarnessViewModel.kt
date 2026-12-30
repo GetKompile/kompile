@@ -96,6 +96,12 @@ class HarnessViewModel @JvmOverloads constructor(
     private val _discoveredModels = MutableStateFlow<List<HarnessModelUi>>(emptyList())
     val discoveredModels: StateFlow<List<HarnessModelUi>> = _discoveredModels.asStateFlow()
 
+    private val _modelsMessage = MutableStateFlow<String?>(null)
+    val modelsMessage: StateFlow<String?> = _modelsMessage.asStateFlow()
+
+    private val _modelsErrors = MutableStateFlow<List<String>>(emptyList())
+    val modelsErrors: StateFlow<List<String>> = _modelsErrors.asStateFlow()
+
     private val _modelsLoading = MutableStateFlow(false)
     val modelsLoading: StateFlow<Boolean> = _modelsLoading.asStateFlow()
 
@@ -120,6 +126,21 @@ class HarnessViewModel @JvmOverloads constructor(
     private val _peerOutput = MutableStateFlow("")
     val peerOutput: StateFlow<String> = _peerOutput.asStateFlow()
 
+    private val _peerModels = MutableStateFlow<List<HarnessModelUi>>(emptyList())
+    val peerModels: StateFlow<List<HarnessModelUi>> = _peerModels.asStateFlow()
+
+    private val _peerModelsErrors = MutableStateFlow<List<String>>(emptyList())
+    val peerModelsErrors: StateFlow<List<String>> = _peerModelsErrors.asStateFlow()
+
+    private val _peerModelsMessage = MutableStateFlow<String?>(null)
+    val peerModelsMessage: StateFlow<String?> = _peerModelsMessage.asStateFlow()
+
+    private val _peerModelsFilterPeer = MutableStateFlow("all")
+    val peerModelsFilterPeer: StateFlow<String> = _peerModelsFilterPeer.asStateFlow()
+
+    private val _peerModelsLoading = MutableStateFlow(false)
+    val peerModelsLoading: StateFlow<Boolean> = _peerModelsLoading.asStateFlow()
+
     private val _peerChats = MutableStateFlow<List<HarnessPeerChatSummaryUi>>(emptyList())
     val peerChats: StateFlow<List<HarnessPeerChatSummaryUi>> = _peerChats.asStateFlow()
 
@@ -140,6 +161,12 @@ class HarnessViewModel @JvmOverloads constructor(
 
     private val _peerChatError = MutableStateFlow<String?>(null)
     val peerChatError: StateFlow<String?> = _peerChatError.asStateFlow()
+
+    private val _peerChatResuming = MutableStateFlow(false)
+    val peerChatResuming: StateFlow<Boolean> = _peerChatResuming.asStateFlow()
+
+    private val _peerChatReplying = MutableStateFlow(false)
+    val peerChatReplying: StateFlow<Boolean> = _peerChatReplying.asStateFlow()
 
     private val _sources = MutableStateFlow<List<HarnessSourceUi>>(emptyList())
     val sources: StateFlow<List<HarnessSourceUi>> = _sources.asStateFlow()
@@ -472,15 +499,31 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
-    fun discoverModelsForProvider(providerId: String, baseUrl: String = "") {
+    fun discoverModelsForProvider(providerId: String, baseUrl: String = "", peerName: String = "") {
         viewModelScope.launch {
             _modelsLoading.value = true
+            _modelsMessage.value = null
+            _modelsErrors.value = emptyList()
             runCatching {
-                val payload = json("provider" to providerId, "baseUrl" to baseUrl.takeIf(String::isNotBlank))
-                _discoveredModels.value = HarnessJsonParser.parseModels(gateway.callJson("providers.models", payload))
+                val payload = json(
+                    "provider" to providerId,
+                    "baseUrl" to baseUrl.takeIf(String::isNotBlank),
+                    "peer" to peerName.trim().takeIf { it.isNotBlank() && !it.equals("all", ignoreCase = true) },
+                )
+                val discovery = HarnessJsonParser.parseModelDiscovery(gateway.callJson("providers.models", payload))
+                _discoveredModels.value = discovery.models
+                _modelsMessage.value = discovery.message.takeIf(String::isNotBlank)
+                _modelsErrors.value = discovery.peerErrors
+                if (providerId.equals("kompile-peer", ignoreCase = true) && peerName.isBlank()) {
+                    _peerModels.value = discovery.models
+                    _peerModelsErrors.value = discovery.peerErrors
+                    _peerModelsMessage.value = discovery.message.takeIf(String::isNotBlank)
+                }
                 _errorBanner.value = null
             }.onFailure {
                 _discoveredModels.value = emptyList()
+                _modelsMessage.value = it.message ?: "Model discovery failed"
+                _modelsErrors.value = listOfNotNull(it.message)
                 _errorBanner.value = "Model discovery failed: ${it.message}"
             }
             _modelsLoading.value = false
@@ -773,16 +816,160 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
+    fun loadPeerModels(peerName: String = "all") {
+        val target = peerName.trim().ifBlank { "all" }
+        _peerModelsFilterPeer.value = target
+        viewModelScope.launch {
+            _peerModelsLoading.value = true
+            _peerModelsMessage.value = null
+            _errorBanner.value = null
+            runCatching {
+                val payload = json(
+                    "provider" to "kompile-peer",
+                    "peer" to target.takeUnless { it.equals("all", ignoreCase = true) },
+                )
+                val raw = gateway.callJson("providers.models", payload)
+                val discovery = HarnessJsonParser.parseModelDiscovery(raw)
+                _peerModels.value = discovery.models
+                _peerModelsErrors.value = discovery.peerErrors
+                _peerModelsMessage.value = discovery.message.takeIf(String::isNotBlank)
+                val scopeLabel = if (target.equals("all", ignoreCase = true)) "all peers" else target
+                _statusBanner.value = if (discovery.models.isNotEmpty()) {
+                    "Found ${discovery.models.size} model${if (discovery.models.size == 1) "" else "s"} on $scopeLabel"
+                } else {
+                    discovery.message.ifBlank { "No models exposed by $scopeLabel" }
+                }
+            }.onFailure { err ->
+                _peerModels.value = emptyList()
+                _peerModelsErrors.value = listOf(err.message ?: "Failed to discover peer models")
+                _peerModelsMessage.value = err.message
+                _errorBanner.value = err.message
+            }
+            _peerModelsLoading.value = false
+        }
+    }
+
     fun listPeerModels(peerName: String = "all") {
+        loadPeerModels(peerName)
+    }
+
+    fun startPeerChatWithModel(
+        model: HarnessModelUi,
+        startNewSession: Boolean = true,
+        onReady: () -> Unit = {},
+    ) {
+        val qualifiedId = model.id.trim()
+        if (qualifiedId.isBlank()) return
         viewModelScope.launch {
             _busy.value = true
             runCatching {
-                val raw = gateway.callJson("peer.execute", json("action" to "models", "peer" to peerName))
-                val obj = HarnessJsonParser.parseObject(raw)
-                _peerOutput.value = raw
-                if (!HarnessJsonParser.bool(obj, "ok")) throw IllegalStateException(HarnessJsonParser.str(obj, "error"))
-            }.onFailure { _errorBanner.value = it.message }
+                val payload = json(
+                    "provider" to "kompile-peer",
+                    "model" to qualifiedId,
+                )
+                val obj = HarnessJsonParser.parseObject(gateway.callJson("config.set", payload))
+                if (!HarnessJsonParser.bool(obj, "ok")) {
+                    throw IllegalStateException(HarnessJsonParser.str(obj, "error", "Failed to select peer model"))
+                }
+                _activeConfig.value = HarnessJsonParser.parseConfig(HarnessJsonParser.obj(obj, "config"))
+                if (startNewSession) {
+                    newSession()
+                }
+                _statusBanner.value = "Switched chat to peer model $qualifiedId"
+                _errorBanner.value = null
+                onReady()
+            }.onFailure { err ->
+                _errorBanner.value = err.message ?: "Failed to select peer model"
+            }
             _busy.value = false
+        }
+    }
+
+    fun resumePeerChat(
+        peerName: String,
+        sessionId: String,
+        source: String = "kompile",
+        forceNew: Boolean = false,
+        onResumed: () -> Unit = {},
+    ) {
+        if (peerName.isBlank() || sessionId.isBlank()) return
+        viewModelScope.launch {
+            _peerChatResuming.value = true
+            _peerChatError.value = null
+            runCatching {
+                val payload = json(
+                    "action" to "chat_resume",
+                    "peer" to peerName,
+                    "sessionId" to sessionId,
+                    "source" to source.ifBlank { "kompile" },
+                    "forceNew" to forceNew,
+                )
+                val resumed = HarnessJsonParser.parsePeerChatResume(gateway.callJson("peer.execute", payload))
+                // If still on local route without a model or peer route without model, keep user's active route;
+                // open the materialized local session so turns appear immediately in Chat.
+                val readObj = HarnessJsonParser.parseObject(
+                    gateway.callJson("sessions.read", json("sessionId" to resumed.localSessionId))
+                )
+                if (HarnessJsonParser.bool(readObj, "ok")) {
+                    val loaded = HarnessJsonParser.list(readObj, "turns").mapNotNull { entry ->
+                        val t = entry as? Map<*, *> ?: return@mapNotNull null
+                        val role = HarnessJsonParser.str(t, "role", "assistant")
+                        val rawContent = HarnessJsonParser.str(t, "content")
+                        UiMessage(
+                            role = role,
+                            content = if (role == "compaction") formatCompactionDivider(rawContent) else rawContent,
+                        )
+                    }
+                    _activeSessionId.value = resumed.localSessionId
+                    _messages.value = loaded
+                    _streamingState.value = null
+                }
+                _activePeerChat.value = null
+                refreshSessions()
+                refreshSessionStateAndBudget()
+                _statusBanner.value = if (resumed.reused) {
+                    "Reopened peer chat '${resumed.title}' from ${resumed.peer}"
+                } else {
+                    "Imported ${resumed.turnsImported} turn${if (resumed.turnsImported == 1) "" else "s"} from ${resumed.peer} ('${resumed.title}')"
+                }
+                onResumed()
+            }.onFailure { err ->
+                _peerChatError.value = err.message ?: "Failed to resume peer chat"
+                _errorBanner.value = _peerChatError.value
+            }
+            _peerChatResuming.value = false
+        }
+    }
+
+    fun replyToActivePeerChat(prompt: String) {
+        val current = _activePeerChat.value ?: return
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty() || _peerChatReplying.value) return
+        viewModelScope.launch {
+            _peerChatReplying.value = true
+            _peerChatError.value = null
+            runCatching {
+                val raw = withContext(Dispatchers.IO) {
+                    gateway.callJson(
+                        "kourier.session_prompt",
+                        json(
+                            "peer" to current.peer,
+                            "sessionId" to current.sessionId,
+                            "prompt" to trimmed,
+                            "source" to current.source.ifBlank { "kompile" },
+                        ),
+                    )
+                }
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (!HarnessJsonParser.bool(obj, "ok")) {
+                    throw IllegalStateException(HarnessJsonParser.str(obj, "error").ifBlank { "Failed to send reply to peer session" })
+                }
+                _statusBanner.value = "Sent message to ${current.peer} (${current.title.ifBlank { current.sessionId }})"
+                refreshActivePeerChat()
+            }.onFailure { err ->
+                _peerChatError.value = err.message ?: "Failed to send reply to peer session"
+            }
+            _peerChatReplying.value = false
         }
     }
 

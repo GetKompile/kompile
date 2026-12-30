@@ -22,7 +22,7 @@ struct ProvidersView: View {
                         }
                         HStack {
                             Button("Use On-Device Local") {
-                                Task { await harnessVm.setActiveRoute(provider: "local", model: "") }
+                                Task { await harnessVm.setActiveRoute(provider: "kompile-local", model: "") }
                             }
                             .buttonStyle(.bordered)
                             Button("OAuth App Config") {
@@ -86,29 +86,44 @@ struct ProvidersView: View {
                                     .font(.caption.bold())
                                     .foregroundStyle(provider.hasCredentials ? .green : .secondary)
                             }
+                            if !provider.statusText.isEmpty {
+                                Text(provider.statusText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             if !provider.accounts.isEmpty {
                                 Text("Accounts: \(provider.accounts.joined(separator: ", "))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             HStack(spacing: 8) {
-                                if provider.supportsApiKey {
-                                    Button("Set Key") {
-                                        credentialTarget = provider
+                                if provider.name == "kompile-local" {
+                                    Button("Use Local SDX") {
+                                        Task {
+                                            await harnessVm.setActiveRoute(provider: "kompile-local", model: "")
+                                            harnessVm.selectedTab = 0
+                                        }
                                     }
-                                    .buttonStyle(.bordered)
-                                }
-                                if provider.supportsOAuth {
-                                    Button("OAuth Login") {
-                                        Task { await harnessVm.startOAuth(provider: provider.name) }
+                                    .buttonStyle(.borderedProminent)
+                                } else {
+                                    if provider.supportsApiKey {
+                                        Button("Set Key") {
+                                            credentialTarget = provider
+                                        }
+                                        .buttonStyle(.bordered)
                                     }
-                                    .buttonStyle(.bordered)
+                                    if provider.supportsOAuth {
+                                        Button("OAuth Login") {
+                                            Task { await harnessVm.startOAuth(provider: provider.name) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                    Button(provider.name == "kompile-peer" ? "Select Peer Model" : "Select Model") {
+                                        routeTarget = provider
+                                        Task { await harnessVm.discoverModels(provider: provider.name) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
                                 }
-                                Button("Select Model") {
-                                    routeTarget = provider
-                                    Task { await harnessVm.discoverModels(provider: provider.name) }
-                                }
-                                .buttonStyle(.borderedProminent)
                             }
                             .font(.caption)
                         }
@@ -196,26 +211,46 @@ private struct ProviderModelPickerSheet: View {
         NavigationStack {
             List {
                 Section("Custom Model ID") {
-                    TextField("Model ID", text: $customModel)
+                    TextField(provider.name == "kompile-peer" ? "Peer Model ID (<peer>/<model>)" : "Model ID", text: $customModel)
                         .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
                     Button("Use Custom Model") {
                         Task {
                             await harnessVm.setActiveRoute(
                                 provider: provider.name,
-                                model: customModel,
+                                model: customModel.trimmingCharacters(in: .whitespacesAndNewlines),
                                 credentialName: provider.activeAccount
                             )
+                            harnessVm.selectedTab = 0
                             dismiss()
                         }
                     }
                     .disabled(customModel.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
 
+                if !harnessVm.modelsErrors.isEmpty {
+                    Section("Discovery Notices") {
+                        ForEach(harnessVm.modelsErrors, id: \.self) { err in
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+
                 Section("Discovered Models") {
                     if harnessVm.modelsLoading {
                         ProgressView()
                     } else if harnessVm.discoveredModels.isEmpty {
-                        Text("No models returned.").font(.caption).foregroundStyle(.secondary)
+                        Text(
+                            harnessVm.modelsMessage
+                                ?? (provider.name == "kompile-peer"
+                                    ? "No peer models found. Start your peer with `kompile peer listen --bind 0.0.0.0 --port 7337 --allow-models --only skills,memories,roles,transcripts --yes`."
+                                    : "No models returned.")
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     } else {
                         ForEach(harnessVm.discoveredModels) { model in
                             Button {
@@ -225,12 +260,25 @@ private struct ProviderModelPickerSheet: View {
                                         model: model.id,
                                         credentialName: provider.activeAccount
                                     )
+                                    harnessVm.selectedTab = 0
                                     dismiss()
                                 }
                             } label: {
-                                VStack(alignment: .leading) {
-                                    Text(model.name).font(.body)
-                                    Text("\(model.id) • ctx \(model.contextWindow)")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
+                                        Text(model.name).font(.body)
+                                        if !model.peer.isEmpty {
+                                            Spacer()
+                                            Text(model.peer)
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.blue.opacity(0.15))
+                                                .foregroundStyle(.blue)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    Text(model.contextWindow > 0 ? "\(model.id) • ctx \(model.contextWindow)" : model.id)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
@@ -244,6 +292,14 @@ private struct ProviderModelPickerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await harnessVm.discoverModels(provider: provider.name) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(harnessVm.modelsLoading)
                 }
             }
         }

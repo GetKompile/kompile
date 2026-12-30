@@ -76,7 +76,16 @@ public final class PeerChatClient {
         List<String> peerErrors = new ArrayList<>();
 
         if (allPeers) {
-            targetPeers.addAll(PeerSearchClient.listTlsPeers(home));
+            SyncPeerStore store = new SyncPeerStore(home);
+            for (String peerName : store.listPeers()) {
+                store.loadPeer(peerName).ifPresent(record -> {
+                    if (!record.path("inboundOnly").asBoolean(false)
+                            && record.path("address").asText("").startsWith("tls://")
+                            && !record.path("fingerprint").asText("").isBlank()) {
+                        targetPeers.add(peerName);
+                    }
+                });
+            }
         } else {
             if (!SAFE_PEER_NAME.matcher(target).matches()) {
                 throw new IllegalArgumentException("Invalid peer name: " + target);

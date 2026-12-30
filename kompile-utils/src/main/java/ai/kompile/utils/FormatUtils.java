@@ -17,6 +17,7 @@
 package ai.kompile.utils;
 
 import java.time.Duration;
+import java.util.Locale;
 
 /**
  * Human-readable formatting for durations, byte sizes, and numbers.
@@ -83,14 +84,17 @@ public final class FormatUtils {
 
     /**
      * Format a number compactly for tight UI surfaces: plain below 1000,
-     * then K/M with one decimal. Examples: 42 -> "42", 1240 -> "1.2K",
-     * 1200000 -> "1.2M".
+     * then K/M/B with one decimal. Examples: 42 -> "42", 1240 -> "1.2K",
+     * 1200000 -> "1.2M", 15200000000 -> "15.2B".
      */
     public static String formatCompactNumber(long n) {
-        if (n < 1000 && n > -1000) return String.valueOf(n);
-        if (n < 1000_000 && n > -1000_000) {
-            return String.format("%.1fK", n / 1000.0);
+        if (n < 1_000L && n > -1_000L) return String.valueOf(n);
+        if (n < 1_000_000L && n > -1_000_000L) {
+            return String.format(Locale.ROOT, "%.1fK", n / 1_000.0);
         }
-        return String.format("%.1fM", n / 1000_000.0);
+        if (n < 1_000_000_000L && n > -1_000_000_000L) {
+            return String.format(Locale.ROOT, "%.1fM", n / 1_000_000.0);
+        }
+        return String.format(Locale.ROOT, "%.1fB", n / 1_000_000_000.0);
     }
 }

@@ -3542,13 +3542,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     );
   }
 
+  formatToolName(name: string | null | undefined): string {
+    return MarkdownRendererService.prettifyToolName(name || '');
+  }
+
   streamingHeaderLabel(message: UnifiedMessage): string {
     if (this.currentRunStatus?.message) {
       const label = runStatusShortLabel(this.currentRunStatus);
       return label ? `${label.toLowerCase()}...` : 'loading...';
     }
     const runningTool = message.toolUses?.filter(call => call.status === 'started').slice(-1)[0];
-    if (runningTool) return `running ${runningTool.tool}...`;
+    if (runningTool) return `running ${this.formatToolName(runningTool.detail?.displayName || runningTool.toolName || runningTool.tool)}...`;
     if (message.content?.startsWith('<thinking>') && !message.content.includes('</thinking>')) {
       return 'thinking...';
     }
@@ -3563,7 +3567,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const last = this.messages[this.messages.length - 1];
     if (last?.isStreaming) {
       const runningTool = last.toolUses?.filter(call => call.status === 'started').slice(-1)[0];
-      if (runningTool) return `Running ${runningTool.tool}...`;
+      if (runningTool) return `Running ${this.formatToolName(runningTool.detail?.displayName || runningTool.toolName || runningTool.tool)}...`;
       if (last.content?.startsWith('<thinking>') && !last.content.includes('</thinking>')) {
         return 'Thinking...';
       }

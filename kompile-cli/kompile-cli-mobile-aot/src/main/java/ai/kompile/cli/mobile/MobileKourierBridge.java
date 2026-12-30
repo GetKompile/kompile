@@ -376,39 +376,54 @@ public final class MobileKourierBridge {
                 : PeerModelClient.discoverAllPeerModels(kompileHome);
 
         ArrayNode modelsOut = MAPPER.createArrayNode();
+        ArrayNode peerErrorsOut = MAPPER.createArrayNode();
         JsonNode rawModels = raw.path("models");
         if (rawModels.isArray()) {
             for (JsonNode m : rawModels) {
                 if (m.isObject()) {
                     ObjectNode entry = MAPPER.createObjectNode();
-                    String id = nonBlank(m.path("id").asText(""), m.path("model").asText(""));
-                    String peer = m.path("peer").asText("");
-                    entry.put("id", id);
-                    entry.put("name", nonBlank(m.path("name").asText(""), id));
+                    String peer = m.path("peer").asText("").trim();
+                    String remoteId = nonBlank(m.path("remoteModelId").asText(""),
+                            nonBlank(m.path("id").asText(""), m.path("model").asText("")));
+                    String qualifiedId = nonBlank(m.path("qualifiedId").asText(""),
+                            (!peer.isBlank() && !remoteId.isBlank() && !remoteId.startsWith(peer + "/"))
+                                    ? peer + "/" + remoteId
+                                    : remoteId);
+                    if (qualifiedId.isBlank()) continue;
+                    entry.put("id", qualifiedId);
+                    entry.put("name", nonBlank(m.path("name").asText(""), remoteId));
                     entry.put("peer", peer);
                     entry.put("provider", nonBlank(m.path("provider").asText(""), "kompile-peer"));
-                    entry.put("model", nonBlank(m.path("model").asText(""), id));
+                    entry.put("model", nonBlank(remoteId, qualifiedId));
                     modelsOut.add(entry);
                 }
             }
         }
-        // Also inspect nested per-peer results if present
+        // Also inspect nested per-peer results for errors (and fallback models if top-level list was empty)
         JsonNode peersNode = raw.path("peers");
-        if (peersNode.isArray() && modelsOut.isEmpty()) {
+        if (peersNode.isArray()) {
             for (JsonNode p : peersNode) {
-                String pName = p.path("peer").asText("");
-                JsonNode pModels = p.path("models");
-                if (pModels.isArray()) {
-                    for (JsonNode m : pModels) {
-                        String id = m.isTextual() ? m.asText() : nonBlank(m.path("id").asText(""), m.path("model").asText(""));
-                        if (id.isBlank()) continue;
-                        ObjectNode entry = MAPPER.createObjectNode();
-                        entry.put("id", pName.isBlank() ? id : pName + "/" + id);
-                        entry.put("name", id);
-                        entry.put("peer", pName);
-                        entry.put("provider", "kompile-peer");
-                        entry.put("model", id);
-                        modelsOut.add(entry);
+                String pName = p.path("peer").asText("").trim();
+                if (!p.path("ok").asBoolean(true)) {
+                    String err = p.path("error").asText("").trim();
+                    if (!err.isEmpty()) {
+                        peerErrorsOut.add(pName.isEmpty() ? err : pName + ": " + err);
+                    }
+                }
+                if (modelsOut.isEmpty()) {
+                    JsonNode pModels = p.path("models");
+                    if (pModels.isArray()) {
+                        for (JsonNode m : pModels) {
+                            String id = m.isTextual() ? m.asText() : nonBlank(m.path("id").asText(""), m.path("model").asText(""));
+                            if (id.isBlank()) continue;
+                            ObjectNode entry = MAPPER.createObjectNode();
+                            entry.put("id", pName.isBlank() ? id : pName + "/" + id);
+                            entry.put("name", id);
+                            entry.put("peer", pName);
+                            entry.put("provider", "kompile-peer");
+                            entry.put("model", id);
+                            modelsOut.add(entry);
+                        }
                     }
                 }
             }
@@ -417,6 +432,9 @@ public final class MobileKourierBridge {
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
         out.set("models", modelsOut);
+        if (!peerErrorsOut.isEmpty()) {
+            out.set("peerErrors", peerErrorsOut);
+        }
         return out;
     }
 

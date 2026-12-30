@@ -7,6 +7,9 @@ Kompile is a **federated agent runtime** you can start in a single folder and sc
 
 This guide follows the natural progression: from your first session in a folder, to tailoring guardrails and wrangling messy data into a reasoned knowledge graph, to running 24/7 across long sessions and multiple federated machines.
 
+> [!TIP]
+> **Want a component-by-component escalation roadmap (`Chat → Kourier → Graph-Based Grounding / Coding Tools / Local Models`)?** Read **[Gradual Onboarding: Escalate One Component at a Time](./gradual-onboarding.md)** to see the exact trigger for adding each module — and when *not* to add one yet.
+
 ---
 
 ## First, the mental model: where things live
@@ -127,7 +130,7 @@ Long coding sessions inevitably hit context limits, fill disk with tool logs, or
 
 You do **not** need a heavy central server just to coordinate agents across laptops, build machines, GPU workstations, and shared team storage:
 
-- **Multi-project browser workspace (`kompile chat --web`)**: Supervise up to 8 repositories or data workspaces side by side with live streaming, subagent controls, embedded terminals, storage controls, and remote browser access. See **[The Web Harness](../concepts/web-harness.md)**.
+- **Multi-project browser workspace (`kompile chat --web`)**: Supervise up to 64 concurrent chat panes across repositories or data workspaces side by side with live streaming, subagent controls, embedded terminals, storage controls, and remote browser access. See **[The Web Harness](../concepts/web-harness.md)**.
 - **Direct encrypted machine pairing (`kompile peer`)**: Pair laptops, CI/build hosts, and GPU workstations over pinned TLS (`kompile peer`) with no central cloud server. From one machine, agents can search and read **memories, transcripts, skills, and files** on a paired peer without copying everything locally — and call local models hosted on a team workstation.
 - **Unified sources (`/sources`)**: Register paired peers, S3/R2 `/blob-store` archives, shared folders (NFS/SMB), GitHub Releases, external agent CLIs, and enterprise connectors (ERP, Drive, Slack, Jira, Confluence, Email) in one place so every federated agent shares the same team skills, memories, and portable `.kgraph` knowledge bases.
 
@@ -139,6 +142,7 @@ Follow **[24/7 Software Factories](./software-factories.md)** for team engineeri
 
 | Order | Page | What you'll learn |
 |---|---|---|
+| **0** | **[Gradual Onboarding (Chat → Kourier → Graphs)](./gradual-onboarding.md)** | Escalate one component at a time from plain Chat to Kourier (`:8085`) and branch by use case into Graph-Based Grounding, Coding Tools, or Local Models |
 | **1** | **[24/7 Software Factories](./software-factories.md)** | Run a wide variety of agents across machines to serve a team 24/7, control execution, review code, and ship faster |
 | **2** | **[Data Wrangling & Messy Catalogs](./data-wrangling-and-logistics.md)** | Wrangle high-volume messy data across e-commerce, logistics, and other item-heavy systems, sort ambiguous types, run multi-hop reasoning, and examine reasoning traces with references |
 | **3** | **[SKUs, Logistics & Type Hierarchies](./sku-catalog-type-hierarchies.md)** | Vertical guide to modeling item category hierarchies, subclass inheritance, and fuzzy types in graphs so agents know what type an item is when answering questions |

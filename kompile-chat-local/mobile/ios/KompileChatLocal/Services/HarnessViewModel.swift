@@ -11,7 +11,8 @@ final class HarnessViewModel: ObservableObject {
     private var activeAudioTask: Task<Void, Never>?
     private var kourierPollTask: Task<Void, Never>?
 
-    // MARK: - Core Status
+    // MARK: - Core Status & Navigation
+    @Published var selectedTab: Int = 0
     @Published var isHarnessAvailable: Bool = false
     @Published var statusBanner: String?
     @Published var errorBanner: String?
@@ -22,6 +23,8 @@ final class HarnessViewModel: ObservableObject {
     @Published var providers: [HarnessProvider] = []
     @Published var activeConfig: HarnessActiveConfig = HarnessActiveConfig()
     @Published var discoveredModels: [HarnessModel] = []
+    @Published var modelsMessage: String? = nil
+    @Published var modelsErrors: [String] = []
     @Published var modelsLoading: Bool = false
     @Published var oauthSession: HarnessOAuthSession?
     @Published var capabilities: HarnessCapabilities = HarnessCapabilities(
@@ -67,12 +70,18 @@ final class HarnessViewModel: ObservableObject {
     @Published var sourceBrowseEntries: [String] = []
 
     @Published var peers: [HarnessPeer] = []
+    @Published var discoveredPeers: [HarnessPeer] = []
     @Published var peerStatusSummary: String = "Idle"
     @Published var selectedPeerName: String = ""
     @Published var peerArtifacts: [HarnessPeerArtifact] = []
     @Published var peerLogsText: String = ""
     @Published var peerAgents: [HarnessPeerAgent] = []
     @Published var peerInbox: [HarnessPeerInboxItem] = []
+    @Published var peerModels: [HarnessModel] = []
+    @Published var peerModelsErrors: [String] = []
+    @Published var peerModelsMessage: String? = nil
+    @Published var peerModelsScopeAll: Bool = true
+    @Published var peerModelsLoading: Bool = false
     @Published var peerChats: [HarnessPeerChatSummary] = []
     @Published var peerChatsErrors: [String] = []
     @Published var peerChatsScopeAll: Bool = true
@@ -80,6 +89,8 @@ final class HarnessViewModel: ObservableObject {
     @Published var activePeerChat: HarnessPeerChatTranscript? = nil
     @Published var peerChatLoading: Bool = false
     @Published var peerChatError: String? = nil
+    @Published var peerChatResuming: Bool = false
+    @Published var peerChatReplying: Bool = false
 
     @Published var remoteComputerPeer: String? = nil
     @Published var remoteComputer: HarnessPeerComputerResponse? = nil
@@ -199,9 +210,19 @@ final class HarnessViewModel: ObservableObject {
         providers = await gateway.fetchProviders()
     }
 
-    func discoverModels(provider: String) async {
+    func discoverModels(provider: String, peerName: String = "") async {
         modelsLoading = true
-        discoveredModels = await gateway.discoverModels(provider: provider)
+        modelsMessage = nil
+        modelsErrors = []
+        let discovery = await gateway.discoverModelsDetailed(provider: provider, peerName: peerName)
+        discoveredModels = discovery.models
+        modelsMessage = discovery.message.isEmpty ? nil : discovery.message
+        modelsErrors = discovery.peerErrors
+        if provider.lowercased() == "kompile-peer" && peerName.isEmpty {
+            peerModels = discovery.models
+            peerModelsErrors = discovery.peerErrors
+            peerModelsMessage = discovery.message.isEmpty ? nil : discovery.message
+        }
         modelsLoading = false
     }
 
@@ -614,6 +635,7 @@ final class HarnessViewModel: ObservableObject {
             successMessage: "Paired peer \(name) — syncing Kourier alerts."
         )
         await refreshPeers()
+        await refreshProvidersAndConfig()
         await refreshKourier()
         await refreshKourierModels()
     }
@@ -621,6 +643,7 @@ final class HarnessViewModel: ObservableObject {
     func removePeer(name: String) async {
         handleVoidResult(await gateway.removePeer(name: name), successMessage: "Removed peer \(name).")
         await refreshPeers()
+        await refreshProvidersAndConfig()
     }
 
     func testPeer(name: String) async {
@@ -629,8 +652,106 @@ final class HarnessViewModel: ObservableObject {
 
     func discoverPeers() async {
         let found = await gateway.discoverPeers()
-        if !found.isEmpty { peers = found }
-        statusBanner = "Discovered \(found.count) peer(s)."
+        discoveredPeers = found
+        statusBanner = "Discovered \(found.count) LAN peer(s)."
+    }
+
+    func refreshPeerModels(peerName: String? = nil) async {
+        let target: String
+        if let peerName, !peerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            target = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if peerModelsScopeAll || selectedPeerName.isEmpty {
+            target = "all"
+        } else {
+            target = selectedPeerName
+        }
+        peerModelsLoading = true
+        peerModelsMessage = nil
+        errorBanner = nil
+        let discovery = await gateway.discoverModelsDetailed(
+            provider: "kompile-peer",
+            peerName: target.lowercased() == "all" ? "" : target
+        )
+        peerModels = discovery.models
+        peerModelsErrors = discovery.peerErrors
+        peerModelsMessage = discovery.message.isEmpty ? nil : discovery.message
+        let scopeLabel = target.lowercased() == "all" ? "all peers" : target
+        if !discovery.models.isEmpty {
+            statusBanner = "Found \(discovery.models.count) model(s) on \(scopeLabel)."
+        } else if !discovery.message.isEmpty {
+            statusBanner = discovery.message
+        }
+        peerModelsLoading = false
+    }
+
+    func startPeerChat(model: HarnessModel, startNewSession: Bool = true) async {
+        let qualifiedId = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !qualifiedId.isEmpty else { return }
+        let res = await gateway.setActiveRoute(provider: "kompile-peer", model: qualifiedId, credentialName: "")
+        switch res {
+        case .success:
+            activeConfig = await gateway.fetchActiveConfig()
+            if startNewSession {
+                if let created = await gateway.createSession(title: "Peer: \(model.name)") {
+                    sessions.insert(created, at: 0)
+                    activeSessionId = created.id
+                } else {
+                    activeSessionId = "mobile-" + String(UUID().uuidString.prefix(8)).lowercased()
+                }
+                harnessMessages = []
+                contextBudget = await gateway.fetchContextBudget(sessionId: activeSessionId)
+            }
+            statusBanner = "Switched chat to peer model \(qualifiedId)."
+            errorBanner = nil
+            selectedTab = 0
+        case .failure(let err):
+            errorBanner = err.localizedDescription
+        }
+    }
+
+    func resumePeerChat(peer: String, sessionId: String, source: String = "kompile", forceNew: Bool = false) async {
+        guard !peer.isEmpty, !sessionId.isEmpty else { return }
+        peerChatResuming = true
+        peerChatError = nil
+        switch await gateway.resumePeerChat(peerName: peer, sessionId: sessionId, source: source.isEmpty ? "kompile" : source, forceNew: forceNew) {
+        case .success(let resumed):
+            activeSessionId = resumed.localSessionId
+            harnessMessages = await gateway.readSessionMessages(sessionId: resumed.localSessionId)
+            sessions = await gateway.listSessions()
+            contextBudget = await gateway.fetchContextBudget(sessionId: resumed.localSessionId)
+            activePeerChat = nil
+            statusBanner = resumed.reused
+                ? "Reopened peer chat '\(resumed.title)' from \(resumed.peer)."
+                : "Imported \(resumed.turnsImported) turn(s) from \(resumed.peer) ('\(resumed.title)')."
+            errorBanner = nil
+            selectedTab = 0
+        case .failure(let err):
+            peerChatError = err.localizedDescription
+            errorBanner = err.localizedDescription
+        }
+        peerChatResuming = false
+    }
+
+    func replyToActivePeerChat(prompt: String) async {
+        guard let current = activePeerChat else { return }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !peerChatReplying else { return }
+        peerChatReplying = true
+        peerChatError = nil
+        let res = await gateway.sendKourierSessionPrompt(
+            peer: current.peer,
+            sessionId: current.sessionId,
+            prompt: trimmed,
+            source: current.source.isEmpty ? "kompile" : current.source
+        )
+        switch res {
+        case .success:
+            statusBanner = "Sent follow-up to \(current.peer) (\(current.title.isEmpty ? current.sessionId : current.title))."
+            await refreshActivePeerChat()
+        case .failure(let err):
+            peerChatError = err.localizedDescription
+        }
+        peerChatReplying = false
     }
 
     func refreshPeerDetails(peerName: String) async {

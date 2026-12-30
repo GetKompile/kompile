@@ -161,6 +161,7 @@ fun AppNavigation(
                     vm = vm,
                     harnessVm = harnessVm,
                     onOpenProviders = { navigateTo(ROUTE_PROVIDERS) },
+                    onOpenPeers = { navigateTo(ROUTE_PEERS) },
                 )
             }
             composable(ROUTE_PROVIDERS) {

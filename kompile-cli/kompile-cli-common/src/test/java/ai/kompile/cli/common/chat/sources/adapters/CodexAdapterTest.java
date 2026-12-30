@@ -484,13 +484,18 @@ class CodexAdapterTest {
         assertTrue(assistant.streaming());
         assertEquals(1, assistant.toolUses().size());
         assertEquals("exec_command", assistant.toolUses().get(0).toolName());
+        assertEquals("Exec Command", assistant.toolUses().get(0).detail().displayName());
         assertEquals("completed", assistant.toolUses().get(0).status());
         assertEquals(Boolean.TRUE, assistant.toolUses().get(0).ok());
         assertEquals("BUILD SUCCESS", assistant.toolUses().get(0).detail().preview());
 
-        // Once task_complete is appended (and mtime is old), session becomes inactive.
+        // Once task_complete is appended, session immediately becomes inactive even with fresh mtime.
         Files.writeString(rollout, activeRollout + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n",
                 StandardCharsets.UTF_8);
+        SessionLiveState finishedFresh = adapter.sessionLiveState(sessionId).orElseThrow();
+        assertFalse(finishedFresh.active(), "Completed Codex task must not stay active from recent file mtime");
+        assertEquals(null, finishedFresh.activeReason());
+
         Files.setLastModifiedTime(rollout, FileTime.from(Instant.now().minusSeconds(60)));
         SessionLiveState finished = adapter.sessionLiveState(sessionId).orElseThrow();
         assertFalse(finished.active());

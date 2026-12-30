@@ -44,7 +44,7 @@ Autonomous loops break down when sessions hit context limits, providers rate-lim
 | **Model-aware auto-compaction** | Long sessions compact older turns automatically before hitting context limits while reloading active memories and skills so constraints are never forgotten. | **[Context Compaction](../concepts/compaction.md)** |
 | **Automatic model failover** | Configure fallback ladders (`/model failover` and `/subagent-config failover`) so rate limits, outages, or quota ceilings seamlessly route to the next approved model. | **[Import, Resume & Failover](../concepts/import-and-resume.md)** |
 | **Crash & reboot recovery** | Reopen every active session after a restart with `kompile resume-all`, or switch providers mid-conversation without losing history. | **[How a Session Works](./how-it-works.md)** |
-| **Multi-project team supervision** | Monitor up to 8 repositories side by side in the browser (`kompile chat --web`) with live streaming, subagent controls, embedded terminals, cost dashboards, and storage management. | **[The Web Harness](../concepts/web-harness.md)** |
+| **Multi-project team supervision** | Monitor up to 64 concurrent chat panes across repositories side by side in the browser (`kompile chat --web`) with live streaming, subagent controls, embedded terminals, cost dashboards, and storage management. | **[The Web Harness](../concepts/web-harness.md)** |
 
 ---
 

@@ -739,16 +739,11 @@ public class CodexAdapter implements ChatSourceAdapter {
         if (fp.isEmpty()) {
             return Optional.empty();
         }
-        boolean writerLock = hasActiveWriterLock(sessionId);
         Optional<Path> rollout = findRollout(sessionId);
         boolean openTask = rollout.isPresent() && isRolloutTaskInProgress(rollout.get());
         long lastMod = fp.get().lastModifiedMillis();
-        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
-        boolean active = openTask || (writerLock && recent) || recent;
-        String reason = openTask
-                ? "Codex working"
-                : (active ? "Updating in Codex" : null);
-        return Optional.of(new SessionLiveState(fp.get().token(), lastMod, active, reason));
+        return Optional.of(new SessionLiveState(
+                fp.get().token(), lastMod, openTask, openTask ? "Codex working" : null));
     }
 
     private boolean hasActiveWriterLock(String sessionId) {

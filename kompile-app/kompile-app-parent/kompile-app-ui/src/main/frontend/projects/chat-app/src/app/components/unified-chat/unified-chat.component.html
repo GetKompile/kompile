@@ -2087,7 +2087,7 @@
                 <section *ngFor="let block of view.process.transcript; trackBy: trackTranscriptBlock" class="child-block"
                   [class.child-error]="block.error" [attr.data-kind]="block.kind">
                   <div *ngIf="block.summary || block.toolName" class="child-block-heading">
-                    {{ block.summary || block.toolName }}<span *ngIf="block.running"> · running…</span><span *ngIf="block.error"> · failed</span>
+                    {{ block.summary || formatToolName(block.toolName) }}<span *ngIf="block.running"> · running…</span><span *ngIf="block.error"> · failed</span>
                   </div>
                   <ng-container *ngFor="let section of block.sections; trackBy: trackTranscriptSection">
                     <details *ngIf="section.kind === 'thinking'; else childSection" class="thinking-block">

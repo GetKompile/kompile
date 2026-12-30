@@ -1784,7 +1784,13 @@ public class TerminalRenderer {
      */
     public static String stripMcpPrefix(String rawName) {
         if (rawName == null || rawName.isEmpty()) return "";
-        String name = rawName;
+        String name = rawName.trim();
+        if (name.startsWith("default_api:")) {
+            name = name.substring("default_api:".length());
+        }
+        if (name.startsWith("functions.") || name.startsWith("functions:")) {
+            name = name.substring("functions.".length());
+        }
         // mcp__<server>__<tool> → <tool>
         if (name.startsWith("mcp__")) {
             int lastSep = name.lastIndexOf("__");
@@ -1796,8 +1802,8 @@ public class TerminalRenderer {
         if (name.startsWith("mcp_kompile_")) {
             name = name.substring("mcp_kompile_".length());
         }
-        // opencode grants MCP tools as kompile_<tool> → <tool>
-        if (name.startsWith("kompile_")) {
+        // opencode grants MCP tools as kompile_<tool> / kompile:<tool> → <tool>
+        if (name.startsWith("kompile_") || name.startsWith("kompile:")) {
             name = name.substring("kompile_".length());
         }
         return name.toLowerCase();
@@ -1818,7 +1824,13 @@ public class TerminalRenderer {
     public static String prettifyToolName(String rawName) {
         if (rawName == null || rawName.isEmpty()) return "unknown";
 
-        String name = rawName;
+        String name = rawName.trim();
+        if (name.startsWith("default_api:")) {
+            name = name.substring("default_api:".length());
+        }
+        if (name.startsWith("functions.") || name.startsWith("functions:")) {
+            name = name.substring("functions.".length());
+        }
         // Strip MCP prefix
         if (name.startsWith("mcp__")) {
             int lastSep = name.lastIndexOf("__");
@@ -1830,10 +1842,11 @@ public class TerminalRenderer {
         if (name.startsWith("mcp_kompile_")) {
             name = name.substring("mcp_kompile_".length());
         }
-        // opencode grants MCP tools as kompile_<tool>
-        if (name.startsWith("kompile_")) {
+        // opencode grants MCP tools as kompile_<tool> / kompile:<tool>
+        if (name.startsWith("kompile_") || name.startsWith("kompile:")) {
             name = name.substring("kompile_".length());
         }
+        if (name.isEmpty()) return "unknown";
 
         // If already CamelCase (contains uppercase after position 0), keep as-is
         if (name.length() > 1) {

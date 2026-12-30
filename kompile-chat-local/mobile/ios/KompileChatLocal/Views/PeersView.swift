@@ -11,18 +11,23 @@ struct PeersView: View {
             VStack(spacing: 0) {
                 Picker("Peers View", selection: $selectedTab) {
                     Text("Peers").tag(0)
-                    Text("Chats").tag(1)
-                    Text("Artifacts").tag(2)
-                    Text("Logs").tag(3)
-                    Text("Agents").tag(4)
-                    Text("Inbox").tag(5)
+                    Text("Models").tag(1)
+                    Text("Chats").tag(2)
+                    Text("Artifacts").tag(3)
+                    Text("Logs").tag(4)
+                    Text("Agents").tag(5)
+                    Text("Inbox").tag(6)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .onChange(of: selectedTab) { tab in
-                    if tab == 1 && harnessVm.peerChats.isEmpty && !harnessVm.peerChatsLoading {
+                    if tab == 1 && harnessVm.peerModels.isEmpty && !harnessVm.peerModelsLoading {
+                        Task { await harnessVm.refreshPeerModels() }
+                    } else if tab == 2 && harnessVm.peerChats.isEmpty && !harnessVm.peerChatsLoading {
                         Task { await harnessVm.refreshPeerChats(query: chatSearchQuery) }
+                    } else if tab >= 3 && !harnessVm.selectedPeerName.isEmpty {
+                        Task { await harnessVm.refreshPeerDetails(peerName: harnessVm.selectedPeerName) }
                     }
                 }
 
@@ -34,7 +39,7 @@ struct PeersView: View {
                         Section { Text(err).font(.caption).foregroundStyle(.red) }
                     }
 
-                    if !harnessVm.peers.isEmpty {
+                    if !harnessVm.peers.isEmpty && selectedTab != 0 {
                         Section("Active Peer") {
                             Picker("Selected Peer", selection: $harnessVm.selectedPeerName) {
                                 ForEach(harnessVm.peers) { peer in
@@ -42,12 +47,14 @@ struct PeersView: View {
                                 }
                             }
                             .onChange(of: harnessVm.selectedPeerName) { name in
-                                if !name.isEmpty {
-                                    Task {
+                                guard !name.isEmpty else { return }
+                                Task {
+                                    if selectedTab == 1 && !harnessVm.peerModelsScopeAll {
+                                        await harnessVm.refreshPeerModels(peerName: name)
+                                    } else if selectedTab == 2 && !harnessVm.peerChatsScopeAll {
+                                        await harnessVm.refreshPeerChats(peerName: name, query: chatSearchQuery)
+                                    } else if selectedTab >= 3 {
                                         await harnessVm.refreshPeerDetails(peerName: name)
-                                        if selectedTab == 1 && !harnessVm.peerChatsScopeAll {
-                                            await harnessVm.refreshPeerChats(peerName: name, query: chatSearchQuery)
-                                        }
                                     }
                                 }
                             }
@@ -58,12 +65,14 @@ struct PeersView: View {
                     case 0:
                         peersListSection
                     case 1:
-                        chatsSection
+                        modelsSection
                     case 2:
-                        artifactsSection
+                        chatsSection
                     case 3:
-                        logsSection
+                        artifactsSection
                     case 4:
+                        logsSection
+                    case 5:
                         agentsSection
                     default:
                         inboxSection
@@ -84,9 +93,6 @@ struct PeersView: View {
             }
             .task {
                 await harnessVm.refreshPeers()
-                if !harnessVm.selectedPeerName.isEmpty {
-                    await harnessVm.refreshPeerDetails(peerName: harnessVm.selectedPeerName)
-                }
             }
             .sheet(isPresented: $showAddPeer) {
                 AddPeerSheet { name, host, port, fingerprint, token in
@@ -138,9 +144,38 @@ struct PeersView: View {
         Section("Peer Status") {
             Text(harnessVm.peerStatusSummary).font(.caption)
         }
+        if !harnessVm.discoveredPeers.isEmpty {
+            Section("Discovered on LAN (\(harnessVm.discoveredPeers.count))") {
+                ForEach(harnessVm.discoveredPeers) { found in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(found.name.isEmpty ? found.host : found.name).font(.subheadline.bold())
+                            Text(found.address.isEmpty ? "\(found.host):\(found.port)" : found.address)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Pair") {
+                            Task {
+                                await harnessVm.addPeer(
+                                    name: found.name.isEmpty ? found.host : found.name,
+                                    host: found.address.isEmpty ? found.host : found.address,
+                                    port: found.port,
+                                    fingerprint: found.fingerprint
+                                )
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .font(.caption)
+                    }
+                }
+            }
+        }
         Section("Configured Peers") {
             if harnessVm.peers.isEmpty {
-                Text("No peers added. Tap + or Discover.").font(.caption).foregroundStyle(.secondary)
+                Text("No peers added. Start `kompile peer listen --bind 0.0.0.0 --port 7337 --allow-models --only skills,memories,roles,transcripts --yes` on your desktop, then tap + or Discover.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             ForEach(harnessVm.peers) { peer in
                 VStack(alignment: .leading, spacing: 6) {
@@ -154,22 +189,125 @@ struct PeersView: View {
                     Text("\(peer.host):\(peer.port) • \(peer.status)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    HStack {
-                        Button("Chats") {
-                            harnessVm.selectedPeerName = peer.name
-                            harnessVm.peerChatsScopeAll = false
-                            selectedTab = 1
-                            Task { await harnessVm.refreshPeerChats(peerName: peer.name, query: chatSearchQuery) }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Button("Models") {
+                                harnessVm.selectedPeerName = peer.name
+                                harnessVm.peerModelsScopeAll = false
+                                selectedTab = 1
+                                Task { await harnessVm.refreshPeerModels(peerName: peer.name) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("Chats") {
+                                harnessVm.selectedPeerName = peer.name
+                                harnessVm.peerChatsScopeAll = false
+                                selectedTab = 2
+                                Task { await harnessVm.refreshPeerChats(peerName: peer.name, query: chatSearchQuery) }
+                            }
+                            Button("Screen") {
+                                harnessVm.selectedPeerName = peer.name
+                                Task { await harnessVm.openRemoteComputer(peerName: peer.name) }
+                            }
+                            Button("Test") { Task { await harnessVm.testPeer(name: peer.name) } }
+                            Button("Inspect") {
+                                selectedTab = 3
+                                Task { await harnessVm.refreshPeerDetails(peerName: peer.name) }
+                            }
+                            Button("Remove", role: .destructive) { Task { await harnessVm.removePeer(name: peer.name) } }
                         }
-                        Button("Screen") {
-                            harnessVm.selectedPeerName = peer.name
-                            Task { await harnessVm.openRemoteComputer(peerName: peer.name) }
-                        }
-                        Button("Test") { Task { await harnessVm.testPeer(name: peer.name) } }
-                        Button("Inspect") { Task { await harnessVm.refreshPeerDetails(peerName: peer.name) } }
-                        Button("Remove", role: .destructive) { Task { await harnessVm.removePeer(name: peer.name) } }
+                        .buttonStyle(.bordered)
+                        .font(.caption)
                     }
-                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var modelsSection: some View {
+        Section("Peer Models Scope") {
+            Picker("Scope", selection: $harnessVm.peerModelsScopeAll) {
+                Text("All Peers").tag(true)
+                Text(harnessVm.selectedPeerName.isEmpty ? "Selected Peer" : harnessVm.selectedPeerName).tag(false)
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: harnessVm.peerModelsScopeAll) { _ in
+                Task { await harnessVm.refreshPeerModels() }
+            }
+
+            HStack {
+                if harnessVm.activeConfig.isPeerRoute && !harnessVm.activeConfig.model.isEmpty {
+                    Text("Active: \(harnessVm.activeConfig.model)")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                } else {
+                    Text("Pick a model below to start a peer chat.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if harnessVm.peerModelsLoading {
+                    ProgressView()
+                } else {
+                    Button {
+                        Task { await harnessVm.refreshPeerModels() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+
+        if !harnessVm.peerModelsErrors.isEmpty {
+            Section("Peer Model Notices") {
+                ForEach(harnessVm.peerModelsErrors, id: \.self) { err in
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+
+        Section("Available Peer Models (\(harnessVm.peerModels.count))") {
+            if harnessVm.peerModels.isEmpty && !harnessVm.peerModelsLoading {
+                Text(
+                    harnessVm.peerModelsMessage
+                        ?? "No peer models found. Start your desktop peer with `kompile peer listen --bind 0.0.0.0 --port 7337 --allow-models --only skills,memories,roles,transcripts --yes` and ensure at least one local/staged model is installed."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            ForEach(harnessVm.peerModels) { model in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(model.name)
+                            .font(.subheadline.bold())
+                        Spacer()
+                        if !model.peer.isEmpty {
+                            Text(model.peer)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.15))
+                                .foregroundStyle(.blue)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    Text(model.contextWindow > 0 ? "\(model.id) • ctx \(model.contextWindow)" : model.id)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Button("New Peer Chat") {
+                            Task { await harnessVm.startPeerChat(model: model, startNewSession: true) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Use in Current Chat") {
+                            Task { await harnessVm.startPeerChat(model: model, startNewSession: false) }
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     .font(.caption)
                 }
                 .padding(.vertical, 4)
@@ -218,6 +356,11 @@ struct PeersView: View {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(.orange)
+                }
+                if harnessVm.peerChatsErrors.contains(where: { $0.localizedCaseInsensitiveContains("disabled") || $0.localizedCaseInsensitiveContains("transcripts") }) {
+                    Text("Tip: start your peer listener with `--only skills,memories,roles,transcripts` (or `--search-components transcripts`) to expose peer chats.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -363,57 +506,84 @@ struct PeersView: View {
 struct PeerChatTranscriptSheet: View {
     @EnvironmentObject var harnessVm: HarnessViewModel
     @Environment(\.dismiss) private var dismiss
+    @State private var replyText: String = ""
 
     var body: some View {
         NavigationStack {
             Group {
                 if let transcript = harnessVm.activePeerChat {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            metadataHeader(transcript)
+                    VStack(spacing: 0) {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 10) {
+                                metadataHeader(transcript)
 
-                            if let err = harnessVm.peerChatError, !err.isEmpty {
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.red.opacity(0.1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                            }
+                                if let err = harnessVm.peerChatError, !err.isEmpty {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color.red.opacity(0.1))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
 
-                            if transcript.hasMore && transcript.nextBefore != nil {
-                                Button {
-                                    Task { await harnessVm.loadOlderPeerChatTurns() }
-                                } label: {
-                                    HStack {
-                                        Spacer()
-                                        if harnessVm.peerChatLoading {
-                                            ProgressView()
-                                        } else {
-                                            Text("Load older messages (\(transcript.startIndex) earlier)")
-                                                .font(.caption.bold())
+                                if transcript.hasMore && transcript.nextBefore != nil {
+                                    Button {
+                                        Task { await harnessVm.loadOlderPeerChatTurns() }
+                                    } label: {
+                                        HStack {
+                                            Spacer()
+                                            if harnessVm.peerChatLoading {
+                                                ProgressView()
+                                            } else {
+                                                Text("Load older messages (\(transcript.startIndex) earlier)")
+                                                    .font(.caption.bold())
+                                            }
+                                            Spacer()
                                         }
-                                        Spacer()
+                                        .padding(.vertical, 8)
                                     }
-                                    .padding(.vertical, 8)
+                                    .buttonStyle(.bordered)
+                                    .disabled(harnessVm.peerChatLoading)
                                 }
-                                .buttonStyle(.bordered)
-                                .disabled(harnessVm.peerChatLoading)
-                            }
 
-                            if transcript.turns.isEmpty && !harnessVm.peerChatLoading {
-                                Text("No messages recorded in this peer chat yet.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.vertical, 16)
-                            } else {
-                                ForEach(transcript.turns) { turn in
-                                    PeerChatTurnRow(turn: turn)
+                                if transcript.turns.isEmpty && !harnessVm.peerChatLoading {
+                                    Text("No messages recorded in this peer chat yet.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 16)
+                                } else {
+                                    ForEach(transcript.turns) { turn in
+                                        PeerChatTurnRow(turn: turn)
+                                    }
                                 }
+                            }
+                            .padding(12)
+                        }
+
+                        Divider()
+                        HStack(spacing: 8) {
+                            TextField("Send follow-up to \(transcript.peer) session…", text: $replyText)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                            if harnessVm.peerChatReplying {
+                                ProgressView()
+                            } else {
+                                Button {
+                                    let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !text.isEmpty else { return }
+                                    replyText = ""
+                                    Task { await harnessVm.replyToActivePeerChat(prompt: text) }
+                                } label: {
+                                    Image(systemName: "arrow.up.circle.fill")
+                                        .font(.title2)
+                                }
+                                .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
-                        .padding(12)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground))
                     }
                     .navigationTitle(transcript.title.isEmpty ? transcript.sessionId : transcript.title)
                     .navigationBarTitleDisplayMode(.inline)
@@ -428,7 +598,20 @@ struct PeerChatTranscriptSheet: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let transcript = harnessVm.activePeerChat {
+                        Button(harnessVm.peerChatResuming ? "Opening…" : "Continue in Chat") {
+                            Task {
+                                await harnessVm.resumePeerChat(
+                                    peer: transcript.peer,
+                                    sessionId: transcript.sessionId,
+                                    source: transcript.source
+                                )
+                                dismiss()
+                            }
+                        }
+                        .disabled(harnessVm.peerChatResuming || harnessVm.peerChatLoading)
+                    }
                     if harnessVm.peerChatLoading {
                         ProgressView()
                     } else {

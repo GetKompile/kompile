@@ -93,4 +93,14 @@ class FormatUtilsTest {
     void formatNumber_thousand() {
         assertEquals("1,000", FormatUtils.formatNumber(1000));
     }
+
+    @Test
+    void formatCompactNumber_scalesThroughBillions() {
+        assertEquals("42", FormatUtils.formatCompactNumber(42));
+        assertEquals("1.2K", FormatUtils.formatCompactNumber(1_240));
+        assertEquals("1.2M", FormatUtils.formatCompactNumber(1_200_000));
+        assertEquals("1.0B", FormatUtils.formatCompactNumber(1_000_000_000L));
+        assertEquals("15.2B", FormatUtils.formatCompactNumber(15_195_751_532L));
+        assertEquals("-2.5B", FormatUtils.formatCompactNumber(-2_500_000_000L));
+    }
 }

@@ -208,6 +208,7 @@ export default defineConfig({
         items: [
           { text: '← Home', link: '/' },
           { text: 'Quick Start', link: '/getting-started/' },
+          { text: 'Gradual Onboarding (Chat → Kourier → Graphs)', link: '/getting-started/gradual-onboarding' },
           { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
           { text: 'Small Model + Graph Decision Support', link: '/getting-started/small-model-local-reasoning' },
           { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },

@@ -1,11 +1,12 @@
 import { ChangeDetectionStrategy, Component, Input } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { HarnessActivity, HarnessActivityEntry, HarnessRunStatus } from '@shared/services/local-agent-chat.service';
+import { MarkdownRendererService } from '@shared/services/markdown-renderer.service';
 
 export interface ChatActivity {
   active: boolean;
   label: string;
-  tone: 'work' | 'agent';
+  tone: 'work' | 'agent' | 'recent';
 }
 export const IDLE_CHAT_ACTIVITY: ChatActivity = { active: false, label: 'Idle', tone: 'work' };
 
@@ -42,7 +43,7 @@ export function chatActivity(state: {
   transcriptLoading?: boolean;
   harness?: HarnessActivity | null;
   runStatus?: HarnessRunStatus | null;
-  message?: { content: string; isStreaming?: boolean; toolUses?: { tool: string; status?: string }[] };
+  message?: { content: string; isStreaming?: boolean; toolUses?: { tool: string; toolName?: string; detail?: { displayName?: string }; status?: string }[] };
   externalLabel?: string | null;
 }): ChatActivity {
   const harness = state.harness;
@@ -68,7 +69,7 @@ export function chatActivity(state: {
     const message = state.message?.isStreaming ? state.message : undefined;
     const tool = message?.toolUses?.filter(call => call.status === 'started').slice(-1)[0];
     const statusLabel = runStatusShortLabel(state.runStatus);
-    if (tool) phase = `Running ${tool.tool}`;
+    if (tool) phase = `Running ${MarkdownRendererService.prettifyToolName(tool.detail?.displayName || tool.toolName || tool.tool)}`;
     else if (statusLabel) phase = statusLabel;
     else if (message?.content && (!message.content.startsWith('<thinking>') || message.content.includes('</thinking>'))) phase = 'Responding';
     else phase = 'Thinking';
@@ -90,7 +91,8 @@ export function chatActivity(state: {
   imports: [CommonModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `<span class="activity" role="status" [class.active]="activity.active"
-    [class.agent]="activity.tone === 'agent'" [attr.aria-label]="activity.label" [title]="activity.label">
+    [class.agent]="activity.tone === 'agent'" [class.recent]="!activity.active && activity.tone === 'recent'"
+    [attr.aria-label]="activity.label" [title]="activity.label">
     <span *ngIf="activity.active" class="spinner" aria-hidden="true"></span>
     <span class="label">{{ activity.label }}</span>
   </span>`,
@@ -100,6 +102,7 @@ export function chatActivity(state: {
       font-size: .8rem; line-height: 1.4; color: var(--text-secondary, #888); }
     .active { color: #b77900; }
     .agent { color: #a855f7; }
+    .recent { font-size: .72rem; color: var(--text-tertiary, #868e96); opacity: 0.9; }
     .label { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
     .spinner { flex: none; font-family: monospace; }
     /* The same eight braille frames as AnsiConstants.SPINNER_FRAMES in the CLI. */

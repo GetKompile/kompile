@@ -59,6 +59,29 @@ data class HarnessModelUi(
     val maxOutputTokens: Int = 0,
     val defaultVariant: String = "",
     val variants: List<String> = emptyList(),
+    val peer: String = "",
+    val remoteModelId: String = "",
+    val name: String = "",
+) {
+    val displayName: String
+        get() = name.ifBlank { remoteModelId.ifBlank { id } }
+}
+
+data class HarnessModelDiscoveryUi(
+    val models: List<HarnessModelUi> = emptyList(),
+    val status: String = "",
+    val message: String = "",
+    val peerErrors: List<String> = emptyList(),
+)
+
+data class HarnessPeerChatResumeResultUi(
+    val peer: String,
+    val remoteSessionId: String,
+    val localSessionId: String,
+    val title: String = "",
+    val source: String = "kompile",
+    val turnsImported: Int = 0,
+    val reused: Boolean = false,
 )
 
 data class HarnessPeerUi(
@@ -334,21 +357,80 @@ object HarnessJsonParser {
         return providers to config
     }
 
-    fun parseModels(rawJson: String): List<HarnessModelUi> {
+    fun parseModelDiscovery(rawJson: String): HarnessModelDiscoveryUi {
         val root = parseObject(rawJson)
         if (!bool(root, "ok")) {
             throw IllegalStateException(str(root, "error", "Model discovery failed"))
         }
-        return list(root, "models").mapNotNull { entry ->
+        val models = list(root, "models").mapNotNull { entry ->
             val m = entry as? Map<*, *> ?: return@mapNotNull null
+            val peer = str(m, "peer")
+            val remoteId = str(m, "remoteModelId", str(m, "id"))
+            val id = str(m, "qualifiedId", str(m, "id")).ifBlank {
+                if (peer.isNotBlank() && remoteId.isNotBlank()) "$peer/$remoteId" else remoteId
+            }
+            if (id.isBlank()) return@mapNotNull null
+            val resolvedPeer = peer.ifBlank {
+                if (id.contains('/')) id.substringBefore('/') else ""
+            }
+            val resolvedRemote = remoteId.ifBlank {
+                if (id.contains('/')) id.substringAfter('/') else id
+            }
             HarnessModelUi(
-                id = str(m, "id"),
+                id = id,
                 contextWindow = intVal(m, "contextWindow"),
                 maxOutputTokens = intVal(m, "maxOutputTokens"),
-                defaultVariant = str(m, "defaultVariant"),
-                variants = stringList(m["variants"]),
+                defaultVariant = str(m, "defaultVariant", str(m, "defaultThinking")),
+                variants = stringList(m["variants"]).ifEmpty { stringList(m["thinkingVariants"]) },
+                peer = resolvedPeer,
+                remoteModelId = resolvedRemote,
+                name = str(m, "name", resolvedRemote),
             )
         }
+        val errors = buildList {
+            addAll(stringList(root["peerErrors"]))
+            list(root, "peers").forEach { entry ->
+                val p = entry as? Map<*, *> ?: return@forEach
+                if (!bool(p, "ok", true)) {
+                    val pName = str(p, "peer")
+                    val err = str(p, "error")
+                    if (err.isNotBlank()) {
+                        val line = if (pName.isNotBlank()) "$pName: $err" else err
+                        if (!contains(line)) add(line)
+                    }
+                }
+            }
+        }
+        return HarnessModelDiscoveryUi(
+            models = models,
+            status = str(root, "status"),
+            message = str(root, "message"),
+            peerErrors = errors,
+        )
+    }
+
+    fun parseModels(rawJson: String): List<HarnessModelUi> =
+        parseModelDiscovery(rawJson).models
+
+    fun parsePeerChatResume(rawJson: String): HarnessPeerChatResumeResultUi {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Failed to resume peer chat"))
+        }
+        val chat = obj(root, "chat")
+        val localSessionId = str(chat, "id", str(root, "sessionId"))
+        if (localSessionId.isBlank()) {
+            throw IllegalStateException("Peer chat resume did not return a local session id")
+        }
+        return HarnessPeerChatResumeResultUi(
+            peer = str(root, "peer"),
+            remoteSessionId = str(root, "remoteSessionId"),
+            localSessionId = localSessionId,
+            title = str(chat, "name", str(root, "remoteSessionId", localSessionId)),
+            source = str(root, "source", "kompile"),
+            turnsImported = intVal(root, "turnsImported", 0),
+            reused = bool(root, "reused", false),
+        )
     }
 
     fun parsePeers(rawJson: String): List<HarnessPeerUi> {

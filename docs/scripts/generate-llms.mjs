@@ -18,8 +18,9 @@ const curatedSections = [
     pages: [
       { file: 'index.md', url: '/', title: 'Kompile Home', summary: 'Standardize how you operate AI agent fleets at scale across grounded knowledge work & research, data collection, coding, and local model execution.' },
       { file: 'getting-started/README.md', url: '/getting-started/', title: 'Quick Start', summary: 'Two-folder mental model (~/.kompile and <project>/.kompile), install, onboard, and first session in under 5 minutes.' },
+      { file: 'getting-started/gradual-onboarding.md', url: '/getting-started/gradual-onboarding', title: 'Gradual Onboarding (Chat -> Kourier -> Graphs)', summary: 'Step-by-step component escalation ladder: start with Chat, add async scheduling and shared inbox triage with Kourier (:8085), then branch by use case into Graph-Based Grounding (local-runtime, Contextual Intelligence :8083, Crawl Manager :8082), Coding Tools (:8084), Local Models (:8090), or Full Platform (:8080).' },
       { file: 'getting-started/quickstarts.md', url: '/getting-started/quickstarts', title: 'Quickstarts by Audience', summary: 'Setup guides for Codex, Claude Code, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, and Local Models.' },
-      { file: 'getting-started/companion-modules.md', url: '/getting-started/companion-modules', title: 'Modular Companion Apps', summary: 'Install local-runtime, Coding Tools (:8084), Contextual Intelligence (:8083), Crawl Manager (:8082), and Model Staging (:8090).' },
+      { file: 'getting-started/companion-modules.md', url: '/getting-started/companion-modules', title: 'Modular Companion Apps', summary: 'Install Kourier (:8085), local-runtime, Coding Tools (:8084), Contextual Intelligence (:8083), Crawl Manager (:8082), and Model Staging (:8090).' },
       { file: 'concepts/why-kompile.md', url: '/concepts/why-kompile', title: 'Why Kompile (vs. Alternatives)', summary: 'Comparison against standalone CLIs, hosted memory SaaS, cloud factories, and IT MCP gateways.' },
       { file: 'changelog.md', url: '/changelog', title: 'Changelog', summary: 'Dated release notes and major platform/benchmark milestones.' }
     ]

@@ -99,6 +99,59 @@ public interface ChatSourceAdapter {
     /** Cheap version token + last-modified timestamp for polling a live transcript without reparsing it. */
     record SessionFingerprint(String token, long lastModifiedMillis) { }
 
+    /**
+     * Format a raw tool identifier into the same human-readable English display name used by the CLI
+     * ({@code TerminalRenderer.prettifyToolName}): strips vendor/MCP prefixes and converts
+     * {@code snake_case} / {@code kebab-case} identifiers to Title Case while preserving
+     * already-formatted English or CamelCase names.
+     */
+    static String prettifyToolName(String rawName) {
+        if (rawName == null || rawName.isBlank()) return "Tool";
+        String name = rawName.trim();
+        if (name.startsWith("default_api:")) {
+            name = name.substring("default_api:".length());
+        }
+        if (name.startsWith("functions.") || name.startsWith("functions:")) {
+            name = name.substring("functions.".length());
+        }
+        if (name.startsWith("mcp__")) {
+            int lastSep = name.lastIndexOf("__");
+            if (lastSep > 4) {
+                name = name.substring(lastSep + 2);
+            }
+        }
+        if (name.startsWith("mcp_kompile_")) {
+            name = name.substring("mcp_kompile_".length());
+        }
+        if (name.startsWith("kompile_") || name.startsWith("kompile:")) {
+            name = name.substring("kompile_".length());
+        }
+        if (name.isEmpty()) return "Tool";
+
+        if (name.contains(" ")) {
+            return Character.toUpperCase(name.charAt(0)) + name.substring(1);
+        }
+        if (name.length() > 1) {
+            for (int i = 1; i < name.length(); i++) {
+                if (Character.isUpperCase(name.charAt(i))) {
+                    return Character.toUpperCase(name.charAt(0)) + name.substring(1);
+                }
+            }
+        }
+        if (name.indexOf('_') >= 0 || name.indexOf('-') >= 0) {
+            String[] parts = name.split("[_-]+");
+            StringBuilder sb = new StringBuilder();
+            for (String part : parts) {
+                if (part.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(Character.toUpperCase(part.charAt(0)));
+                if (part.length() > 1) sb.append(part.substring(1));
+            }
+            if (sb.length() > 0) return sb.toString();
+        }
+        return Character.toUpperCase(name.charAt(0)) + name.substring(1);
+    }
+
     /** Structured detail payload matching frontend ToolCallDetail for expandable tool cards. */
     record ToolCallDetailView(String displayName, String preview, String error) { }
 
@@ -116,14 +169,14 @@ public interface ChatSourceAdapter {
         public static ToolCallView started(String callId, String tool, String input, int textOffset) {
             String safeTool = tool == null || tool.isBlank() ? "tool" : tool;
             return new ToolCallView(callId, safeTool, safeTool, input == null ? "" : input,
-                    "started", null, textOffset, new ToolCallDetailView(safeTool, null, null));
+                    "started", null, textOffset, new ToolCallDetailView(prettifyToolName(safeTool), null, null));
         }
 
         public static ToolCallView completed(String callId, String tool, String input, boolean ok,
                                              int textOffset, String preview, String error) {
             String safeTool = tool == null || tool.isBlank() ? "tool" : tool;
             return new ToolCallView(callId, safeTool, safeTool, input == null ? "" : input,
-                    "completed", ok, textOffset, new ToolCallDetailView(safeTool, preview, error));
+                    "completed", ok, textOffset, new ToolCallDetailView(prettifyToolName(safeTool), preview, error));
         }
     }
 
@@ -186,21 +239,20 @@ public interface ChatSourceAdapter {
     }
 
     /**
-     * Vendor-specific live session state (e.g. live PID session file, writer lock, open task_started,
-     * or recent transcript mtime). Defaults to a 15-second recency window over {@link #sessionFingerprint}.
+     * Vendor-specific live session state (e.g. live PID session file, open in-progress turn).
+     * A session is only marked {@code active} when a real process or turn is running; recency
+     * alone is surfaced via {@code lastModifiedMillis} without marking the session active.
      */
     default Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
         Optional<SessionFingerprint> fp = sessionFingerprint(sessionId);
         if (fp.isEmpty()) {
             return Optional.empty();
         }
-        long lastMod = fp.get().lastModifiedMillis();
-        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
         return Optional.of(new SessionLiveState(
                 fp.get().token(),
-                lastMod,
-                recent,
-                recent ? "Updating in " + displayName() : null));
+                fp.get().lastModifiedMillis(),
+                false,
+                null));
     }
 
     /**

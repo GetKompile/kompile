@@ -70,6 +70,7 @@ import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.sources.HarnessComponent;
 import ai.kompile.cli.main.sources.HarnessSourceConfig;
+import ai.kompile.cli.main.sync.PeerModelClient;
 import ai.kompile.cli.main.sync.PeerService;
 import ai.kompile.cli.main.sync.SyncPeerStore;
 import ai.kompile.cli.plugin.api.CliExtension;
@@ -238,6 +239,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
             case "plugins.list" -> handlePluginsList();
             // Persistent sessions / transcripts
             case "sessions.list" -> handleSessionsList();
+            case "sessions.create" -> handleSessionsCreate(params);
             case "sessions.read" -> handleSessionsRead(params);
             case "sessions.rename" -> handleSessionsRename(params);
             case "sessions.delete" -> handleSessionsDelete(params);
@@ -384,7 +386,28 @@ public final class MobileHarnessEngine implements AutoCloseable {
 
     private ObjectNode handleConfigSet(JsonNode params) throws IOException {
         ChatConfig cfg = loadConfig();
-        if (params.has("provider")) cfg.setProvider(blankToNull(params.path("provider").asText(null)));
+        String previousProvider = nullToEmpty(cfg.getProvider());
+        String nextProvider = previousProvider;
+        if (params.has("provider")) {
+            String rawProv = blankToNull(params.path("provider").asText(null));
+            if (rawProv != null && "local".equalsIgnoreCase(rawProv)) {
+                rawProv = "kompile-local";
+            }
+            cfg.setProvider(rawProv);
+            nextProvider = nullToEmpty(rawProv);
+        }
+        boolean providerChanged = !previousProvider.equalsIgnoreCase(nextProvider);
+        if (providerChanged) {
+            if (!params.has("baseUrl")) {
+                cfg.setBaseUrl(null);
+            }
+            if (!params.has("credentialName")) {
+                cfg.setCredentialName(null);
+            }
+            if (!params.has("authMethod")) {
+                cfg.setAuthenticationMethod(null);
+            }
+        }
         if (params.has("model")) cfg.setModel(blankToNull(params.path("model").asText(null)));
         if (params.has("baseUrl")) cfg.setBaseUrl(blankToNull(params.path("baseUrl").asText(null)));
         if (params.has("credentialName")) cfg.setCredentialName(blankToNull(params.path("credentialName").asText(null)));
@@ -483,6 +506,9 @@ public final class MobileHarnessEngine implements AutoCloseable {
         if (providerId.isEmpty()) {
             return errorNode("Provider id is required.");
         }
+        if ("kompile-peer".equalsIgnoreCase(providerId)) {
+            return handlePeerProviderModels(params);
+        }
         ChatProvider provider = ChatProviderRegistry.find(providerId);
         if (provider == null) {
             return errorNode("Unknown provider: " + providerId);
@@ -529,6 +555,111 @@ public final class MobileHarnessEngine implements AutoCloseable {
             }
         }
         return out;
+    }
+
+    private ObjectNode handlePeerProviderModels(JsonNode params) throws IOException {
+        String peerFilter = params.path("peer").asText("").trim();
+        boolean singlePeer = !peerFilter.isEmpty() && !"all".equalsIgnoreCase(peerFilter);
+
+        ObjectNode out = ok();
+        out.put("provider", "kompile-peer");
+        if (singlePeer) {
+            out.put("peer", peerFilter);
+        }
+        ArrayNode modelsOut = out.putArray("models");
+        ArrayNode peersOut = out.putArray("peers");
+        ArrayNode errorsOut = out.putArray("peerErrors");
+
+        if (singlePeer) {
+            try {
+                ObjectNode single = PeerModelClient.listPeerModels(kompileHome, peerFilter);
+                peersOut.add(single);
+                appendPeerModels(single.path("models"), peerFilter, modelsOut);
+            } catch (Exception e) {
+                String msg = (e.getMessage() == null || e.getMessage().isBlank()) ? e.toString() : e.getMessage();
+                errorsOut.add(peerFilter + ": " + msg);
+                ObjectNode errPeer = peersOut.addObject();
+                errPeer.put("ok", false);
+                errPeer.put("peer", peerFilter);
+                errPeer.put("error", msg);
+                errPeer.put("count", 0);
+                errPeer.putArray("models");
+            }
+        } else {
+            ObjectNode discovered = PeerModelClient.discoverAllPeerModels(kompileHome);
+            JsonNode rawPeers = discovered.path("peers");
+            if (rawPeers.isArray()) {
+                for (JsonNode p : rawPeers) {
+                    peersOut.add(p);
+                    if (!p.path("ok").asBoolean(true)) {
+                        String pName = p.path("peer").asText("").trim();
+                        String err = p.path("error").asText("").trim();
+                        if (!err.isEmpty()) {
+                            errorsOut.add(pName.isEmpty() ? err : pName + ": " + err);
+                        }
+                    }
+                }
+            }
+            if (!discovered.path("error").asText("").isBlank()) {
+                errorsOut.add(discovered.path("error").asText(""));
+            }
+            appendPeerModels(discovered.path("models"), "", modelsOut);
+        }
+
+        if (!modelsOut.isEmpty()) {
+            out.put("status", ModelDiscovery.Status.SUCCESS.name());
+            out.put("message", "Found " + modelsOut.size() + " peer model" + (modelsOut.size() == 1 ? "" : "s") + ".");
+        } else if (!errorsOut.isEmpty()) {
+            out.put("status", ModelDiscovery.Status.UNAVAILABLE.name());
+            out.put("message", errorsOut.get(0).asText("No peer models available."));
+        } else if (peersOut.isEmpty()) {
+            out.put("status", ModelDiscovery.Status.SUCCESS_EMPTY.name());
+            out.put("message", "No paired TLS peers yet. Pair a peer first, then start it with `kompile peer listen --bind 0.0.0.0 --port 7337 --allow-models --only skills,memories,roles,transcripts --yes`.");
+        } else {
+            out.put("status", ModelDiscovery.Status.SUCCESS_EMPTY.name());
+            out.put("message", "Connected peers did not report any local/staged models. Install or stage a model on your peer and start it with `--allow-models`.");
+        }
+        return out;
+    }
+
+    private static void appendPeerModels(JsonNode rawModels, String fallbackPeer, ArrayNode target) {
+        if (rawModels == null || !rawModels.isArray()) return;
+        for (JsonNode m : rawModels) {
+            if (!m.isObject()) continue;
+            String peer = m.path("peer").asText(fallbackPeer).trim();
+            String remoteId = m.path("remoteModelId").asText(m.path("id").asText("")).trim();
+            String qualifiedId = m.path("qualifiedId").asText("").trim();
+            if (qualifiedId.isEmpty()) {
+                if (remoteId.isEmpty()) continue;
+                qualifiedId = (!peer.isEmpty() && !remoteId.startsWith(peer + "/")) ? (peer + "/" + remoteId) : remoteId;
+            }
+            if (remoteId.isEmpty()) {
+                int slash = qualifiedId.indexOf('/');
+                remoteId = slash > 0 ? qualifiedId.substring(slash + 1) : qualifiedId;
+            }
+            ObjectNode item = target.addObject();
+            item.put("id", qualifiedId);
+            item.put("qualifiedId", qualifiedId);
+            item.put("remoteModelId", remoteId);
+            item.put("name", remoteId);
+            if (!peer.isEmpty()) item.put("peer", peer);
+            item.put("provider", "kompile-peer");
+            item.put("contextWindow", Math.max(0, m.path("contextWindow").asInt(0)));
+            item.put("maxOutputTokens", Math.max(0, m.path("maxOutputTokens").asInt(0)));
+            String defaultThinking = m.path("defaultThinking").asText(m.path("defaultVariant").asText("")).trim();
+            if (!defaultThinking.isEmpty()) {
+                item.put("defaultVariant", defaultThinking);
+            }
+            ArrayNode variants = item.putArray("variants");
+            JsonNode tv = m.path("thinkingVariants");
+            if (!tv.isArray()) tv = m.path("variants");
+            if (tv.isArray()) {
+                for (JsonNode v : tv) {
+                    String val = v.asText("").trim();
+                    if (!val.isEmpty()) variants.add(val);
+                }
+            }
+        }
     }
 
     // ── Sources, Blob Stores, Memory, Skills, Roles, MCP, Plugins ─────────────
@@ -782,6 +913,34 @@ public final class MobileHarnessEngine implements AutoCloseable {
             item.put("agent", nullToEmpty(s.agent()));
             item.put("lastModified", s.lastModified());
         }
+        return out;
+    }
+
+    private ObjectNode handleSessionsCreate(JsonNode params) throws IOException {
+        String requestedId = params.path("sessionId").asText("").trim();
+        String sessionId = (requestedId.isEmpty() || requestedId.contains("/") || requestedId.contains(".."))
+                ? "mobile-" + UUID.randomUUID().toString().substring(0, 12)
+                : requestedId;
+        String title = params.path("title").asText("").trim();
+        ChatConfig cfg = loadConfig();
+        ChatHistory history = new ChatHistory(sessionId, kompileHome);
+        try {
+            history.open(nullToEmpty(cfg.getBaseUrl()), nullToEmpty(cfg.getProvider()), false, workDir);
+            if (!title.isEmpty()) {
+                history.logSystem("Session created: " + title);
+            }
+        } finally {
+            history.close();
+        }
+        if (!title.isEmpty() && Files.isRegularFile(history.getTranscriptFile())) {
+            KompileTranscriptFormat.writeTitleOverride(history.getTranscriptFile(), title);
+        }
+        ObjectNode out = ok();
+        out.put("id", sessionId);
+        out.put("sessionId", sessionId);
+        out.put("title", title.isEmpty() ? sessionId : title);
+        out.put("updatedAt", java.time.Instant.now().toString());
+        out.put("messageCount", 0);
         return out;
     }
 
@@ -1383,6 +1542,9 @@ public final class MobileHarnessEngine implements AutoCloseable {
             JsonNode params = MAPPER.readTree(paramsJson);
             String userMessage = params.path("message").asText("").trim();
             if (userMessage.isEmpty()) {
+                userMessage = params.path("prompt").asText("").trim();
+            }
+            if (userMessage.isEmpty()) {
                 return MAPPER.writeValueAsString(errorNode("Message must not be empty."));
             }
             String sessionId = params.path("sessionId").asText("").trim();
@@ -1404,7 +1566,9 @@ public final class MobileHarnessEngine implements AutoCloseable {
             boolean enableTools = params.path("enableTools").asBoolean(true);
             boolean includeMemory = params.path("includeMemory").asBoolean(cfg.isDefaultMemory());
 
-            if (providerOverride != null) cfg.setProvider(providerOverride);
+            if (providerOverride != null) {
+                cfg.setProvider("local".equalsIgnoreCase(providerOverride) ? "kompile-local" : providerOverride);
+            }
             if (modelOverride != null) cfg.setModel(modelOverride);
             if (baseUrlOverride != null) cfg.setBaseUrl(baseUrlOverride);
             if (credentialOverride != null) cfg.setCredentialName(credentialOverride);
@@ -1412,6 +1576,11 @@ public final class MobileHarnessEngine implements AutoCloseable {
 
             if (cfg.getProvider() == null || cfg.getProvider().isBlank()) {
                 return MAPPER.writeValueAsString(errorNode("No remote or peer provider selected."));
+            }
+            if (cfg.isKompilePeerServing()
+                    && PeerModelClient.parseSpec(cfg.getBaseUrl(), cfg.getModel()) == null) {
+                return MAPPER.writeValueAsString(errorNode(
+                        "Kompile peer chat requires a peer model (<peer>/<model>). Open Peers -> Models or Providers -> Kompile Peer Models to pick one."));
             }
 
             List<ObjectNode> hostToolDefs = new ArrayList<>();
@@ -1429,11 +1598,18 @@ public final class MobileHarnessEngine implements AutoCloseable {
             if (attachNode.isArray()) {
                 for (JsonNode n : attachNode) {
                     if (n.isObject()) {
+                        String b64 = n.hasNonNull("base64Data")
+                                ? n.get("base64Data").asText()
+                                : (n.hasNonNull("base64Content") ? n.get("base64Content").asText() : null);
+                        String mime = n.path("mimeType").asText("text/plain");
+                        boolean isImg = n.has("isImage")
+                                ? n.path("isImage").asBoolean(false)
+                                : mime.toLowerCase(Locale.ROOT).startsWith("image/");
                         attachments.add(new AttachmentInput(
-                                n.path("path").asText(""),
-                                n.path("mimeType").asText("text/plain"),
-                                n.path("isImage").asBoolean(false),
-                                n.hasNonNull("base64Data") ? n.get("base64Data").asText() : null,
+                                n.path("path").asText(n.path("name").asText("")),
+                                mime,
+                                isImg,
+                                b64,
                                 n.hasNonNull("textContent") ? n.get("textContent").asText() : null));
                     }
                 }
@@ -1561,13 +1737,18 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 String systemPrompt = buildMobileSystemPrompt(roleOverride, includeMemory, planMode);
 
                 ChatHistory history = sessionHistories.computeIfAbsent(sessionId, id -> {
-                    ChatHistory h = new ChatHistory(id);
+                    ChatHistory h = new ChatHistory(id, kompileHome);
                     try {
                         h.open(nullToEmpty(config.getBaseUrl()), nullToEmpty(config.getProvider()), false, workDir);
                     } catch (IOException ignored) {
                     }
                     return h;
                 });
+                List<ChatHistory.Turn> priorTurns = List.of();
+                try {
+                    priorTurns = history.readTurns();
+                } catch (IOException ignored) {
+                }
                 history.logUserMessage(userMessage);
 
                 // Assemble mobile harness tools + host tools.
@@ -1597,6 +1778,17 @@ public final class MobileHarnessEngine implements AutoCloseable {
                         + "::" + nullToEmpty(config.getCredentialName());
                 DirectLlmClient client = sessionClients.computeIfAbsent(clientKey,
                         ignored -> new DirectLlmClient(config, MAPPER, workDir));
+                if (client.getHistorySize() == 0 && !priorTurns.isEmpty()) {
+                    int start = Math.max(0, priorTurns.size() - 200);
+                    for (int i = start; i < priorTurns.size(); i++) {
+                        ChatHistory.Turn t = priorTurns.get(i);
+                        if (t == null || t.content() == null || t.content().isBlank()) continue;
+                        String role = t.role() == null ? "" : t.role().trim().toLowerCase(Locale.ROOT);
+                        if ("user".equals(role) || "assistant".equals(role)) {
+                            client.addToHistory(role, t.content());
+                        }
+                    }
+                }
                 ResolvedContextBudget resolvedBudget = resolveContextBudget(config, client);
                 client.setContextWindowTokens(resolvedBudget.contextWindow());
                 client.setTranscriptSessionId(sessionId);

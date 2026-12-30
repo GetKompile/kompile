@@ -13,8 +13,9 @@
 
 - [Kompile Home](https://docs.getkompile.com/): Standardize how you operate AI agent fleets at scale across grounded knowledge work & research, data collection, coding, and local model execution.
 - [Quick Start](https://docs.getkompile.com/getting-started/): Two-folder mental model (~/.kompile and <project>/.kompile), install, onboard, and first session in under 5 minutes.
+- [Gradual Onboarding (Chat -> Kourier -> Graphs)](https://docs.getkompile.com/getting-started/gradual-onboarding): Step-by-step component escalation ladder: start with Chat, add async scheduling and shared inbox triage with Kourier (:8085), then branch by use case into Graph-Based Grounding (local-runtime, Contextual Intelligence :8083, Crawl Manager :8082), Coding Tools (:8084), Local Models (:8090), or Full Platform (:8080).
 - [Quickstarts by Audience](https://docs.getkompile.com/getting-started/quickstarts): Setup guides for Codex, Claude Code, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, and Local Models.
-- [Modular Companion Apps](https://docs.getkompile.com/getting-started/companion-modules): Install local-runtime, Coding Tools (:8084), Contextual Intelligence (:8083), Crawl Manager (:8082), and Model Staging (:8090).
+- [Modular Companion Apps](https://docs.getkompile.com/getting-started/companion-modules): Install Kourier (:8085), local-runtime, Coding Tools (:8084), Contextual Intelligence (:8083), Crawl Manager (:8082), and Model Staging (:8090).
 - [Why Kompile (vs. Alternatives)](https://docs.getkompile.com/concepts/why-kompile): Comparison against standalone CLIs, hosted memory SaaS, cloud factories, and IT MCP gateways.
 - [Changelog](https://docs.getkompile.com/changelog): Dated release notes and major platform/benchmark milestones.
 

@@ -1,8 +1,8 @@
 # Modular Companion Apps Quickstart
 
-Kompile installs by default with the core **`cli-harness`** (terminal chat, [MCP](/mcp/) server, [Code Index](../coding/code-index.md) / [LSP](../coding/lsp.md), and the [Web Harness](../concepts/web-harness.md) on **`:8081`**). You never have to install the full enterprise server just to browse a knowledge graph, schedule crawls, stage models, or serve pipelines.
+Kompile installs by default with the core **`cli-harness`** (terminal chat, [MCP](/mcp/) server, [Code Index](../coding/code-index.md) / [LSP](../coding/lsp.md), and the [Web Harness](../concepts/web-harness.md) on **`:8081`**). You never have to install the full enterprise server just to schedule recurring tasks, browse a knowledge graph, schedule crawls, stage models, or serve pipelines.
 
-Instead, every capability ships as an independent **companion add-on** that you can add to an existing install with a single `kompile install <component>` command — and upgrade independently.
+Instead, every capability ships as an independent **companion add-on** that you can add to an existing install with a single `kompile install <component>` command — and upgrade independently. *(Not sure which companion to add first? Follow **[Gradual Onboarding: Escalate One Component at a Time](./gradual-onboarding.md)** for the `Chat → Kourier → Graph-Based Grounding / Coding Tools / Local Models` progression.)*
 
 ---
 
@@ -11,6 +11,7 @@ Instead, every capability ships as an independent **companion add-on** that you 
 | Component | Install Command | Default Port / Binary | What It Gives You & Walkthrough |
 |---|---|---|---|
 | **CLI & Web Harness** *(default)* | `install.sh` / `install.ps1` | `kompile` / `:8081` (`kompile chat --web`) | Interactive coding harness, [MCP](/mcp/) server, multi-project [Web Harness](../concepts/web-harness.md), embedded terminal, [LSP](../coding/lsp.md), [Enforcer](../concepts/enforcer.md), [Judge](../concepts/judge.md), [Subagents](../concepts/subagents.md), [Peers](../concepts/peers-and-sources.md) |
+| **Kourier** | `kompile install kourier` | `:8085` (`kompile web --app kourier`) | Multi-peer scheduling, calendar reminders, recurring headless agent tasks (`kourier` MCP tool), blocked & concluded agent event cards, shared inbox triage, and one-click jump into persistent Web Harness (`:8081`) chats — **[Gradual Onboarding](./gradual-onboarding.md#level-2-escalate-from-interactive-chat-to-async-operations-with-kourier-8085)** |
 | **Contextual Intelligence** | `kompile install contextual-intelligence` | `:8083` (`kompile web --app contextual-intelligence`) | 8-tab workspace for Graph Explorer, **`.kgraph` & Fuzzy Types (`/kgraph`)** with workspace-wide activation, **[Fact Sheets](../concepts/fact-sheets.md) & harness-backed source ingestion/connectors/fork/export**, GraphRAG QA (`/ask`), [Ontologies & OWL-RL](../concepts/ontologies-and-type-schemas.md), Extraction Controls, [Grounded Reasoning](../concepts/graphs-and-reasoning.md), Live SSE refresh, and `/api/interop` peer switching — **[Walkthrough](./contextual-intelligence-walkthrough.md)** |
 | **Coding Tools** | `kompile install coding-tools` | `:8084` (`kompile web --app coding-tools`) | Lightweight PR/diff browser and code-review UI over [Diff Index](../coding/diff-index.md), staged [Drafts](../coding/draft-workflow.md), conversation diffs, [Code Index](../coding/code-index.md), builds, scripts, and [Test Milestones](../coding/test-milestones.md) |
 | **Crawl Manager** | `kompile install crawl-manager` | `:8082` (`kompile web --app crawl-manager`) | Managed document & connector [Crawl Jobs](../concepts/crawl-jobs.md), ingestion/indexing UI, schedules, chunk/vector inspection, and live Graph-Matrix authority (`:8096`) — **[Walkthrough](./crawl-manager-walkthrough.md)** |
@@ -175,6 +176,17 @@ See the full **[Model Staging Guide](/model-staging/)** and **[Walkthrough: Mode
 ![Kompile Model Staging Model Catalog](/images/sub-apps/staging-catalog.png)
 
 *Model Staging Catalog (`:8090`): browse encoders, rerankers, VLMs, and LLMs with one-click **Stage**, **Auto-Promote**, and **Auto-Optimization**.*
+
+### Kourier (`:8085`)
+
+Use **Kourier** when you graduate from a single interactive chat to asynchronous, scheduled, or multi-peer agent operations — combining a **Shared Inbox** (blocked & concluded agent event cards with triage and inline reply), **Calendar & Recurring Tasks** (`kourier` MCP tool), and one-click jump into persistent Web Harness (`:8081`) sessions.
+
+```bash
+kompile install kourier
+kompile web --app kourier --daemon
+```
+
+See **[Gradual Onboarding: Level 2 (Kourier)](./gradual-onboarding.md#level-2-escalate-from-interactive-chat-to-async-operations-with-kourier-8085)** for the `Chat → Kourier → Graph-Based Grounding` progression.
 
 ### Coding Tools (`:8084`)
 

@@ -5,6 +5,7 @@ import { BaseService } from '@shared/services/base.service';
 import { MainPanelNavigationService } from '@shared/services/main-panel-navigation.service';
 import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
+import { MarkdownRendererService } from '@shared/services/markdown-renderer.service';
 import { AgentService } from '@shared/services/agent.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
@@ -23,6 +24,7 @@ interface NativeChat {
   sessionId: string;
   title: string;
   workingDirectory?: string | null;
+  lastModifiedMillis?: number;
   model?: string | null;
   provider?: string | null;
   thinkingLevel?: string | null;
@@ -42,7 +44,10 @@ interface WorkspaceView {
   activeCliSessions?: string[];
   activeProcessSessions?: Record<string, number>;
   activeSessionReasons?: Record<string, string>;
+  recentSessionMillis?: Record<string, number>;
 }
+interface ProjectActiveSource { source: string; name: string; count: number; }
+interface ProjectActiveBreakdown { total: number; sources: ProjectActiveSource[]; }
 interface OpenChat { project: WorkspaceProject; chat: WorkspaceChat; }
 export interface PeerSource {
   name: string;
@@ -310,24 +315,41 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
           <section *ngFor="let project of projects; trackBy: trackProject" class="project-group" [class.project-offline]="project.available === false">
             <details class="project-group-details" [open]="!projectCollapsed(project)" (toggle)="rememberProjectCollapse(project, $event)">
               <summary class="project-header">
-                <mat-icon class="project-folder-icon">{{ project.available === false ? 'folder_off' : 'folder' }}</mat-icon>
-                <span class="project-title-block" [title]="project.workingDirectory">
-                  <h3>{{ project.name }}<span *ngIf="project.available === false" class="offline-tag"> (offline)</span></h3>
-                  <small class="project-path">{{ project.workingDirectory }}</small>
-                </span>
-                <span class="source-count project-total-count">{{ projectTotalChatCount(project) }}</span>
-                <div class="project-header-actions">
-                  <button mat-icon-button type="button" class="project-action-btn" (click)="$event.stopPropagation(); $event.preventDefault(); beginChat(project)"
-                    [disabled]="saving || project.available === false"
-                    aria-label="New chat in project" title="New chat in {{ project.name }}"><mat-icon>add</mat-icon></button>
-                  <button mat-icon-button type="button" class="project-action-btn" (click)="$event.stopPropagation(); $event.preventDefault(); refreshNativeFolders(project)"
-                    [disabled]="nativeLoading || saving || project.available === false"
-                    aria-label="Refresh vendor chats" title="Refresh vendor chats for {{ project.name }}"><mat-icon>sync</mat-icon></button>
-                  <button mat-icon-button type="button" class="project-action-btn project-remove-btn" (click)="$event.stopPropagation(); $event.preventDefault(); removeProject(project)"
-                    [disabled]="saving || projectBusy(project)"
-                    aria-label="Remove project from sidebar"
-                    [title]="projectBusy(project) ? 'Stop running chats in this project before removing it' : 'Remove ' + project.name + ' from sidebar (files on disk are untouched)'"><mat-icon>delete_outline</mat-icon></button>
-                </div>
+                <ng-container *ngIf="projectActiveBreakdown(project) as projectActive">
+                  <mat-icon class="project-folder-icon">{{ project.available === false ? 'folder_off' : 'folder' }}</mat-icon>
+                  <span class="project-title-block" [title]="project.workingDirectory">
+                    <h3>{{ project.name }}<span *ngIf="project.available === false" class="offline-tag"> (offline)</span></h3>
+                    <small class="project-path">{{ project.workingDirectory }}</small>
+                    <span *ngIf="projectActive.sources.length" class="project-active-locations"
+                      [attr.data-testid]="'project-active-locations-' + project.id">
+                      <button *ngFor="let loc of projectActive.sources" type="button" class="active-location-chip"
+                        (click)="revealActiveSource(project, loc.source, $event)"
+                        [title]="loc.count + ' active in ' + loc.name + ' — click to expand'">
+                        <span class="source-dot" [style.background]="sourceDotColor(loc.source)"></span>
+                        <span>{{ loc.name }} ({{ loc.count }})</span>
+                      </button>
+                    </span>
+                  </span>
+                  <span *ngIf="projectActive.total > 0" class="project-active-count"
+                    [attr.data-testid]="'project-active-count-' + project.id"
+                    [title]="projectActive.total + ' active chat' + (projectActive.total === 1 ? '' : 's') + ' with running process'">
+                    <span class="active-pulse-dot" aria-hidden="true"></span>{{ projectActive.total }} active
+                  </span>
+                  <span class="source-count project-total-count"
+                    [title]="projectTotalChatCount(project) + ' total chat' + (projectTotalChatCount(project) === 1 ? '' : 's')">{{ projectTotalChatCount(project) }}</span>
+                  <div class="project-header-actions">
+                    <button mat-icon-button type="button" class="project-action-btn" (click)="$event.stopPropagation(); $event.preventDefault(); beginChat(project)"
+                      [disabled]="saving || project.available === false"
+                      aria-label="New chat in project" title="New chat in {{ project.name }}"><mat-icon>add</mat-icon></button>
+                    <button mat-icon-button type="button" class="project-action-btn" (click)="$event.stopPropagation(); $event.preventDefault(); refreshNativeFolders(project)"
+                      [disabled]="nativeLoading || saving || project.available === false"
+                      aria-label="Refresh vendor chats" title="Refresh vendor chats for {{ project.name }}"><mat-icon>sync</mat-icon></button>
+                    <button mat-icon-button type="button" class="project-action-btn project-remove-btn" (click)="$event.stopPropagation(); $event.preventDefault(); removeProject(project)"
+                      [disabled]="saving || projectBusy(project)"
+                      aria-label="Remove project from sidebar"
+                      [title]="projectBusy(project) ? 'Stop running chats in this project before removing it' : 'Remove ' + project.name + ' from sidebar (files on disk are untouched)'"><mat-icon>delete_outline</mat-icon></button>
+                  </div>
+                </ng-container>
               </summary>
               <div class="project-body">
                 <small *ngIf="project.available === false" class="empty-folder-note" role="status">Folder is no longer available on disk.</small>
@@ -336,6 +358,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                   <summary>
                     <span class="source-dot" [style.background]="sourceDotColor('kompile')"></span>
                     <span class="source-label">Kompile</span>
+                    <span *ngIf="vendorActiveCount(project, 'kompile') as activeCount" class="vendor-active-count">{{ activeCount }} active</span>
                     <span class="source-count">{{ workspaceChats(project).length }}{{ titleSearch.trim() ? ' / ' + workspaceChatCount(project) : '' }}</span>
                   </summary>
                   <ng-container *ngFor="let chat of visibleWorkspaceChats(project); trackBy: trackWorkspaceChat">
@@ -376,6 +399,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                   <summary>
                     <span class="source-dot" [style.background]="sourceDotColor(folder.source)"></span>
                     <span class="source-label">{{ folder.name }}</span>
+                    <span *ngIf="vendorActiveCount(project, folder.source) as activeCount" class="vendor-active-count">{{ activeCount }} active</span>
                     <span class="source-count">{{ folder.loading ? '…' : nativeChats(folder).length + (titleSearch.trim() ? ' / ' + folder.chats.length : '') }}</span>
                     <button mat-icon-button type="button" class="vendor-config-btn"
                       (click)="$event.stopPropagation(); $event.preventDefault(); openCliAuth(undefined, 'harnesses', folder.source)"
@@ -403,7 +427,9 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                       <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
                       <span class="chat-subline" *ngIf="nativeChatMetaLabel(chat) as meta" data-testid="native-chat-meta">{{ meta }}</span>
                     </span>
-                    <app-chat-activity-indicator *ngIf="nativeChatActivity(folder, chat).active" [activity]="nativeChatActivity(folder, chat)"></app-chat-activity-indicator>
+                    <ng-container *ngIf="nativeChatActivity(folder, chat) as nativeAct">
+                      <app-chat-activity-indicator *ngIf="nativeAct.active || nativeAct.tone === 'recent'" [activity]="nativeAct"></app-chat-activity-indicator>
+                    </ng-container>
                   </button>
                   <button mat-button type="button" class="show-more-chats-btn"
                     *ngIf="hiddenNativeChatCount(project.id, folder) > 0"
@@ -624,7 +650,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
               <div class="peer-turn-tools" *ngIf="turn.toolUses?.length">
                 <details class="peer-tool-card" *ngFor="let tc of turn.toolUses">
                   <summary>
-                    <span class="peer-tool-name">{{ tc.detail?.displayName || tc.toolName || tc.tool || 'tool' }}</span>
+                    <span class="peer-tool-name">{{ formatToolName(tc.detail?.displayName || tc.toolName || tc.tool) }}</span>
                     <span class="peer-tool-status" [class.err]="tc.ok === false">{{ tc.ok === false ? 'failed' : (tc.status || 'done') }}</span>
                   </summary>
                   <pre *ngIf="tc.input">{{ tc.input }}</pre>
@@ -854,6 +880,27 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       color:var(--text-tertiary, #868e96);
     }
     .project-total-count { flex-shrink:0; }
+    .project-active-count, .vendor-active-count {
+      display:inline-flex; align-items:center; gap:4px; flex-shrink:0;
+      font-size:0.7rem; font-weight:600; color:#9a6700;
+      background:rgba(183, 121, 0, 0.14); padding:1px 6px; border-radius:10px;
+      white-space:nowrap;
+    }
+    .active-pulse-dot {
+      width:6px; height:6px; border-radius:50%; background:#d97706; flex-shrink:0;
+    }
+    .project-active-locations {
+      display:flex; flex-wrap:wrap; gap:4px; margin-top:3px;
+    }
+    .active-location-chip {
+      display:inline-flex; align-items:center; gap:4px;
+      font-size:0.68rem; font-weight:600; line-height:1.2;
+      padding:1px 6px; border-radius:999px; border:1px solid rgba(183, 121, 0, 0.35);
+      background:rgba(183, 121, 0, 0.08); color:var(--text-primary, #212529);
+      cursor:pointer; font-family:inherit;
+    }
+    .active-location-chip:hover { background:rgba(183, 121, 0, 0.18); }
+    .active-location-chip .source-dot { width:6px; height:6px; }
     .project-header-actions { display:flex; align-items:center; gap:0; flex-shrink:0; }
     .project-remove-btn { opacity:0.45; }
     .project-header:hover .project-remove-btn, .project-remove-btn:focus-visible { opacity:1; }
@@ -1266,9 +1313,11 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private titleReadPending = false;
   private titleRefreshTick = 0;
   private hadActivePane = false;
+  private static readonly RECENTLY_ACTIVE_WINDOW_MS = 5 * 60_000;
   private activeCliSessions = new Set<string>();
   private activeProcessSessions: Record<string, number> = {};
   private activeSessionReasons: Record<string, string> = {};
+  private recentSessionMillis: Record<string, number> = {};
   private pendingDeepLink: Params | null = null;
   constructor(private http: HttpClient, private cdr: ChangeDetectorRef, private dialogs: MatDialog,
               private zone: NgZone, @Optional() private mainPanelNav?: MainPanelNavigationService,
@@ -1345,6 +1394,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     this.activeCliSessions = new Set(view.activeCliSessions || []);
     this.activeProcessSessions = { ...(view.activeProcessSessions || {}) };
     this.activeSessionReasons = { ...(view.activeSessionReasons || {}) };
+    this.recentSessionMillis = { ...(view.recentSessionMillis || {}) };
   }
 
   /**
@@ -1619,9 +1669,11 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private refreshExpandedNativeFoldersSilently(): void {
     if (!this.enabled || !this.nativeSourcesLoaded) return;
     for (const target of this.projects) {
-      if (target.available === false || this.projectCollapsed(target)) continue;
+      if (target.available === false) continue;
       const folders = this.nativeFolders[target.id];
       if (!folders) continue;
+      const hasActiveNative = folders.some(f => Object.keys(f.activeSessionReasons || {}).length > 0);
+      if (this.projectCollapsed(target) && !hasActiveNative) continue;
       for (const folder of folders) {
         const key = `${target.id}\0${folder.source}`;
         if (folder.loading || this.inFlightNativeFolders.has(key)) continue;
@@ -1737,6 +1789,61 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     const kompileCount = this.workspaceChatCount(project);
     const nativeCount = (this.nativeFolders[project.id] || []).reduce((sum, folder) => sum + folder.chats.length, 0);
     return kompileCount + nativeCount;
+  }
+  projectActiveBreakdown(project: WorkspaceProject): ProjectActiveBreakdown {
+    const sources: ProjectActiveSource[] = [];
+    const countedNativeKeys = new Set<string>();
+    const kompileActive = project.chats.filter(chat => !chat.nativeSource && this.isChatActive(chat.id)).length;
+    if (kompileActive > 0) {
+      sources.push({ source: 'kompile', name: 'Kompile', count: kompileActive });
+    }
+    for (const folder of this.nativeFolders[project.id] || []) {
+      let count = 0;
+      for (const chat of folder.chats) {
+        if (this.nativeChatActivity(folder, chat).active) {
+          count++;
+          countedNativeKeys.add(`${folder.source}\0${chat.sessionId}`);
+        }
+      }
+      if (count > 0) {
+        sources.push({ source: folder.source, name: folder.name, count });
+      }
+    }
+    // Include active opened native chats whose vendor folder has not loaded yet.
+    const extraBySource = new Map<string, ProjectActiveSource>();
+    for (const chat of project.chats) {
+      if (!chat.nativeSource || !chat.nativeSessionId || !this.isChatActive(chat.id)) continue;
+      const key = `${chat.nativeSource}\0${chat.nativeSessionId}`;
+      if (countedNativeKeys.has(key)) continue;
+      countedNativeKeys.add(key);
+      const existing = sources.find(s => s.source === chat.nativeSource) || extraBySource.get(chat.nativeSource);
+      if (existing) {
+        existing.count++;
+      } else {
+        const label = this.nativeSources.find(s => s.source === chat.nativeSource)?.name || chat.nativeSource;
+        const entry: ProjectActiveSource = { source: chat.nativeSource, name: label, count: 1 };
+        extraBySource.set(chat.nativeSource, entry);
+        sources.push(entry);
+      }
+    }
+    const total = sources.reduce((sum, s) => sum + s.count, 0);
+    return { total, sources };
+  }
+  vendorActiveCount(project: WorkspaceProject, source: string): number {
+    if (source === 'kompile') {
+      return project.chats.filter(chat => !chat.nativeSource && this.isChatActive(chat.id)).length;
+    }
+    const folder = (this.nativeFolders[project.id] || []).find(f => f.source === source);
+    if (!folder) return 0;
+    return folder.chats.filter(chat => this.nativeChatActivity(folder, chat).active).length;
+  }
+  revealActiveSource(project: WorkspaceProject, source: string, event: Event): void {
+    event.stopPropagation();
+    event.preventDefault();
+    this.collapsedProjects[project.id] = false;
+    const vendors = this.collapsedVendors[project.id] ||= {};
+    vendors[source] = false;
+    this.cdr.markForCheck();
   }
   projectCollapsed(project: WorkspaceProject): boolean {
     if (this.collapsedProjects[project.id] !== undefined) return this.collapsedProjects[project.id];
@@ -2250,6 +2357,11 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   isChatActive(id: string): boolean {
     return this.busy(id) || this.activity(id).active;
   }
+  private isRecentlyActiveTimestamp(lastModifiedMillis?: number): boolean {
+    if (!lastModifiedMillis || lastModifiedMillis <= 0) return false;
+    const age = Date.now() - lastModifiedMillis;
+    return age >= 0 && age < ChatWorkspaceComponent.RECENTLY_ACTIVE_WINDOW_MS;
+  }
   activity(id: string): ChatActivity {
     const paneActivity = this.panes?.find(p => p.chat.id === id)?.activity;
     const procCount = this.activeProcessSessions[id] || 0;
@@ -2268,8 +2380,11 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     }
     if (reason || cliActive || procCount > 0) {
       const label = reason
-        || (procCount > 0 ? `${procCount} active process${procCount === 1 ? '' : 'es'}` : 'CLI active');
+        || (procCount > 0 ? `${procCount} active process${procCount === 1 ? '' : 'es'}` : 'CLI responding');
       return { active: true, label, tone: procCount > 0 ? 'work' : 'agent' };
+    }
+    if (this.isRecentlyActiveTimestamp(this.recentSessionMillis[id])) {
+      return { active: false, label: 'Recently active', tone: 'recent' };
     }
     return paneActivity || IDLE_CHAT_ACTIVITY;
   }
@@ -2286,11 +2401,18 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     const cliActive = this.activeCliSessions.has(sid);
     if (reason || cliActive || procCount > 0) {
       const label = reason
-        || (procCount > 0 ? `${procCount} active process${procCount === 1 ? '' : 'es'}` : 'CLI active');
+        || (procCount > 0 ? `${procCount} active process${procCount === 1 ? '' : 'es'}` : 'CLI responding');
       return { active: true, label, tone: procCount > 0 ? 'work' : 'agent' };
+    }
+    if (this.isRecentlyActiveTimestamp(chat.lastModifiedMillis)) {
+      return { active: false, label: 'Recently active', tone: 'recent' };
     }
     return IDLE_CHAT_ACTIVITY;
   }
+  formatToolName(name: string | null | undefined): string {
+    return MarkdownRendererService.prettifyToolName(name || 'tool');
+  }
+
   trackChat(_: number, item: OpenChat): string { return item.chat.id; }
   /** Open tabs and the one in front survive a reload, a closed tab and a restarted phone browser. */
   private saveOpen(): void {

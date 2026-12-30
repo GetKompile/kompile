@@ -11,23 +11,50 @@ struct HarnessProvider: Identifiable, Equatable, Codable {
     let hasCredentials: Bool
     let activeAccount: String
     let accounts: [String]
+    var kind: String = ""
+    var statusText: String = ""
 }
 
 struct HarnessModel: Identifiable, Equatable, Codable {
     let id: String
     let name: String
     let contextWindow: Int
+    var peer: String = ""
+    var remoteModelId: String = ""
+    var variants: [String] = []
+}
+
+struct HarnessModelDiscoveryResponse: Equatable, Codable {
+    let models: [HarnessModel]
+    let status: String
+    let message: String
+    let peerErrors: [String]
+}
+
+struct HarnessPeerChatResumeResponse: Equatable, Codable {
+    let peer: String
+    let remoteSessionId: String
+    let localSessionId: String
+    let title: String
+    let source: String
+    let turnsImported: Int
+    let reused: Bool
 }
 
 struct HarnessActiveConfig: Equatable, Codable {
-    var provider: String = "local"
+    var provider: String = "kompile-local"
     var model: String = ""
     var credentialName: String = ""
     var planMode: Bool = false
     var thinking: String = "off"
 
     var isLocalRoute: Bool {
-        provider.isEmpty || provider.lowercased() == "local"
+        let p = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return p.isEmpty || p == "local" || p == "kompile-local"
+    }
+
+    var isPeerRoute: Bool {
+        provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "kompile-peer"
     }
 }
 
@@ -690,6 +717,7 @@ protocol MobileHarnessGateway {
     func saveProviderCredential(provider: String, account: String, secret: String) async -> Result<Void, Error>
     func deleteProviderAccount(provider: String, account: String) async -> Result<Void, Error>
     func discoverModels(provider: String) async -> [HarnessModel]
+    func discoverModelsDetailed(provider: String, peerName: String) async -> HarnessModelDiscoveryResponse
     func startOAuth(provider: String) async -> Result<HarnessOAuthSession, Error>
     func pollOAuth(sessionId: String) async -> Result<HarnessOAuthSession, Error>
     func cancelOAuth(sessionId: String) async
@@ -770,6 +798,7 @@ protocol MobileHarnessGateway {
     func fetchPeerInbox(peerName: String) async -> [HarnessPeerInboxItem]
     func fetchPeerChats(peerName: String, query: String, source: String, limit: Int) async -> Result<HarnessPeerChatsResponse, Error>
     func readPeerChat(peerName: String, sessionId: String, source: String, limit: Int, before: Int?) async -> Result<HarnessPeerChatTranscript, Error>
+    func resumePeerChat(peerName: String, sessionId: String, source: String, forceNew: Bool) async -> Result<HarnessPeerChatResumeResponse, Error>
     func peerComputerAction(peerName: String, subAction: String, extra: [String: Any]) async -> Result<HarnessPeerComputerResponse, Error>
 
     func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error>
@@ -819,6 +848,20 @@ protocol MobileHarnessGateway {
 }
 
 extension MobileHarnessGateway {
+    func discoverModelsDetailed(provider: String, peerName: String = "") async -> HarnessModelDiscoveryResponse {
+        let models = await discoverModels(provider: provider)
+        return HarnessModelDiscoveryResponse(
+            models: models,
+            status: models.isEmpty ? "SUCCESS_EMPTY" : "SUCCESS",
+            message: "",
+            peerErrors: []
+        )
+    }
+
+    func resumePeerChat(peerName: String, sessionId: String, source: String = "kompile", forceNew: Bool = false) async -> Result<HarnessPeerChatResumeResponse, Error> {
+        return .failure(HarnessGatewayError.rpcFailed("Peer chat resume is not implemented by this gateway."))
+    }
+
     func addPeer(name: String, host: String, port: Int, fingerprint: String, token: String) async -> Result<Void, Error> {
         let normalized = KompileHarnessGateway.normalizePeerAddress(hostOrAddress: host, port: port)
         var params: [String: Any] = [
@@ -972,40 +1015,26 @@ final class KompileHarnessGateway: MobileHarnessGateway {
     // MARK: Providers, Auth, Models
 
     func fetchProviders() async -> [HarnessProvider] {
-        let res = await callRaw(method: "auth.status")
-        let data = Self.payload(res)
-        let items = (data["providers"] as? [[String: Any]]) ?? []
-        return items.map { item in
-            HarnessProvider(
-                name: Self.str(item, "name"),
-                displayName: Self.str(item, "displayName", fallback: Self.str(item, "name")),
-                supportsApiKey: (item["supportsApiKey"] as? Bool) ?? true,
-                supportsOAuth: (item["supportsOAuth"] as? Bool) ?? false,
-                hasCredentials: (item["hasCredentials"] as? Bool) ?? false,
-                activeAccount: Self.str(item, "activeAccount"),
-                accounts: (item["accounts"] as? [String]) ?? []
-            )
-        }
+        let res = await callRaw(method: "providers.list")
+        return Self.parseProviders(Self.payload(res))
     }
 
     func fetchActiveConfig() async -> HarnessActiveConfig {
         let res = await callRaw(method: "config.get")
-        let data = Self.payload(res)
-        return HarnessActiveConfig(
-            provider: Self.str(data, "provider", fallback: "local"),
-            model: Self.str(data, "model"),
-            credentialName: Self.str(data, "credentialName"),
-            planMode: (data["planMode"] as? Bool) ?? false,
-            thinking: Self.str(data, "thinking", fallback: "off")
-        )
+        return Self.parseActiveConfig(Self.payload(res))
     }
 
     func setActiveRoute(provider: String, model: String, credentialName: String) async -> Result<Void, Error> {
-        let res = await callRaw(method: "config.set", params: [
-            "provider": provider,
-            "model": model,
-            "credentialName": credentialName
-        ])
+        var params: [String: Any] = [
+            "provider": provider
+        ]
+        if !model.isEmpty || provider == "kompile-local" || provider == "local" {
+            params["model"] = model
+        }
+        if !credentialName.isEmpty {
+            params["credentialName"] = credentialName
+        }
+        let res = await callRaw(method: "config.set", params: params)
         return Self.voidResult(res)
     }
 
@@ -1027,16 +1056,20 @@ final class KompileHarnessGateway: MobileHarnessGateway {
     }
 
     func discoverModels(provider: String) async -> [HarnessModel] {
-        let res = await callRaw(method: "providers.models", params: ["provider": provider])
-        let data = Self.payload(res)
-        let items = (data["models"] as? [[String: Any]]) ?? []
-        return items.map { item in
-            HarnessModel(
-                id: Self.str(item, "id"),
-                name: Self.str(item, "name", fallback: Self.str(item, "id")),
-                contextWindow: Self.int(item, "contextWindow", fallback: 128_000)
-            )
+        return await discoverModelsDetailed(provider: provider, peerName: "").models
+    }
+
+    func discoverModelsDetailed(provider: String, peerName: String = "") async -> HarnessModelDiscoveryResponse {
+        var params: [String: Any] = ["provider": provider]
+        let trimmedPeer = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPeer.isEmpty && trimmedPeer.lowercased() != "all" {
+            params["peer"] = trimmedPeer
         }
+        let res = await callRaw(method: "providers.models", params: params)
+        if let err = Self.errorMessage(res) {
+            return HarnessModelDiscoveryResponse(models: [], status: "ERROR", message: err, peerErrors: [err])
+        }
+        return Self.parseModelDiscovery(Self.payload(res))
     }
 
     func startOAuth(provider: String) async -> Result<HarnessOAuthSession, Error> {
@@ -1076,7 +1109,7 @@ final class KompileHarnessGateway: MobileHarnessGateway {
             HarnessSessionSummary(
                 id: Self.str(item, "id"),
                 title: Self.str(item, "title", fallback: "Untitled"),
-                updatedAt: Self.str(item, "updatedAt"),
+                updatedAt: Self.str(item, "updatedAt", fallback: Self.str(item, "timestamp")),
                 messageCount: Self.int(item, "messageCount")
             )
         }
@@ -1181,15 +1214,20 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         attachments: [HarnessChatAttachment]
     ) async -> Result<String, Error> {
         let attList: [[String: Any]] = attachments.map {
-            [
+            let isImage = $0.mimeType.lowercased().hasPrefix("image/")
+            return [
                 "name": $0.name,
+                "path": $0.name,
                 "mimeType": $0.mimeType,
+                "isImage": isImage,
                 "textContent": $0.textContent,
+                "base64Data": $0.base64Content,
                 "base64Content": $0.base64Content
             ]
         }
         let params: [String: Any] = [
             "sessionId": sessionId,
+            "message": prompt,
             "prompt": prompt,
             "planMode": planMode,
             "thinking": thinking,
@@ -1602,7 +1640,7 @@ final class KompileHarnessGateway: MobileHarnessGateway {
 
     func discoverPeers() async -> [HarnessPeer] {
         let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "discover"]))
-        let items = (data["peers"] as? [[String: Any]]) ?? []
+        let items = (data["discovered"] as? [[String: Any]]) ?? (data["peers"] as? [[String: Any]]) ?? []
         return items.map { Self.parsePeer($0) }
     }
 
@@ -1682,6 +1720,19 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         let res = await callRaw(method: "peer.execute", params: params)
         if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
         return .success(Self.parsePeerChatTranscript(Self.payload(res), fallbackPeer: peerName, fallbackSessionId: sessionId, fallbackSource: source))
+    }
+
+    func resumePeerChat(peerName: String, sessionId: String, source: String = "kompile", forceNew: Bool = false) async -> Result<HarnessPeerChatResumeResponse, Error> {
+        let params: [String: Any] = [
+            "action": "chat_resume",
+            "peer": peerName,
+            "sessionId": sessionId,
+            "source": source.isEmpty ? "kompile" : source,
+            "forceNew": forceNew
+        ]
+        let res = await callRaw(method: "peer.execute", params: params)
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        return Self.parsePeerChatResumeResponse(Self.payload(res), fallbackPeer: peerName, fallbackSessionId: sessionId, fallbackSource: source)
     }
 
     func peerComputerAction(peerName: String, subAction: String, extra: [String: Any] = [:]) async -> Result<HarnessPeerComputerResponse, Error> {
@@ -2184,6 +2235,114 @@ final class KompileHarnessGateway: MobileHarnessGateway {
         return "tls://\(body):\(safePort)"
     }
 
+    static func parseProviders(_ data: [String: Any]) -> [HarnessProvider] {
+        let items = (data["providers"] as? [[String: Any]]) ?? []
+        return items.compactMap { item in
+            let id = str(item, "id", fallback: str(item, "name"))
+            guard !id.isEmpty else { return nil }
+            let label = str(item, "label", fallback: str(item, "displayName", fallback: id))
+            let supportsApiKey = (item["supportsApiKey"] as? Bool) ?? false
+            let supportsOAuth = (item["interactiveLogin"] as? Bool) ?? (item["supportsOAuth"] as? Bool) ?? false
+            let connected = (item["connected"] as? Bool) ?? (item["hasCredentials"] as? Bool) ?? false
+            let activeAccount = str(item, "activeAccount")
+            var accounts = (item["accounts"] as? [String]) ?? []
+            if accounts.isEmpty, let creds = item["credentials"] as? [[String: Any]] {
+                accounts = creds.compactMap { c in
+                    let n = str(c, "name")
+                    return n.isEmpty ? nil : n
+                }
+            }
+            return HarnessProvider(
+                name: id,
+                displayName: label,
+                supportsApiKey: supportsApiKey,
+                supportsOAuth: supportsOAuth,
+                hasCredentials: connected,
+                activeAccount: activeAccount,
+                accounts: accounts,
+                kind: str(item, "kind"),
+                statusText: str(item, "statusText")
+            )
+        }
+    }
+
+    static func parseActiveConfig(_ data: [String: Any]) -> HarnessActiveConfig {
+        let cfg = (data["config"] as? [String: Any]) ?? data
+        let rawProvider = str(cfg, "provider", fallback: "kompile-local")
+        return HarnessActiveConfig(
+            provider: rawProvider.isEmpty ? "kompile-local" : rawProvider,
+            model: str(cfg, "model"),
+            credentialName: str(cfg, "credentialName"),
+            planMode: (cfg["planMode"] as? Bool) ?? false,
+            thinking: str(cfg, "thinking", fallback: "off")
+        )
+    }
+
+    static func parseModelDiscovery(_ data: [String: Any]) -> HarnessModelDiscoveryResponse {
+        let items = (data["models"] as? [[String: Any]]) ?? []
+        let models: [HarnessModel] = items.compactMap { item in
+            let peer = str(item, "peer")
+            let remoteId = str(item, "remoteModelId", fallback: str(item, "id"))
+            var id = str(item, "qualifiedId", fallback: str(item, "id"))
+            if id.isEmpty {
+                id = (!peer.isEmpty && !remoteId.isEmpty) ? "\(peer)/\(remoteId)" : remoteId
+            }
+            guard !id.isEmpty else { return nil }
+            let resolvedPeer = peer.isEmpty && id.contains("/") ? String(id.split(separator: "/", maxSplits: 1).first ?? "") : peer
+            let resolvedRemote = remoteId.isEmpty && id.contains("/") ? String(id.split(separator: "/", maxSplits: 1).last ?? "") : remoteId
+            let variants = (item["variants"] as? [String]) ?? (item["thinkingVariants"] as? [String]) ?? []
+            return HarnessModel(
+                id: id,
+                name: str(item, "name", fallback: resolvedRemote.isEmpty ? id : resolvedRemote),
+                contextWindow: int(item, "contextWindow", fallback: 0),
+                peer: resolvedPeer,
+                remoteModelId: resolvedRemote.isEmpty ? id : resolvedRemote,
+                variants: variants
+            )
+        }
+        var errors = (data["peerErrors"] as? [String]) ?? []
+        if let peers = data["peers"] as? [[String: Any]] {
+            for p in peers {
+                if (p["ok"] as? Bool) == false {
+                    let pName = str(p, "peer")
+                    let err = str(p, "error")
+                    if !err.isEmpty {
+                        let line = pName.isEmpty ? err : "\(pName): \(err)"
+                        if !errors.contains(line) { errors.append(line) }
+                    }
+                }
+            }
+        }
+        return HarnessModelDiscoveryResponse(
+            models: models,
+            status: str(data, "status"),
+            message: str(data, "message"),
+            peerErrors: errors
+        )
+    }
+
+    static func parsePeerChatResumeResponse(
+        _ data: [String: Any],
+        fallbackPeer: String = "",
+        fallbackSessionId: String = "",
+        fallbackSource: String = "kompile"
+    ) -> Result<HarnessPeerChatResumeResponse, Error> {
+        let chat = (data["chat"] as? [String: Any]) ?? [:]
+        let localId = str(chat, "id", fallback: str(data, "sessionId"))
+        guard !localId.isEmpty else {
+            return .failure(HarnessGatewayError.rpcFailed("Peer chat resume did not return a local session id."))
+        }
+        return .success(HarnessPeerChatResumeResponse(
+            peer: str(data, "peer", fallback: fallbackPeer),
+            remoteSessionId: str(data, "remoteSessionId", fallback: fallbackSessionId),
+            localSessionId: localId,
+            title: str(chat, "name", fallback: str(data, "remoteSessionId", fallback: localId)),
+            source: str(data, "source", fallback: fallbackSource),
+            turnsImported: int(data, "turnsImported", fallback: 0),
+            reused: (data["reused"] as? Bool) ?? false
+        ))
+    }
+
     private static func parsePeer(_ item: [String: Any]) -> HarnessPeer {
         let rawAddress = str(item, "address")
         var parsedHost = str(item, "host")
@@ -2197,15 +2356,16 @@ final class KompileHarnessGateway: MobileHarnessGateway {
                 parsedHost = rawAddress
             }
         }
+        let name = str(item, "name", fallback: str(item, "suggestedName", fallback: str(item, "hostname")))
         return HarnessPeer(
-            name: str(item, "name"),
+            name: name,
             host: parsedHost,
             port: parsedPort,
             status: str(item, "status", fallback: (item["inboundOnly"] as? Bool) == true ? "inbound-only" : "paired"),
             allowHostControl: (item["allowHostControl"] as? Bool) ?? false,
             address: rawAddress,
             fingerprint: str(item, "fingerprint"),
-            remoteHostname: str(item, "remoteHostname")
+            remoteHostname: str(item, "remoteHostname", fallback: str(item, "hostname"))
         )
     }
 

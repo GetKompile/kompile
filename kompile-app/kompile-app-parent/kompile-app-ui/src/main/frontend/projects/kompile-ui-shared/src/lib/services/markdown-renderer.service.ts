@@ -366,7 +366,7 @@ export class MarkdownRendererService {
         segments.push({ type: 'thinking', content: inner, isStreaming: false });
       } else if (match[2]) {
         // [tool:Name]...input...[/tool]
-        const toolName = match[3];
+        const toolName = MarkdownRendererService.prettifyToolName(match[3]);
         const toolInput = (match[4] || '').trim();
         segments.push({
           type: 'tool_use',
@@ -429,10 +429,12 @@ export class MarkdownRendererService {
     const completed = call.status === 'completed';
     // Native subprocesses also publish bounded detail snapshots while a tool is running.
     const detail = call.detail;
+    const rawTool = call.toolName || call.tool || '';
+    const action = detail?.action || MarkdownRendererService.prettifyToolInput(rawTool, call.input);
     return {
-      name: detail?.displayName || MarkdownRendererService.prettifyToolName(call.toolName || call.tool || ''),
+      name: MarkdownRendererService.prettifyToolName(detail?.displayName || rawTool),
       state: completed ? (call.ok === false ? 'failed' : 'ok') : (streaming ? 'running' : 'stopped'),
-      action: detail?.action,
+      action,
       error: detail?.error,
       title: detail?.title,
       metadata: detail?.metadata,
@@ -517,12 +519,14 @@ export class MarkdownRendererService {
     return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
   }
 
-  /**
-   * The CLI's display name for a tool (TerminalRenderer.prettifyToolName): the MCP prefix
-   * dropped, camelCase kept, snake_case title-cased, anything else capitalized.
-   */
-  static prettifyToolName(rawName: string): string {
-    let name = rawName || '';
+  private static stripToolPrefix(rawName: string): string {
+    let name = (rawName || '').trim();
+    if (name.startsWith('default_api:')) {
+      name = name.substring('default_api:'.length);
+    }
+    if (name.startsWith('functions.') || name.startsWith('functions:')) {
+      name = name.substring('functions.'.length);
+    }
     if (name.startsWith('mcp__')) {
       const lastSep = name.lastIndexOf('__');
       if (lastSep > 4) name = name.substring(lastSep + 2);
@@ -530,15 +534,151 @@ export class MarkdownRendererService {
     if (name.startsWith('mcp_kompile_')) {
       name = name.substring('mcp_kompile_'.length);
     }
-    if (name.startsWith('kompile_')) {
+    if (name.startsWith('kompile_') || name.startsWith('kompile:')) {
       name = name.substring('kompile_'.length);
     }
+    return name;
+  }
+
+  /**
+   * The CLI's display name for a tool (TerminalRenderer.prettifyToolName): vendor/MCP prefixes
+   * dropped, already-formatted English or camelCase kept, snake_case/kebab-case title-cased,
+   * anything else capitalized.
+   */
+  static prettifyToolName(rawName: string): string {
+    const name = MarkdownRendererService.stripToolPrefix(rawName);
     if (!name) return 'unknown';
     const capitalize = (part: string) => part.charAt(0).toUpperCase() + part.substring(1);
+    if (name.includes(' ')) return capitalize(name);
     const rest = name.substring(1);
     if (rest !== rest.toLowerCase()) return capitalize(name);
-    if (name.includes('_')) return name.split('_').filter(part => part).map(capitalize).join(' ');
+    if (name.includes('_') || name.includes('-')) {
+      const parts = name.split(/[_-]+/).filter(part => part);
+      if (parts.length > 0) return parts.map(capitalize).join(' ');
+    }
     return capitalize(name);
+  }
+
+  private static readonly PRIMARY_TOOL_PARAMS: Record<string, string[]> = {
+    read: ['file_path', 'path', 'Path'],
+    read_file: ['file_path', 'path', 'Path'],
+    view_file: ['AbsolutePath', 'file_path', 'path'],
+    read_batch: ['files'],
+    write: ['file_path', 'path', 'Path'],
+    write_file: ['file_path', 'path', 'Path'],
+    write_to_file: ['TargetFile', 'file_path', 'path'],
+    edit: ['file_path', 'path', 'Path'],
+    edit_file: ['file_path', 'path', 'Path'],
+    edit_batch: ['edits'],
+    edit_patch: ['patches'],
+    patch: ['file_path', 'path'],
+    glob: ['pattern', 'Pattern'],
+    find_by_name: ['Pattern', 'pattern', 'SearchDirectory'],
+    grep: ['pattern', 'path'],
+    grep_search: ['Query', 'pattern', 'SearchPath', 'path'],
+    grep_batch: ['queries'],
+    bash: ['command', 'cmd'],
+    exec_command: ['cmd', 'command'],
+    shell_command: ['command', 'cmd'],
+    run_command: ['CommandLine', 'command'],
+    list: ['path', 'DirectoryPath'],
+    list_dir: ['DirectoryPath', 'path'],
+    webfetch: ['url'],
+    websearch: ['query'],
+    search_web: ['query'],
+    task: ['agent_type', 'description'],
+    multi_task: ['description'],
+    quorum_task: ['description'],
+    toolsearch: ['query'],
+    code_search: ['query'],
+    code_graph: ['query'],
+    rag_search: ['query'],
+    graph_search: ['query'],
+    memory: ['query', 'key', 'action'],
+    explore: ['query'],
+    agent: ['description'],
+    browser: ['url', 'action'],
+    process: ['action', 'process_id', 'description', 'command'],
+    process_log: ['action', 'process_id', 'pattern', 'query'],
+    todowrite: ['action', 'subject', 'task_id', 'status'],
+    todoread: ['action'],
+    edit_coordinator: ['action', 'file_path', 'process_id', 'agent_name']
+  };
+
+  private static readonly SENSITIVE_TOOL_PARAMS = new Set([
+    'api_key', 'apikey', 'authorization', 'cookie', 'credential',
+    'password', 'private_key', 'secret', 'token'
+  ]);
+
+  private static readonly VERBOSE_TOOL_PARAMS = new Set([
+    'body', 'config_json', 'content', 'new_string', 'old_string', 'patch', 'prompt',
+    'replacement', 'target', 'toolsummary'
+  ]);
+
+  /**
+   * Compact CLI-style action line derived from raw tool input (matching TerminalRenderer.prettifyToolInput)
+   * when the backend did not supply a pre-formatted detail.action (e.g. running tools or polled/3rd-party chats).
+   */
+  static prettifyToolInput(rawName: string, rawInput: string | undefined, maxLen = 96): string | undefined {
+    const trimmed = (rawInput || '').trim();
+    if (!trimmed || trimmed === '{}') return undefined;
+    const truncate = (text: string): string => {
+      const single = text.replace(/\s+/g, ' ').trim();
+      return single.length <= maxLen ? single : single.substring(0, Math.max(1, maxLen - 1)) + '…';
+    };
+    if (!trimmed.startsWith('{')) {
+      return truncate(trimmed);
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return truncate(trimmed);
+      }
+      const obj = parsed as Record<string, unknown>;
+      const cleanName = MarkdownRendererService.stripToolPrefix(rawName).toLowerCase();
+      const summarizeVal = (key: string, val: unknown): string => {
+        if (MarkdownRendererService.SENSITIVE_TOOL_PARAMS.has(key.toLowerCase())) return '[redacted]';
+        if (val == null) return '';
+        if (typeof val === 'string') return val.replace(/\s+/g, ' ').trim();
+        if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+        if (Array.isArray(val)) return `${val.length} item${val.length === 1 ? '' : 's'}`;
+        return '';
+      };
+
+      const primaryKeys = MarkdownRendererService.PRIMARY_TOOL_PARAMS[cleanName];
+      if (primaryKeys) {
+        const parts: string[] = [];
+        for (const key of primaryKeys) {
+          if (obj[key] !== undefined && obj[key] !== null) {
+            const valStr = summarizeVal(key, obj[key]);
+            if (valStr) {
+              if (parts.length > 0 && (cleanName === 'grep' || cleanName === 'grep_search') && (key === 'path' || key === 'SearchPath')) {
+                parts[parts.length - 1] = `${parts[parts.length - 1]} in ${valStr}`;
+              } else {
+                parts.push(valStr);
+              }
+            }
+          }
+        }
+        if (parts.length > 0) return truncate(parts.join(' · '));
+      }
+
+      if (typeof obj['toolSummary'] === 'string' && obj['toolSummary'].trim()) {
+        return truncate(obj['toolSummary']);
+      }
+
+      const fallback: string[] = [];
+      for (const [key, val] of Object.entries(obj)) {
+        if (MarkdownRendererService.VERBOSE_TOOL_PARAMS.has(key.toLowerCase())) continue;
+        const valStr = summarizeVal(key, val);
+        if (!valStr) continue;
+        fallback.push(`${key}=${valStr}`);
+        if (fallback.join(', ').length > maxLen) break;
+      }
+      return fallback.length > 0 ? truncate(fallback.join(', ')) : undefined;
+    } catch {
+      return truncate(trimmed);
+    }
   }
 
   /** Each run highlighted whole, so block comments and strings spanning lines stay intact. */

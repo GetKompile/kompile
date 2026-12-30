@@ -640,6 +640,9 @@ class TerminalRendererTest {
         assertEquals("Bash", TerminalRenderer.prettifyToolName("mcp__kompile__bash"));
         assertEquals("Edit", TerminalRenderer.prettifyToolName("mcp__kompile__edit"));
         assertEquals("Write", TerminalRenderer.prettifyToolName("mcp__kompile__write"));
+        assertEquals("Edit Coordinator", TerminalRenderer.prettifyToolName("default_api:mcp_kompile_edit_coordinator"));
+        assertEquals("Exec Command", TerminalRenderer.prettifyToolName("functions.exec_command"));
+        assertEquals("Code Search", TerminalRenderer.prettifyToolName("kompile:code_search"));
     }
 
     @Test

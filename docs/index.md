@@ -80,7 +80,7 @@ Kompile gives your entire fleet **one local-first operating standard** on your o
 - **Mechanical guardrails instead of wishful prompting:** Cheaper and busy models ignore prompt advice once context gets noisy. Kompile enforces project rules, file locks, subagent budgets, dry-run previews, and verification gates mechanically inside every tool call.
 - **One portable state layer across agents and machines:** Every agent connected to Kompile reads and writes the same plain `.kompile/` workspace, eliminating single-machine scratchpads and third-party cloud memory vendors.
 
-**Next step:** **[Harness Overview →](/concepts/harness)** · **[How Mechanical Rails Work →](/concepts/opinionated-harness)** · **[Cost & Quota Controls →](/concepts/cost-estimation)**
+**Next step:** **[Gradual Onboarding (Chat → Kourier → Graphs) →](/getting-started/gradual-onboarding)** · **[Harness Overview →](/concepts/harness)** · **[How Mechanical Rails Work →](/concepts/opinionated-harness)** · **[Cost & Quota Controls →](/concepts/cost-estimation)**
 
 ---
 

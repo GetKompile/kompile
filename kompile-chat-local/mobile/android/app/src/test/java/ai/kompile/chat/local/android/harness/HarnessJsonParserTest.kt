@@ -302,4 +302,66 @@ class HarnessJsonParserTest {
         assertTrue(parsed.models[0].hasWebPlan)
         assertEquals("spirv", parsed.models[0].shaderFormat)
     }
+
+    @Test
+    fun parsesPeerModelDiscoveryWithDiagnosticsAndPeerChatResume() {
+        val modelsRaw = """
+            {
+              "ok": true,
+              "provider": "kompile-peer",
+              "status": "SUCCESS",
+              "message": "Found 1 peer model.",
+              "models": [
+                {
+                  "id": "spark/Qwen/Qwen2.5-7B-Instruct-GGUF",
+                  "qualifiedId": "spark/Qwen/Qwen2.5-7B-Instruct-GGUF",
+                  "remoteModelId": "Qwen/Qwen2.5-7B-Instruct-GGUF",
+                  "name": "Qwen/Qwen2.5-7B-Instruct-GGUF",
+                  "peer": "spark",
+                  "contextWindow": 32768,
+                  "variants": ["off", "low", "high"]
+                }
+              ],
+              "peerErrors": [
+                "workstation: Remote local-model serving is disabled on this peer."
+              ]
+            }
+        """.trimIndent()
+
+        val discovery = HarnessJsonParser.parseModelDiscovery(modelsRaw)
+        assertEquals("SUCCESS", discovery.status)
+        assertEquals("Found 1 peer model.", discovery.message)
+        assertEquals(1, discovery.models.size)
+        assertEquals("spark/Qwen/Qwen2.5-7B-Instruct-GGUF", discovery.models[0].id)
+        assertEquals("spark", discovery.models[0].peer)
+        assertEquals("Qwen/Qwen2.5-7B-Instruct-GGUF", discovery.models[0].displayName)
+        assertEquals(32768, discovery.models[0].contextWindow)
+        assertEquals(listOf("off", "low", "high"), discovery.models[0].variants)
+        assertEquals(1, discovery.peerErrors.size)
+        assertTrue(discovery.peerErrors[0].contains("workstation"))
+
+        val resumeRaw = """
+            {
+              "ok": true,
+              "peer": "spark",
+              "remoteSessionId": "sess-42",
+              "source": "kompile",
+              "reused": false,
+              "turnsImported": 6,
+              "chat": {
+                "id": "local-uuid-42",
+                "name": "Investigate CUDA OOM",
+                "route": "peer:spark"
+              }
+            }
+        """.trimIndent()
+
+        val resumed = HarnessJsonParser.parsePeerChatResume(resumeRaw)
+        assertEquals("spark", resumed.peer)
+        assertEquals("sess-42", resumed.remoteSessionId)
+        assertEquals("local-uuid-42", resumed.localSessionId)
+        assertEquals("Investigate CUDA OOM", resumed.title)
+        assertEquals(6, resumed.turnsImported)
+        assertFalse(resumed.reused)
+    }
 }

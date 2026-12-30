@@ -123,7 +123,7 @@ In **Browser setup**, fill out the five numbered sections:
 
 #### 4. Launch and steer the agent
 
-Click **Create chat**. Your new agent starts immediately in its own streaming pane (up to **8 concurrent chat panes** across projects):
+Click **Create chat**. Your new agent starts immediately in its own streaming pane (up to **64 concurrent chat panes** across projects):
 
 - Send prompts or queue follow-ups while the agent is streaming.
 - Switch to **`/processes`** to inspect live tasks, background commands, subagent threads, and 2,000-line logs.
