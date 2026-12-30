@@ -420,6 +420,26 @@ class DistributionArchiveInstallerTest {
         assertTrue(out.toString().contains("detached promoter started"));
     }
 
+    @Test
+    void pipelineServingFallsBackToPlainPlatformArchiveWhenBackendArchiveAbsent(@TempDir Path tempDir) {
+        java.util.List<DistributionArchiveInstaller.CandidateTarget> vulkanCandidates =
+                DistributionArchiveInstaller.buildCandidateTargets(
+                        tempDir, "pipeline-serving", "windows-x86_64", "vulkan");
+        assertEquals(
+                java.util.List.of("pipeline-serving-windows-x86_64-vulkan", "pipeline-serving-windows-x86_64"),
+                vulkanCandidates.stream().map(DistributionArchiveInstaller.CandidateTarget::classifier).toList());
+
+        java.util.List<DistributionArchiveInstaller.CandidateTarget> cpuCandidates =
+                DistributionArchiveInstaller.buildCandidateTargets(
+                        tempDir, "pipeline-serving", "windows-x86_64", "cpu");
+        assertEquals(
+                java.util.List.of(
+                        "pipeline-serving-windows-x86_64-cpu-compile",
+                        "pipeline-serving-windows-x86_64-cpu",
+                        "pipeline-serving-windows-x86_64"),
+                cpuCandidates.stream().map(DistributionArchiveInstaller.CandidateTarget::classifier).toList());
+    }
+
     private static void seedBaseCliHarnessInstall(Path root) throws Exception {
         Files.createDirectories(root.resolve("lib"));
         Files.createDirectories(root.resolve("bin"));

@@ -212,4 +212,70 @@ public class ServiceManagerNativeExeTest {
                 combined.contains("jarfile") || combined.contains("jar"),
                 "Java should complain about invalid JAR. output: " + combined);
     }
+
+    @Test
+    public void testWindowsBuildLaunchCommandPrefersSiblingJarOverBashScript() throws Exception {
+        Path distRoot = tempDir.resolve("kompile-win");
+        Path binDir = Files.createDirectories(distRoot.resolve("bin"));
+        Path libDir = Files.createDirectories(distRoot.resolve("lib"));
+
+        Path bashScript = binDir.resolve("kompile-kourier");
+        Files.writeString(bashScript, "#!/usr/bin/env bash\nexec java -jar lib/kompile-kourier.jar \"$@\"\n");
+        Path cmdScript = binDir.resolve("kompile-kourier.cmd");
+        Files.writeString(cmdScript, "@echo off\r\njava -jar lib\\kompile-kourier.jar %*\r\n");
+        Path jar = libDir.resolve("kompile-kourier.jar");
+        // Write minimal valid ZIP (PK\003\004 + EOCD) so JarIntegrity accepts it.
+        byte[] local = {0x50, 0x4B, 0x03, 0x04, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        byte[] eocd = {0x50, 0x4B, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        try (var out = Files.newOutputStream(jar)) {
+            out.write(local);
+            out.write(eocd);
+        }
+
+        List<String> cmd = ServiceManager.buildLaunchCommand(
+                "kompile-app-kourier",
+                bashScript.toFile(),
+                8085,
+                List.of("-Xmx2g"),
+                List.of("--kompile.web.https-redirect-remote=false"),
+                distRoot.toFile(),
+                true);
+
+        assertTrue(cmd.contains("-jar"), "Should launch via java -jar instead of executing bash script: " + cmd);
+        assertTrue(cmd.contains(jar.toAbsolutePath().toString()), "Should target lib/kompile-kourier.jar: " + cmd);
+        assertTrue(cmd.contains("-Xmx2g"), "Should preserve JVM args when falling back to JAR: " + cmd);
+        assertTrue(cmd.contains("--server.port=8085"), cmd.toString());
+        assertFalse(cmd.get(0).endsWith("kompile-kourier"), "Must never exec extensionless bash script on Windows: " + cmd);
+
+        // When no sibling JAR exists on Windows, fall back to cmd.exe /c <name>.cmd.
+        Files.delete(jar);
+        List<String> cmdFallback = ServiceManager.buildLaunchCommand(
+                "kompile-app-kourier",
+                bashScript.toFile(),
+                8085,
+                List.of(),
+                List.of(),
+                distRoot.toFile(),
+                true);
+        assertEquals("cmd.exe", cmdFallback.get(0), cmdFallback.toString());
+        assertEquals("/c", cmdFallback.get(1), cmdFallback.toString());
+        assertEquals(cmdScript.toAbsolutePath().toString(), cmdFallback.get(2), cmdFallback.toString());
+        assertTrue(cmdFallback.contains("--server.port=8085"), cmdFallback.toString());
+
+        // Real .exe binary on Windows executes directly.
+        Path winExe = binDir.resolve("kompile-server.exe");
+        Files.write(winExe, new byte[]{'M', 'Z', 0x00, 0x00});
+        List<String> nativeCmd = ServiceManager.buildLaunchCommand(
+                "kompile-app-main",
+                winExe.toFile(),
+                8080,
+                List.of(),
+                List.of(),
+                distRoot.toFile(),
+                true);
+        assertEquals(winExe.toAbsolutePath().toString(), nativeCmd.get(0), nativeCmd.toString());
+        assertFalse(nativeCmd.contains("-jar"), nativeCmd.toString());
+    }
 }

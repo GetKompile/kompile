@@ -356,6 +356,10 @@ public final class WebHarnessLauncher {
     }
 
     static List<String> buildCompanionCommand(Path kompileHome, String normalizedModule) {
+        return buildCompanionCommand(kompileHome, normalizedModule, isWindowsOs());
+    }
+
+    static List<String> buildCompanionCommand(Path kompileHome, String normalizedModule, boolean windows) {
         if (kompileHome == null || normalizedModule == null) {
             return null;
         }
@@ -366,14 +370,35 @@ public final class WebHarnessLauncher {
         String jarName = isCi
                 ? CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_JAR
                 : (isKourier ? CompanionModuleDetector.KOURIER_JAR : CompanionModuleDetector.CODING_TOOLS_JAR);
-        Path wrapper = kompileHome.resolve("bin").resolve(binName).toAbsolutePath().normalize();
+        Path binDir = kompileHome.resolve("bin");
+        Path wrapper = binDir.resolve(binName).toAbsolutePath().normalize();
+        Path windowsExe = binDir.resolve(binName + ".exe").toAbsolutePath().normalize();
+        Path windowsCmd = binDir.resolve(binName + ".cmd").toAbsolutePath().normalize();
         Path jar = kompileHome.resolve("lib").resolve(jarName).toAbsolutePath().normalize();
 
         List<String> command = new ArrayList<>();
-        if (Files.isExecutable(wrapper)) {
+        if (windows) {
+            // On Windows, bin/<name> is an extensionless POSIX bash script that fails CreateProcess
+            // with error=193. Prefer a real native .exe, then launch lib/<name>.jar directly via Java,
+            // and only fall back to cmd.exe /c bin/<name>.cmd when no JAR is present.
+            if (Files.isRegularFile(windowsExe)) {
+                command.add(windowsExe.toString());
+            } else if (Files.isRegularFile(jar)) {
+                command.add(resolveJavaBinary(true));
+                command.add("-Dkompile.dist.home=" + kompileHome.toAbsolutePath().normalize());
+                command.add("-jar");
+                command.add(jar.toString());
+            } else if (Files.isRegularFile(windowsCmd)) {
+                command.add("cmd.exe");
+                command.add("/c");
+                command.add(windowsCmd.toString());
+            } else {
+                return null;
+            }
+        } else if (Files.isExecutable(wrapper)) {
             command.add(wrapper.toString());
         } else if (Files.isRegularFile(jar)) {
-            command.add(resolveJavaBinary());
+            command.add(resolveJavaBinary(false));
             command.add("-jar");
             command.add(jar.toString());
         } else {
@@ -407,15 +432,19 @@ public final class WebHarnessLauncher {
         return cmd.contains("--server.ssl.enabled=true");
     }
 
-    private static String resolveJavaBinary() {
+    private static boolean isWindowsOs() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    }
+
+    private static String resolveJavaBinary(boolean windows) {
         String javaHome = System.getProperty("java.home");
         if (javaHome != null && !javaHome.isBlank()) {
-            Path candidate = Path.of(javaHome, "bin", "java");
-            if (Files.isExecutable(candidate)) {
+            Path candidate = Path.of(javaHome, "bin", windows ? "java.exe" : "java");
+            if (Files.isRegularFile(candidate) && (windows || Files.isExecutable(candidate))) {
                 return candidate.toString();
             }
         }
-        return "java";
+        return windows ? "java.exe" : "java";
     }
 
     private static CompanionLaunchResult spawnCompanionAndWait(

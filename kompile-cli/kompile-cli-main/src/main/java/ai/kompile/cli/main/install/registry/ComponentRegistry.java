@@ -470,21 +470,97 @@ public class ComponentRegistry {
     /**
      * Get the native executable from a distribution-style install (bin/ directory),
      * e.g. {@code ~/.kompile/bin/kompile-server}. Returns null if none is present.
+     *
+     * <p>Shell and batch launcher scripts (e.g. {@code bin/kompile-kourier} wrapping
+     * {@code lib/kompile-kourier.jar}) are explicitly excluded so callers fall through to
+     * {@link #getDistributionJarPath(String)} and launch the JAR directly via Java with full
+     * JVM arguments — avoiding Win32 {@code CreateProcess error=193} on Windows and preventing
+     * {@code kompile doctor} from misreporting wrapper scripts as native binaries.</p>
      */
     public File getDistributionBinaryPath(String componentId) {
+        return getDistributionBinaryPath(installBaseDir, componentId, isWindowsHost());
+    }
+
+    static File getDistributionBinaryPath(File installBaseDir, String componentId, boolean windows) {
         File binDir = new File(installBaseDir, "bin");
         if (!binDir.isDirectory()) return null;
         for (String alias : aliasesFor(componentId)) {
-            File exe = new File(binDir, alias);
-            if (exe.isFile() && exe.canExecute() && !exe.getName().endsWith(".jar")) {
-                return exe;
-            }
-            File exeWindows = new File(binDir, alias + ".exe");
-            if (exeWindows.isFile() && exeWindows.canExecute()) {
-                return exeWindows;
+            if (windows) {
+                File exeWindows = new File(binDir, alias + ".exe");
+                if (isDistributionNativeBinary(exeWindows, true)) {
+                    return exeWindows;
+                }
+            } else {
+                File exe = new File(binDir, alias);
+                if (isDistributionNativeBinary(exe, false)) {
+                    return exe;
+                }
+                File exeWindows = new File(binDir, alias + ".exe");
+                if (isDistributionNativeBinary(exeWindows, false)) {
+                    return exeWindows;
+                }
             }
         }
         return null;
+    }
+
+    /**
+     * Returns true when {@code file} is an actual runnable native binary on the current host OS
+     * (never a JAR, POSIX {@code #!} shell script, or Windows {@code .cmd}/{@code .bat}/{@code .ps1}
+     * wrapper; on Windows, only {@code .exe} binaries qualify).
+     */
+    public static boolean isNativeExecutableArtifact(File file) {
+        return isDistributionNativeBinary(file, isWindowsHost());
+    }
+
+    static boolean isDistributionNativeBinary(File file, boolean windows) {
+        if (file == null || !file.isFile() || !file.canExecute()) {
+            return false;
+        }
+        String lowerName = file.getName().toLowerCase(java.util.Locale.ROOT);
+        if (lowerName.endsWith(".jar")
+                || lowerName.endsWith(".cmd")
+                || lowerName.endsWith(".bat")
+                || lowerName.endsWith(".ps1")
+                || lowerName.endsWith(".sh")) {
+            return false;
+        }
+        if (windows && !lowerName.endsWith(".exe")) {
+            return false;
+        }
+        return !isLauncherScript(file);
+    }
+
+    /**
+     * Peeks at the leading bytes of {@code file} to detect POSIX shebang ({@code #!}) or
+     * Windows batch ({@code @echo}/{@code @set}/{@code rem }) launcher scripts.
+     */
+    public static boolean isLauncherScript(File file) {
+        if (file == null || !file.isFile()) {
+            return false;
+        }
+        byte[] header = new byte[16];
+        int read;
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(file.toPath())) {
+            read = in.read(header);
+        } catch (java.io.IOException e) {
+            return false;
+        }
+        if (read < 2) {
+            return false;
+        }
+        // POSIX shebang: #!/usr/bin/env bash, #!/bin/sh, etc.
+        if (header[0] == '#' && header[1] == '!') {
+            return true;
+        }
+        // Windows batch scripts if somehow saved without a .cmd/.bat suffix.
+        String prefix = new String(header, 0, read, java.nio.charset.StandardCharsets.US_ASCII)
+                .toLowerCase(java.util.Locale.ROOT);
+        return prefix.startsWith("@echo") || prefix.startsWith("@set") || prefix.startsWith("rem ");
+    }
+
+    private static boolean isWindowsHost() {
+        return System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
     }
 
     /**
@@ -498,7 +574,7 @@ public class ComponentRegistry {
      * Find the installed JAR or native executable for a component.
      * Searches multiple locations and naming conventions:
      *   0. Distribution native binary at ~/.kompile/bin/ (AOT-first; aliases apply,
-     *      e.g. kompile-app-main resolves bin/kompile-server)
+     *      e.g. kompile-app-main resolves bin/kompile-server; shell/batch wrappers are skipped)
      *   1. Distribution install at ~/.kompile/lib/ (aliases apply)
      *   2. Canonical name at ~/.kompile/components/<id>/<version>/<id>-<version>.jar
      *   3. Exec JAR at ~/.kompile/components/<id>/<version>/<id>-<version>-exec.jar
@@ -506,8 +582,12 @@ public class ComponentRegistry {
      *   5. Native executable at ~/.kompile/components/<id>/<id>
      */
     public File findInstalledJar(String componentId) {
+        return findInstalledJar(componentId, isWindowsHost());
+    }
+
+    File findInstalledJar(String componentId, boolean windows) {
         // 0. Distribution native binary
-        File distBinary = getDistributionBinaryPath(componentId);
+        File distBinary = getDistributionBinaryPath(installBaseDir, componentId, windows);
         if (distBinary != null) return distBinary;
 
         // 1. Distribution install
@@ -541,8 +621,8 @@ public class ComponentRegistry {
             }
 
             // 5. Native executable at component root
-            File nativeExe = new File(componentDir, componentId);
-            if (nativeExe.isFile() && nativeExe.canExecute()) return nativeExe;
+            File nativeExe = new File(componentDir, windows ? componentId + ".exe" : componentId);
+            if (isDistributionNativeBinary(nativeExe, windows)) return nativeExe;
         }
 
         return null;

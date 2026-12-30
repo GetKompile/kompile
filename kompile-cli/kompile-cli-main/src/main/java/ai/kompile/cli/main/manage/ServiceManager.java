@@ -24,6 +24,7 @@ import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
+import ai.kompile.cli.common.JarIntegrity;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import org.zeroturnaround.exec.ProcessExecutor;
 import org.zeroturnaround.exec.stream.LogOutputStream;
@@ -37,6 +38,7 @@ import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeoutException;
@@ -160,41 +162,9 @@ public class ServiceManager {
         }
 
         // Build command
-        List<String> command = new ArrayList<>();
-        boolean isNative = !jarFile.getName().endsWith(".jar");
-        if (isNative) {
-            command.add(jarFile.getAbsolutePath());
-            if (!SessionTmpPaths.hasJvmTmpDirArg(appArgs)) {
-                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
-            }
-        } else {
-            command.add(JavaRuntimeLocator.javaExecutable());
-
-            // Add JVM arguments
-            if (jvmArgs != null) {
-                command.addAll(jvmArgs);
-            }
-
-            // Add default memory settings if not specified, sized to this machine
-            boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
-            if (!hasXmx) {
-                command.add("-Xmx" + defaultHeapFor(componentId));
-            }
-            if (!SessionTmpPaths.hasJvmTmpDirArg(jvmArgs)) {
-                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
-            }
-
-            command.add("-jar");
-            command.add(jarFile.getAbsolutePath());
-        }
-        
-        // Add Spring Boot port argument
-        command.add("--server.port=" + port);
-        
-        // Add application arguments
-        if (appArgs != null) {
-            command.addAll(appArgs);
-        }
+        File distributionHome = ComponentRegistry.inferDistributionHome(jarFile.toPath());
+        List<String> command = buildLaunchCommand(
+                componentId, jarFile, port, jvmArgs, appArgs, distributionHome, isWindowsHost());
 
         System.out.println("Starting " + componentId + "...");
         System.out.println("  JAR: " + jarFile.getAbsolutePath());
@@ -485,42 +455,9 @@ public class ServiceManager {
                                          List<String> jvmArgs, List<String> appArgs,
                                          File logDir, boolean foreground,
                                          Map<String, String> environment) throws IOException {
-        List<String> command = new ArrayList<>();
         File distributionHome = ComponentRegistry.inferDistributionHome(jarFile.toPath());
-
-        boolean isNative = !jarFile.getName().endsWith(".jar");
-        if (isNative) {
-            command.add(jarFile.getAbsolutePath());
-            if (!SessionTmpPaths.hasJvmTmpDirArg(appArgs)) {
-                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
-            }
-            if (distributionHome != null) {
-                command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
-            }
-        } else {
-            command.add(JavaRuntimeLocator.javaExecutable());
-            if (jvmArgs != null) {
-                command.addAll(jvmArgs);
-            }
-            boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
-            if (!hasXmx) {
-                command.add("-Xmx" + defaultHeapFor(type));
-            }
-            if (!SessionTmpPaths.hasJvmTmpDirArg(jvmArgs)) {
-                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
-            }
-            if (distributionHome != null) {
-                command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
-            }
-            command.add("-jar");
-            command.add(jarFile.getAbsolutePath());
-        }
-
-        command.add("--server.port=" + port);
-
-        if (appArgs != null) {
-            command.addAll(appArgs);
-        }
+        List<String> command = buildLaunchCommand(
+                type, jarFile, port, jvmArgs, appArgs, distributionHome, isWindowsHost());
 
         List<String> launchCommand = (!foreground && logDir != null)
                 ? detachCommandIfSupported(command)
@@ -560,6 +497,121 @@ public class ServiceManager {
         InstanceRegistry.register(info);
 
         return process;
+    }
+
+    /**
+     * Builds the argv for launching a managed component artifact (JAR, native binary, or fallback
+     * launcher script).
+     *
+     * <p>Defense-in-depth for Windows and launcher scripts: if a caller passes a POSIX {@code #!}
+     * wrapper script (such as {@code D:\Kompile\bin\kompile-kourier}) or a non-{@code .exe}
+     * non-{@code .jar} path on Windows, prefer the sibling {@code lib/<name>.jar} launched via
+     * Java (preserving all JVM args), falling back to {@code cmd.exe /c <name>.cmd} rather than
+     * handing an extensionless bash script to Win32 {@code CreateProcess} (error 193).</p>
+     */
+    static List<String> buildLaunchCommand(String type,
+                                           File artifact,
+                                           int port,
+                                           List<String> jvmArgs,
+                                           List<String> appArgs,
+                                           File distributionHome,
+                                           boolean windows) {
+        File effectiveArtifact = resolveRunnableArtifact(artifact, distributionHome, windows);
+        String lowerName = effectiveArtifact.getName().toLowerCase(Locale.ROOT);
+        List<String> command = new ArrayList<>();
+
+        if (lowerName.endsWith(".jar")) {
+            command.add(JavaRuntimeLocator.javaExecutable());
+            if (jvmArgs != null) {
+                command.addAll(jvmArgs);
+            }
+            boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
+            if (!hasXmx) {
+                command.add("-Xmx" + defaultHeapFor(type));
+            }
+            if (!SessionTmpPaths.hasJvmTmpDirArg(jvmArgs)) {
+                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+            }
+            if (distributionHome != null) {
+                command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
+            }
+            command.add("-jar");
+            command.add(effectiveArtifact.getAbsolutePath());
+        } else if (windows && (lowerName.endsWith(".cmd") || lowerName.endsWith(".bat"))) {
+            command.add("cmd.exe");
+            command.add("/c");
+            command.add(effectiveArtifact.getAbsolutePath());
+        } else {
+            command.add(effectiveArtifact.getAbsolutePath());
+            if (!SessionTmpPaths.hasJvmTmpDirArg(appArgs)) {
+                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+            }
+            if (distributionHome != null) {
+                command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
+            }
+        }
+
+        command.add("--server.port=" + port);
+        if (appArgs != null) {
+            command.addAll(appArgs);
+        }
+        return command;
+    }
+
+    static File resolveRunnableArtifact(File artifact, File distributionHome, boolean windows) {
+        if (artifact == null) {
+            return null;
+        }
+        String name = artifact.getName();
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".jar")) {
+            return artifact;
+        }
+        boolean needsFallback = ComponentRegistry.isLauncherScript(artifact)
+                || (windows && !lower.endsWith(".exe"));
+        if (!needsFallback) {
+            return artifact;
+        }
+
+        String baseName = name;
+        int dot = baseName.lastIndexOf('.');
+        if (dot > 0 && (lower.endsWith(".cmd") || lower.endsWith(".bat") || lower.endsWith(".sh") || lower.endsWith(".ps1"))) {
+            baseName = baseName.substring(0, dot);
+        }
+
+        File distRoot = distributionHome;
+        if (distRoot == null && artifact.getParentFile() != null
+                && "bin".equalsIgnoreCase(artifact.getParentFile().getName())) {
+            distRoot = artifact.getParentFile().getParentFile();
+        }
+        if (distRoot != null) {
+            File siblingJar = new File(new File(distRoot, "lib"), baseName + ".jar");
+            if (siblingJar.isFile() && JarIntegrity.isUsableJar(siblingJar)) {
+                return siblingJar;
+            }
+        }
+
+        if (windows) {
+            if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+                return artifact;
+            }
+            File parent = artifact.getParentFile();
+            if (parent != null) {
+                File cmd = new File(parent, baseName + ".cmd");
+                if (cmd.isFile()) {
+                    return cmd;
+                }
+                File bat = new File(parent, baseName + ".bat");
+                if (bat.isFile()) {
+                    return bat;
+                }
+            }
+        }
+        return artifact;
+    }
+
+    private static boolean isWindowsHost() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
 
     static void configureProjectEnvironment(Map<String, String> environment, File distributionHome,

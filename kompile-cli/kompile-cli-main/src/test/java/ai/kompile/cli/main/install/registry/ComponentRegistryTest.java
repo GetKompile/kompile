@@ -258,6 +258,62 @@ public class ComponentRegistryTest {
         tempDir.delete();
     }
 
+    @Test
+    public void testCompanionBashAndCmdLaunchersResolveLibJarNotScript(@TempDir Path tempDir) throws Exception {
+        Path binDir = Files.createDirectories(tempDir.resolve("bin"));
+        Path libDir = Files.createDirectories(tempDir.resolve("lib"));
+
+        String[][] companions = {
+                {ComponentRegistry.KOMPILE_APP_KOURIER, "kompile-kourier"},
+                {ComponentRegistry.KOMPILE_APP_CODING_TOOLS, "kompile-coding-tools"},
+                {ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE, "kompile-contextual-intelligence"},
+                {ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER, "kompile-crawl-manager"},
+                {ComponentRegistry.KOMPILE_MODEL_STAGING, "kompile-model-staging"},
+                {ComponentRegistry.KOMPILE_PIPELINE_SERVING, "kompile-pipeline-serving"}
+        };
+        for (String[] pair : companions) {
+            String baseName = pair[1];
+            File bashWrapper = binDir.resolve(baseName).toFile();
+            Files.writeString(bashWrapper.toPath(), "#!/usr/bin/env bash\nexec java -jar \"$APP_JAR\" \"$@\"\n");
+            assertTrue(bashWrapper.setExecutable(true));
+            File cmdWrapper = binDir.resolve(baseName + ".cmd").toFile();
+            Files.writeString(cmdWrapper.toPath(), "@echo off\r\njava -jar \"%APP_JAR%\" %*\r\n");
+            assertTrue(cmdWrapper.setExecutable(true));
+            writeMinimalZip(libDir.resolve(baseName + ".jar").toFile());
+        }
+
+        ComponentRegistry registry = new ComponentRegistry();
+        registry.setInstallBaseDir(tempDir.toFile());
+
+        for (String[] pair : companions) {
+            String componentId = pair[0];
+            String expectedJar = pair[1] + ".jar";
+            File winResolved = registry.findInstalledJar(componentId, true);
+            File posixResolved = registry.findInstalledJar(componentId, false);
+            assertNotNull(winResolved, "Windows should resolve JAR for " + componentId);
+            assertNotNull(posixResolved, "POSIX should resolve JAR for " + componentId);
+            assertEquals(expectedJar, winResolved.getName(), "Windows must not pick bash wrapper for " + componentId);
+            assertEquals(expectedJar, posixResolved.getName(), "POSIX must not treat bash wrapper as native for " + componentId);
+            assertFalse(ComponentRegistry.isDistributionNativeBinary(binDir.resolve(pair[1]).toFile(), true));
+            assertFalse(ComponentRegistry.isDistributionNativeBinary(binDir.resolve(pair[1]).toFile(), false));
+            assertFalse(ComponentRegistry.isDistributionNativeBinary(binDir.resolve(pair[1] + ".cmd").toFile(), true));
+        }
+
+        // On Windows, a real .exe native binary in bin/ IS accepted, while an extensionless file is rejected.
+        File extensionless = binDir.resolve("kompile-server").toFile();
+        Files.write(extensionless.toPath(), new byte[]{0x7F, 'E', 'L', 'F'});
+        assertTrue(extensionless.setExecutable(true));
+        assertNull(ComponentRegistry.getDistributionBinaryPath(tempDir.toFile(), ComponentRegistry.KOMPILE_APP_MAIN, true));
+        assertEquals("kompile-server",
+                ComponentRegistry.getDistributionBinaryPath(tempDir.toFile(), ComponentRegistry.KOMPILE_APP_MAIN, false).getName());
+
+        File winExe = binDir.resolve("kompile-server.exe").toFile();
+        Files.write(winExe.toPath(), new byte[]{'M', 'Z', 0x00, 0x00});
+        assertTrue(winExe.setExecutable(true));
+        assertEquals("kompile-server.exe",
+                ComponentRegistry.getDistributionBinaryPath(tempDir.toFile(), ComponentRegistry.KOMPILE_APP_MAIN, true).getName());
+    }
+
     private static void writeMinimalZip(java.io.File target) throws Exception {
         // Local header (PK\003\004) + central directory + EOCD (PK\005\006), no entries.
         byte[] local = {0x50, 0x4B, 0x03, 0x04, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00,

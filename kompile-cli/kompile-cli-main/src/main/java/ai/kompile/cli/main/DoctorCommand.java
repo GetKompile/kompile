@@ -297,7 +297,7 @@ public class DoctorCommand implements Callable<Integer> {
                             : CheckResult.warn(id, "not installed — "
                                     + surfacesServedBy(id) + " will be unavailable", fix));
                 } else {
-                    boolean isNative = artifact.canExecute() && !artifact.getName().endsWith(".jar");
+                    boolean isNative = ComponentRegistry.isNativeExecutableArtifact(artifact);
                     String mode = isNative ? "native" : "jar";
                     out.add(CheckResult.ok(id, mode + " at " + artifact.getAbsolutePath()));
                 }
@@ -336,6 +336,8 @@ public class DoctorCommand implements Callable<Integer> {
                 componentIds.put("chat-harness", ComponentRegistry.KOMPILE_APP_CHAT_HARNESS);
                 componentIds.put("local-runtime", ComponentRegistry.KOMPILE_LOCAL_RUNTIME);
                 componentIds.put("contextual-intelligence", ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE);
+                componentIds.put("coding-tools", ComponentRegistry.KOMPILE_APP_CODING_TOOLS);
+                componentIds.put("kourier", ComponentRegistry.KOMPILE_APP_KOURIER);
                 componentIds.put("crawl-manager", ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER);
 
                 List<String> required = new ArrayList<>();

@@ -82,9 +82,30 @@ class WebHarnessLauncherTest {
         Files.writeString(ciWrapper, "#!/bin/sh\n");
         ciWrapper.toFile().setExecutable(true);
 
-        var ciWrapperCmd = WebHarnessLauncher.buildCompanionCommand(tempDir, CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_MODULE);
+        var ciWrapperCmd = WebHarnessLauncher.buildCompanionCommand(tempDir, CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_MODULE, false);
         assertEquals(ciWrapper.toAbsolutePath().normalize().toString(), ciWrapperCmd.get(0));
         assertEquals(2, ciWrapperCmd.size());
+
+        // On Windows, ignore extensionless POSIX bash scripts and launch lib/<name>.jar via java.exe
+        // (or cmd.exe /c bin/<name>.cmd when only .cmd exists).
+        Path kourierWrapper = binDir.resolve("kompile-kourier");
+        Files.writeString(kourierWrapper, "#!/usr/bin/env bash\n");
+        kourierWrapper.toFile().setExecutable(true);
+        Path kourierCmd = binDir.resolve("kompile-kourier.cmd");
+        Files.writeString(kourierCmd, "@echo off\r\n");
+        Path kourierJar = libDir.resolve(CompanionModuleDetector.KOURIER_JAR);
+        Files.writeString(kourierJar, "jar");
+
+        var winKourierJarCmd = WebHarnessLauncher.buildCompanionCommand(tempDir, CompanionModuleDetector.KOURIER_MODULE, true);
+        assertTrue(winKourierJarCmd != null && winKourierJarCmd.contains("-jar"), "Windows should launch Kourier JAR: " + winKourierJarCmd);
+        assertTrue(winKourierJarCmd.contains(kourierJar.toAbsolutePath().normalize().toString()), String.valueOf(winKourierJarCmd));
+        assertFalse(winKourierJarCmd.get(0).endsWith("kompile-kourier"), String.valueOf(winKourierJarCmd));
+
+        Files.delete(kourierJar);
+        var winKourierCmdFallback = WebHarnessLauncher.buildCompanionCommand(tempDir, CompanionModuleDetector.KOURIER_MODULE, true);
+        assertEquals("cmd.exe", winKourierCmdFallback.get(0));
+        assertEquals("/c", winKourierCmdFallback.get(1));
+        assertEquals(kourierCmd.toAbsolutePath().normalize().toString(), winKourierCmdFallback.get(2));
     }
 
     @Test

@@ -418,7 +418,7 @@ public final class DistributionArchiveInstaller {
 
     // ── Candidate target resolution ──────────────────────────────────────────
 
-    private record CandidateTarget(String platform, String backend, String classifier) {
+    record CandidateTarget(String platform, String backend, String classifier) {
     }
 
     private static String resolveBackendForInstall(String variant, String requestedBackend, Path targetRoot) {
@@ -439,7 +439,7 @@ public final class DistributionArchiveInstaller {
         return "none";
     }
 
-    private static List<CandidateTarget> buildCandidateTargets(
+    static List<CandidateTarget> buildCandidateTargets(
             Path targetRoot, String variant, String hostPlatform, String effectiveBackend) {
         List<CandidateTarget> out = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
@@ -463,8 +463,9 @@ public final class DistributionArchiveInstaller {
                     backends.add(normalized.substring(0, normalized.length() - "-compile".length()));
                 }
             }
-            // Fall back to default/unqualified archive for model-staging if backend-specific isn't published.
-            if ("model-staging".equals(variant)) {
+            // Fall back to default/unqualified platform archive for model-staging and pipeline-serving
+            // when a backend-suffixed archive (e.g. windows-x86_64-vulkan or -cpu) is not published.
+            if ("model-staging".equals(variant) || "pipeline-serving".equals(variant)) {
                 backends.add("none");
             }
             for (String b : backends) {
