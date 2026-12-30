@@ -109,16 +109,22 @@ for dest in "${TARGETS[@]}"; do
   for rel in \
     "bin/kompile-chat" \
     "bin/kompile-chat.exe" \
+    "bin/kompile-chat.cmd" \
     "bin/kompile-chat-harness" \
     "bin/kompile-chat-harness.exe" \
+    "bin/kompile-chat-harness.cmd" \
     "bin/kompile" \
     "bin/kompile.exe" \
+    "bin/kompile.cmd" \
     "kompile-chat" \
     "kompile-chat.exe" \
+    "kompile-chat.cmd" \
     "kompile-chat-harness" \
     "kompile-chat-harness.exe" \
+    "kompile-chat-harness.cmd" \
     "kompile" \
-    "kompile.exe"; do
+    "kompile.exe" \
+    "kompile.cmd"; do
     if copy_if_present "${SOURCE_DIR}/${rel}" "${dest}/$(basename "${rel}")"; then
       copied=$((copied + 1))
     fi

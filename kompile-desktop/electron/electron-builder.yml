@@ -32,6 +32,7 @@ win:
     - nsis
     - zip
 linux:
+  executableName: kompile-desktop
   icon: ../shared/icons/icon.png
   category: Development
   maintainer: Kompile Inc.

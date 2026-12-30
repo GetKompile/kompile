@@ -201,7 +201,14 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --pattern "kompile-dist-${VERSION}-cli-harness-any.zip" \
             --dir "${STAGE_DIR}"
-          unzip -q "${STAGE_DIR}"/*.zip -d "${STAGE_DIR}/unpacked"
+          ZIP_FILE="$(find "${STAGE_DIR}" -maxdepth 1 -type f -name '*.zip' | head -n 1)"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q "${ZIP_FILE}" -d "${STAGE_DIR}/unpacked"
+          elif command -v 7z >/dev/null 2>&1; then
+            7z x -y "-o${STAGE_DIR}/unpacked" "${ZIP_FILE}" >/dev/null
+          else
+            python3 -m zipfile -e "${ZIP_FILE}" "${STAGE_DIR}/unpacked"
+          fi
           LIB_DIR="$(find "${STAGE_DIR}/unpacked" -maxdepth 3 -type d -name 'lib' | head -n 1 || true)"
           if [[ -n "${LIB_DIR}" ]]; then
             HARNESS_ROOT="$(dirname "${LIB_DIR}")"
@@ -319,7 +326,14 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --pattern "kompile-dist-${VERSION}-cli-harness-any.zip" \
             --dir "${STAGE_DIR}"
-          unzip -q "${STAGE_DIR}"/*.zip -d "${STAGE_DIR}/unpacked"
+          ZIP_FILE="$(find "${STAGE_DIR}" -maxdepth 1 -type f -name '*.zip' | head -n 1)"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q "${ZIP_FILE}" -d "${STAGE_DIR}/unpacked"
+          elif command -v 7z >/dev/null 2>&1; then
+            7z x -y "-o${STAGE_DIR}/unpacked" "${ZIP_FILE}" >/dev/null
+          else
+            python3 -m zipfile -e "${ZIP_FILE}" "${STAGE_DIR}/unpacked"
+          fi
           LIB_DIR="$(find "${STAGE_DIR}/unpacked" -maxdepth 3 -type d -name 'lib' | head -n 1 || true)"
           if [[ -n "${LIB_DIR}" ]]; then
             HARNESS_ROOT="$(dirname "${LIB_DIR}")"
