@@ -123,6 +123,41 @@ describe('DashboardReportComponent', () => {
     expect(model.tables[0].rows.some(r => r.total)).toBeTrue();
   });
 
+  it('parses real TokenUsageTimelineReport Per model table with single-space gaps and trailing Filters line', () => {
+    const text = [
+      'Token usage · project /repo · 2026-12-22 19:44 → 2026-12-29 19:44 (Asia/Tokyo) · by day',
+      'Coverage: 10108 requests across 104 chats (68 session journals scanned).',
+      '  Cost $2,356.72 · uncached input $604.21 · new context written $0.00 · carried context re-read $1,262.12 · output $490.39',
+      '',
+      'Timeline (total = input + output + cache read + cache write)',
+      '  2026-12-26 Sat   ████████████████████████  1910.0M  in 39.8M · out 7.2M · cache 1863.0M · 1999 req · $507.39',
+      '  2026-12-29 Tue   ████████                   604.9M  in 18.2M · out 2.3M · cache 584.4M · 701 req · $176.85',
+      '',
+      'Per model (all chats in this project)',
+      '  MODEL              PROVIDER        REQ CHATS     INPUT    OUTPUT   CACHE R   CACHE W     TOTAL       COST  SHARE',
+      '  gemini-4-neon-high gemini        10108   104    201.4M     32.7M   8414.1M         0   8648.2M  $2,356.72 100.0%',
+      '  TOTAL                            10108   104    201.4M     32.7M   8414.1M         0   8648.2M  $2,356.72   100%',
+      'Filters: /dashboard-timeline tokens [from:ISO to:ISO | last N hours|days|weeks] (default: last 7 days)'
+    ].join('\n');
+
+    const model = buildDashboardModel('timeline', text, { topic: 'timeline', mode: 'tokens' });
+    expect(model.columns?.bars.length).toBe(2);
+    expect(model.kpis.some(k => k.label === 'Total Tokens' && k.value === '8648.2M')).toBeTrue();
+    expect(model.kpis.some(k => k.label === 'Requests' && k.value === '10108')).toBeTrue();
+    expect(model.kpis.some(k => k.label === 'Cost' && k.value === '$2,356.72')).toBeTrue();
+    expect(model.bars.length).toBe(1);
+    expect(model.bars[0].bars[0].label).toBe('gemini-4-neon-high');
+    expect(model.tables.length).toBe(1);
+    expect(model.tables[0].columns).toEqual([
+      'MODEL', 'PROVIDER', 'REQ', 'CHATS', 'INPUT', 'OUTPUT', 'CACHE R', 'CACHE W', 'TOTAL', 'COST', 'SHARE'
+    ]);
+    expect(model.tables[0].rows.length).toBe(2);
+    expect(model.tables[0].rows[0].cells).toEqual([
+      'gemini-4-neon-high', 'gemini', '10108', '104', '201.4M', '32.7M', '8414.1M', '0', '8648.2M', '$2,356.72', '100.0%'
+    ]);
+    expect(model.tables[0].rows[1].total).toBeTrue();
+  });
+
   it('renders session activity timeline rows cleanly', () => {
     const text = [
       'Timeline · sess-42 · journal coverage: complete',

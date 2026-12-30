@@ -182,7 +182,7 @@ public class KClawAutoConfiguration implements WebSocketConfigurer {
     public KompileCliRunner kompileCliRunner(ObjectMapper objectMapper,
                                              org.springframework.core.env.Environment env) {
         String binary = env.getProperty("kompile.cli.binary-path");
-        long timeoutMs = env.getProperty("kompile.cli.task-timeout-ms", Long.class, 600_000L);
+        long timeoutMs = env.getProperty("kompile.cli.task-timeout-ms", Long.class, 0L);
         String projectRoot = env.getProperty(
                 "kompile.project.root", System.getProperty("user.dir", "."));
         return new KompileCliRunner(

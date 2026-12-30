@@ -161,7 +161,7 @@ public final class ChannelAuthCommand implements Callable<Integer> {
             File workDir = new File(System.getProperty("user.dir", "."));
             Path homeDir = KompileHome.homeDirectory().toPath();
             Path sessionState = homeDir.resolve("kclaw").resolve("harness-channel-sessions.json");
-            KompileCliRunner runner = new KompileCliRunner(MAPPER, null, 600_000L, workDir);
+            KompileCliRunner runner = new KompileCliRunner(MAPPER, null, 0L, workDir);
             try (HarnessChannelExecutor executor = new HarnessChannelExecutor(runner, workDir, sessionState);
                  HarnessChannelService localService = new HarnessChannelService(homeDir, executor)) {
                 return action.run(localService);
@@ -678,7 +678,7 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                     ? Path.of(dataDir)
                     : KompileHome.homeDirectory().toPath();
             Path sessionState = resolvedDataDir.resolve("kclaw").resolve("harness-channel-sessions.json");
-            KompileCliRunner runner = new KompileCliRunner(MAPPER, null, 600_000L, workDir);
+            KompileCliRunner runner = new KompileCliRunner(MAPPER, null, 0L, workDir);
             if (!runner.isAvailable()) {
                 System.err.println("kompile CLI executable/jar not found for harness channel execution.");
                 return 1;

@@ -13,8 +13,22 @@ import java.util.Map;
 /** Browser-facing transport adapter for the authoritative kompile-cli-main chat harness. */
 public interface ChatHarnessClient {
 
+    /** Terminal outcome of a server-initiated background persistent chat turn. */
+    record BackgroundChatResult(String runId, String sessionId, boolean success, String output, String error) { }
+
     /** Start one asynchronous harness turn and return its cancellable run id. */
     String executeChat(AgentChatRequest request, SseEmitter emitter);
+
+    /**
+     * Start one asynchronous persistent harness turn without an initial browser SSE subscriber.
+     * The turn stays live, persistent, and reconnectable in the Web Harness UI via
+     * {@link #activeRun} / {@link #reconnect}.
+     */
+    default String startBackgroundChat(
+            AgentChatRequest request,
+            java.util.function.Consumer<BackgroundChatResult> onComplete) {
+        throw new UnsupportedOperationException("Background persistent chat turns unavailable");
+    }
 
     /** Cancel an exact run owned by this client. */
     boolean cancel(String runId);

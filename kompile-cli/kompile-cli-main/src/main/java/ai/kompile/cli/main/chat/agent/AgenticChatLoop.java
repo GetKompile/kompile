@@ -483,6 +483,15 @@ public class AgenticChatLoop {
             new ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Tracker();
     private volatile int failedEditMandateCorrections;
 
+    // Evidence-carrying completion claim gate (CompletionClaimProvenanceGate): strictly opt-in
+    // so existing suites stay unaffected unless enabled by a harness/caller.
+    private volatile boolean completionClaimGateEnabled;
+    private volatile int completionClaimGateMaxCorrections =
+            ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.DEFAULT_MAX_CORRECTIONS;
+    private final ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.Tracker completionClaimTracker =
+            new ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.Tracker();
+    private volatile int completionClaimCorrections;
+
     // Memory mandate (MemoryResponseMandate): on by default, opt out per project config.
     // Set from the same completion receipts as deflection, so native and provider-run
     // (Claude Code, OpenCode, ...) memory calls both count, and never carry into a new turn.
@@ -746,6 +755,36 @@ public class AgenticChatLoop {
 
     public ai.kompile.cli.main.chat.enforcer.deflection.DeflectionMonitor getDeflectionMonitor() {
         return deflectionMonitor;
+    }
+
+    /**
+     * Enable or disable the deterministic evidence-carrying completion claim gate
+     * ({@link ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate}). Opt-in so
+     * callers control when post-edit verification receipts are required before accepting
+     * affirmative test/build completion claims.
+     */
+    public void setCompletionClaimGateEnabled(boolean enabled) {
+        setCompletionClaimGateEnabled(enabled,
+                ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.DEFAULT_MAX_CORRECTIONS);
+    }
+
+    public void setCompletionClaimGateEnabled(boolean enabled, int maxCorrections) {
+        this.completionClaimGateEnabled = enabled;
+        this.completionClaimGateMaxCorrections = Math.max(0, Math.min(
+                ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.HARD_MAX_CORRECTIONS,
+                maxCorrections));
+    }
+
+    public boolean isCompletionClaimGateEnabled() {
+        return completionClaimGateEnabled;
+    }
+
+    public int getCompletionClaimCorrectionsThisTurn() {
+        return completionClaimCorrections;
+    }
+
+    public ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.Tracker getCompletionClaimTracker() {
+        return completionClaimTracker;
     }
 
     /**
@@ -3452,6 +3491,8 @@ public class AgenticChatLoop {
         }
         failedEditTracker.clear();
         failedEditMandateCorrections = 0;
+        completionClaimTracker.resetForTurn();
+        completionClaimCorrections = 0;
         memoryMandateCorrections = 0;
         memoryMandateActive = memoryMandateApplies();
         if (memoryMandateActive) {
@@ -3798,6 +3839,7 @@ public class AgenticChatLoop {
                         if (finalDecision == TurnTransition.STOP) break;
                         if (finalDecision == TurnTransition.CONTINUE) continue;
                         if (host.resolveFailedEditMandate() == TurnTransition.CONTINUE) continue;
+                        if (host.resolveCompletionClaimGate() == TurnTransition.CONTINUE) continue;
                         if (host.resolveMemoryMandate() == TurnTransition.CONTINUE) continue;
                         if (host.resolveTextOnlyCompletion() == TurnTransition.CONTINUE) continue;
                         break;
@@ -4511,6 +4553,42 @@ public class AgenticChatLoop {
         }
 
         /**
+         * Evidence-carrying completion claim gate (opt-in): if workspace files were modified
+         * this turn and the model asserts passing tests/build without a passing post-edit
+         * verification receipt for the current edit generation, hold the response for a bounded
+         * correction pass.
+         */
+        TurnTransition resolveCompletionClaimGate() {
+                if (!completionClaimGateEnabled || !completionClaimTracker.hasEdits()
+                        || isCancelled() || providerCancelledTurn) {
+                    return TurnTransition.PROCEED;
+                }
+                ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.Assessment assessment =
+                        ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.evaluate(
+                                result.text, completionClaimTracker);
+                if (!assessment.needsEvidence()) {
+                    return TurnTransition.PROCEED;
+                }
+                if (completionClaimCorrections >= completionClaimGateMaxCorrections) {
+                    emitLine(renderer.red("[completion-claim] "
+                            + ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.exhaustedNotice(
+                                    completionClaimGateMaxCorrections, assessment)));
+                    return TurnTransition.PROCEED;
+                }
+                responseHold.discard();
+                fullResponse.setLength(fullResponseLengthBeforeIteration);
+                completionClaimCorrections++;
+                emitLine(renderer.yellow("[completion-claim] unverified claim \""
+                        + assessment.matchedClaimSnippet() + "\" after edit — holding response (correction "
+                        + completionClaimCorrections + "/" + completionClaimGateMaxCorrections + ")"));
+                currentMessage = ai.kompile.cli.main.chat.enforcer.CompletionClaimProvenanceGate.turnEndCorrectionPrompt(
+                        assessment, completionClaimCorrections, completionClaimGateMaxCorrections);
+                pendingToolResults = null;
+                conversationLedger.append(CompactionService.ConversationEntry.user(currentMessage));
+                return TurnTransition.CONTINUE;
+        }
+
+        /**
          * Memory mandate: a final response with no memory call this turn is held, and the
          * agent is told to call memory and answer again (bounded). Vendor routes count the
          * memory calls their own tool loop made, reported through the provider listener.
@@ -5142,6 +5220,11 @@ public class AgenticChatLoop {
             // The provider's own tool gate (OpenCode's guard plugin) opens with it.
             DirectLlmClient client = directLlmClient;
             if (thisTurn && client != null) client.setMemoryToolGate(false);
+        }
+        synchronized (executedDeflectionReceipts) {
+            if (receiptTurn == deflectionReceiptTurn.get()) {
+                completionClaimTracker.observeToolOutcome(name, input, success, workingDirectory);
+            }
         }
         if (deflectionMonitor == null) return;
         synchronized (executedDeflectionReceipts) {

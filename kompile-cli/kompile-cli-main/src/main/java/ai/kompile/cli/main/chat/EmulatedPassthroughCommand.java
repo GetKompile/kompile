@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.chat.SessionChannelInbox;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.UpdateCheckNotifier;
 import ai.kompile.cli.main.chat.agent.AgentFlagOverrides;
@@ -354,6 +356,10 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     // is backgrounded, provider capabilities decide whether follow-ups use native
     // backgrounding/forking or Kompile-managed isolated subprocesses.
     private MessageQueue messageQueue;
+    private volatile String channelInboxSessionId;
+    private volatile AutoCloseable channelInboxWatcher;
+    private final java.util.concurrent.ConcurrentHashMap<String, SessionChannelInbox.Request>
+            pendingInboxResponses = new java.util.concurrent.ConcurrentHashMap<>();
     private boolean autoDequeueEnabled = true;
     private volatile boolean busyInputActive = false;
     private volatile String busyInputBuffer = "";
@@ -649,6 +655,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             }
             metrics.setUsageRecordedListener(() -> samplePassthroughQuota(metrics, true));
             registerManagedSession(sessionId);
+            startChannelInboxWatcher(sessionId, history, metrics);
             restoreResumedSessionTitle(history);
 
             // MCP tool-bridge diagnostics go to the process browser, not the transcript;
@@ -966,6 +973,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             System.err.println("Error initializing terminal: " + e.getMessage());
             return 1;
         } finally {
+            stopChannelInboxWatcher(sessionHistory);
             // Context injection happens before the REPL loop is entered. Restore it
             // here as well so partial terminal/TUI initialization cannot leak files.
             cleanupConfiguredContext();
@@ -8199,6 +8207,13 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         }
         deferredDetachedResponse = null;
         deferredDetachedCancelled = false;
+        Path liveConversationsDir = channelInboxConversationsDir(history);
+        String liveSessionId = channelInboxSessionId != null
+                ? channelInboxSessionId
+                : (sessionIdentity != null ? sessionIdentity.kompileSessionId() : null);
+        CliLiveEventLog.turnStart(liveConversationsDir, liveSessionId, message);
+        String turnReply = "";
+        Throwable turnFailure = null;
         try {
             if (enforcementActive()) {
                 SubprocessAgentRunner turnRunner = isolatedConversationRunner;
@@ -8209,10 +8224,16 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 dispatchEnforced(message, history, metrics, executor);
                 completeDeferredDetachedTask();
             } else {
-                sendToAgent(message, history, metrics);
+                String reply = sendToAgent(message, history, metrics);
+                if (reply != null) turnReply = reply;
             }
             return backgroundSignal.get();
+        } catch (Throwable failure) {
+            turnFailure = failure;
+            throw failure;
         } finally {
+            CliLiveEventLog.turnEnd(liveConversationsDir, liveSessionId);
+            completePendingInboxResponse(liveConversationsDir, liveSessionId, message, turnReply, turnFailure);
             synchronized (dispatchAdmissionLock) {
                 providerTurnBackgroundable = false;
             }
@@ -8231,6 +8252,118 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                     && foregroundPhase != ForegroundPhase.FAILED) {
                 updateStatusLine("idle");
             }
+        }
+    }
+
+    private Path channelInboxConversationsDir(ChatHistory history) {
+        Path transcript = history == null ? null : history.getTranscriptFile();
+        return transcript != null && transcript.getParent() != null
+                ? transcript.getParent()
+                : SessionChannelInbox.defaultConversationsDir();
+    }
+
+    private void startChannelInboxWatcher(String sessionId, ChatHistory history, ChatSessionMetrics metrics) {
+        if (sessionId == null || sessionId.isBlank() || channelInboxWatcher != null) {
+            return;
+        }
+        Path conversationsDir = channelInboxConversationsDir(history);
+        try {
+            SessionChannelInbox.registerListener(conversationsDir, sessionId);
+            this.channelInboxSessionId = sessionId;
+            this.channelInboxWatcher = SessionChannelInbox.watchRequests(
+                    conversationsDir, sessionId,
+                    () -> drainChannelInbox(conversationsDir, sessionId, history, metrics));
+        } catch (IOException ignored) {
+            SessionChannelInbox.unregisterListener(conversationsDir, sessionId);
+            this.channelInboxSessionId = null;
+        }
+    }
+
+    private void stopChannelInboxWatcher(ChatHistory history) {
+        AutoCloseable watcher = this.channelInboxWatcher;
+        this.channelInboxWatcher = null;
+        String activeSessionId = this.channelInboxSessionId;
+        this.channelInboxSessionId = null;
+        if (watcher != null) {
+            try {
+                watcher.close();
+            } catch (Exception ignored) {
+                // Best effort during shutdown.
+            }
+        }
+        if (activeSessionId == null || activeSessionId.isBlank()) {
+            return;
+        }
+        Path conversationsDir = channelInboxConversationsDir(history);
+        SessionChannelInbox.unregisterListener(conversationsDir, activeSessionId);
+        for (SessionChannelInbox.Request pending : pendingInboxResponses.values()) {
+            try {
+                SessionChannelInbox.writeResponse(
+                        conversationsDir, activeSessionId, pending.requestId(),
+                        false, "", "Interactive chat session stopped before handling message.");
+            } catch (IOException ignored) {
+                // Best effort during shutdown.
+            }
+        }
+        pendingInboxResponses.clear();
+    }
+
+    private void drainChannelInbox(
+            Path conversationsDir, String activeSessionId, ChatHistory history, ChatSessionMetrics metrics) {
+        if (shutdownSignal.get() || activeSessionId == null || activeSessionId.isBlank()) {
+            return;
+        }
+        List<SessionChannelInbox.Request> claimed =
+                SessionChannelInbox.claimPendingRequests(conversationsDir, activeSessionId);
+        for (SessionChannelInbox.Request req : claimed) {
+            String raw = req.prompt() == null ? "" : req.prompt().trim();
+            if (raw.isEmpty()) {
+                if (req.expectsResponse()) {
+                    try {
+                        SessionChannelInbox.writeResponse(
+                                conversationsDir, activeSessionId, req.requestId(), true, "", null);
+                    } catch (IOException ignored) {}
+                } else {
+                    SessionChannelInbox.completeFireAndForget(conversationsDir, activeSessionId, req.requestId());
+                }
+                continue;
+            }
+            String message = req.isWebSource() ? raw : "[" + req.source() + "] " + raw;
+            if (!req.expectsResponse()) {
+                SessionChannelInbox.completeFireAndForget(conversationsDir, activeSessionId, req.requestId());
+            } else {
+                pendingInboxResponses.put(message, req);
+            }
+            boolean dispatched = admitUserMessage(message, history, metrics);
+            if (!dispatched && tui != null) {
+                tui.showAlert(renderer.cyan("  ↻ " + (req.isWebSource() ? "Web" : req.source())
+                        + " message queued: " + ai.kompile.utils.StringUtils.truncate(raw, 80)));
+            }
+        }
+    }
+
+    private void completePendingInboxResponse(
+            Path conversationsDir, String activeSessionId, String message, String reply, Throwable failure) {
+        if (message == null || activeSessionId == null || activeSessionId.isBlank()) {
+            return;
+        }
+        SessionChannelInbox.Request req = pendingInboxResponses.remove(message);
+        if (req == null) {
+            return;
+        }
+        try {
+            if (failure != null) {
+                String error = failure.getMessage() == null
+                        ? failure.getClass().getSimpleName() : failure.getMessage();
+                SessionChannelInbox.writeResponse(
+                        conversationsDir, activeSessionId, req.requestId(), false, "", error);
+            } else {
+                SessionChannelInbox.writeResponse(
+                        conversationsDir, activeSessionId, req.requestId(),
+                        true, reply == null ? "" : reply, null);
+            }
+        } catch (IOException ignored) {
+            // Best-effort reply delivery.
         }
     }
 

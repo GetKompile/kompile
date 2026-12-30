@@ -91,6 +91,7 @@
       <a *ngIf="!item.externalUrl"
          mat-tab-link
          [routerLink]="item.route"
+         [queryParams]="item.queryParams"
          routerLinkActive="active"
          [routerLinkActiveOptions]="item.exact ? exactMatch : prefixMatch"
          [class.fact-sheets-tab]="item.activeJobsBadge">
@@ -132,6 +133,7 @@
         <a *ngIf="!item.externalUrl"
            class="mobile-bottom-link"
            [routerLink]="item.route"
+           [queryParams]="item.queryParams"
            routerLinkActive="active"
            [routerLinkActiveOptions]="item.exact ? exactMatch : prefixMatch">
           <span class="mobile-nav-icon-wrap">
@@ -234,7 +236,7 @@
         <span class="mobile-nav-label">More</span>
       </button>
       <mat-menu #mobileMoreMenu="matMenu" yPosition="above" class="mobile-more-menu">
-        <button mat-menu-item *ngFor="let item of secondaryNavItems; trackBy: trackByNavItem" (click)="navigateFromMobileMore(item.route, item.externalUrl)">
+        <button mat-menu-item *ngFor="let item of secondaryNavItems; trackBy: trackByNavItem" (click)="navigateFromMobileMore(item.route, item.externalUrl, item.queryParams)">
           <mat-icon>{{ item.icon || 'tab' }}</mat-icon>
           <span>{{ item.label }}</span>
           <span class="mobile-more-badge" *ngIf="item.activeJobsBadge && activeJobsCount > 0">({{ activeJobsCount }})</span>
@@ -252,6 +254,7 @@
         <a *ngFor="let item of mobilePrimaryNavItems; trackBy: trackByNavItem"
            class="mobile-bottom-link"
            [routerLink]="item.route"
+           [queryParams]="item.queryParams"
            routerLinkActive="active"
            [routerLinkActiveOptions]="item.exact ? exactMatch : prefixMatch">
           <span class="mobile-nav-icon-wrap">
@@ -285,7 +288,7 @@
         </button>
         <mat-menu #fallbackMobileMoreMenu="matMenu" yPosition="above" class="mobile-more-menu">
           <button mat-menu-item *ngFor="let item of mobileOverflowNavItems; trackBy: trackByNavItem"
-                  (click)="navigateFromMobileMore(item.route, item.externalUrl)">
+                  (click)="navigateFromMobileMore(item.route, item.externalUrl, item.queryParams)">
             <mat-icon>{{ item.icon || 'tab' }}</mat-icon>
             <span>{{ item.label }}</span>
             <mat-icon *ngIf="item.externalUrl" style="font-size: 14px; width: 14px; height: 14px; margin-left: 6px; opacity: 0.7;">open_in_new</mat-icon>

@@ -40,8 +40,9 @@ public enum EvalCategory {
             "Multi-hop reasoning, symbolic/logic verification, architecture planning, math, and root-cause analysis",
             List.of("reason", "planning", "plan", "architect", "architecture", "math", "logic",
                     "graph", "symbolic", "multihop", "multi-hop", "verification", "incident-response",
-                    "incident_response", "hotpotqa", "musique", "2wikimultihop"),
-            List.of("multihop", "core")
+                    "incident_response", "hotpotqa", "musique", "2wikimultihop",
+                    "security", "mcp-guardrail-safety", "agentdojo", "stepshield", "mcp-poisoning"),
+            List.of("multihop", "core", "security")
     ),
     GROUNDING(
             "grounding",
@@ -99,6 +100,16 @@ public enum EvalCategory {
             "Latency-sensitive streaming chat, high tok/s serving goodput, fast summarization, and high-concurrency workloads",
             List.of("speed", "latency", "fast", "serving", "tok/s", "tok-s", "goodput", "ttft", "tpot"),
             List.of("throughput")
+    ),
+    PERSONA(
+            "persona",
+            "Character Persona & Voice Fidelity",
+            "AI character voice fidelity, multi-turn consistency, action alignment, contrastive style intensity, state/faction continuity, epistemic boundaries, psychometrics, noticing, and persona-grounded safety",
+            List.of("character", "roleplay", "persona-bench", "personagym", "persona-gym", "persona-eval",
+                    "personaclr", "persona-clr", "persona-simulator", "deepeval-persona", "persona-safety",
+                    "timechara", "incharacter", "goose-test", "noticing-bench", "swaybench", "quant-sycophancy",
+                    "voice-fidelity", "npc", "ooc", "sycophancy"),
+            List.of("persona")
     ),
     GENERAL(
             "general",
@@ -224,6 +235,12 @@ public enum EvalCategory {
                 || lower.contains("symbolic") || lower.contains("verif")) {
             return REASONING;
         }
+        if (lower.contains("persona") || lower.contains("roleplay") || lower.contains("character")
+                || lower.contains("sycophancy") || lower.contains("voice-fidelity")
+                || lower.contains("timechara") || lower.contains("incharacter")
+                || lower.contains("goose-test") || lower.contains("swaybench")) {
+            return PERSONA;
+        }
         if (lower.contains("rag") || lower.contains("halu") || lower.contains("retriev")
                 || lower.contains("ground") || lower.contains("qa") || lower.contains("research")
                 || lower.contains("reading")) {
@@ -250,11 +267,12 @@ public enum EvalCategory {
 
         return switch (f) {
             case "throughput" -> THROUGHPUT;
+            case "persona" -> PERSONA;
             case "long-context" -> LONG_CONTEXT;
             case "computer-use" -> COMPUTER_USE;
             case "memory" -> MEMORY;
             case "officeqa", "legal" -> STRUCTURED_DATA;
-            case "multihop" -> REASONING;
+            case "multihop", "security" -> REASONING;
             case "ragbench", "reading" -> GROUNDING;
             case "multilingual" -> MULTILINGUAL;
             default -> {

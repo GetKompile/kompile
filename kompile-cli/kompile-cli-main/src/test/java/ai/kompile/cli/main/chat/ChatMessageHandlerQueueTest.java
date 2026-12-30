@@ -2368,6 +2368,92 @@ class ChatMessageHandlerQueueTest {
     }
 
     @Test
+    void webInboxEnqueueQueuesCleanPromptIntoVisibleMessageQueueWhenBusyAndDrainsFifo() throws Exception {
+        CountDownLatch firstTurnStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirstTurn = new CountDownLatch(1);
+        List<String> receivedBodies = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/", exchange -> {
+            if (skipUtilityRequest(exchange)) return;
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            receivedBodies.add(body);
+            if (receivedBodies.size() == 1) {
+                firstTurnStarted.countDown();
+                try {
+                    releaseFirstTurn.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            byte[] response = ("data: {\"choices\":[{\"delta\":{\"content\":\"reply-"
+                    + receivedBodies.size() + "\"},\"finish_reason\":null}]}\n\n"
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, response.length);
+            try (java.io.OutputStream out = exchange.getResponseBody()) {
+                out.write(response);
+            }
+            exchange.close();
+        });
+        server.start();
+
+        String sessionId = "web-inbox-queue-" + System.nanoTime();
+        try (ChatUiSession ui = new ChatUiSession(); var ignored = ui.bind()) {
+            ChatRepl repl = new ChatRepl(
+                    null, null, sessionId, false, "default", false,
+                    new ChatConfig("custom", null, "web-inbox-test",
+                            "http://127.0.0.1:" + server.getAddress().getPort()));
+            ChatMessageHandler handler = field(repl, "messageHandler", ChatMessageHandler.class);
+            BackgroundProcessManager processes = field(repl, "processManager", BackgroundProcessManager.class);
+            ChatHistory history = field(repl, "chatHistory", ChatHistory.class);
+            MessageQueue queue = field(repl, "messageQueue", MessageQueue.class);
+            try {
+                field(repl, "agenticLoop", AgenticChatLoop.class).setPerformanceHarness(null);
+                history.open("(local)", "default", false);
+                handler.startAcceptingExternalMessages();
+                Path conversationsDir = history.getTranscriptFile().getParent();
+
+                // Start a live turn in the CLI so it is busy.
+                String firstReqId = SessionChannelInbox.enqueue(
+                        conversationsDir, sessionId, SessionChannelInbox.SOURCE_WEB, "first live web turn");
+                assertNotNull(firstReqId);
+                assertTrue(firstTurnStarted.await(5, TimeUnit.SECONDS), "First web inbox turn must start in idle CLI");
+
+                // Enqueue a second message from Web Harness while the CLI is busy.
+                String secondReqId = SessionChannelInbox.enqueue(
+                        conversationsDir, sessionId, SessionChannelInbox.SOURCE_WEB, "queued behind active turn");
+                assertNotNull(secondReqId);
+
+                long deadline = System.currentTimeMillis() + 5_000;
+                while (System.currentTimeMillis() < deadline
+                        && queue.getAll().stream().noneMatch(m -> "queued behind active turn".equals(m.getContent()))) {
+                    Thread.sleep(25);
+                }
+                assertTrue(queue.getAll().stream().anyMatch(m -> "queued behind active turn".equals(m.getContent())),
+                        "Busy live CLI must enqueue web messages directly into its visible MessageQueue: " + queue.getAll());
+
+                // Release the first turn; the queued message must auto-dequeue and run cleanly without [web] prefix.
+                releaseFirstTurn.countDown();
+                deadline = System.currentTimeMillis() + 5_000;
+                while (System.currentTimeMillis() < deadline && receivedBodies.size() < 2) {
+                    Thread.sleep(25);
+                }
+                assertEquals(2, receivedBodies.size(), "Queued web message must auto-dequeue after first turn completes");
+                assertTrue(receivedBodies.get(0).contains("first live web turn"));
+                assertFalse(receivedBodies.get(0).contains("[web]"), "Web user messages must not be prefixed with [web]");
+                assertTrue(receivedBodies.get(1).contains("queued behind active turn"));
+                assertFalse(receivedBodies.get(1).contains("[web]"), "Queued web messages must not be prefixed with [web]");
+            } finally {
+                releaseFirstTurn.countDown();
+                handler.shutdown();
+                processes.close();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void queuedEventsReachTheAgentTogetherInOneTurn() throws Exception {
         List<ai.kompile.cli.main.chat.render.ChatDisplayBlock> notifications = new CopyOnWriteArrayList<>();
         try (ChatUiSession ui = new ChatUiSession(); var ignored = ui.bind();

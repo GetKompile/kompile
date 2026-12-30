@@ -60,7 +60,11 @@
         <button mat-stroked-button type="button" data-testid="cost-preset-overview"
                 [color]="!costQuota && !costBy ? 'primary' : undefined"
                 [class.chip-active]="!costQuota && !costBy"
-                (click)="applyCostPreset('overview')">Overview (24h)</button>
+                (click)="applyCostPreset('overview')">Overview (7d)</button>
+        <button mat-stroked-button type="button" data-testid="cost-preset-by-day"
+                [color]="!costQuota && costBy === 'day' ? 'primary' : undefined"
+                [class.chip-active]="!costQuota && costBy === 'day'"
+                (click)="applyCostPreset('by-day')">Tokens by day (7d)</button>
         <button mat-stroked-button type="button" data-testid="cost-preset-quota-sessions"
                 [color]="costQuota && !costBy ? 'primary' : undefined"
                 [class.chip-active]="costQuota && !costBy"
@@ -118,7 +122,7 @@
           <mat-checkbox name="costQuota" data-testid="cost-quota"
                         [(ngModel)]="costQuota" (change)="runCostQuery()">Quota report</mat-checkbox>
           <mat-checkbox name="costAllProjects" data-testid="cost-all-projects"
-                        [(ngModel)]="costAllProjects" (change)="runCostQuery()">All projects</mat-checkbox>
+                        [(ngModel)]="costAllProjects" (change)="onCostAllProjectsChange()">All projects</mat-checkbox>
         </div>
       </form>
 
@@ -149,14 +153,19 @@
         </div>
       </details>
 
-      <section class="usage-card" data-testid="vendor-usage-card">
+      <section *ngIf="costTrendLoading || costTrendCharts.length || costTrendError"
+               class="cost-card" data-testid="cost-trends-card">
         <div class="card-head-inline">
-          <h2>Vendor Account Allowance (<code>/usage</code>)</h2>
-          <button mat-button type="button" (click)="runUsageQuery()" [disabled]="usageLoading">Refresh</button>
+          <h2>Usage Trends Over Time (<code>{{ costTrendCommand || '/cost 7d --by day' }}</code>)</h2>
+          <span *ngIf="costReadAt" class="insights-meta">Read at {{ costReadAt | date:'HH:mm:ss' }}</span>
         </div>
-        <mat-progress-bar *ngIf="usageLoading" mode="indeterminate"></mat-progress-bar>
-        <p *ngIf="usageError" class="insights-error" role="alert">{{ usageError }}</p>
-        <pre *ngIf="usageResult?.ok && usageResult?.text" class="report-text usage-text">{{ usageResult!.text }}</pre>
+        <mat-progress-bar *ngIf="costTrendLoading" mode="indeterminate"></mat-progress-bar>
+        <p *ngIf="costTrendError" class="insights-error" role="alert">{{ costTrendError }}</p>
+        <div *ngIf="costTrendCharts.length" class="cost-trends-grid" data-testid="cost-trends-grid">
+          <div *ngFor="let chart of costTrendCharts" class="cost-trend-panel">
+            <app-tool-call-chart [chart]="chart"></app-tool-call-chart>
+          </div>
+        </div>
       </section>
 
       <section class="cost-card" data-testid="cost-report-card">
@@ -167,6 +176,16 @@
         <mat-progress-bar *ngIf="costLoading" mode="indeterminate"></mat-progress-bar>
         <p *ngIf="costError" class="insights-error" role="alert">{{ costError }}</p>
         <app-cost-report *ngIf="costResult?.ok && costResult?.text" [text]="costResult!.text"></app-cost-report>
+      </section>
+
+      <section class="usage-card" data-testid="vendor-usage-card">
+        <div class="card-head-inline">
+          <h2>Vendor Account Allowance (<code>/usage</code>)</h2>
+          <button mat-button type="button" (click)="runUsageQuery()" [disabled]="usageLoading">Refresh</button>
+        </div>
+        <mat-progress-bar *ngIf="usageLoading" mode="indeterminate"></mat-progress-bar>
+        <p *ngIf="usageError" class="insights-error" role="alert">{{ usageError }}</p>
+        <pre *ngIf="usageResult?.ok && usageResult?.text" class="report-text usage-text">{{ usageResult!.text }}</pre>
       </section>
     </ng-container>
 

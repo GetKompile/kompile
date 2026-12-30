@@ -691,7 +691,13 @@ public class ChatMessageHandler {
         List<SessionChannelInbox.Request> claimed =
                 SessionChannelInbox.claimPendingRequests(conversationsDir, sessionId);
         for (SessionChannelInbox.Request req : claimed) {
-            String formatted = "[" + req.source() + "] " + req.prompt();
+            if (req.isWebSource() && !req.expectsResponse()) {
+                handleWebInboxRequest(conversationsDir, req);
+                continue;
+            }
+            String formatted = req.isWebSource()
+                    ? req.prompt()
+                    : "[" + req.source() + "] " + req.prompt();
             PendingChannelRequest item = new PendingChannelRequest(req, formatted);
             synchronized (turnDispatchLock) {
                 if (!acceptingExternalMessages.get()) {
@@ -712,6 +718,55 @@ public class ChatMessageHandler {
                 }
             }
         }
+    }
+
+    /**
+     * Accepts a fire-and-forget user message sent from the Web Harness into this live CLI session.
+     * When a turn is active or messages are already queued, it enters the session's visible
+     * {@link MessageQueue} so it drains in FIFO order alongside terminal input; when idle, it
+     * dispatches immediately in this existing chat instance.
+     */
+    private void handleWebInboxRequest(Path conversationsDir, SessionChannelInbox.Request req) {
+        SessionChannelInbox.completeFireAndForget(conversationsDir, sessionId, req.requestId());
+        String prompt = req.prompt() == null ? "" : req.prompt().trim();
+        if (prompt.isEmpty()) {
+            return;
+        }
+        boolean triggerIdleQueueDrain = false;
+        synchronized (turnDispatchLock) {
+            if (!acceptingExternalMessages.get() || !acceptingDispatches.get()) {
+                return;
+            }
+            if (repl.isLlmBusy() || !messageQueue.isEmpty()) {
+                MessageQueue.QueuedMessage queued = messageQueue.enqueue(prompt);
+                if (queued != null) {
+                    sessionMetrics.recordMessageQueued();
+                    ChatCompleter.showNotice(renderer.cyan(
+                            "  ↻ Web message queued: " + StringUtils.truncate(prompt, 80)));
+                    repl.requestStatusRedraw();
+                }
+                triggerIdleQueueDrain = !repl.isLlmBusy();
+            } else {
+                dispatchWebInboxTurn(conversationsDir, prompt);
+            }
+        }
+        if (triggerIdleQueueDrain) {
+            repl.dispatchQueuedMessageAfterTurnRelease();
+        }
+    }
+
+    private void dispatchWebInboxTurn(Path conversationsDir, String prompt) {
+        ChatCompleter.showAlert(renderer.cyan(
+                "  ✉ [web] " + StringUtils.truncate(prompt, 100)));
+        ChatCompleter.printAbove("kompile> " + prompt);
+        CliLiveEventLog.turnStart(conversationsDir, sessionId, prompt);
+        dispatchTurn(prompt, () -> {
+            try {
+                handleAcceptedChatMessage(prompt);
+            } finally {
+                CliLiveEventLog.turnEnd(conversationsDir, sessionId);
+            }
+        }, "standard-chat-web-inbox");
     }
 
     private boolean dispatchPendingChannelInboxAfterTurnRelease() {

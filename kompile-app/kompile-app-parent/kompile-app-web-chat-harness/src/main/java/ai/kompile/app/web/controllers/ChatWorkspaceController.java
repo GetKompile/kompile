@@ -3,6 +3,7 @@ package ai.kompile.app.web.controllers;
 import ai.kompile.cli.common.ChatWorkspaceStore;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.chat.SessionChannelInbox;
 import ai.kompile.cli.common.chat.aggregate.ChatTranscriptRetention;
 import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
@@ -179,15 +180,29 @@ public class ChatWorkspaceController {
 
     public record RichTranscript(String sessionId, List<RichTurn> turns, int totalTurns, int startIndex,
                                  boolean hasMore, boolean externallyActive, String activeReason,
-                                 String fingerprint, ChatMetadata metadata) {
+                                 String fingerprint, ChatMetadata metadata,
+                                 boolean liveCliAcceptingInput, List<String> liveQueuedMessages) {
         public RichTranscript(String sessionId, List<RichTurn> turns, int totalTurns, int startIndex,
                               boolean hasMore, boolean externallyActive, String activeReason, String fingerprint) {
-            this(sessionId, turns, totalTurns, startIndex, hasMore, externallyActive, activeReason, fingerprint, null);
+            this(sessionId, turns, totalTurns, startIndex, hasMore, externallyActive, activeReason, fingerprint,
+                    null, false, List.of());
+        }
+        public RichTranscript(String sessionId, List<RichTurn> turns, int totalTurns, int startIndex,
+                              boolean hasMore, boolean externallyActive, String activeReason, String fingerprint,
+                              ChatMetadata metadata) {
+            this(sessionId, turns, totalTurns, startIndex, hasMore, externallyActive, activeReason, fingerprint,
+                    metadata, false, List.of());
         }
     }
 
     public record TranscriptStatus(String sessionId, String source, String fingerprint,
-                                   long lastModifiedMillis, boolean externallyActive, String activeReason) { }
+                                   long lastModifiedMillis, boolean externallyActive, String activeReason,
+                                   boolean liveCliAcceptingInput, List<String> liveQueuedMessages) {
+        public TranscriptStatus(String sessionId, String source, String fingerprint,
+                                long lastModifiedMillis, boolean externallyActive, String activeReason) {
+            this(sessionId, source, fingerprint, lastModifiedMillis, externallyActive, activeReason, false, List.of());
+        }
+    }
 
     public record PeerSource(String name, String address, String hostname,
                              boolean inboundOnly, boolean reciprocal, boolean allowChats) { }
@@ -1699,6 +1714,26 @@ public class ChatWorkspaceController {
                 int runningProcs = Math.max(
                         ChatTranscriptRetention.runningProcessCountForSession(kompileHome, directory, reference.id()),
                         ChatTranscriptRetention.runningProcessCountForSession(kompileHome, directory, reference.nativeSessionId()));
+                boolean liveCliAccepting = SessionChannelInbox.isLiveListener(
+                        transcripts.conversationsDirectory(), reference.id())
+                        || SessionChannelInbox.isLiveListener(
+                                transcripts.conversationsDirectory(), reference.nativeSessionId());
+                String liveQueueId = SessionChannelInbox.isLiveListener(
+                        transcripts.conversationsDirectory(), reference.id())
+                        ? reference.id()
+                        : reference.nativeSessionId();
+                SessionChannelInbox.LiveQueueSnapshot queueSnap = SessionChannelInbox.readLiveQueueSnapshot(
+                        kompileHome, transcripts.conversationsDirectory(), liveQueueId);
+                if (liveCliAccepting) {
+                    active = true;
+                    token = token + "|ci:1";
+                    if (reason == null || reason.isBlank()) {
+                        reason = "CLI active";
+                    }
+                }
+                if (!queueSnap.fingerprint().isEmpty()) {
+                    token = token + "|q:" + queueSnap.fingerprint();
+                }
                 if (activeWeb) {
                     active = true;
                     token = token + "|w:1";
@@ -1708,40 +1743,51 @@ public class ChatWorkspaceController {
                     token = token + "|p:" + runningProcs;
                 }
                 reason = combineActiveReason(reason, activeWeb, runningProcs);
-                return new TranscriptStatus(reference.id(), reference.nativeSource(), token, lastMod, active, reason);
+                return new TranscriptStatus(reference.id(), reference.nativeSource(), token, lastMod, active, reason,
+                        liveCliAccepting, queueSnap.messages());
             }
             String id = reference != null ? reference.id() : transcripts.resolveSessionId(directory, sessionId);
             if (id.startsWith("subagent-")) {
                 throw new IllegalArgumentException("Select a top-level chat session");
             }
             boolean activeWeb = activeWebIds.contains(id) || activeWebIds.contains(sessionId);
+            boolean liveCliAccepting = SessionChannelInbox.isLiveListener(transcripts.conversationsDirectory(), id);
+            SessionChannelInbox.LiveQueueSnapshot queueSnap = SessionChannelInbox.readLiveQueueSnapshot(
+                    kompileHome, transcripts.conversationsDirectory(), id);
             int runningProcs = ChatTranscriptRetention.runningProcessCountForSession(kompileHome, directory, id);
             Optional<SessionLiveState> liveOpt = transcripts.sessionLiveState(id);
             if (liveOpt.isPresent()) {
                 SessionLiveState live = liveOpt.get();
                 boolean active = live.active()
+                        || liveCliAccepting
                         || activeWeb
                         || runningProcs > 0
                         || (live.lastModifiedMillis() > 0L && (now - live.lastModifiedMillis()) < EXTERNAL_ACTIVE_WINDOW_MS);
                 String reason = live.activeReason();
                 if (active && (reason == null || reason.isBlank()) && !activeWeb && runningProcs == 0) {
-                    reason = "Updating from CLI";
+                    reason = liveCliAccepting ? "CLI active" : "Updating from CLI";
                 }
                 reason = combineActiveReason(reason, activeWeb, runningProcs);
                 String token = "k:" + live.token()
+                        + (liveCliAccepting ? "|ci:1" : "")
+                        + (!queueSnap.fingerprint().isEmpty() ? "|q:" + queueSnap.fingerprint() : "")
                         + (activeWeb ? "|w:1" : "")
                         + (runningProcs > 0 ? "|p:" + runningProcs : "");
                 return new TranscriptStatus(id, "kompile", token,
-                        live.lastModifiedMillis(), active, reason);
+                        live.lastModifiedMillis(), active, reason, liveCliAccepting, queueSnap.messages());
             }
-            boolean liveCli = ChatTranscriptRetention.isLiveCliSession(transcripts.conversationsDirectory(), id);
+            boolean liveCli = liveCliAccepting
+                    || ChatTranscriptRetention.isLiveCliSession(transcripts.conversationsDirectory(), id);
             boolean active = liveCli || activeWeb || runningProcs > 0;
             String baseReason = liveCli ? "CLI active" : null;
             String reason = combineActiveReason(baseReason, activeWeb, runningProcs);
             String token = "k:missing"
+                    + (liveCliAccepting ? "|ci:1" : "")
+                    + (!queueSnap.fingerprint().isEmpty() ? "|q:" + queueSnap.fingerprint() : "")
                     + (activeWeb ? "|w:1" : "")
                     + (runningProcs > 0 ? "|p:" + runningProcs : "");
-            return new TranscriptStatus(id, "kompile", token, 0L, active, reason);
+            return new TranscriptStatus(id, "kompile", token, 0L, active, reason,
+                    liveCliAccepting, queueSnap.messages());
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }
@@ -1890,8 +1936,12 @@ public class ChatWorkspaceController {
         boolean active = status != null && status.externallyActive();
         String reason = status != null ? status.activeReason() : null;
         String fingerprint = status != null ? status.fingerprint() : null;
+        boolean liveCliAccepting = status != null && status.liveCliAcceptingInput();
+        List<String> liveQueued = status != null && status.liveQueuedMessages() != null
+                ? status.liveQueuedMessages() : List.of();
         if (limit == null && before == null) {
-            return new RichTranscript(sessionId, allTurns, total, 0, false, active, reason, fingerprint, metadata);
+            return new RichTranscript(sessionId, allTurns, total, 0, false, active, reason, fingerprint, metadata,
+                    liveCliAccepting, liveQueued);
         }
         if (limit != null && limit < 1) {
             throw new IllegalArgumentException("limit must be positive");
@@ -1903,7 +1953,8 @@ public class ChatWorkspaceController {
         int pageSize = limit == null ? DEFAULT_TRANSCRIPT_PAGE_LIMIT : Math.min(limit, MAX_TRANSCRIPT_PAGE_LIMIT);
         int start = Math.max(0, end - pageSize);
         List<RichTurn> page = start >= end ? List.of() : List.copyOf(allTurns.subList(start, end));
-        return new RichTranscript(sessionId, page, total, start, start > 0, active, reason, fingerprint, metadata);
+        return new RichTranscript(sessionId, page, total, start, start > 0, active, reason, fingerprint, metadata,
+                liveCliAccepting, liveQueued);
     }
 
     private List<RichTurn> readRichTurnsWithRemoteFallback(String id) throws IOException {

@@ -107,4 +107,25 @@ class KompileCliRunnerTest {
         assertEquals("ok", result.output());
         assertEquals("private channel prompt", Files.readString(tempDir.resolve("captured-prompt.txt")));
     }
+
+    @Test
+    void zeroTimeoutRunsWithoutTimingOut() throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
+        Path script = tempDir.resolve("fake-kompile-unlimited");
+        Files.writeString(script, """
+                #!/bin/sh
+                cat >/dev/null
+                printf '%s\n' '{"type":"result","text":"completed without timeout","exit":0}'
+                """);
+        Files.setPosixFilePermissions(script, Set.of(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE));
+        KompileCliRunner runner = new KompileCliRunner(mapper, script.toString(), 0L, tempDir.toFile());
+
+        KompileCliRunner.Result result = runner.run("long running task", null);
+
+        assertTrue(result.success(), result.error());
+        assertEquals("completed without timeout", result.output());
+    }
 }

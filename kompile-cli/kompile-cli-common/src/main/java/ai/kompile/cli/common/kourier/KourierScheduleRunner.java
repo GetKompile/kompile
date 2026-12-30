@@ -60,7 +60,7 @@ public final class KourierScheduleRunner implements AutoCloseable {
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final long TICK_INTERVAL_SECONDS = 15L;
     private static final long INITIAL_DELAY_SECONDS = 10L;
-    private static final int DEFAULT_HEADLESS_TIMEOUT_SECONDS = 600;
+    private static final int DEFAULT_HEADLESS_TIMEOUT_SECONDS = 0;
     private static final int MAX_CONCURRENT_WAKEUPS = 3;
 
     public record HeadlessTurnRequest(
@@ -601,14 +601,17 @@ public final class KourierScheduleRunner implements AutoCloseable {
             Thread outReader = drainAsync(process.getInputStream(), stdout);
             Thread errReader = drainAsync(process.getErrorStream(), stderr);
 
-            long waitSeconds = Math.max(30L, req.timeoutSeconds() > 0 ? req.timeoutSeconds() + 20L : 620L);
-            boolean finished;
             try {
-                finished = process.waitFor(waitSeconds, TimeUnit.SECONDS);
-                if (!finished) {
-                    process.destroyForcibly();
-                    return new HeadlessTurnResult(false, -1, null,
-                            "Timed out waiting for scheduled chat turn after " + waitSeconds + "s");
+                if (req.timeoutSeconds() > 0) {
+                    long waitSeconds = Math.max(30L, req.timeoutSeconds() + 20L);
+                    boolean finished = process.waitFor(waitSeconds, TimeUnit.SECONDS);
+                    if (!finished) {
+                        process.destroyForcibly();
+                        return new HeadlessTurnResult(false, -1, null,
+                                "Timed out waiting for scheduled chat turn after " + waitSeconds + "s");
+                    }
+                } else {
+                    process.waitFor();
                 }
                 outReader.join(2_000);
                 errReader.join(2_000);

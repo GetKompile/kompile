@@ -7,6 +7,7 @@ package ai.kompile.app.services.agent;
 import ai.kompile.app.web.dto.AgentChatRequest;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.chat.SessionChannelInbox;
 import ai.kompile.cli.common.util.KompileCliLauncher;
 import ai.kompile.core.llm.StructuredChatLanguageModel;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -69,6 +70,8 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private static final int DEFAULT_MAX_CONCURRENT_RUNS = 1;
     private static final int MAX_ALLOWED_CONCURRENT_RUNS = 8;
     private static final int MAX_QUEUED_RUNS = 2;
+    private static final int MAX_BACKGROUND_CONCURRENT_RUNS = 8;
+    private static final int MAX_BACKGROUND_QUEUED_RUNS = 128;
     private static final int MAX_TIMEOUT_SECONDS = 1_800;
     private static final int DEFAULT_TIMEOUT_SECONDS = 300;
     private static final int TIMEOUT_GRACE_SECONDS = 15;
@@ -109,6 +112,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private final LauncherResolver launcherResolver;
     private final ProcessStarter processStarter;
     private final ThreadPoolExecutor runExecutor;
+    private final ThreadPoolExecutor backgroundRunExecutor = newBackgroundRunExecutor();
     private final ScheduledExecutorService scheduler;
     private final FolderContextResolver folderContextResolver;
     private final Map<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
@@ -173,8 +177,22 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
 
     @Override
     public String executeChat(AgentChatRequest request, SseEmitter emitter) {
+        return startChat(request, emitter, null);
+    }
+
+    @Override
+    public String startBackgroundChat(
+            AgentChatRequest request,
+            Consumer<BackgroundChatResult> onComplete) {
+        return startChat(request, null, onComplete);
+    }
+
+    private String startChat(
+            AgentChatRequest request,
+            SseEmitter emitter,
+            Consumer<BackgroundChatResult> onComplete) {
         String runId = request != null && request.getRunId() != null ? request.getRunId() : "harness-" + UUID.randomUUID();
-        SseEventSink sink = new SseEventSink(emitter);
+        SseEventSink sink = emitter != null ? new SseEventSink(emitter) : null;
         Path workDir;
         try {
             validateRequest(request);
@@ -184,21 +202,54 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 throw new IllegalArgumentException("Invalid message boundary");
             workDir = resolveWorkingDirectory(request.getWorkingDirectory());
         } catch (Exception invalid) {
-            emitStandaloneError(sink, invalid.getMessage());
-            return runId;
+            if (sink != null) {
+                emitStandaloneError(sink, invalid.getMessage());
+                return runId;
+            }
+            if (invalid instanceof IllegalArgumentException iae) throw iae;
+            throw new IllegalArgumentException(invalid.getMessage(), invalid);
+        }
+
+        String browserId = browserSessionId(request);
+        String harnessId;
+        try {
+            harnessId = harnessSessionId(workDir, browserId);
+        } catch (Exception invalid) {
+            if (sink != null) {
+                emitStandaloneError(sink, invalid.getMessage());
+                return runId;
+            }
+            if (invalid instanceof IllegalArgumentException iae) throw iae;
+            throw new IllegalArgumentException(invalid.getMessage(), invalid);
+        }
+
+        // Interactive browser turn: if this chat already has a live web harness run or a live
+        // interactive CLI session open, queue the message directly into that existing instance
+        // instead of spawning a competing subprocess against the same session transcript.
+        if (sink != null && onComplete == null) {
+            String routedRunId = tryRouteToExistingLiveSession(request, workDir, browserId, harnessId, runId, sink);
+            if (routedRunId != null) {
+                return routedRunId;
+            }
         }
 
         HarnessReplayBuffer replay = new HarnessReplayBuffer(mapper);
         if (replays.putIfAbsent(runId, replay) != null) {
-            emitStandaloneError(sink, "This run identity was already submitted; reconnect it instead");
-            return runId;
+            if (sink != null) {
+                emitStandaloneError(sink, "This run identity was already submitted; reconnect it instead");
+                return runId;
+            }
+            throw new IllegalStateException("This run identity was already submitted; reconnect it instead");
         }
-        attachReplay(replay, 0, emitter);
-        ActiveRun run = new ActiveRun(runId, "", null, replay);
-        run.browserSessionId = browserSessionId(request);
+        if (emitter != null) {
+            attachReplay(replay, 0, emitter);
+        }
+        ActiveRun run = new ActiveRun(runId, harnessId, null, replay);
+        run.browserSessionId = browserId;
         run.workingDirectory = workDir;
         run.agentName = effectiveSelector(request);
         run.initialMessage = request.getMessage();
+        run.onComplete = onComplete;
         // Generate an absent identity once: discovery and the eventual CLI turn must agree.
         request.setSessionId(run.browserSessionId);
         invalidateSessionCaches(workDir, run.browserSessionId);
@@ -210,10 +261,18 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             }
         };
         run.queuedTask = queuedTask;
-        recoveries.put(runId, new RunRecovery(runId, run.browserSessionId, workDir, run.agentName,
+        recoveries.put(runId, new RunRecovery(runId, run.browserSessionId, harnessId, workDir, run.agentName,
                 run.initialMessage, request.getMessageStartIndex(), run.createdAt));
         boolean stoppedBeforeRegistration;
         synchronized (activeRuns) {
+            if (sink != null && onComplete == null) {
+                ActiveRun concurrent = findLiveActiveRunLocked(harnessId, browserId);
+                if (concurrent != null && tryEnqueueIntoActiveRun(concurrent, request, harnessId, sink)) {
+                    replays.remove(runId, replay);
+                    recoveries.remove(runId);
+                    return concurrent.runId;
+                }
+            }
             activeRuns.put(runId, run);
             Long until = pendingCancellations.remove(runId);
             stoppedBeforeRegistration = until != null && until > System.currentTimeMillis();
@@ -224,8 +283,9 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         int timeoutSeconds = effectiveTimeoutSeconds(request.getTimeoutSeconds());
         scheduleTimeout(run, timeoutSeconds);
         if (run.cancelled.get()) { cancelTimeout(run); return runId; }
+        ThreadPoolExecutor targetExecutor = emitter != null ? runExecutor : backgroundRunExecutor;
         try {
-            runExecutor.execute(queuedTask);
+            targetExecutor.execute(queuedTask);
         } catch (RejectedExecutionException saturated) {
             activeRuns.remove(runId, run);
             cancelTimeout(run);
@@ -233,6 +293,210 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                     "The Kompile chat harness is at capacity; retry after an active turn completes.");
         }
         return runId;
+    }
+
+    private String tryRouteToExistingLiveSession(
+            AgentChatRequest request,
+            Path workDir,
+            String browserId,
+            String harnessId,
+            String runId,
+            HarnessEventSink sink) {
+        ActiveRun existing;
+        synchronized (activeRuns) {
+            existing = findLiveActiveRunLocked(harnessId, browserId);
+        }
+        if (existing != null && tryEnqueueIntoActiveRun(existing, request, harnessId, sink)) {
+            return existing.runId;
+        }
+        String rawMessage = request.getMessage() == null ? "" : request.getMessage();
+        boolean isSlash = rawMessage.stripLeading().startsWith("/");
+        if (isSlash) {
+            return null;
+        }
+        Path conversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
+        if (!SessionChannelInbox.isLiveListener(conversationsDir, harnessId)) {
+            return null;
+        }
+        try {
+            String outbound = formatOutboundLiveMessage(conversationsDir, harnessId, request);
+            String reqId = SessionChannelInbox.enqueue(
+                    conversationsDir, harnessId, SessionChannelInbox.SOURCE_WEB, outbound);
+            if (reqId == null) {
+                return null;
+            }
+            invalidateSessionCaches(workDir, browserId);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("target", "cli_session");
+            payload.put("sessionId", harnessId);
+            payload.put("requestId", reqId);
+            payload.put("text", rawMessage);
+            payload.put("message", "Message queued in the running CLI chat");
+            try {
+                sink.send("queued_to_session", payload);
+                Map<String, Object> done = new LinkedHashMap<>(payload);
+                done.put("processId", runId);
+                done.put("queued", true);
+                done.put("content", "");
+                sink.send("complete", done);
+            } catch (IOException ignored) {
+                // Caller disconnected after the message was durably enqueued.
+            } finally {
+                sink.complete();
+            }
+            return runId;
+        } catch (IOException failure) {
+            log.warn("Failed enqueueing web message into live CLI session {}: {}", harnessId, failure.getMessage());
+            return null;
+        }
+    }
+
+    private ActiveRun findLiveActiveRunLocked(String harnessId, String browserId) {
+        for (ActiveRun run : activeRuns.values()) {
+            if (run == null || run.terminal.get() || run.cancelled.get()) continue;
+            if ((harnessId != null && harnessId.equals(run.sessionId))
+                    || (browserId != null && browserId.equals(run.browserSessionId))) {
+                return run;
+            }
+        }
+        return null;
+    }
+
+    private boolean tryEnqueueIntoActiveRun(
+            ActiveRun existing,
+            AgentChatRequest request,
+            String harnessId,
+            HarnessEventSink sink) {
+        Path conversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
+        String outbound;
+        try {
+            outbound = formatOutboundLiveMessage(conversationsDir, harnessId, request);
+        } catch (IOException failure) {
+            return false;
+        }
+        boolean isSlash = outbound.stripLeading().startsWith("/");
+        String controlReqId = "webq-" + UUID.randomUUID().toString().substring(0, 8);
+        ObjectNode frame = mapper.createObjectNode();
+        frame.put("version", 1);
+        frame.put("requestId", controlReqId);
+        frame.put("action", isSlash ? "command" : "input");
+        frame.put("text", outbound);
+        byte[] bytes;
+        try {
+            bytes = mapper.writeValueAsBytes(frame);
+            if (bytes.length > 65_536) {
+                return false;
+            }
+        } catch (IOException serializationFailure) {
+            return false;
+        }
+        synchronized (existing) {
+            if (existing.terminal.get() || existing.cancelled.get()) {
+                return false;
+            }
+            if (existing.controlReady && existing.process != null) {
+                try {
+                    var stdin = existing.process.getOutputStream();
+                    stdin.write(bytes);
+                    stdin.write('\n');
+                    stdin.flush();
+                } catch (IOException failure) {
+                    existing.controlReady = false;
+                    return false;
+                }
+            } else {
+                if (existing.pendingExternalControls.size() >= 64) {
+                    return false;
+                }
+                existing.pendingExternalControls.addLast(frame);
+            }
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("target", "web_run");
+        payload.put("runId", existing.runId);
+        payload.put("sessionId", harnessId);
+        payload.put("requestId", controlReqId);
+        payload.put("text", request.getMessage());
+        payload.put("message", "Message queued in the active chat run");
+        try {
+            sink.send("queued_to_session", payload);
+            Map<String, Object> done = new LinkedHashMap<>(payload);
+            done.put("processId", existing.runId);
+            done.put("queued", true);
+            done.put("content", "");
+            sink.send("complete", done);
+        } catch (IOException ignored) {
+            // Caller disconnected after the message was queued into the live run.
+        } finally {
+            sink.complete();
+        }
+        return true;
+    }
+
+    private void flushPendingExternalControls(ActiveRun run) {
+        synchronized (run) {
+            while (run.controlReady && !run.terminal.get() && !run.cancelled.get()
+                    && run.process != null && !run.pendingExternalControls.isEmpty()) {
+                JsonNode frame = run.pendingExternalControls.pollFirst();
+                if (frame == null) break;
+                try {
+                    byte[] bytes = mapper.writeValueAsBytes(frame);
+                    var stdin = run.process.getOutputStream();
+                    stdin.write(bytes);
+                    stdin.write('\n');
+                    stdin.flush();
+                } catch (IOException failure) {
+                    run.controlReady = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    private String formatOutboundLiveMessage(
+            Path conversationsDir, String harnessId, AgentChatRequest request) throws IOException {
+        String base = request.getMessage() == null ? "" : request.getMessage();
+        List<AgentChatRequest.MessageAttachment> attachments = request.getAttachments();
+        if (attachments == null || attachments.isEmpty()) {
+            return base;
+        }
+        Path attachRoot = conversationsDir.resolve(harnessId).resolve("web-attachments")
+                .resolve("att-" + System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 6));
+        Files.createDirectories(attachRoot);
+        restrictDirectory(attachRoot);
+        List<Path> paths = new ArrayList<>();
+        long total = 0;
+        int index = 0;
+        for (AgentChatRequest.MessageAttachment attachment : attachments) {
+            if (attachment == null) continue;
+            byte[] bytes;
+            if (attachment.base64Data() != null && !attachment.base64Data().isBlank()) {
+                if (attachment.base64Data().length() > MAX_BASE64_CHARS) {
+                    throw new IOException(ATTACHMENT_TOO_LARGE + attachment.filename());
+                }
+                bytes = Base64.getDecoder().decode(attachment.base64Data());
+            } else {
+                if (attachment.textContent() == null) {
+                    throw new IOException("Text attachment has no content: " + attachment.filename());
+                }
+                if (attachment.textContent().length() > MAX_ATTACHMENT_BYTES) {
+                    throw new IOException(ATTACHMENT_TOO_LARGE + attachment.filename());
+                }
+                bytes = attachment.textContent().getBytes(StandardCharsets.UTF_8);
+            }
+            if (bytes.length > MAX_ATTACHMENT_BYTES) {
+                throw new IOException(ATTACHMENT_TOO_LARGE + attachment.filename());
+            }
+            total += bytes.length;
+            if (total > MAX_TOTAL_ATTACHMENT_BYTES) {
+                throw new IOException("Attachments exceed the 20 MiB total limit");
+            }
+            Path file = attachRoot.resolve(safeFilename(attachment.filename(), index++));
+            Files.write(file, bytes);
+            restrictFile(file);
+            paths.add(file);
+        }
+        return withAttachmentReferences(base, paths);
     }
 
     private static boolean isBrowserRunId(String runId) {
@@ -255,7 +519,10 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             }
         }
         if (!run.cancelled.compareAndSet(false, true)) return false;
-        if (run.queuedTask != null) runExecutor.remove(run.queuedTask);
+        if (run.queuedTask != null) {
+            runExecutor.remove(run.queuedTask);
+            backgroundRunExecutor.remove(run.queuedTask);
+        }
         terminate(run.process);
         cancelTimeout(run);
         activeRuns.remove(runId, run);
@@ -356,9 +623,15 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         catch (IOException invalid) { throw new IllegalArgumentException(invalid.getMessage(), invalid); }
         // A page may miss the entire run, not just its first checkpoint. Keep the lightweight
         // identity exactly as long as its replay, including completion while the browser was away.
+        String resolvedHarnessId = null;
+        try { resolvedHarnessId = harnessSessionId(directory, browserSessionId); }
+        catch (IllegalArgumentException ignored) { }
+        final String targetHarnessId = resolvedHarnessId;
         var running = java.util.Set.copyOf(activeRuns.keySet());
         return recoveries.values().stream()
-                .filter(run -> browserSessionId.equals(run.browserSessionId()) && directory.equals(run.directory())
+                .filter(run -> (browserSessionId.equals(run.browserSessionId())
+                                || (targetHarnessId != null && targetHarnessId.equals(run.harnessSessionId())))
+                        && directory.equals(run.directory())
                         && replays.containsKey(run.runId()))
                 .sorted(java.util.Comparator.<RunRecovery, Boolean>comparing(run -> !running.contains(run.runId()))
                         // Oldest active turn first; otherwise recover the latest completed turn.
@@ -1685,7 +1958,13 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             case "control", "activity", "status", "prompt_context", "turn_started", "turn_complete" -> {
                 if (!event.path("data").isObject()) throw new IOException("Missing live control event data");
                 // A finishing run reads no more controls: refuse them here rather than write them to a closed reader.
-                if (type.equals("activity")) run.controlReady = event.path("data").path("controlsOpen").asBoolean(true);
+                if (type.equals("activity")) {
+                    boolean open = event.path("data").path("controlsOpen").asBoolean(true);
+                    run.controlReady = open;
+                    if (open) {
+                        flushPendingExternalControls(run);
+                    }
+                }
                 run.sink.send(type, event.get("data"));
                 yield false;
             }
@@ -1834,6 +2113,45 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         }
         run.sink.complete();
         expireReplay(run);
+        notifyBackgroundCompletion(run, eventName, data);
+    }
+
+    private void notifyBackgroundCompletion(ActiveRun run, String eventName, Object data) {
+        Consumer<BackgroundChatResult> callback = run.onComplete;
+        if (callback == null) return;
+        String effectiveSession = (run.sessionId != null && !run.sessionId.isBlank())
+                ? run.sessionId
+                : run.browserSessionId;
+        BackgroundChatResult outcome;
+        if ("complete".equals(eventName)) {
+            String content = "";
+            if (data instanceof Map<?, ?> map && map.get("content") != null) {
+                content = String.valueOf(map.get("content"));
+            }
+            outcome = new BackgroundChatResult(run.runId, effectiveSession, true, content, null);
+        } else if ("cancelled".equals(eventName)) {
+            outcome = new BackgroundChatResult(run.runId, effectiveSession, false, "", "Chat turn was cancelled.");
+        } else {
+            String errorMsg = "Harness agent turn failed";
+            if (data instanceof String s && !s.isBlank()) {
+                errorMsg = s;
+            } else if (data instanceof JsonNode node && node.hasNonNull("message")) {
+                errorMsg = node.path("message").asText(errorMsg);
+            } else if (data instanceof Map<?, ?> map && map.get("message") != null) {
+                errorMsg = String.valueOf(map.get("message"));
+            }
+            outcome = new BackgroundChatResult(run.runId, effectiveSession, false, "", errorMsg);
+        }
+        Thread notifier = new Thread(() -> {
+            try {
+                callback.accept(outcome);
+            } catch (Exception e) {
+                log.warn("Background persistent chat completion callback failed for run {}: {}",
+                        run.runId, e.getMessage());
+            }
+        }, "web-chat-bg-complete-" + shortId(run.runId));
+        notifier.setDaemon(true);
+        notifier.start();
     }
 
     private static void emitStandaloneError(HarnessEventSink sink, String message) {
@@ -2472,6 +2790,16 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         return executor;
     }
 
+    private static ThreadPoolExecutor newBackgroundRunExecutor() {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                MAX_BACKGROUND_CONCURRENT_RUNS, MAX_BACKGROUND_CONCURRENT_RUNS, 60L, TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(MAX_BACKGROUND_QUEUED_RUNS),
+                daemonFactory("web-chat-harness-bg"),
+                new ThreadPoolExecutor.AbortPolicy());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
     static int configuredMaxConcurrentRuns() {
         int configured = Integer.getInteger(
                 "kompile.web.chat.harness.maxConcurrent", WebChatContext.workspace() ? 4 : DEFAULT_MAX_CONCURRENT_RUNS);
@@ -2606,7 +2934,10 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         follows.forEach(stop -> stop.accept("The chat server is shutting down; follow again once it is back."));
         activeRuns.values().forEach(run -> {
             run.cancelled.set(true);
-            if (run.queuedTask != null) runExecutor.remove(run.queuedTask);
+            if (run.queuedTask != null) {
+                runExecutor.remove(run.queuedTask);
+                backgroundRunExecutor.remove(run.queuedTask);
+            }
             cancelTimeout(run);
             terminate(run.process);
         });
@@ -2617,6 +2948,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         synchronized (activeRuns) { pendingCancellations.clear(); }
         scheduler.shutdownNow();
         runExecutor.shutdownNow();
+        backgroundRunExecutor.shutdownNow();
         stopAutoLocalModelServers(KompileHome.homeDirectory().toPath());
     }
 
@@ -2720,11 +3052,13 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         private volatile int timeoutSeconds;
         private volatile ScheduledFuture<?> timeoutTask;
         private JsonNode commandOutcome;
+        private Consumer<BackgroundChatResult> onComplete;
         private final HarnessEventSink sink;
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicBoolean timedOut = new AtomicBoolean();
         private final AtomicBoolean disconnected = new AtomicBoolean();
         private final AtomicBoolean terminal = new AtomicBoolean();
+        private final java.util.Deque<JsonNode> pendingExternalControls = new java.util.ArrayDeque<>();
         private ActiveRun(String runId, String sessionId, Process process, HarnessEventSink sink) {
             this.runId = runId;
             this.sessionId = sessionId;
@@ -2733,7 +3067,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         }
     }
 
-    private record RunRecovery(String runId, String browserSessionId, Path directory, String agentName,
+    private record RunRecovery(String runId, String browserSessionId, String harnessSessionId, Path directory, String agentName,
                                String message, Integer messageStartIndex, long createdAt) { }
 
     private record CachedCapabilities(JsonNode value, long expiresAtMs) { }

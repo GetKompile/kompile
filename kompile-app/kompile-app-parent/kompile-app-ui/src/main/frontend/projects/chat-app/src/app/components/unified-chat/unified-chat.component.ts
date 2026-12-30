@@ -1999,12 +1999,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.stopTranscriptPoll();
     this.lastTranscriptFingerprint = null;
     this.externalUpdateLabel = null;
+    this.liveCliAcceptingInput = false;
+    this.liveCliQueuedMessages = [];
     this.transcriptMetadata = null;
     this.selectedRouteState = null;
     this.userExplicitlyPickedModel = false;
   }
 
   externalUpdateLabel: string | null = null;
+  liveCliAcceptingInput = false;
+  liveCliQueuedMessages: string[] = [];
   private transcriptPollTimer?: ReturnType<typeof setTimeout>;
   private transcriptPollInFlight = false;
   private lastTranscriptFingerprint: string | null = null;
@@ -2296,6 +2300,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       lastModifiedMillis: number;
       externallyActive: boolean;
       activeReason?: string | null;
+      liveCliAcceptingInput?: boolean;
+      liveQueuedMessages?: string[];
     }>(`${this.agentChatService.backendUrl}/agents/chat/workspace/transcript/status`, {
       params: { workingDirectory: dir, sessionId },
       context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
@@ -2309,10 +2315,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           this.scheduleTranscriptPoll(sessionId, 4_000);
           return;
         }
+        if (typeof status.liveCliAcceptingInput === 'boolean') {
+          this.liveCliAcceptingInput = status.liveCliAcceptingInput;
+        }
+        if (Array.isArray(status.liveQueuedMessages)) {
+          this.liveCliQueuedMessages = [...status.liveQueuedMessages];
+        }
         const recentLocalTurn = this.lastLocalTurnEndedAt > 0
           && (Date.now() - this.lastLocalTurnEndedAt) < 12_000;
         const reasonText = (status.activeReason || '').toLowerCase();
-        const hasActiveExternalWork = reasonText.includes('process')
+        const hasActiveExternalWork = Boolean(status.liveCliAcceptingInput)
+          || reasonText.includes('process')
           || reasonText.includes('responding')
           || reasonText.startsWith('running');
         const isLocalTurnEcho = recentLocalTurn && !hasActiveExternalWork;
@@ -2362,6 +2375,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       externallyActive?: boolean;
       activeReason?: string | null;
       fingerprint?: string | null;
+      liveCliAcceptingInput?: boolean;
+      liveQueuedMessages?: string[];
       metadata?: {
         source?: string | null;
         sourceDisplayName?: string | null;
@@ -2417,6 +2432,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         ? (transcript.activeReason || 'Updating')
         : null;
     }
+    if (typeof transcript.liveCliAcceptingInput === 'boolean') {
+      this.liveCliAcceptingInput = transcript.liveCliAcceptingInput;
+    }
+    if (Array.isArray(transcript.liveQueuedMessages)) {
+      this.liveCliQueuedMessages = [...transcript.liveQueuedMessages];
+    }
     if (this.currentSession) {
       this.currentSession.messages = [...this.messages];
       this.currentSession.messageCount = totalTurns;
@@ -2458,6 +2479,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       externallyActive?: boolean;
       activeReason?: string | null;
       fingerprint?: string | null;
+      liveCliAcceptingInput?: boolean;
+      liveQueuedMessages?: string[];
     }>(
       `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript`,
       {
@@ -2638,6 +2661,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       externallyActive?: boolean;
       activeReason?: string | null;
       fingerprint?: string | null;
+      liveCliAcceptingInput?: boolean;
+      liveQueuedMessages?: string[];
       metadata?: {
         source?: string | null;
         sourceDisplayName?: string | null;
@@ -2671,10 +2696,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         if (typeof transcript.fingerprint === 'string' && transcript.fingerprint) {
           this.lastTranscriptFingerprint = transcript.fingerprint;
         }
+        if (typeof transcript.liveCliAcceptingInput === 'boolean') {
+          this.liveCliAcceptingInput = transcript.liveCliAcceptingInput;
+        }
+        if (Array.isArray(transcript.liveQueuedMessages)) {
+          this.liveCliQueuedMessages = [...transcript.liveQueuedMessages];
+        }
         const recentLocalTurn = this.lastLocalTurnEndedAt > 0
           && (Date.now() - this.lastLocalTurnEndedAt) < 12_000;
         const reasonText = (transcript.activeReason || '').toLowerCase();
-        const hasActiveExternalWork = reasonText.includes('process')
+        const hasActiveExternalWork = Boolean(transcript.liveCliAcceptingInput)
+          || reasonText.includes('process')
           || reasonText.includes('responding')
           || reasonText.startsWith('running');
         const isLocalTurnEcho = recentLocalTurn && !hasActiveExternalWork;
@@ -3586,7 +3618,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    * (live controls) or locally parked (no live controls). Older entries stay
    * manageable in the Session Configuration → Queue section.
    */
-  get latestQueued(): { text: string; source: 'harness' | 'local' } | null {
+  get latestQueued(): { text: string; source: 'harness' | 'local' | 'cli' } | null {
+    const cli = this.liveCliQueuedMessages;
+    if (!this.isStreaming && cli.length > 0) {
+      return { text: cli[cli.length - 1], source: 'cli' };
+    }
     const harness = this.liveInputHistory;
     const local = this.queuedMessages;
     if (harness.length === 0 && local.length === 0) return null;
@@ -3754,6 +3790,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   /** Send the displayed (most recent) queued message now. */
   sendLatestQueuedNow(): void {
     if (this.isStreaming || this.isLoading || !this.latestQueued) return;
+    if (this.latestQueued.source === 'cli') {
+      this.harnessControlMessage = 'That message is already queued in the running CLI chat; it sends automatically when the current turn finishes.';
+      return;
+    }
     if (this.latestQueued.source === 'harness') {
       // Harness-queued messages were already accepted by the live run's input
       // queue; there is nothing to re-send from the browser.
@@ -3767,8 +3807,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   removeLatestQueued(): void {
     const latest = this.latestQueued;
     if (!latest) return;
-    if (latest.source === 'harness') {
-      // Removing a harness-accepted message would desync the CLI queue file;
+    if (latest.source === 'harness' || latest.source === 'cli') {
+      // Removing a harness/CLI-accepted message would desync the CLI queue file;
       // route through the dialog's queue editor which resolves via the CLI.
       this.openCommandConfig();
       return;
@@ -4231,8 +4271,44 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           && typeof this.agentChatService.discoverRun === 'function') void this.discoverCurrentRun();
     });
 
+    const queuedToLiveSessionSub = this.agentChatService.getQueuedToLiveSession?.().subscribe(event => {
+      if (!this.streamIsCurrent(revision)) return;
+      if (!reconnect && !isContinuationMerge) {
+        this.messages = this.messages.slice(0, runStartIndex);
+      }
+      this.isStreaming = false;
+      this.cleanupStreaming();
+      this.unsubscribeStreamingSubs();
+      if (event.target === 'cli_session') {
+        this.liveCliAcceptingInput = true;
+        if (event.text && !this.liveCliQueuedMessages.includes(event.text)) {
+          this.liveCliQueuedMessages = [...this.liveCliQueuedMessages, event.text];
+        }
+        this.harnessControlMessage = event.message || 'Message queued in the running CLI chat.';
+        this.updateCurrentSession();
+        this.cdr.detectChanges();
+        const dir = this.agentWorkingDirectory();
+        if (this.sessionChat && dir && typeof EventSource !== 'undefined') {
+          this.attachLiveTranscriptStream(this.sessionChat.id, dir, this.lifecycleRevision);
+        } else if (this.sessionChat) {
+          this.scheduleTranscriptPoll(this.sessionChat.id, 300);
+        }
+      } else {
+        if (event.text) {
+          this.agentChatService.liveInputHistory.push(event.text);
+        }
+        this.harnessControlMessage = event.message || 'Message queued in the active chat run.';
+        this.updateCurrentSession();
+        this.cdr.detectChanges();
+        if (typeof this.agentChatService.discoverRun === 'function') {
+          void this.discoverCurrentRun();
+        }
+      }
+    });
+
     // Store subs so cancelStreaming() can clean them up
     this.activeStreamingSubs = [contentSub, completeSub, errorSub, statsSub];
+    if (queuedToLiveSessionSub) this.activeStreamingSubs.push(queuedToLiveSessionSub);
     if (titleSub) this.activeStreamingSubs.push(titleSub);
     if (liveMessagesSub) this.activeStreamingSubs.push(liveMessagesSub);
     if (toolCallsSub) this.activeStreamingSubs.push(toolCallsSub);

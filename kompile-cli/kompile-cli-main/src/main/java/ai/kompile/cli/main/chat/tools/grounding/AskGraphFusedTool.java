@@ -79,6 +79,14 @@ public class AskGraphFusedTool implements CliTool {
                 .put("type", "integer")
                 .put("description", "Derivation depth cap for the grounding engine. Default: 3.")
                 .put("default", 3);
+        props.putObject("preserve_uncertainty")
+                .put("type", "boolean")
+                .put("description", "When true, preserve calibrated uncertainty and cross-modality dispersion instead of hard-rounding borderline fused scores. Default: false.")
+                .put("default", false);
+        props.putObject("audit_rules")
+                .put("type", "boolean")
+                .put("description", "When true on project-local graphs, run LLM-free RuleBookAD-style structural/cardinality/type anomaly auditing with single-sentence explanations. Default: false.")
+                .put("default", false);
         props.putObject("sessionId")
                 .put("type", "string")
                 .put("description", "Optional session id for audit correlation.");
@@ -186,6 +194,21 @@ public class AskGraphFusedTool implements CliTool {
             metadata.put("activeModalityCount", activeCount);
             if (!nlAnswer.isBlank()) metadata.put("naturalLanguageAnswer", nlAnswer);
             putJsonMetadata(metadata, "trail", trail);
+
+            if (params.path("preserve_uncertainty").asBoolean(false)) {
+                java.util.List<Double> modalityScores = new java.util.ArrayList<>();
+                JsonNode modalitiesNode = trail.path("modalities");
+                if (modalitiesNode.isArray()) {
+                    for (JsonNode m : modalitiesNode) {
+                        if (m.has("confidence")) modalityScores.add(m.path("confidence").asDouble());
+                        else if (m.has("score")) modalityScores.add(m.path("score").asDouble());
+                    }
+                }
+                GraphRuleBookAuditor.UncertaintySummary uncertaintySummary =
+                        GraphRuleBookAuditor.assessFused(fusedConf, modalityScores, 0.5);
+                sb.append(uncertaintySummary.formatBlock());
+                metadata.put("uncertaintyPreservation", uncertaintySummary.toMap());
+            }
 
             return ToolResult.success("ask_graph_explain_fused: " + target, sb.toString(), metadata);
 

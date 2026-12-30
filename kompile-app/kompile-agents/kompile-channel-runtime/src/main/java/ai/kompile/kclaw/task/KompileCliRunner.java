@@ -51,6 +51,10 @@ public class KompileCliRunner {
     private final long timeoutMs;
     private final File workingDirectory;
 
+    public KompileCliRunner(ObjectMapper mapper, String configuredBinary, File workingDirectory) {
+        this(mapper, configuredBinary, 0L, workingDirectory);
+    }
+
     public KompileCliRunner(ObjectMapper mapper, String configuredBinary, long timeoutMs) {
         this(mapper, configuredBinary, timeoutMs, new File(System.getProperty("user.dir", ".")));
     }
@@ -62,7 +66,8 @@ public class KompileCliRunner {
             File workingDirectory) {
         this.mapper = mapper;
         this.configuredBinary = configuredBinary;
-        this.timeoutMs = timeoutMs > 0 ? timeoutMs : 600_000L;
+        // 0 (default) means unlimited — work takes time and should finish naturally unless a caller opts into a cap.
+        this.timeoutMs = timeoutMs > 0 ? timeoutMs : 0L;
         this.workingDirectory = workingDirectory != null && workingDirectory.isDirectory()
                 ? workingDirectory : new File(System.getProperty("user.dir", "."));
     }
@@ -143,13 +148,17 @@ public class KompileCliRunner {
                 stdin.flush();
             }
 
-            boolean finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
-            if (!finished) {
-                process.destroyForcibly();
-                reader.join(2000);
-                errorReader.join(2000);
-                ParsedOutput partial = parseOutput(mapper, lines);
-                return new Result(false, partial.text(), "kompile exec timed out after " + timeoutMs + "ms");
+            if (timeoutMs > 0) {
+                boolean finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+                if (!finished) {
+                    process.destroyForcibly();
+                    reader.join(2000);
+                    errorReader.join(2000);
+                    ParsedOutput partial = parseOutput(mapper, lines);
+                    return new Result(false, partial.text(), "kompile exec timed out after " + timeoutMs + "ms");
+                }
+            } else {
+                process.waitFor();
             }
             reader.join(2000);
             errorReader.join(2000);

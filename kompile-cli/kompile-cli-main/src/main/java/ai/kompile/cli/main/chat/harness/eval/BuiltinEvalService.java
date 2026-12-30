@@ -59,7 +59,7 @@ public final class BuiltinEvalService {
     private static final Pattern SAFE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$");
     private static final Pattern SAFE_TOKEN_PATTERN = Pattern.compile("^[A-Za-z0-9._:/@+,-]{1,200}$");
     private static final List<String> STANDARD_RUN_SUBDIRS = List.of(
-            "runs", "throughput/runs", "long-context/runs", "computer-use/runs", "memory/runs", "officeqa/runs",
+            "runs", "throughput/runs", "long-context/runs", "computer-use/runs", "security/runs", "persona/runs", "memory/runs", "officeqa/runs",
             "multihop/runs", "retrieval/runs", "graph/runs");
 
     public record RunRequest(
@@ -405,13 +405,25 @@ public final class BuiltinEvalService {
                                 + BuiltinEvalCatalog.suites().size() + " suites."));
 
         if (BuiltinEvalCatalog.isNativeBuiltin(spec)) {
+            if ("persona".equalsIgnoreCase(spec.family())) {
+                return startNativeCommandRun(spec, req, "persona",
+                        PersonaEvalRunner.defaultRunsDirectory(),
+                        PersonaEvalCommand::new, false);
+            }
+            if ("security".equalsIgnoreCase(spec.family()) || "mcp-guardrail-safety".equalsIgnoreCase(spec.id())) {
+                return startNativeCommandRun(spec, req, "mcp-guardrail-safety",
+                        McpGuardrailSafetyRunner.defaultRunsDirectory(),
+                        McpGuardrailSafetyEvalCommand::new, false);
+            }
             if ("computer-use".equalsIgnoreCase(spec.family())) {
                 if ("computer-use-safety".equalsIgnoreCase(spec.id())) {
-                    return startNativeComputerUseCommandRun(spec, req, "computer-use-safety",
-                            ComputerUseSafetyEvalCommand::new);
+                    return startNativeCommandRun(spec, req, "computer-use-safety",
+                            GuiGroundingRunner.defaultRunsDirectory(),
+                            ComputerUseSafetyEvalCommand::new, false);
                 }
-                return startNativeComputerUseCommandRun(spec, req, "gui-grounding",
-                        GuiGroundingEvalCommand::new);
+                return startNativeCommandRun(spec, req, "gui-grounding",
+                        GuiGroundingRunner.defaultRunsDirectory(),
+                        GuiGroundingEvalCommand::new, true);
             }
             return startNativeLongContextRun(spec, req);
         }
@@ -643,7 +655,9 @@ public final class BuiltinEvalService {
 
         if (Boolean.TRUE.equals(req.waitForCompletion())) {
             runInProcess.run();
-            return jobStatus(jobId, 200);
+            ObjectNode waited = jobStatus(jobId, 200);
+            waited.put("nativeBuiltin", true);
+            return waited;
         }
 
         Thread worker = new Thread(runInProcess, "kompile-eval-native-" + jobId);
@@ -739,24 +753,26 @@ public final class BuiltinEvalService {
     }
 
     /**
-     * Executes native built-in computer-use GUI grounding suites directly inside Kompile
-     * ({@code kompile eval gui-grounding ...}) without any external {@code evals/run.sh} script,
+     * Executes native built-in eval subcommands directly inside Kompile
+     * ({@code kompile eval <subcommand> ...}) without any external {@code evals/run.sh} script,
      * bash wrapper, or Maven invocation.
      */
-    private ObjectNode startNativeComputerUseCommandRun(
+    private ObjectNode startNativeCommandRun(
             BuiltinEvalCatalog.SuiteSpec spec,
             RunRequest req,
             String subcommandName,
-            java.util.function.Supplier<Object> commandFactory) throws IOException {
+            Path defaultRunsDir,
+            java.util.function.Supplier<Object> commandFactory,
+            boolean includeCoordMode) throws IOException {
         String jobId = (req.jobName() != null && !req.jobName().isBlank())
                 ? validateSafeId(req.jobName().trim(), "jobName")
                 : spec.id() + "-" + TS.format(Instant.now());
 
         Path resolvedRunsDir = (req.runsDir() != null && !req.runsDir().isBlank())
                 ? Path.of(cleanPathArg(req.runsDir(), "runsDir")).toAbsolutePath().normalize()
-                : GuiGroundingRunner.defaultRunsDirectory();
+                : defaultRunsDir;
 
-        List<String> subArgs = buildNativeGuiGroundingArgs(spec, req, jobId, resolvedRunsDir);
+        List<String> subArgs = buildNativeSubcommandArgs(spec, req, jobId, resolvedRunsDir, includeCoordMode);
         List<String> displayCmd = new ArrayList<>();
         displayCmd.add("kompile");
         displayCmd.add("eval");
@@ -871,7 +887,9 @@ public final class BuiltinEvalService {
 
         if (Boolean.TRUE.equals(req.waitForCompletion())) {
             runInProcess.run();
-            return jobStatus(jobId, 200);
+            ObjectNode waited = jobStatus(jobId, 200);
+            waited.put("nativeBuiltin", true);
+            return waited;
         }
 
         Thread worker = new Thread(runInProcess, "kompile-eval-native-" + jobId);
@@ -886,8 +904,9 @@ public final class BuiltinEvalService {
         return out;
     }
 
-    private List<String> buildNativeGuiGroundingArgs(
-            BuiltinEvalCatalog.SuiteSpec spec, RunRequest req, String jobId, Path resolvedRunsDir) {
+    private List<String> buildNativeSubcommandArgs(
+            BuiltinEvalCatalog.SuiteSpec spec, RunRequest req, String jobId, Path resolvedRunsDir,
+            boolean includeCoordMode) {
         List<String> args = new ArrayList<>();
         args.add("--suite");
         args.add(spec.id());
@@ -907,7 +926,7 @@ public final class BuiltinEvalService {
             args.add("--limit");
             args.add(Integer.toString(req.limit()));
         }
-        if (req.mode() != null && !req.mode().isBlank()) {
+        if (includeCoordMode && req.mode() != null && !req.mode().isBlank()) {
             args.add("--coord-mode");
             args.add(validateToken(req.mode(), "mode"));
         }
@@ -942,6 +961,10 @@ public final class BuiltinEvalService {
             }
             args.add("--api-base");
             args.add(base);
+        }
+        if (spec.supportsJudgeModel() && req.judgeModel() != null && !req.judgeModel().isBlank()) {
+            args.add("--judge-model");
+            args.add(validateToken(req.judgeModel(), "judgeModel"));
         }
         args.add("--runs-dir");
         args.add(resolvedRunsDir.toString());
@@ -1167,6 +1190,14 @@ public final class BuiltinEvalService {
         if (Files.isDirectory(homeComputerUseRuns)) {
             roots.add(homeComputerUseRuns.toAbsolutePath().normalize());
         }
+        Path homeSecurityRuns = McpGuardrailSafetyRunner.defaultRunsDirectory();
+        if (Files.isDirectory(homeSecurityRuns)) {
+            roots.add(homeSecurityRuns.toAbsolutePath().normalize());
+        }
+        Path homePersonaRuns = PersonaEvalRunner.defaultRunsDirectory();
+        if (Files.isDirectory(homePersonaRuns)) {
+            roots.add(homePersonaRuns.toAbsolutePath().normalize());
+        }
 
         List<Path> found = new ArrayList<>();
         for (Path dir : roots) {
@@ -1328,12 +1359,25 @@ public final class BuiltinEvalService {
                     || norm.startsWith("computer-use") || norm.startsWith("os-harm") || norm.startsWith("cua-safety")) {
                 return "computer-use";
             }
+            if (norm.startsWith("mcp-guardrail") || norm.startsWith("agentdojo") || norm.startsWith("stepshield")
+                    || norm.startsWith("mcp-poisoning")) {
+                return "security";
+            }
+            if (norm.startsWith("persona") || norm.startsWith("deepeval-persona")
+                    || norm.startsWith("sycophancy") || norm.startsWith("roleplay")
+                    || norm.startsWith("timechara") || norm.startsWith("incharacter")
+                    || norm.startsWith("goose") || norm.startsWith("swaybench")
+                    || norm.startsWith("quant-sycophancy")) {
+                return "persona";
+            }
             if (norm.startsWith("chat-")) {
                 return "throughput";
             }
         }
         String pathStr = jsonFile.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
         if (pathStr.contains("/computer-use/") || pathStr.contains("/gui-grounding/")) return "computer-use";
+        if (pathStr.contains("/security/") || pathStr.contains("/mcp-guardrail")) return "security";
+        if (pathStr.contains("/persona/")) return "persona";
         if (pathStr.contains("/long-context/runs/")) return "long-context";
         if (pathStr.contains("/throughput/runs/")) return "throughput";
         if (pathStr.contains("/memory/runs/")) return "memory";

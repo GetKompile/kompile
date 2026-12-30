@@ -1802,6 +1802,28 @@ class KompileCliHarnessClientTest {
         assertTrue(boundedSink.names().contains("complete"));
     }
 
+    @Test
+    void startBackgroundChatRunsPersistentTurnWithoutTimeoutAndIsDiscoverableViaActiveRun() throws Exception {
+        AgentChatRequest req = request("run from email reply");
+        req.setSessionId("kourier-ksc-52a83bd7");
+        req.setTimeoutSeconds(0);
+        client = clientWith(new FakeProcess(
+                "{\"seq\":1,\"type\":\"text\",\"delta\":\"done\"}\n"
+                        + "{\"seq\":2,\"type\":\"result\",\"text\":\"done\",\"exit\":0}\n", "", 0));
+
+        CompletableFuture<ChatHarnessClient.BackgroundChatResult> completed = new CompletableFuture<>();
+        String runId = client.startBackgroundChat(req, completed::complete);
+
+        ChatHarnessClient.BackgroundChatResult result = completed.get(5, TimeUnit.SECONDS);
+        assertEquals(runId, result.runId());
+        assertTrue(result.success(), result.error());
+        assertEquals("done", result.output());
+        assertFalse(capturedCommand.get().contains("--timeout"),
+                "Background persistent chat with timeoutSeconds=0 must not pass --timeout");
+        Map<String, Object> active = client.activeRun("kourier-ksc-52a83bd7", req.getWorkingDirectory());
+        assertEquals(runId, active.get("runId"));
+    }
+
     private static AgentChatRequest request(String message) {
         AgentChatRequest request = new AgentChatRequest();
         request.setMessage(message);
@@ -1891,5 +1913,105 @@ class KompileCliHarnessClientTest {
             if (prevHandoff == null) System.clearProperty(WebChatContext.WORKING_DIRECTORY);
             else System.setProperty(WebChatContext.WORKING_DIRECTORY, prevHandoff);
         }
+    }
+
+    @Test
+    void executeChatQueuesDirectlyIntoLiveCliSessionWithoutSpawningSubprocess() throws Exception {
+        AtomicInteger spawnCount = new AtomicInteger();
+        client = new KompileCliHarnessClient(
+                new ObjectMapper(),
+                () -> List.of("fake-kompile"),
+                (command, workingDirectory) -> {
+                    spawnCount.incrementAndGet();
+                    return new FakeProcess("", "", 0);
+                },
+                executor,
+                scheduler);
+
+        String sessionId = "live-cli-chat-1";
+        Path workDir = tempDir.toRealPath();
+        String canonicalId = KompileCliHarnessClient.harnessSessionId(workDir, sessionId);
+        Path conversationsDir = tempDir.resolve(".kompile").resolve("conversations");
+        ai.kompile.cli.common.chat.SessionChannelInbox.registerListener(conversationsDir, canonicalId);
+        try {
+            AgentChatRequest req = new AgentChatRequest();
+            req.setMessage("queue this into my open cli chat");
+            req.setSessionId(sessionId);
+            req.setWorkingDirectory(workDir.toString());
+            req.setAgentName("coder");
+
+            var emitter = new org.springframework.web.servlet.mvc.method.annotation.SseEmitter();
+            client.executeChat(req, emitter);
+
+            assertEquals(0, spawnCount.get(),
+                    "Must NOT spawn a competing kompile chat --exec subprocess when a live CLI owns the session");
+            var claimed = ai.kompile.cli.common.chat.SessionChannelInbox.claimPendingRequests(
+                    conversationsDir, canonicalId);
+            assertEquals(1, claimed.size());
+            assertEquals("queue this into my open cli chat", claimed.get(0).prompt());
+            assertTrue(claimed.get(0).isWebSource());
+            assertFalse(claimed.get(0).expectsResponse());
+        } finally {
+            ai.kompile.cli.common.chat.SessionChannelInbox.unregisterListener(conversationsDir, canonicalId);
+        }
+    }
+
+    @Test
+    void executeChatQueuesIntoExistingActiveWebRunWithoutSpawningSecondSubprocess() throws Exception {
+        var stdoutPipe = new java.io.PipedOutputStream();
+        var stdoutInput = new java.io.PipedInputStream(stdoutPipe);
+        FakeProcess firstProcess = new FakeProcess(stdoutInput, "", 0);
+        AtomicInteger spawnCount = new AtomicInteger();
+        CountDownLatch firstStarted = new CountDownLatch(1);
+        client = new KompileCliHarnessClient(
+                new ObjectMapper(),
+                () -> List.of("fake-kompile"),
+                (command, workingDirectory) -> {
+                    spawnCount.incrementAndGet();
+                    firstStarted.countDown();
+                    return firstProcess;
+                },
+                executor,
+                scheduler);
+
+        String sessionId = "already-running-web-chat";
+        Path workDir = tempDir.toRealPath();
+        AgentChatRequest first = new AgentChatRequest();
+        first.setMessage("first turn");
+        first.setSessionId(sessionId);
+        first.setWorkingDirectory(workDir.toString());
+        first.setAgentName("coder");
+
+        String firstRunId = client.executeChat(first,
+                new org.springframework.web.servlet.mvc.method.annotation.SseEmitter());
+        assertTrue(firstStarted.await(5, TimeUnit.SECONDS), "First run must start");
+
+        // Publish activity with controlsOpen=true so live controls are active on the first run.
+        stdoutPipe.write(("{\"seq\":1,\"type\":\"activity\",\"data\":{\"controlsOpen\":true,\"processes\":[],\"tasks\":[]}}\n")
+                .getBytes(StandardCharsets.UTF_8));
+        stdoutPipe.flush();
+
+        long deadline = System.currentTimeMillis() + 3_000;
+        AgentChatRequest second = new AgentChatRequest();
+        second.setMessage("second message from another tab");
+        second.setSessionId(sessionId);
+        second.setWorkingDirectory(workDir.toString());
+        second.setAgentName("coder");
+
+        String routedRunId = client.executeChat(second,
+                new org.springframework.web.servlet.mvc.method.annotation.SseEmitter());
+        assertEquals(firstRunId, routedRunId, "Second message must route into the existing active run");
+        assertEquals(1, spawnCount.get(), "Must NOT spawn a second subprocess for the same active chat");
+
+        while (System.currentTimeMillis() < deadline
+                && !firstProcess.stdin.toString(StandardCharsets.UTF_8).contains("second message from another tab")) {
+            Thread.sleep(20);
+        }
+        String stdinContent = firstProcess.stdin.toString(StandardCharsets.UTF_8);
+        assertTrue(stdinContent.contains("\"action\":\"input\""), stdinContent);
+        assertTrue(stdinContent.contains("second message from another tab"), stdinContent);
+
+        stdoutPipe.write("{\"seq\":2,\"type\":\"result\",\"text\":\"done\",\"exit\":0}\n".getBytes(StandardCharsets.UTF_8));
+        stdoutPipe.close();
     }
 }

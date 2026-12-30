@@ -298,10 +298,80 @@ function rankedBars(caption: string, bars: DashboardBar[]): { caption: string; b
   return { caption, bars: shown, max: Math.max(...shown.map(b => b.value), 0), folded };
 }
 
+const MULTI_WORD_HEADERS: ReadonlySet<string> = new Set(['CACHE R', 'CACHE W', 'MODEL TIME']);
+
+/**
+ * Parses right-aligned uppercase CLI tables (e.g. TokenUsageTimelineReport's "Per model" / "Subagents")
+ * by exact header column positions so single-space gaps between wide values never merge adjacent cells.
+ */
+function tryParseFixedWidthTable(nonEmpty: string[], heading?: string): DashboardTable | null {
+  const headerLine = nonEmpty[0];
+  const rawTokens = [...headerLine.matchAll(/\S+/g)].map(m => ({
+    text: m[0],
+    start: m.index!,
+    end: m.index! + m[0].length
+  }));
+  const cols: { text: string; start: number; end: number }[] = [];
+  for (let k = 0; k < rawTokens.length; k++) {
+    const cur = rawTokens[k];
+    const next = rawTokens[k + 1];
+    if (next && next.start - cur.end === 1 && MULTI_WORD_HEADERS.has(`${cur.text} ${next.text}`)) {
+      cols.push({ text: `${cur.text} ${next.text}`, start: cur.start, end: next.end });
+      k++;
+    } else {
+      cols.push(cur);
+    }
+  }
+  const reqIdx = cols.findIndex(c => c.text === 'REQ');
+  if (reqIdx < 1 || !cols.some(c => c.text === 'TOTAL')) return null;
+  if (!cols.every(c => !/[a-z]/.test(c.text))) return null;
+
+  const rows: { cells: string[]; total?: boolean }[] = [];
+  for (let i = 1; i < nonEmpty.length; i++) {
+    const line = nonEmpty[i];
+    if (/^\s*(\+\d+\s+|\*\s+)/.test(line)) continue;
+    for (let k = reqIdx; k < cols.length - 1; k++) {
+      if (line[cols[k].end] !== undefined && line[cols[k].end] !== ' ') return null;
+    }
+    const cells: string[] = [];
+    for (let k = 0; k < reqIdx - 1; k++) {
+      cells.push(line.slice(cols[k].start, cols[k + 1].start).trim());
+    }
+    const reqSpan = line.slice(cols[reqIdx - 1].start, cols[reqIdx].end).trimEnd();
+    const reqMatch = /^(.*?)(?:^|\s)(\S+)$/.exec(reqSpan);
+    if (!reqMatch) return null;
+    cells.push(reqMatch[1].trim(), reqMatch[2].trim());
+    for (let k = reqIdx + 1; k < cols.length; k++) {
+      const start = cols[k - 1].end;
+      const end = k === cols.length - 1 ? undefined : cols[k].end;
+      cells.push(line.slice(start, end).trim());
+    }
+    if (cells.every(c => !c)) continue;
+    rows.push({
+      cells,
+      total: cells[0].toUpperCase() === 'TOTAL'
+    });
+  }
+  if (!rows.length) return null;
+  const headerCells = cols.map(c => c.text);
+  const numericColumns = headerCells.map((_, idx) => {
+    if (idx === 0) return false;
+    const sample = rows.filter(r => !r.total && r.cells[idx] && r.cells[idx] !== '-');
+    if (!sample.length) return false;
+    const numericCount = sample.filter(r =>
+      /^[\$~]?[0-9][0-9,.:]*[kKMB%s]?(\s*(ms|s|m|h|B|KB|KiB|MB|MiB|GB|GiB|TB|TiB|\/[0-9,]+))?\*?$/i.test(r.cells[idx])
+    ).length;
+    return numericCount >= Math.ceil(sample.length * 0.6);
+  });
+  return { heading, columns: headerCells, numericColumns, rows };
+}
+
 /** Parses 2+-space-separated TextTable or fixed-column CLI tables from contiguous lines. */
 function tryParseAlignedTable(lines: string[], heading?: string): DashboardTable | null {
   const nonEmpty = lines.map(l => l.replace(/\s+$/, '')).filter(l => l.trim().length > 0);
   if (nonEmpty.length < 2) return null;
+  const fixed = tryParseFixedWidthTable(nonEmpty, heading);
+  if (fixed) return fixed;
   const splitCells = (line: string) => line.trim().split(/\s{2,}/);
   const headerCells = splitCells(nonEmpty[0]);
   if (headerCells.length < 2 || headerCells.length > 14) return null;
@@ -310,7 +380,7 @@ function tryParseAlignedTable(lines: string[], heading?: string): DashboardTable
   const rows: { cells: string[]; total?: boolean }[] = [];
   for (let i = 1; i < nonEmpty.length; i++) {
     const line = nonEmpty[i];
-    if (/^\s*\+\d+\s+/.test(line)) continue;
+    if (/^\s*(\+\d+\s+|\*\s+)/.test(line)) continue;
     const cells = splitCells(line);
     if (cells.length < 2) return null;
     // Allow minor column drift only when cells match header count (or header count - 1 for blank cells like TOTAL provider).
@@ -767,23 +837,52 @@ function parseTokenTimelineText(model: DashboardViewModel, lines: string[]): voi
       });
       continue;
     }
-    if (t.startsWith('By model') || t.startsWith('Subagents ·')) {
+    if (t.startsWith('Per model') || t.startsWith('By model') || t.startsWith('Subagents ·')) {
       let j = i + 1;
       const tableLines: string[] = [];
-      while (j < lines.length && lines[j].trim() !== '') {
-        tableLines.push(lines[j]);
+      while (j < lines.length && lines[j].trim() !== '' && /^\s/.test(lines[j])) {
+        if (/^\s*\*\s+/.test(lines[j])) {
+          model.notes.push(lines[j].trim());
+        } else {
+          tableLines.push(lines[j]);
+        }
         j++;
       }
       const tbl = tryParseAlignedTable(tableLines, t);
       if (tbl) {
         model.tables.push(tbl);
-        // Extract total KPI from TOTAL row if present
+        // Extract total KPIs and per-model bars from the Per model / By model table
         const totalRow = tbl.rows.find(r => r.total);
         const totalIdx = tbl.columns.findIndex(c => c.toUpperCase() === 'TOTAL');
         const reqIdx = tbl.columns.findIndex(c => c.toUpperCase() === 'REQ');
+        const costIdx = tbl.columns.findIndex(c => c.toUpperCase() === 'COST');
+        const shareIdx = tbl.columns.findIndex(c => c.toUpperCase() === 'SHARE');
         if (totalRow && totalIdx >= 0 && !model.kpis.some(k => k.label === 'Total Tokens')) {
           model.kpis.unshift({ label: 'Total Tokens', value: totalRow.cells[totalIdx], tone: 'info' });
           if (reqIdx >= 0) model.kpis.push({ label: 'Requests', value: totalRow.cells[reqIdx], tone: 'muted' });
+        }
+        if ((t.startsWith('Per model') || t.startsWith('By model')) && totalIdx >= 0) {
+          const modelBars: DashboardBar[] = [];
+          for (const row of tbl.rows) {
+            if (row.total) continue;
+            const val = parseAmount(row.cells[totalIdx]);
+            if (val !== null && val > 0) {
+              const details = [
+                reqIdx >= 0 && row.cells[reqIdx] ? `${row.cells[reqIdx]} req` : '',
+                costIdx >= 0 && row.cells[costIdx] ? row.cells[costIdx] : '',
+                shareIdx >= 0 && row.cells[shareIdx] ? row.cells[shareIdx] : ''
+              ].filter(Boolean);
+              modelBars.push({
+                label: row.cells[0],
+                value: val,
+                display: row.cells[totalIdx],
+                detail: details.join(' · ')
+              });
+            }
+          }
+          if (modelBars.length) {
+            model.bars.push(rankedBars('Tokens by model', modelBars));
+          }
         }
       }
       i = j - 1;

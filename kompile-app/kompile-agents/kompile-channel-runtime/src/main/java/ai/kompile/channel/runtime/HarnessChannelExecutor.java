@@ -17,6 +17,7 @@ import ai.kompile.cli.common.kourier.KourierScheduleStore;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.common.web.WebHarnessUrlBuilder;
 import ai.kompile.gateway.core.gateway.channel.ChannelAdapter;
 import ai.kompile.kclaw.task.KompileCliRunner;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -48,6 +49,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -71,6 +73,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
 
     private record KourierReplyTarget(
             String sessionId,
+            String title,
             File workingDirectory,
             String agent,
             String model) {}
@@ -78,6 +81,30 @@ public final class HarnessChannelExecutor implements AutoCloseable {
     @FunctionalInterface
     public interface TurnRunner {
         KompileCliRunner.Result run(String prompt, KompileCliRunner.RunOptions options);
+    }
+
+    /** Metadata returned immediately when a persistent running Web Harness chat turn is launched. */
+    public record PersistentChatLaunch(
+            String runId,
+            String sessionId,
+            File workingDirectory,
+            String chatUrl) {}
+
+    /**
+     * Optional launcher backed by the running Web Harness ({@code ChatHarnessClient}) so channel
+     * messages start a live, persistent, reconnectable chat (no timeout) instead of a throwaway
+     * {@code kompile exec} subprocess.
+     */
+    @FunctionalInterface
+    public interface PersistentChatLauncher {
+        PersistentChatLaunch launch(
+                String sessionId,
+                String title,
+                String prompt,
+                String agentName,
+                String model,
+                File workingDirectory,
+                Consumer<KompileCliRunner.Result> onComplete) throws Exception;
     }
 
     private static final class ConversationState {
@@ -105,6 +132,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String userSessionId) {}
 
     private final TurnRunner turnRunner;
+    private volatile PersistentChatLauncher persistentChatLauncher;
     private final BooleanSupplier availability;
     private final File defaultWorkingDirectory;
     private final Supplier<List<InstanceInfo>> instanceProvider;
@@ -203,7 +231,11 @@ public final class HarnessChannelExecutor implements AutoCloseable {
     }
 
     public boolean isAvailable() {
-        return availability.getAsBoolean();
+        return persistentChatLauncher != null || availability.getAsBoolean();
+    }
+
+    public void setPersistentChatLauncher(PersistentChatLauncher persistentChatLauncher) {
+        this.persistentChatLauncher = persistentChatLauncher;
     }
 
     public CompletableFuture<Void> dispatch(
@@ -346,6 +378,77 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             }
 
             String prompt = rawPrompt.length() > 16_000 ? rawPrompt.substring(0, 16_000) : rawPrompt;
+            String sender = message.userName() != null && !message.userName().isBlank()
+                    ? message.userName()
+                    : message.userId();
+            String sourceLabel = connectionName + (sender == null || sender.isBlank() ? "" : ":" + sender);
+            String attributedPrompt = "[" + sourceLabel + "] " + prompt;
+            String chatTitle = resolveChatTitle(kourierTarget, message, connectionName, sender, cliSessionId);
+            boolean harnessSession = attachedSession != null || userManagedSession;
+            PersistentChatLauncher launcher = this.persistentChatLauncher;
+
+            if (harnessSession && SessionChannelInbox.isLiveListener(conversationsDir, cliSessionId)) {
+                log.info("Channel '{}' routing message to LIVE interactive chat session {}",
+                        connectionName, cliSessionId);
+                String liveUrl = launcher != null
+                        ? buildPersistentChatUrl(cliSessionId, effectiveDir, chatTitle)
+                        : null;
+                if (liveUrl != null) {
+                    responder.reply(ChannelAdapter.OutgoingMessage.reply(
+                            formatPersistentChatStartedReply(cliSessionId, effectiveDir, liveUrl, chatTitle),
+                            message.messageId()));
+                }
+                SessionChannelInbox.Response liveReply = SessionChannelInbox.submitAndAwait(
+                        conversationsDir, cliSessionId, sourceLabel, prompt, Duration.ZERO);
+                if (liveReply != null) {
+                    deliverTurnResult(
+                            new KompileCliRunner.Result(liveReply.success(), liveReply.output(), liveReply.error()),
+                            attachedSession, cliSessionId, liveUrl, message, responder);
+                    return;
+                }
+                log.info("Channel '{}' live listener gone for session {}; starting persistent chat turn",
+                        connectionName, cliSessionId);
+            }
+
+            if (launcher != null) {
+                log.info("Channel '{}' starting RUNNING PERSISTENT chat for session {} (dir={})",
+                        connectionName, cliSessionId, effectiveDir);
+                final java.util.concurrent.atomic.AtomicReference<PersistentChatLaunch> launchRef =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                final String targetSessionId = cliSessionId;
+                final File targetDir = effectiveDir;
+                PersistentChatLaunch launch = launcher.launch(
+                        cliSessionId,
+                        chatTitle,
+                        harnessSession ? attributedPrompt : prompt,
+                        effectiveAgent,
+                        effectiveModel,
+                        effectiveDir,
+                        completion -> {
+                            PersistentChatLaunch info = launchRef.get();
+                            String url = info != null && info.chatUrl() != null
+                                    ? info.chatUrl()
+                                    : buildPersistentChatUrl(targetSessionId, targetDir, chatTitle);
+                            try {
+                                deliverTurnResult(completion, attachedSession, targetSessionId, url, message, responder);
+                            } catch (Exception callbackErr) {
+                                log.warn("Failed to deliver persistent chat completion for session {}: {}",
+                                        targetSessionId, callbackErr.getMessage());
+                            }
+                        });
+                launchRef.set(launch);
+                if (attachedSession == null && activeCliSessions.add(launch.sessionId())) {
+                    persistState();
+                }
+                String chatUrl = launch.chatUrl() != null && !launch.chatUrl().isBlank()
+                        ? launch.chatUrl()
+                        : buildPersistentChatUrl(launch.sessionId(), launch.workingDirectory(), chatTitle);
+                responder.reply(ChannelAdapter.OutgoingMessage.reply(
+                        formatPersistentChatStartedReply(launch.sessionId(), launch.workingDirectory(), chatUrl, chatTitle),
+                        message.messageId()));
+                return;
+            }
+
             ScheduledFuture<?> typingKeepalive = typingIntervalMs > 0
                     ? typingScheduler.scheduleAtFixedRate(
                             () -> safeTyping(responder),
@@ -354,31 +457,8 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                             TimeUnit.MILLISECONDS)
                     : null;
             KompileCliRunner.Result result;
-            String sender = message.userName() != null && !message.userName().isBlank()
-                    ? message.userName()
-                    : message.userId();
-            String sourceLabel = connectionName + (sender == null || sender.isBlank() ? "" : ":" + sender);
-            String attributedPrompt = "[" + sourceLabel + "] " + prompt;
             try {
-                boolean harnessSession = attachedSession != null || userManagedSession;
-                if (harnessSession && SessionChannelInbox.isLiveListener(conversationsDir, cliSessionId)) {
-                    log.info("Channel '{}' routing message to LIVE interactive chat session {}",
-                            connectionName, cliSessionId);
-                    SessionChannelInbox.Response liveReply = SessionChannelInbox.submitAndAwait(
-                            conversationsDir, cliSessionId, sourceLabel, prompt, Duration.ofMinutes(10));
-                    if (liveReply != null) {
-                        result = new KompileCliRunner.Result(liveReply.success(), liveReply.output(), liveReply.error());
-                    } else {
-                        // Live listener exited between check and submit; fall back to resuming the transcript.
-                        log.info("Channel '{}' live listener gone for session {}; falling back to kompile exec --resume",
-                                connectionName, cliSessionId);
-                        boolean fallbackResume = attachedSession != null
-                                || activeCliSessions.contains(cliSessionId)
-                                || ChannelUserSessionResolver.transcriptExists(conversationsDir, cliSessionId);
-                        result = runAttachedHeadlessTurn(
-                                cliSessionId, effectiveModel, effectiveAgent, effectiveDir, attributedPrompt, fallbackResume);
-                    }
-                } else if (harnessSession) {
+                if (harnessSession) {
                     log.info("Channel '{}' running headless kompile exec for {} session {} (resume={})",
                             connectionName, userManagedSession ? "user" : "attached", cliSessionId, resume);
                     result = runAttachedHeadlessTurn(
@@ -399,20 +479,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                     typingKeepalive.cancel(false);
                 }
             }
-            if (result != null && result.success()) {
-                if (attachedSession == null && activeCliSessions.add(cliSessionId)) {
-                    persistState();
-                }
-                String reply = result.output() == null || result.output().isBlank()
-                        ? "(No response)"
-                        : result.output();
-                responder.reply(ChannelAdapter.OutgoingMessage.reply(reply, message.messageId()));
-            } else {
-                String error = result == null || result.error() == null || result.error().isBlank()
-                        ? "Harness agent turn failed"
-                        : result.error();
-                responder.replyError(error);
-            }
+            deliverTurnResult(result, attachedSession, cliSessionId, null, message, responder);
         } catch (Exception e) {
             log.error("Harness channel turn failed for connection {}: {}", connectionName, e.getMessage(), e);
             try {
@@ -421,6 +488,87 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                 log.warn("Failed to deliver channel error reply: {}", replyErr.getMessage());
             }
         }
+    }
+
+    private void deliverTurnResult(
+            KompileCliRunner.Result result,
+            String attachedSession,
+            String cliSessionId,
+            String persistentChatUrl,
+            ChannelAdapter.IncomingMessage message,
+            ChannelAdapter.MessageResponder responder) {
+        if (result != null && result.success()) {
+            if (attachedSession == null && activeCliSessions.add(cliSessionId)) {
+                persistState();
+            }
+            String reply = result.output() == null || result.output().isBlank()
+                    ? "(No response)"
+                    : result.output();
+            if (persistentChatUrl != null && !persistentChatUrl.isBlank()
+                    && !reply.contains("sessionId=" + cliSessionId)) {
+                reply = reply.stripTrailing()
+                        + "\n\n---\n**Chat:** `" + cliSessionId + "` · [Open in Kompile Web Harness](" + persistentChatUrl + ")";
+            }
+            responder.reply(ChannelAdapter.OutgoingMessage.reply(reply, message.messageId()));
+        } else {
+            String error = result == null || result.error() == null || result.error().isBlank()
+                    ? "Harness agent turn failed"
+                    : result.error();
+            if (persistentChatUrl != null && !persistentChatUrl.isBlank()) {
+                error = error + "\n\n[Open chat in Kompile Web Harness](" + persistentChatUrl + ")";
+            }
+            responder.replyError(error);
+        }
+    }
+
+    private String buildPersistentChatUrl(String sessionId, File workingDir, String title) {
+        Path workPath = workingDir != null ? workingDir.toPath().toAbsolutePath().normalize() : null;
+        return WebHarnessUrlBuilder.buildChatUrl(deriveKompileHome(), null, sessionId, workPath, title);
+    }
+
+    private static String formatPersistentChatStartedReply(
+            String sessionId,
+            File workingDir,
+            String chatUrl,
+            String title) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Started working on this in a running persistent chat:\n\n");
+        sb.append("[Open live chat in Kompile Web Harness](").append(chatUrl).append(")\n\n");
+        if (title != null && !title.isBlank()) {
+            sb.append("- **Title:** ").append(title).append('\n');
+        }
+        sb.append("- **Chat:** `").append(sessionId).append("`\n");
+        if (workingDir != null) {
+            sb.append("- **Workspace:** `").append(workingDir.getAbsolutePath()).append("`\n");
+        }
+        sb.append("- **Status:** Running (no timeout — follow or steer live via the link above; I will reply here when finished.)");
+        return sb.toString();
+    }
+
+    private static String resolveChatTitle(
+            KourierReplyTarget kourierTarget,
+            ChannelAdapter.IncomingMessage message,
+            String connectionName,
+            String sender,
+            String cliSessionId) {
+        if (kourierTarget != null && kourierTarget.title() != null && !kourierTarget.title().isBlank()) {
+            return kourierTarget.title().trim();
+        }
+        if (message != null && message.metadata() != null) {
+            Object rawSubject = message.metadata().get("subject");
+            if (rawSubject != null) {
+                String subject = String.valueOf(rawSubject)
+                        .replaceFirst("(?i)^(?:(?:re|fwd?)\\s*:\\s*)+", "")
+                        .trim();
+                if (!subject.isEmpty()) {
+                    return subject.length() <= 160 ? subject : subject.substring(0, 157) + "...";
+                }
+            }
+        }
+        if (sender != null && !sender.isBlank()) {
+            return ChannelUserSessionResolver.formatSessionTitle(connectionName, sender);
+        }
+        return cliSessionId;
     }
 
     private String resolveOrProvisionUserSession(
@@ -837,7 +985,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                             dir = f;
                         }
                     }
-                    return new KourierReplyTarget(item.targetSessionId(), dir, item.agent(), item.model());
+                    return new KourierReplyTarget(item.targetSessionId(), item.title(), dir, item.agent(), item.model());
                 }
             }
         } catch (Exception e) {

@@ -563,6 +563,64 @@ describe('Browser conversation lifecycle', () => {
     expect(component.messages.some(m => m.error)).toBeFalse();
   });
 
+  it('tracks live CLI input readiness and queued messages from transcript status without suppressing as echo', () => {
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    const attachSpy = spyOn<any>(component, 'attachLiveTranscriptStream');
+    (component as any).lastLocalTurnEndedAt = Date.now();
+    (component as any).lastTranscriptFingerprint = 'k:missing';
+
+    (component as any).pollTranscriptStatus(workspaceId);
+    const statusReq = http.expectOne(request => request.url.endsWith('/agents/chat/workspace/transcript/status'));
+    statusReq.flush({
+      sessionId: workspaceId,
+      source: 'kompile',
+      fingerprint: 'k:123:0|ci:1|q:in:req-1',
+      lastModifiedMillis: Date.now(),
+      externallyActive: true,
+      activeReason: 'CLI active',
+      liveCliAcceptingInput: true,
+      liveQueuedMessages: ['first queued', 'latest from web']
+    });
+
+    expect(component.liveCliAcceptingInput).toBeTrue();
+    expect(component.liveCliQueuedMessages).toEqual(['first queued', 'latest from web']);
+    expect(component.latestQueued).toEqual({ text: 'latest from web', source: 'cli' });
+    expect(attachSpy).toHaveBeenCalled();
+  });
+
+  it('rolls back speculative turn bubbles and reattaches live stream when queued_to_session routes to live CLI', async () => {
+    const queuedSubject = new Subject<any>();
+    (service as any).getQueuedToLiveSession = () => queuedSubject.asObservable();
+    (service as any).sendMessage = () => {
+      queuedSubject.next({
+        target: 'cli_session',
+        sessionId: workspaceId,
+        requestId: 'req-42',
+        text: 'queued follow-up',
+        message: 'Message queued in the running CLI chat'
+      });
+      return Promise.resolve();
+    };
+    openWorkspace().flush({
+      sessionId: workspaceId,
+      turns: [{ role: 'user', content: 'existing prompt' }, { role: 'assistant', content: 'working' }],
+      totalTurns: 2
+    });
+    const attachSpy = spyOn<any>(component, 'attachLiveTranscriptStream');
+    component.selectedAgent = { name: 'coder', displayName: 'Coder' } as any;
+    component.userInput = 'queued follow-up';
+    component.sendMessage();
+    await Promise.resolve();
+
+    expect(component.isStreaming).toBeFalse();
+    expect(component.messages.map(m => m.content)).toEqual(['existing prompt', 'working']);
+    expect(component.liveCliAcceptingInput).toBeTrue();
+    expect(component.liveCliQueuedMessages).toContain('queued follow-up');
+    expect(component.latestQueued).toEqual({ text: 'queued follow-up', source: 'cli' });
+    expect(component.harnessControlMessage).toContain('queued');
+    expect(attachSpy).toHaveBeenCalled();
+  });
+
   it('preserves local error diagnostics when disk only persisted a partial streamed prefix', () => {
     openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
     component.messages = [

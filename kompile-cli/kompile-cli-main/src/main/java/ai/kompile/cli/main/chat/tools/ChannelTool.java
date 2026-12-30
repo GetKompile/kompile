@@ -8,24 +8,16 @@ package ai.kompile.cli.main.chat.tools;
 import ai.kompile.channel.api.ChannelTestRequest;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
-import ai.kompile.cli.common.registry.InstanceInfo;
-import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.registry.KompileHomeIdentity;
-import ai.kompile.cli.common.web.WebTlsKeystoreManager;
+import ai.kompile.cli.common.web.WebHarnessUrlBuilder;
 import ai.kompile.cli.main.auth.channel.ChannelControlPlaneClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.net.Inet4Address;
-import java.net.InetAddress;
-import java.net.NetworkInterface;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 
@@ -219,183 +211,11 @@ public final class ChannelTool implements CliTool {
             String sessionId,
             Path workingDir,
             String title) {
-        String explicitBaseUrl = firstNonBlank(
-                System.getenv("KOMPILE_KOURIER_WEB_URL"),
-                System.getenv("KOMPILE_PUBLIC_WEB_URL"));
-        String origin;
-        if (explicitBaseUrl != null && (explicitBaseUrl.startsWith("http://") || explicitBaseUrl.startsWith("https://"))) {
-            origin = explicitBaseUrl.replaceAll("/+$", "");
-        } else {
-            String host = resolveRoutableWebHost(kompileHome, peerHost);
-            int port = 8081;
-            boolean https = kompileHome != null
-                    && Files.isRegularFile(kompileHome.resolve("certs").resolve("kompile-web.p12"));
-            try {
-                if (kompileHome != null) {
-                    List<InstanceInfo> live = InstanceRegistry.listLive(kompileHome);
-                    for (InstanceInfo info : live) {
-                        if (info == null) continue;
-                        String type = info.getType() == null ? "" : info.getType().toLowerCase(Locale.ROOT);
-                        if (("chat".equals(type) || type.contains("chat-harness")) && info.getPort() > 0) {
-                            port = info.getPort();
-                            break;
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-            String scheme = https ? "https" : "http";
-            String formattedHost = (host.contains(":") && !host.startsWith("[")) ? "[" + host + "]" : host;
-            origin = scheme + "://" + formattedHost + ':' + port;
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append(origin)
-                .append("/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=")
-                .append(urlEncode(sessionId));
-        if (workingDir != null) {
-            sb.append("&workingDirectory=").append(urlEncode(workingDir.toAbsolutePath().normalize().toString()));
-        }
-        if (title != null && !title.isBlank()) {
-            sb.append("&title=").append(urlEncode(title));
-        }
-        return sb.toString();
+        return WebHarnessUrlBuilder.buildChatUrl(kompileHome, peerHost, sessionId, workingDir, title);
     }
 
-    /**
-     * Resolves an unambiguous, network-routable host for Web Harness links — avoiding bare
-     * single-label Linux hostnames (like {@code fedora}) that fail DNS resolution from phones
-     * or other machines.
-     *
-     * <p>Preference order:
-     * <ol>
-     *   <li>Explicit FQDN or IP passed via {@code explicitHost} (ignoring bare single-label names)</li>
-     *   <li>Tailscale MagicDNS FQDN ({@code *.ts.net}) or ACME FQDN from local TLS metadata/SANs</li>
-     *   <li>Routable Tailscale ({@code 100.64.0.0/10}) or LAN IPv4 from cert SANs or network interfaces</li>
-     *   <li>{@code localhost} fallback</li>
-     * </ol>
-     */
     static String resolveRoutableWebHost(Path kompileHome, String explicitHost) {
-        String cleanExplicit = blankToNull(explicitHost);
-        if (isUnambiguousHost(cleanExplicit)) {
-            return cleanExplicit;
-        }
-        String fallbackIp = null;
-        if (kompileHome != null) {
-            try {
-                WebTlsKeystoreManager.TlsStatus tls = WebTlsKeystoreManager.inspectStatus(kompileHome, false);
-                if (tls != null) {
-                    if (isUnambiguousDns(tls.tailscaleDns())) {
-                        return tls.tailscaleDns().trim();
-                    }
-                    // Inspect leaf cert SANs for a Tailscale/ACME FQDN or routable IPv4.
-                    if (tls.leafSans() != null) {
-                        String bestFqdn = null;
-                        for (String san : tls.leafSans()) {
-                            if (san == null) continue;
-                            String trimmed = san.trim();
-                            if (trimmed.startsWith("DNS:")) {
-                                String dns = trimmed.substring(4).trim();
-                                if (dns.endsWith(".ts.net")) {
-                                    return dns;
-                                }
-                                if (bestFqdn == null && isUnambiguousDns(dns)) {
-                                    bestFqdn = dns;
-                                }
-                            } else if (trimmed.startsWith("IP:")) {
-                                String ip = trimmed.substring(3).trim();
-                                if (isPreferredRoutableIpv4(ip)) {
-                                    fallbackIp = pickBetterIpv4(fallbackIp, ip);
-                                }
-                            }
-                        }
-                        if (bestFqdn != null) {
-                            return bestFqdn;
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        if (fallbackIp != null) {
-            return fallbackIp;
-        }
-        String ifaceIp = detectLocalRoutableIpv4();
-        return ifaceIp != null ? ifaceIp : "localhost";
-    }
-
-    private static boolean isUnambiguousHost(String host) {
-        if (host == null || host.isBlank()) return false;
-        if ("localhost".equalsIgnoreCase(host)) return false;
-        return host.contains(".") || host.contains(":");
-    }
-
-    private static boolean isUnambiguousDns(String dns) {
-        if (dns == null || dns.isBlank()) return false;
-        String lower = dns.trim().toLowerCase(Locale.ROOT);
-        if ("localhost".equals(lower) || lower.endsWith(".local")) return false;
-        return lower.contains(".") && !lower.startsWith("*");
-    }
-
-    private static boolean isPreferredRoutableIpv4(String ip) {
-        if (ip == null || !ip.contains(".") || ip.startsWith("127.") || ip.startsWith("169.254.") || "0.0.0.0".equals(ip)) {
-            return false;
-        }
-        return true;
-    }
-
-    private static String pickBetterIpv4(String current, String candidate) {
-        if (candidate == null) return current;
-        if (current == null) return candidate;
-        return ipv4Priority(candidate) < ipv4Priority(current) ? candidate : current;
-    }
-
-    private static int ipv4Priority(String ip) {
-        // Prefer Tailscale CGNAT (100.64-127.x.x) first, then home/office LAN (192.168/10),
-        // and deprioritize typical Docker/container bridges (172.16-31.x.x).
-        if (isTailscaleIpv4(ip)) return 0;
-        if (ip.startsWith("192.168.")) return 1;
-        if (ip.startsWith("10.")) return 2;
-        if (ip.startsWith("172.")) return 4;
-        return 3;
-    }
-
-    private static boolean isTailscaleIpv4(String ip) {
-        String[] parts = ip.split("\\.");
-        if (parts.length != 4) return false;
-        try {
-            int a = Integer.parseInt(parts[0]);
-            int b = Integer.parseInt(parts[1]);
-            return a == 100 && b >= 64 && b <= 127;
-        } catch (NumberFormatException ignored) {
-            return false;
-        }
-    }
-
-    private static String detectLocalRoutableIpv4() {
-        String best = null;
-        try {
-            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                NetworkInterface iface = ifaces.nextElement();
-                if (!iface.isUp() || iface.isLoopback()) continue;
-                String name = iface.getName() == null ? "" : iface.getName().toLowerCase(Locale.ROOT);
-                if (name.startsWith("docker") || name.startsWith("br-") || name.startsWith("veth") || name.startsWith("virbr")) {
-                    continue;
-                }
-                Enumeration<InetAddress> addrs = iface.getInetAddresses();
-                while (addrs.hasMoreElements()) {
-                    InetAddress addr = addrs.nextElement();
-                    if (addr instanceof Inet4Address && !addr.isLoopbackAddress() && !addr.isLinkLocalAddress()) {
-                        String ip = addr.getHostAddress();
-                        if (isPreferredRoutableIpv4(ip)) {
-                            best = pickBetterIpv4(best, ip);
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return best;
+        return WebHarnessUrlBuilder.resolveRoutableWebHost(kompileHome, explicitHost);
     }
 
     private static String readTranscriptTitle(Path kompileHome, String sessionId) {
@@ -432,10 +252,6 @@ public final class ChannelTool implements CliTool {
     private static boolean alreadyHasReplyLink(String message, String sessionId) {
         if (message == null || sessionId == null) return false;
         return message.contains("#/chat") && message.contains("sessionId=" + sessionId);
-    }
-
-    private static String urlEncode(String s) {
-        return URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 
     private static String firstNonBlank(String... values) {

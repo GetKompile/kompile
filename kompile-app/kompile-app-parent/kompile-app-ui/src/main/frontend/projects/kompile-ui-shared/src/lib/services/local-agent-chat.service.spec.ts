@@ -840,6 +840,47 @@ describe('LocalAgentChatService harness transport', () => {
     expect(session.messages[1].content).toBe('partial');
   });
 
+  it('rolls back speculative placeholders and emits queuedToLiveSession on queued_to_session SSE', async () => {
+    const encoder = new TextEncoder();
+    const payload = {
+      target: 'cli_session',
+      sessionId: 'cli-sess-99',
+      requestId: 'req-99',
+      text: 'queue this cleanly',
+      message: 'Message queued in the running CLI chat'
+    };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(
+          'event: queued_to_session\ndata: ' + JSON.stringify(payload) + '\n\n'
+          + 'event: complete\ndata: ' + JSON.stringify({ ...payload, queued: true, content: '' }) + '\n\n'));
+        controller.close();
+      }
+    });
+    spyOn(window, 'fetch').and.resolveTo(new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' }
+    }));
+    const session = service.createSession('live-cli-chat');
+    const agent = { name: 'coder', displayName: 'Coder' } as AgentProvider;
+    const queuedEvents: any[] = [];
+    const completions: any[] = [];
+    const errors: string[] = [];
+    service.getQueuedToLiveSession().subscribe(ev => queuedEvents.push(ev));
+    service.getStreamingComplete().subscribe(msg => completions.push(msg));
+    service.getStreamingError().subscribe(err => errors.push(err));
+
+    await service.sendMessage(session, 'queue this cleanly', agent, { sessionId: 'cli-sess-99' });
+
+    expect(errors).toEqual([]);
+    expect(completions).toEqual([]);
+    expect(session.messages).toEqual([]);
+    expect(queuedEvents.length).toBe(1);
+    expect(queuedEvents[0].target).toBe('cli_session');
+    expect(queuedEvents[0].sessionId).toBe('cli-sess-99');
+    expect(queuedEvents[0].text).toBe('queue this cleanly');
+  });
+
   it('parses structured error diagnostics from SSE error events and exposes logs', async () => {
     const session = service.createSession('error-diag');
     const sse = [

@@ -16,7 +16,7 @@
 
 import { Component, Input, OnInit, OnDestroy, Inject, Optional } from '@angular/core';
 import { CommonModule, DOCUMENT } from '@angular/common';
-import { Router, RouterModule } from '@angular/router';
+import { IsActiveMatchOptions, Router, RouterModule } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
 import { MatButtonModule } from '@angular/material/button';
@@ -56,6 +56,8 @@ export interface ShellNavItem {
   icon?: string;
   /** Router path, e.g. '/chat'. Ignored when externalUrl is set. */
   route: string;
+  /** Optional default query parameters when navigating to this tab. */
+  queryParams?: Record<string, string>;
   /** External companion URL (e.g. 'http://localhost:8083') opened in a new tab instead of router navigation. */
   externalUrl?: string;
   /** Match the route exactly rather than by prefix (used for '/chat' so it does not stay lit). */
@@ -273,13 +275,13 @@ export class AppShellComponent implements OnInit, OnDestroy {
     }
   }
 
-  navigateFromMobileMore(route: string, externalUrl?: string): void {
+  navigateFromMobileMore(route: string, externalUrl?: string, queryParams?: Record<string, string>): void {
     this.mainPanelNavigationService.setMobileChatsOpen?.(false);
     if (externalUrl) {
       window.open(externalUrl, '_blank', 'noopener');
       return;
     }
-    this.router.navigate([route]);
+    this.router.navigate([route], queryParams ? { queryParams } : undefined);
   }
 
   /** Route behind the header gear icon, or null when this app hosts no settings surface. */
@@ -314,7 +316,12 @@ export class AppShellComponent implements OnInit, OnDestroy {
    * template so change detection does not hand RouterLinkActive a fresh object every cycle.
    */
   readonly exactMatch = { exact: true };
-  readonly prefixMatch = { exact: false };
+  readonly prefixMatch: IsActiveMatchOptions = {
+    paths: 'subset',
+    queryParams: 'ignored',
+    fragment: 'ignored',
+    matrixParams: 'ignored'
+  };
 
   private subscriptions: Subscription[] = [];
 

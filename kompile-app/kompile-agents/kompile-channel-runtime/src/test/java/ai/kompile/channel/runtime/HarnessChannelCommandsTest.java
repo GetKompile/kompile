@@ -649,6 +649,78 @@ class HarnessChannelCommandsTest {
         }
     }
 
+    @Test
+    void persistentChatLauncherImmediatelyRepliesWithLiveChatLinkAndDeliversCompletion() throws Exception {
+        Path evalsRepo = Files.createDirectories(tempDir.resolve("kompile-repo"));
+        Path homeDir = Files.createDirectories(tempDir.resolve("kompile-home-persistent"));
+        Path convDir = Files.createDirectories(homeDir.resolve("conversations"));
+        KourierScheduleStore store = new KourierScheduleStore(homeDir);
+        store.upsert(new KourierModels.ScheduleItem(
+                "ksc-52a83bd7",
+                "Agent Evals Watch",
+                KourierModels.ScheduleKind.RECURRING_TASK,
+                KourierModels.ScheduleType.CRON,
+                null, "40 3 * * *", "Asia/Tokyo", "local",
+                evalsRepo.toString(), "kourier-ksc-52a83bd7",
+                "Review evals", KourierModels.ScheduleActionMode.RUN_PROMPT,
+                KourierModels.ScheduleStatus.ACTIVE,
+                null, null, null, null, 0, null, null, null, null));
+
+        List<String> replies = new CopyOnWriteArrayList<>();
+        AtomicInteger tempExecCalls = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<java.util.function.Consumer<KompileCliRunner.Result>> completionHook =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        ChannelAdapter.MessageResponder responder = new ChannelAdapter.MessageResponder() {
+            @Override public void reply(ChannelAdapter.OutgoingMessage message) { replies.add(message.content()); }
+            @Override public void replyError(String error) { replies.add("ERROR:" + error); }
+            @Override public void typing() {}
+        };
+
+        try (HarnessChannelExecutor executor = new HarnessChannelExecutor(
+                (prompt, opts) -> {
+                    tempExecCalls.incrementAndGet();
+                    return new KompileCliRunner.Result(true, "temp-exec-should-not-run", null);
+                },
+                () -> true,
+                tempDir.toFile(),
+                List::of,
+                homeDir.resolve("state.json"),
+                convDir,
+                0L)) {
+            executor.setPersistentChatLauncher((sessionId, title, prompt, agentName, model, workDir, onComplete) -> {
+                completionHook.set(onComplete);
+                return new HarnessChannelExecutor.PersistentChatLaunch(
+                        "harness-live-1",
+                        sessionId,
+                        workDir,
+                        "https://fedora.tail883e56.ts.net:8081/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=" + sessionId);
+            });
+
+            ChannelAdapter.IncomingMessage digestReply = new ChannelAdapter.IncomingMessage(
+                    "email-10", "agibsonccc@gmail.com", "Adam",
+                    "Subject: Re: [Kourier] Agent Evals Watch\n\nPlease implement the benchmark\n\nChat: kourier-ksc-52a83bd7",
+                    "email", System.currentTimeMillis(), "orig-10",
+                    Map.of("subject", "Re: [Kourier] Agent Evals Watch", "reply_to", "agibsonccc@gmail.com"));
+
+            executor.dispatch("email", "coder", null, tempDir.toString(), null, "default-session",
+                    digestReply, responder).get(5, TimeUnit.SECONDS);
+
+            assertEquals(0, tempExecCalls.get(), "Should launch persistent chat instead of temp kompile exec");
+            assertEquals(1, replies.size(), "Should immediately reply with running persistent chat link");
+            assertTrue(replies.get(0).contains("running persistent chat"));
+            assertTrue(replies.get(0).contains("https://fedora.tail883e56.ts.net:8081/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=kourier-ksc-52a83bd7"));
+            assertTrue(replies.get(0).contains("no timeout"));
+            assertNotNull(completionHook.get());
+
+            // Simulate the persistent chat completing later (arbitrary duration)
+            completionHook.get().accept(new KompileCliRunner.Result(true, "Implemented and verified the benchmark.", null));
+            assertEquals(2, replies.size());
+            assertTrue(replies.get(1).contains("Implemented and verified the benchmark."));
+            assertTrue(replies.get(1).contains("sessionId=kourier-ksc-52a83bd7"));
+        }
+    }
+
     private static int postSigned(HttpClient http, String url, String payload, String secret) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));

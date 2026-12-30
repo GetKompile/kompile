@@ -452,6 +452,15 @@ export interface WorkflowApprovalOutcome {
   message: string;
 }
 
+export interface QueuedToLiveSessionEvent {
+  target: 'cli_session' | 'web_run';
+  sessionId: string;
+  runId?: string;
+  requestId?: string;
+  text?: string;
+  message?: string;
+}
+
 /**
  * Chat statistics from agent response. Omitted measurements are unknown;
  * explicit zero remains a valid measurement.
@@ -581,6 +590,7 @@ export class LocalAgentChatService extends BaseService {
   private compaction$ = new Subject<CompactionEvent>();
   private runStatus$ = new Subject<HarnessRunStatus | null>();
   private promptContext$ = new Subject<HarnessPromptContext>();
+  private queuedToLiveSession$ = new Subject<QueuedToLiveSessionEvent>();
 
   // Array buffer for efficient string accumulation
   private contentChunks: string[] = [];
@@ -626,6 +636,11 @@ export class LocalAgentChatService extends BaseService {
 
   /** Browser session ids whose CLI transcript now holds more than the live view showed. */
   getTranscriptReloads(): Observable<string> { return this.transcriptReload$.asObservable(); }
+
+  /** Emits when a message was queued directly into an already-running CLI or web chat instance. */
+  getQueuedToLiveSession(): Observable<QueuedToLiveSessionEvent> {
+    return this.queuedToLiveSession$.asObservable();
+  }
 
   private recoveredBookmark: HarnessReconnectBookmark | null = null;
 
@@ -1773,10 +1788,44 @@ export class LocalAgentChatService extends BaseService {
                 this.ngZone.run(() => this.compaction$.next(parsed as CompactionEvent));
                 break;
 
+              case 'queued_to_session': {
+                const queuedEvent: QueuedToLiveSessionEvent = {
+                  target: parsed?.target === 'web_run' ? 'web_run' : 'cli_session',
+                  sessionId: typeof parsed?.sessionId === 'string' ? parsed.sessionId : (this.browserSessionId || session.id),
+                  runId: typeof parsed?.runId === 'string' ? parsed.runId : undefined,
+                  requestId: typeof parsed?.requestId === 'string' ? parsed.requestId : undefined,
+                  text: typeof parsed?.text === 'string' ? parsed.text : undefined,
+                  message: typeof parsed?.message === 'string' ? parsed.message : undefined
+                };
+                sawTerminalEvent = true;
+                this.markRunFinished();
+                this.forgetReconnectBookmark();
+                // Roll back the speculative empty assistant + user placeholders: the live
+                // CLI or active web run owns rendering this message when its turn begins.
+                if (this.currentStreamingMessage) {
+                  const idx = session.messages.indexOf(this.currentStreamingMessage);
+                  if (idx >= 0) session.messages.splice(idx, 1);
+                  this.currentStreamingMessage = null;
+                }
+                if (this.liveMessageStart >= 0 && this.liveMessageStart < session.messages.length
+                    && session.messages[this.liveMessageStart]?.role === 'USER') {
+                  session.messages.splice(this.liveMessageStart, 1);
+                }
+                this.storageService.updateSession(session);
+                this.isStreaming$.next(false);
+                this.ngZone.run(() => this.queuedToLiveSession$.next(queuedEvent));
+                currentEventType = 'message';
+                return;
+              }
+
               case 'complete':
                 sawTerminalEvent = true;
                 this.markRunFinished();
                 this.forgetReconnectBookmark();
+                if (parsed && typeof parsed === 'object' && parsed.queued === true) {
+                  this.isStreaming$.next(false);
+                  break;
+                }
                 console.debug('[LocalAgentChat] Complete message received');
                 this.handleStreamComplete(session, parsed);
                 break;

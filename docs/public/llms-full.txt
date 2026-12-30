@@ -4174,12 +4174,11 @@ kompile local-models web-serve <model-id|path.sdz> --host 127.0.0.1 --port 8088 
 ```
 
 > [!IMPORTANT]
-> **Automatic Dual-Stack HTTPS & Zero-Warning Localhost (Default):** Browsers only expose `navigator.gpu` in a **Secure Context** (`http://localhost`, `http://127.0.0.1`, or `https://...`). By default (with zero flags), `kompile web start` runs **dual-stack**:
-> - **Local (`http://localhost:8081`):** Served over plain HTTP with **zero certificate warnings** and full WebGPU SecureContext.
-> - **Remote LAN / Tailscale (`https://<host>:8443`):** An automatic companion HTTPS connector (`<port + 362>`, e.g. `:8443` for `:8081`) starts by default, and any remote browser hitting `http://<host>:8081` is automatically `307`-redirected to `https://<host>:8443` (use `--https` to put HTTPS directly on `:8081`, or `--no-https` for HTTP-only).
-> - **Zero-setup over Tailscale (recommended):** Enable **HTTPS Certificates** in Tailscale Admin → DNS (`https://login.tailscale.com/admin/dns`), then restart `kompile web start`. Kompile automatically fetches a real Let's Encrypt certificate via `tailscale cert` and renews it before expiry.
-> - **Offline / LAN IP (`192.168.x.x`) via Kompile Local Root CA:** When Tailscale HTTPS is unavailable, Kompile generates a 2-tier Local PKI under `~/.kompile/certs/` (`kompile-root-ca.crt` + a 365-day CA-signed server leaf cert covering `localhost`, `127.0.0.1`, `::1`, LAN IPs, and Tailscale DNS/IP). Run `kompile web trust-ca --gui` once on the host (or click **Trust HTTPS CA** in `/#/models` for OS-native 1-click `.mobileconfig` / `.cer` / `install-ca.sh` installers) to trust the local CA once for every Kompile web app.
-> - **Bring Your Own Certificate (Let's Encrypt / Caddy / Corporate PKI / `mkcert`):** Pass `--tls-cert <fullchain.pem> --tls-key <privkey.pem>` to `kompile web start` (or set `KOMPILE_WEB_TLS_CERT` / `KOMPILE_WEB_TLS_KEY`).
+> **Zero-Certificate LAN & Tailscale WebGPU Access (Default):** Browsers only expose `navigator.gpu` in a **Secure Context** (`http://localhost`, `http://*.localhost`, Chrome-trusted LAN origins, or browser-trusted `https://`). By default, `kompile web start` serves clean plain HTTP on `:8081` (auto-enabling HTTPS only when a real browser-trusted Let's Encrypt certificate is configured—never forcing remote browsers into an untrusted Local CA warning wall):
+> - **Local (`http://localhost:8081`):** Zero-warning SecureContext out of the box.
+> - **Any remote browser (Firefox, Chrome, Safari, Edge) — zero certs:** Run `kompile web connect <peer|host:port>` on your client machine. It starts a local loopback proxy and opens `http://<peer>.localhost:18081` — full WebGPU + OPFS with **zero certificates or CA installs**, over plain LAN or Tailscale.
+> - **Direct Chrome / Edge / Brave LAN HTTP (`http://192.168.x.x:8081`) — zero certs:** Run `kompile web trust-browser` once (auto-discovers local LAN/Tailscale IPs and registered peers from `~/.kompile/sync/peers/*.json` and installs Chromium's official `OverrideSecurityRestrictionsOnInsecureOrigin` policy, or prints the `chrome://flags` entry).
+> - **Real Let's Encrypt HTTPS for all browsers & phones (LAN or Tailscale):** Pass `--acme-domain <hostname>` (with `CLOUDFLARE_API_TOKEN` or `--acme-dns-cmd <hook>`) to `kompile web start` for built-in pure-Java ACME v2 DNS-01 issuance and auto-renewal (no exposed port 80/443 needed; works with private `192.168.x.x` / `100.x.x.x` `A` records). Tailscale HTTPS (`tailscale cert`) and custom PEM (`--tls-cert` / `--tls-key`) are also supported.
 
 ---
 
@@ -4257,7 +4256,7 @@ The Kompile Web Harness exposes the WebGPU runner and diagnostics collector unde
 | `GET /app/` & `/app/pkg/sdx_web_runtime*` | Self-contained browser runner HTML, JS host, and WASM runtime |
 | `POST /diagnostics` | Record a browser WebGPU telemetry snapshot (in-memory 100-entry ring buffer + JSONL append) |
 | `GET /diagnostics?limit=25` | Retrieve recent browser WebGPU telemetry snapshots (newest first, hydrated from disk across restarts) |
-| `GET /tls/status` | Inspect active HTTPS certificate mode (`TAILSCALE_LETS_ENCRYPT`, `CUSTOM_CERT`, or `LOCAL_CA`), CA SHA-256 fingerprint, host trust state, OS installer URLs, SANs, and leaf validity days |
+| `GET /tls/status` | Inspect active HTTPS certificate mode (`ACME_LETS_ENCRYPT`, `TAILSCALE_LETS_ENCRYPT`, `CUSTOM_CERT`, `LOCAL_CA`, or `NONE`), SANs, and leaf validity days |
 | `GET/HEAD /tls/ca.crt` | Download the public `kompile-root-ca.crt` PEM certificate (never exposes private keys) |
 | `GET/HEAD /tls/kompile-ca.mobileconfig` | 1-tap Apple Configuration Profile (`com.apple.security.root`) for iOS, iPadOS, and macOS |
 | `GET/HEAD /tls/kompile-root-ca.cer` | X.509 DER certificate for 1-tap Windows and Android trust installation |
@@ -4285,7 +4284,8 @@ curl -sk "https://localhost:8081/api/agents/chat/sources/local-models/web-runner
 
 | Symptom | Cause & Fix |
 |---|---|
-| Browser reports WebGPU is unavailable on a remote LAN IP (`http://192.168.x.x:8081`) | Non-localhost HTTP is not a WebGPU Secure Context. Access the harness over **HTTPS** (`https://<host>:8081`), or use `http://localhost:8081` locally. |
+| Browser reports WebGPU is unavailable on a remote LAN IP (`http://192.168.x.x:8081`) | Non-localhost HTTP is not a WebGPU Secure Context. Run `kompile web connect <peer\|host:port>` for zero-cert `http://*.localhost` access in **any** browser (Firefox/Chrome/Safari), run `kompile web trust-browser` once for direct LAN HTTP in Chrome/Edge, or pass `--acme-domain <domain>` for real Let's Encrypt HTTPS. |
+| `buffer map_async failed (BufferAsyncError)` on Windows Firefox or multi-turn chat | Caused by queuing hundreds of unsynchronized prefill passes past Windows' 2s D3D12 TDR timeout. `sdx_web_runtime` now paces prefill adaptively via `sync_gpu()`, reuses exact multi-turn KV/conv prefixes, and automatically invalidates/reloads a lost WebGPU device on the next turn. Hard-refresh (`Ctrl+Shift+R`) to pick up the updated JS/WASM bundle. |
 | Chrome on Linux (AMD/Intel APU) warns WebGPU is unavailable even over HTTPS | Ensure Vulkan is active in Chrome (`chrome://gpu` should show `WebGPU: Hardware accelerated` and Vulkan enabled; on Linux Mesa/RADV you may need `--enable-unsafe-webgpu` or `chrome://flags/#enable-unsafe-webgpu` depending on Chrome version and driver). |
 | Slow first load over Wi-Fi/LAN | First load downloads the `.sdz` weight shards (`1.20 GB` for Q4_K_M vs `2.62 GB` for FP16) into OPFS; subsequent loads read locally with `0` weight GETs. Prefer Q4_K_M models for remote browsers and integrated GPUs. |
 | Stale weights or shaders after recompiling a model | Click **Clear cache** in the WebGPU chat bar (or reload; `ETag` mismatch also triggers an automatic refresh). |

@@ -29,8 +29,9 @@ import { MatSelectModule } from '@angular/material/select';
 import { MatTabsModule } from '@angular/material/tabs';
 import { Subscription } from 'rxjs';
 import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-call-chart.component';
+import { ToolCallSeriesChart } from '@shared/models/api-models';
 import { ToolUsageDetailsComponent } from '../tool-usage-details/tool-usage-details.component';
-import { CostReportComponent } from '../cost-report/cost-report.component';
+import { CostReportComponent, parseAmount, parseCostReport } from '../cost-report/cost-report.component';
 import { DashboardReportComponent } from '../dashboard-report/dashboard-report.component';
 import { EvalReportSummary, HarnessEvalsService } from '../evals-page/evals-page.service';
 import {
@@ -218,11 +219,12 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
   readonly dashboardWindows = DASHBOARD_WINDOWS;
 
   // Cost & Usage query state
-  costSpan = '24h';
+  costSpan = '7d';
   costQuota = false;
   costBy = '';
   costScope: '' | 'main' | 'subagents' | 'judge' = '';
-  costAllProjects = false;
+  costAllProjects = true;
+  private costAllProjectsTouched = false;
   costAgent = '';
   costModel = '';
   costVendor = '';
@@ -233,11 +235,19 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
   costError = '';
   costResult: HarnessReportCommandResult | null = null;
   costReadAt?: Date;
+  costTrendLoading = false;
+  costTrendError = '';
+  costTrendCharts: ToolCallSeriesChart[] = [];
+  costTrendCommand = '';
   usageLoading = false;
   usageError = '';
   usageResult: HarnessReportCommandResult | null = null;
   private costRead?: Subscription;
+  private costTrendRead?: Subscription;
   private usageRead?: Subscription;
+  private costReadKey?: string;
+  private costTrendReadKey?: string;
+  private usageReadKey?: string;
 
   // CLI Dashboard query state
   dashboardTopic = 'summary';
@@ -254,6 +264,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
   dashboardResult: HarnessReportCommandResult | null = null;
   dashboardReadAt?: Date;
   private dashboardRead?: Subscription;
+  private dashboardReadKey?: string;
 
   activeId = INSIGHTS_TOPICS[0].id;
   window = '';
@@ -398,6 +409,9 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     this.subscriptions.add(ref.afterClosed().subscribe(result => {
       if (result?.path) {
         this.workingDirectory = result.path;
+        if (this.activeId === 'cost' && !this.costAllProjectsTouched) {
+          this.costAllProjects = false;
+        }
         this.render();
       }
     }));
@@ -438,6 +452,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     this.detailReads.unsubscribe();
     Object.values(this.states).forEach(state => state.inFlight?.unsubscribe());
     this.costRead?.unsubscribe();
+    this.costTrendRead?.unsubscribe();
     this.usageRead?.unsubscribe();
     this.dashboardRead?.unsubscribe();
     this.settingsRead?.unsubscribe();
@@ -575,7 +590,12 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     const window = params.get('window');
     if (window !== null && INSIGHTS_WINDOWS.some(option => option.value === window)) this.window = window;
     const directory = params.get('workingDirectory');
-    if (directory !== null) this.workingDirectory = directory;
+    if (directory !== null) {
+      this.workingDirectory = directory;
+      if (!this.costAllProjectsTouched) {
+        this.costAllProjects = !directory.trim();
+      }
+    }
     if (this.activeId === 'tools') this.readToolFilters();
   }
 
@@ -617,11 +637,38 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     return parts.join(' ');
   }
 
-  applyCostPreset(preset: 'overview' | 'quota-sessions' | 'quota-models' | 'quota-subagents'): void {
+  /** Assembles the companion daily /cost arguments used to plot tokens, requests, and cost/quota over time. */
+  get costTrendCommandArgs(): string {
+    const parts: string[] = [];
+    const span = !this.costSpan || ['24h', 'today', 'yesterday'].includes(this.costSpan) ? '7d' : this.costSpan;
+    parts.push(span);
+    if (this.costScope) parts.push(this.costScope);
+    parts.push('--by', 'day');
+    if (this.costSession.trim()) parts.push('--session', this.costSession.trim());
+    if (this.costAgent.trim()) parts.push(`agent=${this.costAgent.trim()}`);
+    if (this.costModel.trim()) parts.push(`model=${this.costModel.trim()}`);
+    if (this.costVendor.trim()) parts.push(`vendor=${this.costVendor.trim()}`);
+    if (this.costAccount.trim()) parts.push(`account=${this.costAccount.trim()}`);
+    if (this.costAllProjects) parts.push('--all-projects');
+    if (this.costExtraArgs.trim()) parts.push(this.costExtraArgs.trim());
+    return parts.join(' ');
+  }
+
+  onCostAllProjectsChange(): void {
+    this.costAllProjectsTouched = true;
+    this.runCostQuery();
+  }
+
+  applyCostPreset(preset: 'overview' | 'by-day' | 'quota-sessions' | 'quota-models' | 'quota-subagents'): void {
     if (preset === 'overview') {
-      this.costSpan = '24h';
+      this.costSpan = '7d';
       this.costQuota = false;
       this.costBy = '';
+      this.costScope = '';
+    } else if (preset === 'by-day') {
+      this.costSpan = '7d';
+      this.costQuota = false;
+      this.costBy = 'day';
       this.costScope = '';
     } else if (preset === 'quota-sessions') {
       this.costSpan = '7d';
@@ -676,25 +723,67 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     return args ? `/dashboard ${this.dashboardTopic} ${args}` : `/dashboard ${this.dashboardTopic}`;
   }
 
-  runCostQuery(): void {
+  runCostQuery(forceTrend = false): void {
     this.costRead?.unsubscribe();
     this.costLoading = true;
     this.costError = '';
     this.cdr.markForCheck();
     const args = this.costCommandArgs;
+    const trendArgs = this.costTrendCommandArgs;
     const session = this.costSession.trim() || undefined;
     const dir = this.workingDirectory.trim() || undefined;
+    this.costReadKey = JSON.stringify([args, session ?? '', dir ?? '']);
+    const sameAsTrend = this.costBy === 'day' && args === trendArgs;
+    if (!sameAsTrend) {
+      this.runCostTrendQuery(trendArgs, session, dir, forceTrend);
+    } else {
+      this.costTrendRead?.unsubscribe();
+      this.costTrendLoading = false;
+      this.costTrendError = '';
+      this.costTrendCommand = `/cost ${trendArgs}`;
+      this.costTrendReadKey = JSON.stringify([trendArgs, session ?? '', dir ?? '']);
+    }
     this.costRead = this.chatService.getCostReport(args || undefined, session, dir).subscribe({
       next: res => {
         this.costResult = res;
         this.costReadAt = new Date();
         if (!res.ok) this.costError = res.text || 'Cost query failed';
+        if (sameAsTrend) {
+          this.costTrendCharts = res.ok ? buildCostTrendCharts(res.text) : [];
+        }
         this.costLoading = false;
         this.render();
       },
       error: (err: unknown) => {
         this.costError = failure(err, 'Cost query could not be run');
+        this.costReadKey = undefined;
         this.costLoading = false;
+        this.render();
+      }
+    });
+  }
+
+  private runCostTrendQuery(trendArgs: string, session: string | undefined, dir: string | undefined, force: boolean): void {
+    const key = JSON.stringify([trendArgs, session ?? '', dir ?? '']);
+    if (!force && this.costTrendReadKey === key) {
+      return;
+    }
+    this.costTrendRead?.unsubscribe();
+    this.costTrendReadKey = key;
+    this.costTrendCommand = `/cost ${trendArgs}`;
+    this.costTrendLoading = true;
+    this.costTrendError = '';
+    this.costTrendRead = this.chatService.getCostReport(trendArgs, session, dir).subscribe({
+      next: res => {
+        this.costTrendCharts = res.ok ? buildCostTrendCharts(res.text) : [];
+        this.costTrendError = res.ok ? '' : (res.text || 'Daily trend query failed');
+        this.costTrendLoading = false;
+        this.render();
+      },
+      error: (err: unknown) => {
+        this.costTrendError = failure(err, 'Daily trend could not be loaded');
+        this.costTrendReadKey = undefined;
+        this.costTrendLoading = false;
         this.render();
       }
     });
@@ -706,6 +795,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     this.costError = '';
     this.cdr.markForCheck();
     const dir = this.workingDirectory.trim() || undefined;
+    this.costReadKey = undefined;
     this.costRead = this.chatService.getCostReport('alarms', undefined, dir).subscribe({
       next: res => {
         this.costResult = res;
@@ -728,6 +818,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     this.usageError = '';
     this.cdr.markForCheck();
     const dir = this.workingDirectory.trim() || undefined;
+    this.usageReadKey = dir ?? '';
     this.usageRead = this.chatService.getUsageReport(dir).subscribe({
       next: res => {
         this.usageResult = res;
@@ -737,6 +828,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
       },
       error: (err: unknown) => {
         this.usageError = failure(err, 'Vendor usage could not be read');
+        this.usageReadKey = undefined;
         this.usageLoading = false;
         this.render();
       }
@@ -801,6 +893,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     const args = this.dashboardCommandArgs || undefined;
     const session = this.dashboardSession.trim() || undefined;
     const dir = this.workingDirectory.trim() || undefined;
+    this.dashboardReadKey = JSON.stringify([this.dashboardTopic, args ?? '', session ?? '', dir ?? '']);
     this.dashboardRead = this.chatService.getDashboardReport(this.dashboardTopic, args, session, dir).subscribe({
       next: res => {
         this.dashboardResult = res;
@@ -811,6 +904,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
       },
       error: (err: unknown) => {
         this.dashboardError = failure(err, 'Dashboard query could not be run');
+        this.dashboardReadKey = undefined;
         this.dashboardLoading = false;
         this.render();
       }
@@ -826,13 +920,18 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     const topic = this.activeId;
     if (topic === 'cost') {
       this.clearTimer();
-      if (force || !this.costResult) this.runCostQuery();
-      if (force || !this.usageResult) this.runUsageQuery();
+      const costKey = JSON.stringify([this.costCommandArgs, this.costSession.trim(), this.workingDirectory.trim()]);
+      const usageKey = this.workingDirectory.trim();
+      if (force || this.costReadKey !== costKey) this.runCostQuery(force);
+      if (force || this.usageReadKey !== usageKey) this.runUsageQuery();
       return;
     }
     if (topic === 'dashboard') {
       this.clearTimer();
-      if (force || !this.dashboardResult) this.runDashboardQuery();
+      const dashKey = JSON.stringify([
+        this.dashboardTopic, this.dashboardCommandArgs, this.dashboardSession.trim(), this.workingDirectory.trim()
+      ]);
+      if (force || this.dashboardReadKey !== dashKey) this.runDashboardQuery();
       return;
     }
     const state = this.states[topic];
@@ -964,4 +1063,115 @@ function failure(error: unknown, prefix: string): string {
   if (typeof message === 'string' && message) return `${prefix}: ${message}`;
   if (error.status === 503) return `${prefix}: the Kompile CLI harness is unavailable`;
   return `${prefix} (HTTP ${error.status})`;
+}
+
+/**
+ * Derives interactive D3 series charts (tokens over time, input/output tokens, daily cost or quota %,
+ * and requests over time) from a CLI `/cost ... --by day` report. Absent/unmeasured cells stay null
+ * rather than being fabricated as zero.
+ */
+export function buildCostTrendCharts(text: string | null | undefined): ToolCallSeriesChart[] {
+  const blocks = parseCostReport(text);
+  const table = blocks.find(
+    (b): b is Extract<typeof blocks[number], { kind: 'table' }> =>
+      b.kind === 'table' && b.columns[0]?.split(' ')[0]?.toUpperCase() === 'DAY'
+  );
+  if (!table) return [];
+  const dayRows = table.rows.filter(r => !r.total && r.depth === 0);
+  if (dayRows.length < 2) return [];
+
+  const colIdx = (name: string) => table.columns.findIndex(c => c.toUpperCase() === name);
+  const reqIdx = colIdx('REQ');
+  const inputIdx = colIdx('INPUT');
+  const outputIdx = colIdx('OUTPUT');
+  const totalIdx = colIdx('TOTAL');
+  const lastIdx = table.columns.length - 1;
+  const lastHeader = table.columns[lastIdx]?.toUpperCase() ?? '';
+
+  const labels = dayRows.map(r => r.cells[0]);
+  const charts: ToolCallSeriesChart[] = [];
+
+  if (totalIdx >= 0) {
+    const totals = dayRows.map(r => parseAmount(r.cells[totalIdx]));
+    if (totals.some(v => v !== null && v > 0)) {
+      charts.push({
+        v: 1,
+        kind: 'bar',
+        title: 'Tokens over time',
+        unit: 'tokens',
+        labels,
+        series: [{ name: 'Total tokens', values: totals }]
+      });
+    }
+  }
+
+  if (inputIdx >= 0 && outputIdx >= 0) {
+    const inputs = dayRows.map(r => parseAmount(r.cells[inputIdx]));
+    const outputs = dayRows.map(r => parseAmount(r.cells[outputIdx]));
+    if (inputs.some(v => v !== null && v > 0) || outputs.some(v => v !== null && v > 0)) {
+      charts.push({
+        v: 1,
+        kind: 'line',
+        title: 'Input & output tokens over time',
+        unit: 'tokens',
+        labels,
+        series: [
+          { name: 'Input', values: inputs },
+          { name: 'Output', values: outputs }
+        ]
+      });
+    }
+  }
+
+  if (lastIdx > totalIdx && lastIdx >= 0) {
+    const usdValues = dayRows.map(r => {
+      const m = /\$([0-9][0-9,]*(?:\.[0-9]+)?)/.exec(r.cells[lastIdx] ?? '');
+      if (!m) return null;
+      const n = Number(m[1].replace(/,/g, ''));
+      return Number.isFinite(n) ? n : null;
+    });
+    if (usdValues.some(v => v !== null && v > 0)) {
+      charts.push({
+        v: 1,
+        kind: 'line',
+        title: 'Cost over time',
+        unit: 'USD',
+        labels,
+        series: [{ name: 'Cost ($)', values: usdValues }]
+      });
+    } else if (/QUOTA/i.test(lastHeader)) {
+      const quotaValues = dayRows.map(r => {
+        const matches = [...(r.cells[lastIdx] ?? '').matchAll(/([0-9]+(?:\.[0-9]+)?)%/g)];
+        if (matches.length !== 1) return null;
+        const n = Number(matches[0][1]);
+        return Number.isFinite(n) ? n : null;
+      });
+      if (quotaValues.some(v => v !== null && v > 0)) {
+        charts.push({
+          v: 1,
+          kind: 'line',
+          title: 'Quota share over time',
+          unit: '% of window',
+          labels,
+          series: [{ name: 'Quota %', values: quotaValues }]
+        });
+      }
+    }
+  }
+
+  if (reqIdx >= 0) {
+    const reqs = dayRows.map(r => parseAmount(r.cells[reqIdx]));
+    if (reqs.some(v => v !== null && v > 0)) {
+      charts.push({
+        v: 1,
+        kind: 'line',
+        title: 'Requests over time',
+        unit: 'requests',
+        labels,
+        series: [{ name: 'Requests', values: reqs }]
+      });
+    }
+  }
+
+  return charts;
 }

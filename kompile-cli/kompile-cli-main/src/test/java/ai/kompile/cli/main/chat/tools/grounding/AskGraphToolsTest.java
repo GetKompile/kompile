@@ -140,6 +140,16 @@ class AskGraphToolsTest {
             var schema = tool.parameterSchema();
             assertTrue(schema.path("required").toString().contains("atom"));
             assertNotNull(schema.path("properties").path("atom"));
+            assertEquals("boolean", schema.path("properties").path("preserve_uncertainty").path("type").asText());
+        }
+
+        @Test
+        @DisplayName("ask_graph_explain_fused schema exposes preserve_uncertainty and audit_rules")
+        void fusedSchemaHasUncertaintyAndRuleAudit() {
+            AskGraphFusedTool fused = new AskGraphFusedTool(null, om);
+            var schema = fused.parameterSchema();
+            assertEquals("boolean", schema.path("properties").path("preserve_uncertainty").path("type").asText());
+            assertEquals("boolean", schema.path("properties").path("audit_rules").path("type").asText());
         }
 
         @Test
@@ -217,6 +227,60 @@ class AskGraphToolsTest {
             assertTrue(result.getMetadata().containsKey("fragilityRobustness"),
                     "structured result must contain fragilityRobustness");
             assertEquals(0.0, (double) result.getMetadata().get("fragilityRobustness"), 1e-9);
+
+            mockServer.verify();
+        }
+
+        @Test
+        @DisplayName("PROVE: preserve_uncertainty=true surfaces borderline calibrated uncertainty without hard-rounding")
+        void preserveUncertainty_borderlineSupported_rendersUncertaintyBlock() throws Exception {
+            RestTemplate rt = new RestTemplate();
+            MockRestServiceServer mockServer = MockRestServiceServer.createServer(rt);
+            GroundingBackendClient client = new GroundingBackendClient("http://localhost", rt);
+            AskGraphVerifyTool localTool = new AskGraphVerifyTool(client, om);
+
+            String responseJson = """
+                    {
+                      "verdict": "SUPPORTED",
+                      "confidence": 0.56,
+                      "calibratedConfidence": 0.56,
+                      "strengthBand": "MODERATE",
+                      "evidenceAtoms": ["worksAt(Alice, Acme_NYC)"],
+                      "activatedRules": [],
+                      "derivationDepth": 1,
+                      "evidenceCount": 1,
+                      "sourceProvenance": ["test-run"],
+                      "counterEvidence": [],
+                      "refutationBasis": null,
+                      "opinion": {"b": 0.44, "d": 0.12, "u": 0.44, "a": 0.5},
+                      "openWorld": false,
+                      "entityKnown": true,
+                      "unknownReason": null,
+                      "contradictions": [],
+                      "nearMissSuggestions": [],
+                      "fragility": null,
+                      "meta": {"factSheetId": 42, "stale": false, "kbVersion": 1}
+                    }
+                    """;
+
+            mockServer.expect(requestTo("http://localhost/api/kb-grounding/verify"))
+                    .andExpect(method(HttpMethod.POST))
+                    .andRespond(withSuccess(responseJson, MediaType.APPLICATION_JSON));
+
+            ObjectNode params = om.createObjectNode();
+            params.put("atom", "isEmployedBy(Alice, Acme)");
+            params.put("preserve_uncertainty", true);
+
+            ToolResult result = localTool.execute(params, ctx);
+
+            assertFalse(result.isError(), result.getOutput());
+            assertTrue(result.getOutput().contains("Calibrated uncertainty preservation: status=BORDERLINE"),
+                    result.getOutput());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> up = (Map<String, Object>) result.getMetadata().get("uncertaintyPreservation");
+            assertNotNull(up, "uncertaintyPreservation metadata must be attached");
+            assertEquals(Boolean.TRUE, up.get("borderline"));
+            assertEquals(0.44, ((Number) up.get("epistemicUncertainty")).doubleValue(), 1e-6);
 
             mockServer.verify();
         }

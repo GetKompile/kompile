@@ -207,6 +207,21 @@ mat-tab-nav-panel {
   max-height: 220px;
 }
 
+.cost-trends-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 14px;
+  margin-top: 8px;
+}
+
+.cost-trend-panel {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-body);
+}
+
 .dashboard-chips {
   display: flex;
   flex-wrap: wrap;

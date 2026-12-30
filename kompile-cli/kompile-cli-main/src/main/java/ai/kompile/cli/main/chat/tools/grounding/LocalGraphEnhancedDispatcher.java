@@ -182,6 +182,26 @@ public final class LocalGraphEnhancedDispatcher {
                 "codeLearningGeneration.");
         ObjectNode out = LocalGraphReasoningBridge.explainFused(
                 graph, kb, target, kgeFresh, reasoningFresh, mapper);
+        if (params.path("preserve_uncertainty").asBoolean(false)) {
+            double fusedScore = out.has("fusedConfidence")
+                    ? out.path("fusedConfidence").asDouble(0.5)
+                    : out.path("fusedScore").asDouble(0.5);
+            List<Double> modalityScores = new ArrayList<>();
+            JsonNode channels = out.path("channels");
+            if (channels.isArray()) {
+                for (JsonNode ch : channels) {
+                    if (ch.has("score")) modalityScores.add(ch.path("score").asDouble());
+                    else if (ch.has("confidence")) modalityScores.add(ch.path("confidence").asDouble());
+                }
+            }
+            GraphRuleBookAuditor.UncertaintySummary uncertainty =
+                    GraphRuleBookAuditor.assessFused(fusedScore, modalityScores, 0.5);
+            out.set("uncertaintyPreservation", uncertainty.toJson(mapper));
+        }
+        if (params.path("audit_rules").asBoolean(false)) {
+            GraphRuleBookAuditor.AuditReport audit = GraphRuleBookAuditor.induceAndAudit(graph);
+            out.set("ruleBookAudit", audit.toJson(mapper));
+        }
         attachEnvelope(out, loaded);
         return jsonSuccess("ask_graph_explain_fused: " + target, out, mapper,
                 Map.of("backend", "project-local", "target", target,
@@ -325,6 +345,21 @@ public final class LocalGraphEnhancedDispatcher {
                     result.path("verdict").asText("UNKNOWN"),
                     result.path("confidence").asDouble(0.0),
                     result, mapper);
+        }
+
+        if (params.path("preserve_uncertainty").asBoolean(false)) {
+            double threshold = params.hasNonNull("minConfidence") ? params.path("minConfidence").asDouble(0.5) : 0.5;
+            String verdict = result.path("verdict").asText("UNKNOWN");
+            double conf = result.path("confidence").asDouble(0.0);
+            double calibrated = result.has("calibratedConfidence")
+                    ? result.path("calibratedConfidence").asDouble(conf) : conf;
+            JsonNode op = result.path("opinion");
+            Double opB = (op.isObject() && op.has("b")) ? op.path("b").asDouble() : null;
+            Double opD = (op.isObject() && op.has("d")) ? op.path("d").asDouble() : null;
+            Double opU = (op.isObject() && op.has("u")) ? op.path("u").asDouble() : null;
+            GraphRuleBookAuditor.UncertaintySummary uncertainty =
+                    GraphRuleBookAuditor.assess(verdict, conf, calibrated, threshold, opB, opD, opU);
+            result.set("uncertaintyPreservation", uncertainty.toJson(mapper));
         }
 
         return jsonSuccess(base.getTitle(), result, mapper,

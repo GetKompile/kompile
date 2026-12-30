@@ -22,7 +22,7 @@ import { map } from 'rxjs/operators';
 import {
   InsightsSettings, InsightsSettingsView, InsightsTopicReport, LocalAgentChatService, ToolUsageReport
 } from '@shared/services/local-agent-chat.service';
-import { AUTO_REFRESH_MS, InsightsPageComponent } from './insights-page.component';
+import { AUTO_REFRESH_MS, InsightsPageComponent, buildCostTrendCharts } from './insights-page.component';
 import { HarnessEvalsService } from '../evals-page/evals-page.service';
 
 /** ActivatedRoute whose query parameters the Router fake merges as a real navigation would. */
@@ -790,18 +790,90 @@ describe('InsightsPageComponent', () => {
     fixture.detectChanges();
     const cmp = fixture.componentInstance;
 
+    expect(cmp.costSpan).toBe('7d');
+    expect(cmp.costAllProjects).toBeTrue();
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d --all-projects', undefined, undefined);
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d --by day --all-projects', undefined, undefined);
+
     click('cost-preset-quota-subagents');
     expect(cmp.costSpan).toBe('7d');
     expect(cmp.costQuota).toBeTrue();
     expect(cmp.costBy).toBe('subagent');
-    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by subagent', undefined, undefined);
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by subagent --all-projects', undefined, undefined);
 
     click('cost-preset-quota-models');
-    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by model', undefined, undefined);
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by model --all-projects', undefined, undefined);
+
+    click('cost-preset-by-day');
+    expect(cmp.costQuota).toBeFalse();
+    expect(cmp.costBy).toBe('day');
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d --by day --all-projects', undefined, undefined);
 
     cmp.costSession = 'sess-123';
     cmp.runCostQuery();
-    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by model --session sess-123', 'sess-123', undefined);
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d --by day --session sess-123 --all-projects', 'sess-123', undefined);
     fixture.destroy();
   }));
+
+  it('renders Usage Trends Over Time D3 charts on Cost & Usage and scopes to workingDirectory when provided in URL', fakeAsync(() => {
+    const byDayReport = [
+      'Model usage · /repo · 2026-12-22 → 2026-12-29 (UTC)',
+      'Requests   2,086',
+      'Tokens     2,225,700,000  (input 52.1M · output 8.4M · cache read 2165.3M · cache write 0)',
+      '',
+      'By day',
+      '  DAY                         REQ     INPUT    OUTPUT   CACHE R   CACHE W      TOTAL       QUOTA',
+      '  2026-12-22                  317      7.8M      1.4M    358.6M         0     367.8M       3.06%',
+      '  2026-12-23                 1769     44.3M      7.0M   1806.7M         0    1857.9M      12.27%',
+      '  TOTAL                      2086     52.1M      8.4M   2165.3M         0    2225.7M      15.33%'
+    ].join('\n');
+    chatService.getCostReport.and.callFake((args?: string) => of({
+      ok: true,
+      command: args ? `/cost ${args}` : '/cost',
+      status: 'COMPLETED',
+      text: args?.includes('--by day') ? byDayReport : 'Model usage\nRequests   2,086\n'
+    }));
+
+    create({ topic: 'cost', workingDirectory: '/repo/kompile' });
+    fixture.detectChanges();
+    const cmp = fixture.componentInstance;
+
+    expect(cmp.costAllProjects).toBeFalse();
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d', undefined, '/repo/kompile');
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d --by day', undefined, '/repo/kompile');
+    expect(cmp.costTrendCharts.map(c => c.title)).toEqual([
+      'Tokens over time',
+      'Input & output tokens over time',
+      'Quota share over time',
+      'Requests over time'
+    ]);
+    const trendCharts = fixture.nativeElement.querySelectorAll('[data-testid="cost-trends-grid"] app-tool-call-chart');
+    expect(trendCharts.length).toBe(4);
+    fixture.destroy();
+  }));
+
+  it('re-fetches Dashboard report when dashboardTopic or workingDirectory query params change', fakeAsync(() => {
+    create({ topic: 'dashboard', dashboardTopic: 'summary' });
+    fixture.detectChanges();
+    expect(chatService.getDashboardReport).toHaveBeenCalledWith('summary', undefined, undefined, undefined);
+
+    route.setQueryParams({ topic: 'dashboard', dashboardTopic: 'timeline', workingDirectory: '/repo/kompile' });
+    fixture.detectChanges();
+    expect(chatService.getDashboardReport).toHaveBeenCalledWith('timeline', 'tokens', undefined, '/repo/kompile');
+    fixture.destroy();
+  }));
+
+  it('buildCostTrendCharts preserves unmeasured cost/quota cells as null rather than zero', () => {
+    const pricedByDay = [
+      'By day',
+      '  DAY             REQ     INPUT    OUTPUT   CACHE R   CACHE W     TOTAL        COST',
+      '  2026-12-22       10     10.0K      2.0K     50.0K         0     62.0K       $1.25',
+      '  2026-12-23       20     20.0K      4.0K    100.0K         0    124.0K           -',
+      '  TOTAL            30     30.0K      6.0K    150.0K         0    186.0K       $1.25'
+    ].join('\n');
+    const charts = buildCostTrendCharts(pricedByDay);
+    const costChart = charts.find(c => c.title === 'Cost over time');
+    expect(costChart).toBeDefined();
+    expect(costChart!.series[0].values).toEqual([1.25, null]);
+  });
 });

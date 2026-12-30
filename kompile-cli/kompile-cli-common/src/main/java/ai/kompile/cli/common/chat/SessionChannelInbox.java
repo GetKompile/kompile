@@ -7,6 +7,10 @@ package ai.kompile.cli.common.chat;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -26,15 +30,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pure-JDK, file-backed per-session channel inbox allowing external channels (Discord, Slack,
- * WhatsApp, Telegram, Email) to deliver messages directly into a live running interactive
- * {@code kompile chat} session and receive its final reply.
+ * WhatsApp, Telegram, Email) and the Web Harness to deliver messages directly into a live
+ * running interactive {@code kompile chat} session.
  *
  * <p>Layout under {@code <conversationsDir>/<sessionId>/channel-inbox/}:
  * <ul>
@@ -46,15 +52,46 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class SessionChannelInbox {
 
+    public static final String SOURCE_WEB = "web";
+
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final String INBOX_DIR_NAME = "channel-inbox";
     private static final String LISTENER_PID_FILE = "listener.pid";
 
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record Request(
             String requestId,
             String source,
             String prompt,
-            String createdAt) {}
+            String createdAt,
+            Boolean expectResponse) {
+
+        @JsonCreator
+        public Request(
+                @JsonProperty("requestId") String requestId,
+                @JsonProperty("source") String source,
+                @JsonProperty("prompt") String prompt,
+                @JsonProperty("createdAt") String createdAt,
+                @JsonProperty("expectResponse") Boolean expectResponse) {
+            this.requestId = requestId;
+            this.source = source;
+            this.prompt = prompt;
+            this.createdAt = createdAt;
+            this.expectResponse = expectResponse;
+        }
+
+        public Request(String requestId, String source, String prompt, String createdAt) {
+            this(requestId, source, prompt, createdAt, Boolean.TRUE);
+        }
+
+        public boolean expectsResponse() {
+            return !Boolean.FALSE.equals(expectResponse);
+        }
+
+        public boolean isWebSource() {
+            return SOURCE_WEB.equalsIgnoreCase(source);
+        }
+    }
 
     public record Response(
             String requestId,
@@ -62,6 +99,12 @@ public final class SessionChannelInbox {
             String output,
             String error,
             String completedAt) {}
+
+    public record LiveQueueSnapshot(
+            List<String> messages,
+            String fingerprint) {
+        public static final LiveQueueSnapshot EMPTY = new LiveQueueSnapshot(List.of(), "");
+    }
 
     private SessionChannelInbox() {}
 
@@ -170,10 +213,13 @@ public final class SessionChannelInbox {
         Path resFile = dir.resolve("res-" + requestId + ".json");
         writeAtomic(reqFile, MAPPER.writeValueAsBytes(request));
 
-        long deadlineNs = System.nanoTime() + Math.max(1_000L, timeout.toMillis()) * 1_000_000L;
+        boolean hasTimeout = timeout != null && !timeout.isZero() && !timeout.isNegative();
+        long deadlineNs = hasTimeout
+                ? System.nanoTime() + Math.max(1_000L, timeout.toMillis()) * 1_000_000L
+                : Long.MAX_VALUE;
         WatchService watcher = tryOpenWatcher(dir);
         try {
-            while (System.nanoTime() < deadlineNs) {
+            while (!hasTimeout || System.nanoTime() < deadlineNs) {
                 if (Files.isRegularFile(resFile)) {
                     Response response = MAPPER.readValue(resFile.toFile(), Response.class);
                     Files.deleteIfExists(resFile);
@@ -186,7 +232,9 @@ public final class SessionChannelInbox {
                             "Interactive chat session '" + sessionId + "' disconnected before replying.",
                             Instant.now().toString());
                 }
-                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
+                long remainingMs = hasTimeout
+                        ? Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()))
+                        : 2_000L;
                 if (watcher != null) {
                     WatchKey key = watcher.poll(Math.min(2_000L, remainingMs), TimeUnit.MILLISECONDS);
                     if (key != null) {
@@ -380,6 +428,134 @@ public final class SessionChannelInbox {
             }
         }
         return claimed;
+    }
+
+    /**
+     * Non-blocking fire-and-forget enqueue into a live interactive chat session's inbox.
+     * Returns the generated {@code requestId}, or {@code null} if no live listener is attached.
+     */
+    public static String enqueue(
+            Path conversationsDir,
+            String sessionId,
+            String source,
+            String prompt) throws IOException {
+        if (!isLiveListener(conversationsDir, sessionId)) {
+            return null;
+        }
+        Path dir = inboxDir(conversationsDir, sessionId);
+        Files.createDirectories(dir);
+        String requestId = System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 8);
+        Request request = new Request(
+                requestId,
+                source == null || source.isBlank() ? SOURCE_WEB : source.trim(),
+                prompt == null ? "" : prompt,
+                Instant.now().toString(),
+                Boolean.FALSE);
+        Path reqFile = dir.resolve("req-" + requestId + ".json");
+        writeAtomic(reqFile, MAPPER.writeValueAsBytes(request));
+        return requestId;
+    }
+
+    /** Cleans up the in-flight marker for a fire-and-forget request once accepted into the session queue/turn. */
+    public static void completeFireAndForget(Path conversationsDir, String sessionId, String requestId) {
+        if (conversationsDir == null || !isSafeSessionId(sessionId) || requestId == null || requestId.isBlank()) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(inboxDir(conversationsDir, sessionId).resolve("proc-" + requestId + ".json"));
+        } catch (IOException ignored) {
+            // Best-effort cleanup.
+        }
+    }
+
+    /**
+     * Reads the live session's persisted {@code MessageQueue} plus any unclaimed inbox requests
+     * so Web Harness views can render and live-track the running CLI's actual message queue.
+     */
+    public static LiveQueueSnapshot readLiveQueueSnapshot(
+            Path kompileHome,
+            Path conversationsDir,
+            String sessionId) {
+        if (!isSafeSessionId(sessionId)) {
+            return LiveQueueSnapshot.EMPTY;
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        StringBuilder fp = new StringBuilder();
+
+        Path queueFile = resolveQueueFile(kompileHome, conversationsDir, sessionId);
+        if (queueFile != null && Files.isRegularFile(queueFile)) {
+            try {
+                long mtime = Files.getLastModifiedTime(queueFile).toMillis();
+                long size = Files.size(queueFile);
+                fp.append("qf:").append(mtime).append(':').append(size);
+                JsonNode root = MAPPER.readTree(queueFile.toFile());
+                if (root != null && root.isArray()) {
+                    for (JsonNode entry : root) {
+                        String content = entry.path("content").asText("");
+                        if (!content.isBlank()) {
+                            seen.add(content);
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+                // Best-effort read while CLI may be atomically swapping the queue file.
+            }
+        }
+
+        if (conversationsDir != null) {
+            Path dir = inboxDir(conversationsDir, sessionId);
+            if (Files.isDirectory(dir)) {
+                List<Path> reqFiles = new ArrayList<>();
+                try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "req-*.json")) {
+                    for (Path p : stream) {
+                        if (Files.isRegularFile(p)) {
+                            reqFiles.add(p);
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Best-effort read.
+                }
+                reqFiles.sort(Comparator.comparing(p -> p.getFileName().toString()));
+                for (Path reqFile : reqFiles) {
+                    try {
+                        Request req = MAPPER.readValue(reqFile.toFile(), Request.class);
+                        if (req != null && req.prompt() != null && !req.prompt().isBlank()) {
+                            seen.add(req.prompt());
+                            fp.append("|in:").append(reqFile.getFileName());
+                        }
+                    } catch (IOException ignored) {
+                        // Request may have just been claimed by the live CLI.
+                    }
+                }
+            }
+        }
+
+        if (seen.isEmpty() && fp.isEmpty()) {
+            return LiveQueueSnapshot.EMPTY;
+        }
+        return new LiveQueueSnapshot(List.copyOf(seen), fp.toString());
+    }
+
+    private static Path resolveQueueFile(Path kompileHome, Path conversationsDir, String sessionId) {
+        String fileName = "queue-" + sessionId + ".json";
+        if (kompileHome != null) {
+            Path primary = kompileHome.toAbsolutePath().normalize().resolve("queues").resolve(fileName);
+            if (Files.isRegularFile(primary)) {
+                return primary;
+            }
+        }
+        if (conversationsDir != null) {
+            Path parent = conversationsDir.toAbsolutePath().normalize().getParent();
+            if (parent != null) {
+                Path sibling = parent.resolve("queues").resolve(fileName);
+                if (Files.isRegularFile(sibling)) {
+                    return sibling;
+                }
+            }
+        }
+        return kompileHome != null
+                ? kompileHome.toAbsolutePath().normalize().resolve("queues").resolve(fileName)
+                : null;
     }
 
     public static void writeResponse(

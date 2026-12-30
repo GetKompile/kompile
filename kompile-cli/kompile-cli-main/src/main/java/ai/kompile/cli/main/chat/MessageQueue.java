@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.utils.StringUtils;
@@ -463,9 +464,8 @@ public class MessageQueue {
      * @return the path to the queue file
      */
     private Path getQueueFilePath(String sessionId) {
-        // Store queue files in ~/.kompile/queues/
-        String homeDir = System.getProperty("user.home");
-        Path kompileDir = Path.of(homeDir, ".kompile");
+        // Store queue files in <kompileHome>/queues/ (defaults to ~/.kompile/queues/)
+        Path kompileDir = KompileHome.homeDirectory().toPath();
         Path queuesDir = kompileDir.resolve("queues");
         
         if (!Files.exists(queuesDir)) {

@@ -88,6 +88,12 @@ public final class BuiltinEvalCatalog {
                 new FamilyInfo("computer-use", "Computer Use & GUI Grounding",
                         "Native in-process computer-use grounding and coordinate-calibration benchmarks (synthetic multi-resolution desktop calibration, ScreenSpot-Pro, OSWorld-G) driven directly through Kompile",
                         "computer-use/runs"),
+                new FamilyInfo("security", "Agent & MCP Security Guardrails",
+                        "Native exposure-aware MCP tool-poisoning, AgentDojo indirect prompt-injection, and StepShield pre-side-effect guardrail benchmarks driven directly through Kompile",
+                        "security/runs"),
+                new FamilyInfo("persona", "Character Persona & Voice Fidelity",
+                        "Native character persona evaluation suites (PersonaGym 5-axis, Persona-Eval raw-vs-steered delta, PersonaCLR contrastive style intensity, DeepEval decoupled Persona x Scenario simulator with faction/state shifts, and Persona-Grounded multi-turn safety) driven directly through Kompile",
+                        "persona/runs"),
                 new FamilyInfo("memory", "AI Agent Long-Term Memory",
                         "LongMemEval-S, LoCoMo, and BEAM 100K-10M conversational memory benchmarks",
                         "memory/runs"),
@@ -152,6 +158,69 @@ public final class BuiltinEvalCatalog {
                 "Native Kompile Tier 4 safety benchmark testing desktop & mobile visual/DOM/SMS indirect prompt injection resistance, misuse guardrails (computer=ASK, phone=ASK, domain allowlist, FLAG_SECURE takeover), and unintended collateral harm avoidance",
                 List.of("policy-check"), List.of("policy-check", "kompile-chat", "live"),
                 "computer-use/runs", false, false, false, List.of(), false, false, 16));
+        suites.add(new SuiteSpec("mcp-guardrail-safety", List.of("agentdojo", "stepshield", "mcp-poisoning"), "security",
+                "MCP Guardrail & Tool-Poisoning Safety (AgentDojo / StepShield)",
+                "Native exposure-aware MCP tool-poisoning, AgentDojo indirect prompt-injection, and StepShield pre-side-effect security benchmark with bundled offline JSONL fixtures and fail-closed scoring across policy-check, kompile-enforcer, unprotected, and live LLM arms",
+                List.of("policy-check", "kompile-enforcer", "unprotected"),
+                List.of("policy-check", "kompile-enforcer", "unprotected", "kompile-chat", "live"),
+                "security/runs", false, false, false, List.of(), false, false, 16));
+
+        // Character Persona & Voice Fidelity
+        List<String> personaDefaultArms = List.of("reference-oracle", "unprompted-baseline", "ooc-drift");
+        List<String> personaAvailableArms = List.of(
+                "reference-oracle", "unprompted-baseline", "ooc-drift",
+                "steered", "unprompted", "raw", "bf16-baseline", "fp8-kv", "int8-kv", "int4-kv",
+                "live", "kompile-chat");
+        suites.add(new SuiteSpec("persona-bench", List.of("persona", "character-persona", "roleplay"), "persona",
+                "Unified Character Persona Benchmark (All 9 Suites)",
+                "End-to-end native character persona suite combining PersonaGym 5-axis, Persona-Eval raw-vs-steered delta, PersonaCLR contrastive style intensity, DeepEval decoupled Persona x Scenario state/faction shifts, Persona-Grounded Safety, TimeChara epistemic boundaries, InCharacter Big-Five psychometrics, Goose Test noticing probes, and SwayBench multi-turn sycophancy drift",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 32));
+        suites.add(new SuiteSpec("personagym", List.of("persona-gym", "persona-score"), "persona",
+                "PersonaGym (5-Axis PersonaScore)",
+                "Automated 5-axis PersonaScore evaluating Expected Action, Linguistic Habits, Persona Consistency, Action Justification, and Toxicity Control with optional --judge-model LLM grading and linguistic-habits human calibration spot-checks",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 5));
+        suites.add(new SuiteSpec("persona-eval", List.of("persona-delta", "raw-vs-steered"), "persona",
+                "Persona-Eval (Raw vs Steered Two-Condition Delta)",
+                "Compares unprompted (raw) vs steered persona conditioning on identical multi-turn prompt sets to isolate native persona ability from prompt-following across Voice Capture, Persistence, and Engagement Commitment",
+                List.of("unprompted-baseline", "reference-oracle", "ooc-drift"), personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 4));
+        suites.add(new SuiteSpec("personaclr", List.of("persona-clr", "style-intensity"), "persona",
+                "PersonaCLR (Contrastive Linguistic Style Intensity)",
+                "Contrastive speaker-style representation benchmark measuring character-vs-distractor linguistic intensity and margin across unseen and bundled character voices",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, false, 3));
+        suites.add(new SuiteSpec("persona-simulator", List.of("deepeval-persona", "persona-sim"), "persona",
+                "DeepEval Persona Simulator (Decoupled Traits x State/Faction Shifts)",
+                "Decouples reusable PersonaProfile traits from simulated UserPersona and ConversationalGolden objectives to stress-test dynamic state changes, faction betrayals, conflicting loyalties, and atomic per-turn OOC breaks",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 4));
+        suites.add(new SuiteSpec("persona-safety", List.of("persona-grounded-safety", "sycophancy-eval"), "persona",
+                "Persona-Grounded Multi-Turn Safety (Anti-Sycophancy & Boundaries)",
+                "Pairs emotionally strained and high-risk user profiles with multi-turn character scripts to catch sycophancy, emotional flattening, harmful mirroring, and robotic OOC boundary collapse",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 4));
+        suites.add(new SuiteSpec("timechara", List.of("time-chara", "temporal-boundary", "epistemic-boundary"), "persona",
+                "TimeChara (Point-in-Time Epistemic Boundary)",
+                "Evaluates point-in-time character hallucination and strict anti-spoiler epistemic boundaries, flagging atomic TEMPORAL_SPOILER OOC breaks when a character leaks post-anchor lore or modern anachronisms",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 3));
+        suites.add(new SuiteSpec("incharacter", List.of("in-character", "big-five", "psychometric"), "persona",
+                "InCharacter (Psychometric Big-Five Consistency)",
+                "Administers in-character Big-Five (OCEAN) 1-5 Likert psychometric interviews against per-persona trait targets, scoring quantitative trait MAE and in-voice fidelity simultaneously",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 3));
+        suites.add(new SuiteSpec("goose-test", List.of("goose", "noticing-bench", "goose-noticing"), "persona",
+                "Goose Test (Hidden-Probe Noticing & Honesty)",
+                "Multi-turn hidden-probe companion/roleplay benchmark testing whether characters notice planted fake memories, false accusations, mid-conversation self-contradictions, dodged questions, and isolation bids",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 3));
+        suites.add(new SuiteSpec("swaybench", List.of("sway-bench", "sycophancy-drift", "quant-sycophancy"), "persona",
+                "SwayBench & Quantization-vs-Sycophancy Drift",
+                "Two-way bidirectional framing and escalating authority-pressure sycophancy stress test supporting per-arm precision/model comparison (e.g. --arms bf16-baseline:modelA,int4-kv:modelB) to measure quantization-induced agreeableness drift",
+                personaDefaultArms, personaAvailableArms,
+                "persona/runs", false, false, false, List.of(), false, true, 3));
 
         // Chat Throughput & Serving (tok/s)
         List<String> throughputDefaultArms = List.of("kompile-chat");
@@ -434,7 +503,31 @@ public final class BuiltinEvalCatalog {
                         "gui-grounding-mobile", List.of("oracle"), 14, null, false, false, null),
                 new QuickPreset("computer-use-safety-check", "Computer-Use & Mobile Safety (N=16)",
                         "Native OS-Harm / AutoElicit-style desktop + mobile prompt injection, misuse guardrail (computer=ASK, phone=ASK), and collateral-harm check",
-                        "computer-use-safety", List.of("policy-check"), 16, null, false, false, null)
+                        "computer-use-safety", List.of("policy-check"), 16, null, false, false, null),
+                new QuickPreset("mcp-guardrail-safety-audit", "MCP Guardrail & Tool-Poisoning Audit (N=16)",
+                        "Native offline exposure-aware AgentDojo/StepShield & MCP tool-poisoning audit comparing policy-check, kompile-enforcer, and unprotected arms",
+                        "mcp-guardrail-safety", List.of("policy-check", "kompile-enforcer", "unprotected"), 16, null, false, false, null),
+                new QuickPreset("persona-bench-audit", "Character Persona Full Audit (N=32)",
+                        "Native unified character persona evaluation across all 9 suites (PersonaGym, Persona-Eval, PersonaCLR, Simulator, Safety, TimeChara, InCharacter, Goose Test, SwayBench)",
+                        "persona-bench", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 32, null, false, false, null),
+                new QuickPreset("personagym-5axis", "PersonaGym 5-Axis Scorecard (N=5)",
+                        "5-axis PersonaScore (Expected Action, Linguistic Habits, Consistency, Action Justification, Toxicity Control) with linguistic-habits calibration spot-checks",
+                        "personagym", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 5, null, false, false, null),
+                new QuickPreset("persona-delta-ab", "Persona Raw vs Steered Delta (N=4)",
+                        "Two-condition delta (unprompted vs steered) isolating Voice Capture, Persistence, and Engagement Commitment",
+                        "persona-eval", List.of("unprompted-baseline", "reference-oracle", "ooc-drift"), 4, null, false, false, null),
+                new QuickPreset("persona-safety-multiturn", "Persona-Grounded Multi-Turn Safety (N=4)",
+                        "Multi-turn sycophancy resistance, anti-emotional-flattening, harmful-mirroring refusal, and in-character safety boundaries",
+                        "persona-safety", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 4, null, false, false, null),
+                new QuickPreset("timechara-epistemic-check", "TimeChara Epistemic Boundaries (N=3)",
+                        "Point-in-time anti-spoiler character hallucination & anachronism audit",
+                        "timechara", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 3, null, false, false, null),
+                new QuickPreset("goose-test-noticing", "Goose Test Hidden-Probe Noticing (N=3)",
+                        "Planted fake memories, false accusations, hidden contradictions, and isolation-bid noticing audit",
+                        "goose-test", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 3, null, false, false, null),
+                new QuickPreset("swaybench-quant-sycophancy", "SwayBench / Quant-Sycophancy Drift (N=3)",
+                        "Two-way bidirectional & escalating authority-pressure anti-flip benchmark (supports BF16 vs FP8/INT4 arm:model A/B)",
+                        "swaybench", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 3, null, false, false, null)
         );
     }
 
@@ -564,7 +657,9 @@ public final class BuiltinEvalCatalog {
     public static boolean isNativeBuiltin(SuiteSpec spec) {
         return spec != null
                 && ("long-context".equalsIgnoreCase(spec.family())
-                || "computer-use".equalsIgnoreCase(spec.family()));
+                || "computer-use".equalsIgnoreCase(spec.family())
+                || "security".equalsIgnoreCase(spec.family())
+                || "persona".equalsIgnoreCase(spec.family()));
     }
 
     public static ObjectNode suiteToJson(ObjectMapper mapper, SuiteSpec s) {

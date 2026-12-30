@@ -84,6 +84,83 @@ class AgenticChatLoopDeflectionReceiptTest {
         }
     }
 
+    @Test
+    void completionClaimGateHoldsUnverifiedClaimAfterEditAndAllowsAfterVerification() {
+        AtomicInteger editCalls = new AtomicInteger();
+        AtomicInteger buildCalls = new AtomicInteger();
+        DirectLlmClient scripted = new DirectLlmClient(
+                new ChatConfig("custom", null, "completion-claim-test", "http://unused.invalid"), MAPPER) {
+            private int calls;
+            @Override
+            public StreamResult streamChat(String user, String system, ArrayNode tools,
+                    List<ToolCallResultInput> results, String model, List<AttachmentInput> attachments) {
+                calls++;
+                StreamResult r = new StreamResult();
+                if (calls == 1) {
+                    r.text = "Applying the fix.";
+                    ToolCallOutput edit = new ToolCallOutput();
+                    edit.id = "c1";
+                    edit.name = "edit";
+                    edit.arguments = MAPPER.createObjectNode().put("file_path", "src/Foo.java");
+                    r.toolCalls.add(edit);
+                } else if (calls == 2) {
+                    r.text = "Done! All tests pass and the build is green.";
+                } else if (calls == 3) {
+                    r.text = "Running unit tests now.";
+                    ToolCallOutput verify = new ToolCallOutput();
+                    verify.id = "c2";
+                    verify.name = "build";
+                    verify.arguments = MAPPER.createObjectNode()
+                            .put("command", "mvn test -pl :kompile-cli-main")
+                            .put("description", "verify Foo.java fix");
+                    r.toolCalls.add(verify);
+                } else {
+                    r.text = "Verified: all tests pass.";
+                }
+                if (getOutputConsumer() != null) getOutputConsumer().accept(r.text);
+                return r;
+            }
+        };
+        try {
+            ToolRegistry tools = new ToolRegistry(MAPPER);
+            tools.register(new CliTool() {
+                @Override public String id() { return "edit"; }
+                @Override public String description() { return "test edit"; }
+                @Override public com.fasterxml.jackson.databind.JsonNode parameterSchema() { return MAPPER.createObjectNode(); }
+                @Override public String permissionKey() { return "edit"; }
+                @Override public ToolResult execute(com.fasterxml.jackson.databind.JsonNode args, ToolContext context) {
+                    editCalls.incrementAndGet();
+                    return ToolResult.success("edited src/Foo.java");
+                }
+            });
+            tools.register(new CliTool() {
+                @Override public String id() { return "build"; }
+                @Override public String description() { return "test build"; }
+                @Override public com.fasterxml.jackson.databind.JsonNode parameterSchema() { return MAPPER.createObjectNode(); }
+                @Override public String permissionKey() { return "build"; }
+                @Override public ToolResult execute(com.fasterxml.jackson.databind.JsonNode args, ToolContext context) {
+                    buildCalls.incrementAndGet();
+                    return ToolResult.success("BUILD SUCCESS: 12 tests run, 0 failures");
+                }
+            });
+            PermissionService permissions = new PermissionService();
+            permissions.allowAll();
+            AgenticChatLoop loop = new AgenticChatLoop(null, MAPPER, tools, permissions,
+                    new AgentRegistry(), directory, scripted, null);
+            loop.setMemoryMandateAllowed(false);
+            loop.setCompletionClaimGateEnabled(true, 2);
+
+            String response = loop.chat("Fix Foo.java", "claim-gate-" + UUID.randomUUID(), "coder", "default", false);
+            assertEquals(1, editCalls.get());
+            assertEquals(1, buildCalls.get(), "gate must force a post-edit verification run before accepting the claim");
+            assertEquals(1, loop.getCompletionClaimCorrectionsThisTurn());
+            assertTrue(loop.getCompletionClaimTracker().hasPostEditPassingVerification());
+            assertTrue(response.contains("Verified: all tests pass."));
+        } finally {
+            scripted.close();
+        }
+    }
+
     private Fixture fixture(Mode mode) {
         ScriptedClient client = new ScriptedClient(mode);
         var executions = new AtomicInteger();

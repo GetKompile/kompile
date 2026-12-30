@@ -80,6 +80,10 @@ public class AskGraphVerifyTool implements CliTool {
         props.putObject("minConfidence")
                 .put("type", "number")
                 .put("description", "Override the default confidence threshold [0,1]. Default: 0.5.");
+        props.putObject("preserve_uncertainty")
+                .put("type", "boolean")
+                .put("description", "When true, preserve calibrated belief/disbelief/uncertainty breakdown and borderline status instead of hard-rounding borderline verdicts (PROVE-style). Default: false.")
+                .put("default", false);
         props.putObject("sessionId")
                 .put("type", "string")
                 .put("description", "Optional agent session ID for grounding-session tracking. Echoed in meta.");
@@ -191,13 +195,32 @@ public class AskGraphVerifyTool implements CliTool {
                 structured.put("fragilityMinimalSupportSize", fragility.path("minimalSupportSize").asInt(0));
             }
 
-            return ToolResult.success("ask_graph_verify: " + atom,
-                    formatVerifyResult(atom, verdict, conf, calibratedConfidence,
-                            strengthBand, evidence, stale, derivationDepth, evidenceCount,
-                            counterEvidence, refutationBasis, sourceProvenance, unknownReason,
-                            openWorld, entityKnown, contradictions, opinion, nearMissSuggestions,
-                            fragility, deepWhyNot),
-                    structured);
+            boolean preserveUncertainty = params.path("preserve_uncertainty").asBoolean(false);
+            GraphRuleBookAuditor.UncertaintySummary uncertaintySummary = null;
+            if (preserveUncertainty) {
+                double threshold = params.hasNonNull("minConfidence")
+                        ? params.path("minConfidence").asDouble(0.5) : 0.5;
+                Double opB = (opinion != null && !opinion.isMissingNode() && !opinion.isNull() && opinion.has("b"))
+                        ? opinion.path("b").asDouble() : null;
+                Double opD = (opinion != null && !opinion.isMissingNode() && !opinion.isNull() && opinion.has("d"))
+                        ? opinion.path("d").asDouble() : null;
+                Double opU = (opinion != null && !opinion.isMissingNode() && !opinion.isNull() && opinion.has("u"))
+                        ? opinion.path("u").asDouble() : null;
+                uncertaintySummary = GraphRuleBookAuditor.assess(
+                        verdict, conf, calibratedConfidence, threshold, opB, opD, opU);
+                structured.put("uncertaintyPreservation", uncertaintySummary.toMap());
+            }
+
+            String rendered = formatVerifyResult(atom, verdict, conf, calibratedConfidence,
+                    strengthBand, evidence, stale, derivationDepth, evidenceCount,
+                    counterEvidence, refutationBasis, sourceProvenance, unknownReason,
+                    openWorld, entityKnown, contradictions, opinion, nearMissSuggestions,
+                    fragility, deepWhyNot);
+            if (uncertaintySummary != null) {
+                rendered = rendered + uncertaintySummary.formatBlock();
+            }
+
+            return ToolResult.success("ask_graph_verify: " + atom, rendered, structured);
 
         } catch (Exception e) {
             return ToolResult.error("ask_graph_verify error: " + e.getMessage());

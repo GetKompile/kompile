@@ -65,6 +65,8 @@ import java.util.concurrent.Callable;
                 LongContextEvalCommand.class,
                 GuiGroundingEvalCommand.class,
                 ComputerUseSafetyEvalCommand.class,
+                McpGuardrailSafetyEvalCommand.class,
+                PersonaEvalCommand.class,
                 EvalTrackerCommand.CategoriesCommand.class,
                 EvalTrackerCommand.TrackerCommand.class,
                 EvalTrackerCommand.LeaderboardCommand.class,
@@ -77,7 +79,7 @@ public class EvalCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
-        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|categories|tracker|leaderboard|peers-resources|schedule]");
+        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|persona|categories|tracker|leaderboard|peers-resources|schedule]");
         System.out.println();
         System.out.println("  run <suite.yaml>          Run an evaluation suite against an agent");
         System.out.println("  report                    Show results from past evaluation runs");
@@ -91,6 +93,8 @@ public class EvalCommand implements Callable<Integer> {
         System.out.println("  long-context [opts]       Run native long-context quality, SLA goodput & $/valid-token eval");
         System.out.println("  gui-grounding [opts]      Run native computer-use GUI grounding & coordinate-calibration eval");
         System.out.println("  computer-use-safety [opt] Run native computer-use safety, prompt-injection & unintended-harm eval");
+        System.out.println("  mcp-guardrail-safety [o]  Run native exposure-aware MCP tool-poisoning & StepShield/AgentDojo safety eval");
+        System.out.println("  persona [opts]            Run native character persona evals (PersonaGym, Persona-Eval, PersonaCLR, Simulator, Safety)");
         System.out.println("  categories [opts]         List eval categories and top-ranked models across local & paired peers");
         System.out.println("  tracker [opts]            Browse or record tracked eval results across local & paired peers");
         System.out.println("  leaderboard [opts]        Show per-category model leaderboard across peers");

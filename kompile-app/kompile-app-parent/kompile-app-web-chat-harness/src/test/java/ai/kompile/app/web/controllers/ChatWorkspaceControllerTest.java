@@ -1206,4 +1206,44 @@ class ChatWorkspaceControllerTest {
         var idleStatus = controller.transcriptStatus(root.toString(), newestIdle.id());
         assertFalse(idleStatus.externallyActive());
     }
+
+    @Test void transcriptStatusAndRichTranscriptExposeLiveCliInputAndQueueUpdates() throws Exception {
+        Path root = Files.createDirectories(temp.resolve("live-queue-project"));
+        Path homeDir = Files.createDirectories(temp.resolve("kompile-home-live-queue"));
+        Path conversationsDir = Files.createDirectories(homeDir.resolve("conversations"));
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(homeDir.resolve("workspaces.json")),
+                new KompileAdapter(conversationsDir),
+                ChatSourceRegistry.of(List.of()),
+                homeDir);
+
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+        var chat = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Running CLI chat"));
+        Files.writeString(conversationsDir.resolve(chat.id() + ".txt"),
+                "CWD: " + root.toRealPath() + "\n> Initial prompt\n\n< Working on it\n");
+
+        ai.kompile.cli.common.chat.SessionChannelInbox.registerListener(conversationsDir, chat.id());
+        try {
+            var beforeQueue = controller.transcriptStatus(root.toString(), chat.id());
+            assertTrue(beforeQueue.externallyActive());
+            assertTrue(beforeQueue.liveCliAcceptingInput());
+            assertTrue(beforeQueue.liveQueuedMessages().isEmpty());
+
+            String reqId = ai.kompile.cli.common.chat.SessionChannelInbox.enqueue(
+                    conversationsDir, chat.id(), ai.kompile.cli.common.chat.SessionChannelInbox.SOURCE_WEB,
+                    "Follow up from web");
+            assertNotNull(reqId);
+
+            var afterQueue = controller.transcriptStatus(root.toString(), chat.id());
+            assertTrue(afterQueue.liveCliAcceptingInput());
+            assertEquals(List.of("Follow up from web"), afterQueue.liveQueuedMessages());
+            assertNotEquals(beforeQueue.fingerprint(), afterQueue.fingerprint());
+
+            var rich = controller.richTranscript(root.toString(), chat.id());
+            assertTrue(rich.liveCliAcceptingInput());
+            assertEquals(List.of("Follow up from web"), rich.liveQueuedMessages());
+        } finally {
+            ai.kompile.cli.common.chat.SessionChannelInbox.unregisterListener(conversationsDir, chat.id());
+        }
+    }
 }

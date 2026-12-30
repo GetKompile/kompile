@@ -673,7 +673,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
         title="Browse & search harness sources, external transcripts, TLS peers, and blob stores">
         <mat-icon>hub</mat-icon> Sources &amp; Peers
       </a>
-      <a mat-stroked-button routerLink="/insights" [queryParams]="{ topic: 'cost' }"
+      <a mat-stroked-button routerLink="/insights" [queryParams]="insightsQueryParams"
         title="Run /cost, /usage, and /dashboard queries with interactive charts and tables">
         <mat-icon>insights</mat-icon> Dashboard &amp; Cost
       </a>
@@ -1075,6 +1075,16 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   terminalVisible = false;
   terminalLaunchRequest: CliTerminalLaunchRequest | null = null;
   private terminalLaunchNonce = 0;
+  private cachedInsightsDir: string | undefined;
+  private cachedInsightsParams: Record<string, string> = { topic: 'cost' };
+  get insightsQueryParams(): Record<string, string> {
+    const activeDir = this.opened.find(item => item.chat.id === this.activeId)?.project.workingDirectory?.trim() || undefined;
+    if (activeDir !== this.cachedInsightsDir) {
+      this.cachedInsightsDir = activeDir;
+      this.cachedInsightsParams = activeDir ? { topic: 'cost', workingDirectory: activeDir } : { topic: 'cost' };
+    }
+    return this.cachedInsightsParams;
+  }
   get terminalDirectory(): string {
     return this.opened.find(item => item.chat.id === this.activeId)?.project.workingDirectory || this.parentDirectory;
   }

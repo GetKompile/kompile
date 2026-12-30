@@ -161,7 +161,7 @@ export class AppComponent implements OnInit, OnDestroy {
   readonly navItems: ShellNavItem[] = [
     { label: 'Chat',                  shortLabel: 'Chat',      icon: 'chat_bubble_outline', route: '/chat',      exact: true },
     { label: 'Project',               shortLabel: 'Project',   icon: 'folder',              route: '/project' },
-    { label: 'Dashboard & Cost',      shortLabel: 'Cost',      icon: 'insights',            route: '/insights' },
+    { label: 'Dashboard & Cost',      shortLabel: 'Cost',      icon: 'insights',            route: '/insights',  queryParams: { topic: 'cost' } },
     { label: 'Processes & Subagents', shortLabel: 'Processes', icon: 'memory',              route: '/processes' },
     { label: 'Logs',                  shortLabel: 'Logs',      icon: 'article',             route: '/logs' },
     { label: 'Sources & Peers',       shortLabel: 'Sources',      icon: 'devices',             route: '/sources' },

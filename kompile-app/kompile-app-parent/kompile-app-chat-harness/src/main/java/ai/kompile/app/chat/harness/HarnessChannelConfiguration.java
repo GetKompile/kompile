@@ -5,14 +5,20 @@
  */
 package ai.kompile.app.chat.harness;
 
+import ai.kompile.app.services.agent.ChatHarnessClient;
+import ai.kompile.app.web.dto.AgentChatRequest;
 import ai.kompile.channel.api.ChannelControlHeaders;
 import ai.kompile.channel.runtime.HarnessChannelExecutor;
 import ai.kompile.channel.runtime.HarnessChannelService;
+import ai.kompile.cli.common.ChatWorkspaceStore;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.common.web.WebHarnessUrlBuilder;
 import ai.kompile.kclaw.task.KompileCliRunner;
 import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -48,16 +54,95 @@ public class HarnessChannelConfiguration {
     @ConditionalOnMissingBean
     public HarnessChannelExecutor harnessChannelExecutor(
             @Value("${kompile.cli.binary-path:}") String binaryPath,
-            @Value("${kompile.cli.timeout-ms:600000}") long timeoutMs,
-            @Value("${kompile.data.dir:${user.home}/.kompile}") String dataDir) {
+            @Value("${kompile.cli.timeout-ms:0}") long timeoutMs,
+            @Value("${kompile.data.dir:${user.home}/.kompile}") String dataDir,
+            ObjectProvider<ChatHarnessClient> chatHarnessClientProvider) {
         String configuredDir = System.getProperty(WebChatContext.WORKING_DIRECTORY);
         File workDir = configuredDir != null && !configuredDir.isBlank()
                 ? new File(configuredDir)
                 : new File(System.getProperty("user.dir", "."));
         KompileCliRunner runner = new KompileCliRunner(
                 JsonUtils.standardMapper(), binaryPath, timeoutMs, workDir);
-        Path sessionState = Path.of(dataDir).resolve("kclaw").resolve("harness-channel-sessions.json");
-        return new HarnessChannelExecutor(runner, workDir, sessionState);
+        Path homeDir = Path.of(dataDir).toAbsolutePath().normalize();
+        Path sessionState = homeDir.resolve("kclaw").resolve("harness-channel-sessions.json");
+        HarnessChannelExecutor executor = new HarnessChannelExecutor(runner, workDir, sessionState);
+        ChatHarnessClient chatHarnessClient = chatHarnessClientProvider.getIfAvailable();
+        if (chatHarnessClient != null) {
+            executor.setPersistentChatLauncher(buildPersistentChatLauncher(homeDir, workDir, chatHarnessClient));
+        }
+        return executor;
+    }
+
+    static HarnessChannelExecutor.PersistentChatLauncher buildPersistentChatLauncher(
+            Path kompileHome,
+            File defaultWorkDir,
+            ChatHarnessClient chatHarnessClient) {
+        return (sessionId, title, prompt, agentName, model, requestedDir, onComplete) -> {
+            Path resolvedDir = resolvePersistentWorkDir(kompileHome, sessionId, requestedDir, defaultWorkDir);
+            ChatWorkspaceStore workspaceStore = new ChatWorkspaceStore();
+            ChatWorkspaceStore.Project project = workspaceStore.register(resolvedDir);
+            if (sessionId != null && sessionId.matches("[A-Za-z0-9_-]+")
+                    && workspaceStore.findChat(resolvedDir, sessionId) == null) {
+                String safeTitle = (title == null || title.isBlank()) ? sessionId : title.strip();
+                if (safeTitle.length() > 256) {
+                    safeTitle = safeTitle.substring(0, 253) + "...";
+                }
+                safeTitle = safeTitle.replaceAll("[\\p{Cntrl}]", " ").trim();
+                try {
+                    workspaceStore.createChat(project.id(), safeTitle, "standard",
+                            (model == null || model.isBlank()) ? null : model.trim(), sessionId);
+                } catch (IOException ignored) {
+                    // Project is already registered; transcript still persists and opens via deep link.
+                }
+            }
+
+            AgentChatRequest req = new AgentChatRequest();
+            req.setSessionId(sessionId);
+            req.setMessage(prompt);
+            req.setWorkingDirectory(resolvedDir.toString());
+            if (agentName != null && !agentName.isBlank() && !"default".equalsIgnoreCase(agentName.trim())) {
+                req.setAgentName(agentName.trim());
+            }
+            req.setTimeoutSeconds(0); // Unlimited: work takes time.
+            req.setSkipPermissions(true);
+            req.setEnableMemory(true);
+
+            String runId = chatHarnessClient.startBackgroundChat(req, bgResult -> {
+                if (onComplete == null) return;
+                if (bgResult == null) {
+                    onComplete.accept(new KompileCliRunner.Result(false, "", "Persistent chat ended without result"));
+                } else {
+                    onComplete.accept(new KompileCliRunner.Result(
+                            bgResult.success(), bgResult.output(), bgResult.error()));
+                }
+            });
+            String chatUrl = WebHarnessUrlBuilder.buildChatUrl(kompileHome, null, sessionId, resolvedDir, title);
+            return new HarnessChannelExecutor.PersistentChatLaunch(
+                    runId, sessionId, resolvedDir.toFile(), chatUrl);
+        };
+    }
+
+    private static Path resolvePersistentWorkDir(
+            Path kompileHome,
+            String sessionId,
+            File requestedDir,
+            File defaultWorkDir) throws IOException {
+        Path conversationsDir = kompileHome.resolve("conversations");
+        if (sessionId != null && Files.isRegularFile(conversationsDir.resolve(sessionId + ".txt"))) {
+            try {
+                KompileAdapter adapter = new KompileAdapter(conversationsDir);
+                Path recorded = adapter.resolveWorkingDirectory(sessionId).orElse(null);
+                if (recorded != null && Files.isDirectory(recorded)) {
+                    return recorded.toRealPath();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        File dir = (requestedDir != null && requestedDir.isDirectory()) ? requestedDir : defaultWorkDir;
+        if (dir == null || !dir.isDirectory()) {
+            dir = new File(System.getProperty("user.dir", "."));
+        }
+        return dir.toPath().toAbsolutePath().normalize().toRealPath();
     }
 
     @Bean(destroyMethod = "close")
