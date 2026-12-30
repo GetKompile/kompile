@@ -17,7 +17,7 @@ hero:
       text: Get Started Free
       link: /getting-started/
     - theme: alt
-      text: Gradual Onboarding (Chat → Kourier → Graphs)
+      text: Choose Your Path (Workspace · Fork · Grounding)
       link: /getting-started/gradual-onboarding
     - theme: alt
       text: Small Models + Graph Reasoning
@@ -144,40 +144,39 @@ Run open-weight models directly on your own hardware — with no mandatory cloud
 
 ---
 
-## Start light — escalate one component at a time
+## Start light — three ways in, escalate one component at a time
 
-You do **not** need the full stack on day one. The base install is a lightweight local CLI and browser workspace (`:8081`) with no eager model downloads and no required background servers. Escalate only when a real bottleneck shows up:
+You do **not** need the full stack on day one — and you do **not** have to give up your current harness or `tmux` workflow. Enter through whichever door fits today, then add modules only when a real bottleneck shows up:
+
+| Entry Path | Who It’s For | Start In 60 Seconds |
+| --- | --- | --- |
+| **[1. Complete Workspace](/getting-started/gradual-onboarding#path-1-complete-workspace-chat-kourier-use-case-tracks)** | Teams & solo builders who want one local-first CLI & browser workspace (`:8081`) with built-in guardrails, **Kourier (`:8085`)** async scheduling/inbox, and optional companion apps | `kompile onboard && kompile chat --web` → `kompile install kourier` |
+| **[2. Build a Fork / Keep Your Harness](/getting-started/gradual-onboarding#path-2-build-a-fork-or-keep-your-own-harness)** | Harness-hoppers (Claude Code / Codex / OpenCode / agy), founders forking **Hermes** or custom loops, **`tmux` + local-model** power users, and vertical **Spins** (`Krucible`, `Kronicle`, `Elthoria`) | `kompile mcp-stdio` (`tools.include`), `kompile peer listen --allow-models`, `kompile eval`, or `kompile.spin.yaml` |
+| **[3. Add Complementary Reasoning & Grounding](/getting-started/gradual-onboarding#path-3-add-complementary-reasoning-grounding)** | Anyone with an existing agent or small local model who needs deterministic `.kgraph` verification (`SUPPORTED` / `REFUTED` / `UNKNOWN`), fuzzy types, and walkable proof traces | `kompile install local-runtime` → `crawl_source` → `ask_graph_verify` / `ask_graph_explain` (optional `:8083` / `:8082`) |
 
 ```text
-  Level 0 · Plain Chat           kompile chat / kompile chat --web (:8081) / MCP
-     │
-     ▼
-  Level 1 · Memory & Guardrails  .kompile/ · /memory · /enforcer · /judge · subagents (built in)
-     │
-     ▼
-  Level 2 · Async Ops & Inbox    kompile install kourier (:8085) — recurring tasks, calendar,
-     │                           blocked/concluded event cards, optional Channels & Peers
-     ▼
-  Level 3 · Branch by Use Case   ├── Graph-Based Grounding: local-runtime (.kgraph) → Contextual Intelligence (:8083) → Crawl Manager (:8082)
-                                 ├── Coding & Delivery:     Coding Tools (:8084) & encrypted kompile peer
-                                 ├── Local Models:          local-runtime → Model Staging (:8090) → Pipeline Serving
-                                 └── Shared Team Server:    Full Platform (:8080) with external DBs
+  Path 1 · Complete Workspace      Chat (:8081) → Memory & Guardrails → Kourier (:8085) → Branch by Use Case
+  Path 2 · Fork / Keep Harness     Your CLI / Hermes / tmux / Spin ──► Filtered MCP · Peer Models · Evals · Kourier Watcher
+  Path 3 · Complementary Grounding Any Agent or Local Model ──► local-runtime (.kgraph) → Contextual Intelligence (:8083) → Crawl Manager (:8082)
 ```
 
 ![Kompile Web Harness multi-project workspace](/images/web-harness/workspace-landing.png)
 
 ```bash
-# 1. Start with plain Chat & Web Harness (:8081)
+# Base install (Apache-2.0, lightweight, zero background servers)
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
-kompile onboard
-kompile chat --web
 
-# 2. When you want scheduled tasks, shared inbox triage & multi-peer event cards, add Kourier (:8085)
+# Path 1 (Complete Workspace): Chat -> Kourier
+kompile onboard && kompile chat --web
 kompile install kourier && kompile web --app kourier --daemon
 
-# 3. When plain search breaks down on multi-hop or messy data, add Graph-Based Grounding
-kompile install local-runtime                   # folder-local .kgraph, OCR & hybrid reasoning
-kompile install contextual-intelligence         # optional :8083 visual Graph Explorer & ontologies
+# Path 2 (Keep Your Harness / Fork): filtered MCP sidecar or zero-tunnel peer model leasing
+kompile mcp-stdio --work-dir /path/to/my-project
+kompile peer listen --allow-models
+
+# Path 3 (Complementary Reasoning & Grounding): folder-local .kgraph + optional visual Graph Explorer
+kompile install local-runtime                   # .kgraph, OCR & hybrid reasoning (SUPPORTED / REFUTED / UNKNOWN)
+kompile install contextual-intelligence         # optional :8083 visual Graph Explorer, Fact Sheets & ontologies
 ```
 
 | Escalation Step | Surface | What it gives you | Install |
