@@ -149,8 +149,8 @@ class HarnessModuleDetectionControllersTest {
             var launchResp = launcher.launchCompanion("kourier");
             assertEquals(HttpStatus.OK, launchResp.getStatusCode());
             assertNotNull(launchResp.getBody());
-            assertEquals("https://kompile.example.ts.net:8085", launchResp.getBody().get("url"));
-            assertEquals("https://kompile.example.ts.net:8085", launchResp.getBody().get("kourierUrl"));
+            assertEquals("http://kompile.example.ts.net:8085", launchResp.getBody().get("url"));
+            assertEquals("http://kompile.example.ts.net:8085", launchResp.getBody().get("kourierUrl"));
             assertEquals(Boolean.TRUE, launchResp.getBody().get("kourierRunning"));
         } finally {
             org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();

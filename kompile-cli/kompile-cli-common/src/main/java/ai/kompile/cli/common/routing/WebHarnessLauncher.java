@@ -492,9 +492,10 @@ public final class WebHarnessLauncher {
 
     /**
      * Rewrites a loopback sibling URL (e.g. {@code http://localhost:8085/#/inbox}) so it follows
-     * the incoming HTTP request's host (and HTTPS scheme when accessed over a non-loopback HTTPS
-     * proxy such as Tailscale Serve or a LAN reverse proxy). Explicitly configured non-loopback
-     * URLs and already-relative URLs ({@code /...}, {@code #/...}) are returned unchanged.
+     * the incoming HTTP request's host while preserving the target companion's own scheme (so
+     * plain-HTTP companions on direct LAN/Tailscale ports stay {@code http://} with zero TLS
+     * certificate mismatches even when the caller arrived over HTTPS). Explicitly configured
+     * non-loopback URLs and already-relative URLs ({@code /...}, {@code #/...}) are returned unchanged.
      */
     public static String rewriteLoopbackUrlForRequest(String rawUrl, String requestScheme, String requestHost) {
         if (rawUrl == null || rawUrl.isBlank() || requestHost == null || requestHost.isBlank()) {
@@ -520,14 +521,12 @@ public final class WebHarnessLauncher {
         }
         String cleanReqHost = stripBrackets(requestHost.trim());
         boolean sameHost = cleanReqHost.equalsIgnoreCase(stripBrackets(targetHost));
-        boolean upgradeScheme = "https".equalsIgnoreCase(requestScheme) && "http".equalsIgnoreCase(targetScheme);
-        if (cleanReqHost.isEmpty() || (sameHost && !upgradeScheme)) {
+        if (cleanReqHost.isEmpty() || sameHost) {
             return rawUrl;
         }
-        String scheme = upgradeScheme ? "https" : targetScheme;
         String formattedHost = cleanReqHost.contains(":") ? "[" + cleanReqHost + "]" : cleanReqHost;
         StringBuilder sb = new StringBuilder();
-        sb.append(scheme).append("://").append(formattedHost);
+        sb.append(targetScheme).append("://").append(formattedHost);
         if (uri.getPort() >= 0) {
             sb.append(':').append(uri.getPort());
         }

@@ -106,13 +106,13 @@ class AppInteropControllerTest {
             assertNotNull(topo);
             AppPeerStatus kourier = topo.peer(KompileAppId.KOURIER);
             assertNotNull(kourier);
-            assertEquals("https://kompile.tailnet.ts.net:8085", kourier.url());
-            assertEquals("https://kompile.tailnet.ts.net:8085/#/inbox", kourier.deepLinks().get("home"));
+            assertEquals("http://kompile.tailnet.ts.net:8085", kourier.url());
+            assertEquals("http://kompile.tailnet.ts.net:8085/#/inbox", kourier.deepLinks().get("home"));
 
             AppLaunchResult launched = controller.launch("kourier").getBody();
             assertNotNull(launched);
-            assertEquals("https://kompile.tailnet.ts.net:8085", launched.url());
-            assertEquals("https://kompile.tailnet.ts.net:8085/#/calendar", launched.deepLinks().get("calendar"));
+            assertEquals("http://kompile.tailnet.ts.net:8085", launched.url());
+            assertEquals("http://kompile.tailnet.ts.net:8085/#/calendar", launched.deepLinks().get("calendar"));
         } finally {
             org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
         }

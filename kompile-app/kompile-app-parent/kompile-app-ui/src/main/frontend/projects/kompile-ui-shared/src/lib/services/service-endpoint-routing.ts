@@ -122,19 +122,31 @@ export function reachableFromBrowser(
 }
 
 /**
- * {@link reachableFromBrowser} for the page this code runs in. A rewritten URL comes back
- * without the trailing slash that URL serialisation adds, because callers append `/#/route`.
+ * Rewrites a loopback sibling-app navigation link (`http://localhost:8085`, `http://localhost:8081/#/chat`)
+ * to the hostname the browser opened this page under, preserving the sibling's own `http://` scheme
+ * so opening Kourier / Coding Tools / Contextual Intelligence / Web Harness in a new tab never
+ * force-upgrades direct LAN/Tailscale ports to `https://`. Trailing slashes are stripped so callers
+ * can cleanly append `/#/route`.
  */
 export function siblingUrlForBrowser(
   raw: string,
   page: Pick<Location, 'hostname' | 'protocol'> | null =
     typeof window !== 'undefined' ? window.location : null
 ): string {
-  if (!raw || !page) {
+  if (!raw || !page?.hostname) {
     return raw;
   }
-  const moved = reachableFromBrowser(raw, page);
-  return moved === raw ? raw : moved.replace(/\/+$/, '');
+  try {
+    const target = new URL(raw);
+    if (!isLoopbackHost(target.hostname)
+        || target.hostname.toLowerCase() === page.hostname.toLowerCase()) {
+      return raw;
+    }
+    target.hostname = page.hostname;
+    return target.href.replace(/\/+$/, '');
+  } catch {
+    return raw;
+  }
 }
 
 /** Applies {@link siblingUrlForBrowser} to the named string fields of a backend payload. */

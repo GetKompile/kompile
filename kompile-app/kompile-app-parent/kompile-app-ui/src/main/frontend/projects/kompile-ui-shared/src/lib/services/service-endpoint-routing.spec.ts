@@ -65,6 +65,14 @@ describe('siblingUrlForBrowser', () => {
       .toBe('http://kompile.example.com:8081/#/chat');
   });
 
+  it('preserves http:// on sibling navigation links even when opened from an https:// host', () => {
+    const httpsHost = { hostname: 'fedora.tail883e56.ts.net', protocol: 'https:' };
+    expect(siblingUrlForBrowser('http://localhost:8085', httpsHost))
+      .toBe('http://fedora.tail883e56.ts.net:8085');
+    expect(siblingUrlForBrowser('http://localhost:8081/#/chat', httpsHost))
+      .toBe('http://fedora.tail883e56.ts.net:8081/#/chat');
+  });
+
   it('leaves a sibling alone when the page itself is on the Kompile host', () => {
     expect(siblingUrlForBrowser('http://localhost:8083/', { hostname: 'localhost', protocol: 'http:' }))
       .toBe('http://localhost:8083/');
