@@ -17,6 +17,9 @@ hero:
       text: Get Started Free
       link: /getting-started/
     - theme: alt
+      text: Gradual Onboarding (Chat → Kourier → Graphs)
+      link: /getting-started/gradual-onboarding
+    - theme: alt
       text: Small Models + Graph Reasoning
       link: /getting-started/small-model-local-reasoning
 
@@ -141,37 +144,56 @@ Run open-weight models directly on your own hardware — with no mandatory cloud
 
 ---
 
-## Start light — add capabilities only where needed
+## Start light — escalate one component at a time
 
-The base install is a lightweight local CLI and browser workspace (`:8081`) with no eager model downloads and no required background servers. Add companion modules only when a workload needs them:
+You do **not** need the full stack on day one. The base install is a lightweight local CLI and browser workspace (`:8081`) with no eager model downloads and no required background servers. Escalate only when a real bottleneck shows up:
+
+```text
+  Level 0 · Plain Chat           kompile chat / kompile chat --web (:8081) / MCP
+     │
+     ▼
+  Level 1 · Memory & Guardrails  .kompile/ · /memory · /enforcer · /judge · subagents (built in)
+     │
+     ▼
+  Level 2 · Async Ops & Inbox    kompile install kourier (:8085) — recurring tasks, calendar,
+     │                           blocked/concluded event cards, optional Channels & Peers
+     ▼
+  Level 3 · Branch by Use Case   ├── Graph-Based Grounding: local-runtime (.kgraph) → Contextual Intelligence (:8083) → Crawl Manager (:8082)
+                                 ├── Coding & Delivery:     Coding Tools (:8084) & encrypted kompile peer
+                                 ├── Local Models:          local-runtime → Model Staging (:8090) → Pipeline Serving
+                                 └── Shared Team Server:    Full Platform (:8080) with external DBs
+```
 
 ![Kompile Web Harness multi-project workspace](/images/web-harness/workspace-landing.png)
 
 ```bash
-# 1. Install the base Kompile CLI & browser workspace (Apache-2.0)
+# 1. Start with plain Chat & Web Harness (:8081)
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
-
-# 2. Run first-time setup (choose a model or detect existing CLIs)
 kompile onboard
-
-# 3. Open your terminal or browser workspace — and add local-runtime whenever you want offline models & graphs
 kompile chat --web
-kompile install local-runtime
+
+# 2. When you want scheduled tasks, shared inbox triage & multi-peer event cards, add Kourier (:8085)
+kompile install kourier && kompile web --app kourier --daemon
+
+# 3. When plain search breaks down on multi-hop or messy data, add Graph-Based Grounding
+kompile install local-runtime                   # folder-local .kgraph, OCR & hybrid reasoning
+kompile install contextual-intelligence         # optional :8083 visual Graph Explorer & ontologies
 ```
 
-| Surface | What it gives you | Install |
-| --- | --- | --- |
-| **CLI & Web Harness** *(default)* | Terminal and multi-project browser workspace (`:8081`), Enforcer & Judge guardrails, subagent governance, shared `.kompile/` memory/recall, Code Index/LSP, MCP/ACP, and encrypted multi-machine sync. | Included with base install |
-| **Local Runtime (`local-runtime`)** | Local open-weight models, dense embeddings, scanned-PDF OCR, offline crawling across 18+ formats, and folder-local `.kgraph` hybrid reasoning. | `kompile install local-runtime` |
-| **Contextual Intelligence (`:8083`)** | Visual Graph Explorer, `.kgraph` fuzzy-type & conflict inspector, Fact Sheets, ontology editor, and interactive reasoning traces. | `kompile install contextual-intelligence` |
-| **Crawl Manager (`:8082`)** | Scheduled team crawl pools, job monitoring, and managed document/connector indexing. | `kompile install crawl-manager` |
-| **Coding Tools (`:8084`)** | Dedicated browser review UI for agent diffs, isolated staged Drafts, Code Index, build provenance, and Test Milestones. | `kompile install coding-tools` |
-| **Model Staging (`:8090`)** | Browser catalog for model downloads, format conversion, optimization, fine-tuning, and local serving. | `kompile install model-staging` |
+| Escalation Step | Surface | What it gives you | Install |
+| --- | --- | --- | --- |
+| **Level 0–1** | **CLI & Web Harness** *(default)* | Terminal and multi-project browser workspace (`:8081`), Enforcer & Judge guardrails, subagent governance, shared `.kompile/` memory/recall, Code Index/LSP, MCP/ACP, Channels, and encrypted multi-machine sync. | Included with base install |
+| **Level 2** | **Kourier (`:8085`)** | Multi-peer scheduling, calendar reminders, recurring headless agent tasks (`kourier` MCP tool), blocked & concluded agent event cards, shared inbox triage, and one-click jump into persistent `:8081` chats. | `kompile install kourier` |
+| **Track A.1** | **Local Runtime (`local-runtime`)** | Folder-local `.kgraph` hybrid reasoning (`ask_graph_verify` / `ask_graph_explain`), scanned-PDF OCR, offline crawling across 18+ formats, dense embeddings, and local open-weight models. | `kompile install local-runtime` |
+| **Track A.2** | **Contextual Intelligence (`:8083`)** | Visual Graph Explorer, `.kgraph` fuzzy-type & conflict inspector, Fact Sheets, ontology editor, and interactive reasoning traces. | `kompile install contextual-intelligence` |
+| **Track A.3** | **Crawl Manager (`:8082`)** | Scheduled team crawl pools, job monitoring, and managed multi-source connector indexing feeding a shared `:8096` graph authority. | `kompile install crawl-manager` |
+| **Track B** | **Coding Tools (`:8084`)** | Dedicated browser review UI for agent diffs, isolated staged Drafts, Code Index, build provenance, and Test Milestones. | `kompile install coding-tools` |
+| **Track C** | **Model Staging (`:8090`)** | Browser catalog for model downloads, format conversion (`GGUF`/`ONNX`/`TF` → `.sdz`), optimization, fine-tuning, and local serving. | `kompile install model-staging` |
 
 > [!TIP]
 > **Looking for a purpose-built spin?** Use **[Krucible](/krucible/)** for messy product catalogs, SKU/parts lists, spreadsheets, and operational decision support, or **[Kronicle](/kronicle/)** for a lightweight personal brain and voice/note recorder built on the same open-source foundation.
 
-**Next step:** **[Follow the Quick Start →](/getting-started/)** · **[Modular Companion Apps →](/getting-started/companion-modules)** · **[Manual Install (No Script) →](/getting-started/manual-install)**
+**Next step:** **[Follow the Gradual Onboarding Ladder →](/getting-started/gradual-onboarding)** · **[Quick Start →](/getting-started/)** · **[Modular Companion Apps →](/getting-started/companion-modules)** · **[Manual Install (No Script) →](/getting-started/manual-install)**
 
 ---
 
@@ -209,12 +231,12 @@ Yes. Kompile is licensed under Apache-2.0 with free local installation and prebu
 
 | Goal | Start here |
 |---|---|
-| **Get started fast** | **[Quick Start](/getting-started/)** · **[Manual Install](/getting-started/manual-install)** · **[Hands-On Walkthroughs](/getting-started/walkthroughs)** |
+| **Get started fast** | **[Gradual Onboarding (Chat → Kourier → Graphs)](/getting-started/gradual-onboarding)** · **[Quick Start](/getting-started/)** · **[Manual Install](/getting-started/manual-install)** · **[Hands-On Walkthroughs](/getting-started/walkthroughs)** |
 | **Grounded knowledge work & hybrid reasoning** | **[Hybrid Reasoning](/concepts/hybrid-reasoning)** · **[Reasoning Traces](/concepts/reasoning-traces)** · **[Ontologies & Fuzzy Types](/concepts/ontologies-and-type-schemas)** · **[Contextual Intelligence (:8083)](/getting-started/contextual-intelligence-walkthrough)** |
 | **Data collection, crawling & connectors** | **[Crawling PDFs & Knowledge Graphs](/getting-started/pdf-crawl-graph-walkthrough)** · **[Crawl Manager (:8082)](/getting-started/crawl-manager-walkthrough)** · **[Fact Sheets](/concepts/fact-sheets)** · **[Integrations](/concepts/integrations)** |
 | **Coding fleets, Drafts & review** | **[Coding Tools (:8084)](/coding/)** · **[24/7 Software Factories](/getting-started/software-factories)** · **[Code Index & Code Graph](/coding/code-index)** · **[LSP Checks](/coding/lsp)** |
 | **Local model execution & orchestration** | **[Small Local Models + Graphs Overview](/getting-started/small-model-local-reasoning)** · **[Local Models & `local-runtime`](/local-models/)** · **[Model Staging (:8090)](/getting-started/model-staging-walkthrough)** |
-| **Fleet governance, recall & multi-machine sync** | **[Harness Overview](/concepts/harness)** · **[Subagents](/concepts/subagents)** · **[Shared Recall & Local Search](/concepts/memory-layer-for-other-harnesses)** · **[Peers & Sources](/concepts/peers-and-sources)** |
+| **Fleet governance, scheduling, recall & sync** | **[Kourier (:8085) & Async Ops](/getting-started/gradual-onboarding#level-2-escalate-from-interactive-chat-to-async-operations-with-kourier-8085)** · **[Harness Overview](/concepts/harness)** · **[Subagents](/concepts/subagents)** · **[Shared Recall & Local Search](/concepts/memory-layer-for-other-harnesses)** · **[Peers & Sources](/concepts/peers-and-sources)** |
 | **Connect external CLIs, MCP & ACP** | **[Quickstarts by Audience](/getting-started/quickstarts)** · **[MCP Tools & Integration](/mcp/)** · **[ACP v1](/concepts/acp)** |
 | **Purpose-built spins** | **[Krucible (Catalogs & Ops Decision Support)](/krucible/)** · **[Kronicle (Personal Brain & Recording)](/kronicle/)** |
 | **Commands, configuration & benchmarks** | **[CLI & Slash Commands](/cli/)** · **[Configuration Reference](/configuration/)** · **[Running Evaluations (`kompile eval`)](/concepts/running-evals)** · **[118-Suite Graph & RAG Benchmarks](/concepts/graph-benchmarks)** |
