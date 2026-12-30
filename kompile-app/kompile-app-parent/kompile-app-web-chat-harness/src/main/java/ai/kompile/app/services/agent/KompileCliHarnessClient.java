@@ -47,6 +47,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.Locale;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -146,8 +147,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             ObjectMapper mapper,
             ObjectProvider<FolderFilePathResolver> folderResolvers) {
         this(mapper, KompileCliHarnessClient::resolveLauncher, KompileCliHarnessClient::startProcess,
-                newRunExecutor(), Executors.newSingleThreadScheduledExecutor(
-                        daemonFactory("web-chat-harness-timeout")), folderId -> {
+                newRunExecutor(), newScheduler(), folderId -> {
                     FolderFilePathResolver resolver = folderResolvers.getIfAvailable();
                     return resolver == null ? List.of() : resolver.getFolderFilePaths(folderId);
                 });
@@ -178,22 +178,36 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         this.folderContextResolver = folderContextResolver;
     }
 
+    @Autowired(required = false)
+    public void setLeaseRegistry(ChatSessionLeaseRegistry leaseRegistry) {
+        if (leaseRegistry != null) {
+            leaseRegistry.addListener((workingDirectory, sessionId, state) ->
+                    broadcastLeaseChange(workingDirectory, sessionId, state.toEventPayload()));
+        }
+    }
+
     @Override
     public String executeChat(AgentChatRequest request, SseEmitter emitter) {
-        return startChat(request, emitter, null);
+        return startChat(request, emitter, null, null);
+    }
+
+    @Override
+    public String executeChat(AgentChatRequest request, SseEmitter emitter, String clientId) {
+        return startChat(request, emitter, null, clientId);
     }
 
     @Override
     public String startBackgroundChat(
             AgentChatRequest request,
             Consumer<BackgroundChatResult> onComplete) {
-        return startChat(request, null, onComplete);
+        return startChat(request, null, onComplete, null);
     }
 
     private String startChat(
             AgentChatRequest request,
             SseEmitter emitter,
-            Consumer<BackgroundChatResult> onComplete) {
+            Consumer<BackgroundChatResult> onComplete,
+            String clientId) {
         String runId = request != null && request.getRunId() != null ? request.getRunId() : "harness-" + UUID.randomUUID();
         SseEventSink sink = emitter != null ? new SseEventSink(emitter) : null;
         Path workDir;
@@ -245,7 +259,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             throw new IllegalStateException("This run identity was already submitted; reconnect it instead");
         }
         if (emitter != null) {
-            attachReplay(replay, 0, emitter);
+            attachReplay(replay, 0, emitter, clientId);
         }
         ActiveRun run = new ActiveRun(runId, harnessId, null, replay);
         run.browserSessionId = browserId;
@@ -597,9 +611,62 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
 
     @Override
     public void reconnect(String runId, long after, SseEmitter emitter) {
+        reconnect(runId, after, emitter, null);
+    }
+
+    @Override
+    public void reconnect(String runId, long after, SseEmitter emitter, String clientId) {
         HarnessReplayBuffer replay = replays.get(runId);
         if (replay == null) throw new IllegalStateException("Run replay expired or server restarted; work was not restarted");
-        attachReplay(replay, after, emitter);
+        attachReplay(replay, after, emitter, clientId);
+    }
+
+    @Override
+    public java.util.Optional<RunSessionTarget> resolveRunSession(String runId) {
+        if (runId == null || runId.isBlank()) return java.util.Optional.empty();
+        ActiveRun active = activeRuns.get(runId);
+        if (active != null && active.browserSessionId != null && !active.browserSessionId.isBlank()) {
+            return java.util.Optional.of(new RunSessionTarget(
+                    active.workingDirectory != null ? active.workingDirectory.toString() : null,
+                    active.browserSessionId));
+        }
+        RunRecovery recovery = recoveries.get(runId);
+        if (recovery != null && recovery.browserSessionId() != null && !recovery.browserSessionId().isBlank()) {
+            return java.util.Optional.of(new RunSessionTarget(
+                    recovery.directory() != null ? recovery.directory().toString() : null,
+                    recovery.browserSessionId()));
+        }
+        return java.util.Optional.empty();
+    }
+
+    @Override
+    public void broadcastLeaseChange(String workingDirectory, String sessionId, Map<String, Object> leaseEvent) {
+        if (sessionId == null || sessionId.isBlank() || leaseEvent == null) return;
+        String normDir = ChatSessionLeaseRegistry.normalizeDirectory(workingDirectory);
+        String resolvedHarnessId = null;
+        if (!normDir.isEmpty()) {
+            try {
+                resolvedHarnessId = harnessSessionId(Path.of(normDir), sessionId.trim());
+            } catch (RuntimeException ignored) {
+                // Best-effort match.
+            }
+        }
+        String targetSession = sessionId.trim();
+        for (RunRecovery run : recoveries.values()) {
+            if (run == null) continue;
+            boolean sessionMatch = targetSession.equals(run.browserSessionId())
+                    || (resolvedHarnessId != null && resolvedHarnessId.equals(run.harnessSessionId()))
+                    || targetSession.equals(run.harnessSessionId());
+            if (!sessionMatch) continue;
+            if (!normDir.isEmpty() && run.directory() != null
+                    && !normDir.equals(ChatSessionLeaseRegistry.normalizeDirectory(run.directory().toString()))) {
+                continue;
+            }
+            HarnessReplayBuffer replay = replays.get(run.runId());
+            if (replay != null && !replay.isTerminal()) {
+                replay.broadcastOutOfBand("lease", leaseEvent);
+            }
+        }
     }
 
     @Override
@@ -650,7 +717,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 }).orElseGet(Map::of);
     }
 
-    private static void attachReplay(HarnessReplayBuffer replay, long after, SseEmitter emitter) {
+    private static void attachReplay(HarnessReplayBuffer replay, long after, SseEmitter emitter, String clientId) {
         HarnessReplayBuffer.Connection connection = new HarnessReplayBuffer.Connection() {
             public void send(HarnessReplayBuffer.Event event) throws IOException {
                 var frame = SseEmitter.event().name(event.name()).data(event.data());
@@ -666,7 +733,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         emitter.onCompletion(() -> replay.detach(connection));
         emitter.onTimeout(() -> replay.detach(connection));
         emitter.onError(ignored -> replay.detach(connection));
-        replay.attach(after, connection);
+        replay.attach(after, connection, clientId);
     }
 
     /**
@@ -677,19 +744,51 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     static final long FINISHED_REPLAY_RETENTION_MINUTES = 35;
     static final int MAX_FINISHED_REPLAYS = 128;
 
+    private static ScheduledExecutorService newScheduler() {
+        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(
+                1, daemonFactory("web-chat-harness-timeout"));
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
+
     private void expireReplay(ActiveRun run) {
         HarnessReplayBuffer replay = replays.get(run.runId);
         if (replay == null) return;
-        try { scheduler.schedule(() -> removeReplay(run.runId, replay), FINISHED_REPLAY_RETENTION_MINUTES, TimeUnit.MINUTES); }
-        catch (RejectedExecutionException closing) { removeReplay(run.runId, replay); }
+        // Capture only the runId and createdAt timestamp (never the replay buffer itself) so
+        // overflow-evicted 4 MiB buffers are immediately eligible for GC rather than pinned
+        // in the scheduler delay queue for FINISHED_REPLAY_RETENTION_MINUTES.
+        String runId = run.runId;
+        long expectedCreatedAt = replay.createdAt;
+        try {
+            replay.expirationTask = scheduler.schedule(
+                    () -> removeReplayIfCreatedAt(runId, expectedCreatedAt),
+                    FINISHED_REPLAY_RETENTION_MINUTES,
+                    TimeUnit.MINUTES);
+        } catch (RejectedExecutionException closing) {
+            removeReplay(runId, replay);
+        }
         var completed = replays.entrySet().stream().filter(entry -> entry.getValue().isTerminal())
                 .sorted(java.util.Comparator.comparingLong(entry -> entry.getValue().createdAt)).toList();
         completed.stream().limit(Math.max(0, completed.size() - MAX_FINISHED_REPLAYS))
                 .forEach(entry -> removeReplay(entry.getKey(), entry.getValue()));
     }
 
+    private void removeReplayIfCreatedAt(String runId, long expectedCreatedAt) {
+        HarnessReplayBuffer current = replays.get(runId);
+        if (current != null && current.createdAt == expectedCreatedAt) {
+            removeReplay(runId, current);
+        }
+    }
+
     private void removeReplay(String runId, HarnessReplayBuffer replay) {
-        if (replays.remove(runId, replay)) recoveries.remove(runId);
+        if (replays.remove(runId, replay)) {
+            recoveries.remove(runId);
+            ScheduledFuture<?> task = replay.expirationTask;
+            if (task != null) {
+                replay.expirationTask = null;
+                task.cancel(false);
+            }
+        }
     }
 
     private void scheduleTimeout(ActiveRun run, int timeoutSeconds) {
@@ -1731,6 +1830,11 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
      */
     @Override
     public void followTimeline(String browserSessionId, String workingDirectory, SseEmitter emitter) {
+        followTimeline(browserSessionId, workingDirectory, emitter, null);
+    }
+
+    @Override
+    public void followTimeline(String browserSessionId, String workingDirectory, SseEmitter emitter, String clientId) {
         if (browserSessionId == null || browserSessionId.isBlank()) {
             throw new IllegalArgumentException("Timeline follow needs the chat session id");
         }
@@ -1742,6 +1846,9 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         } catch (IOException invalid) {
             throw new IllegalArgumentException(invalid.getMessage(), invalid);
         }
+        // Key by (session, clientId) so distinct clients can read the same chat's timeline
+        // concurrently while a single client reconnecting replaces only its own previous follow.
+        String followKey = harnessSessionId + "\0" + (clientId == null ? "" : clientId.trim());
         // Reasons a follow cannot start reach the page as its end event: an EventSource never sees a status body.
         Process process;
         AtomicBoolean stopped = new AtomicBoolean();
@@ -1752,7 +1859,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 endTimelineEarly(emitter, "The chat server is shutting down; follow again once it is back.");
                 return;
             }
-            Consumer<String> previous = timelineFollows.get(harnessSessionId);
+            Consumer<String> previous = timelineFollows.get(followKey);
             if (previous != null) previous.accept("Following moved to a newer view of this chat.");
             if (timelineFollows.size() >= MAX_TIMELINE_FOLLOWS) {
                 endTimelineEarly(emitter, "Too many timeline follows are open; stop one and try again.");
@@ -1769,10 +1876,10 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 if (stopped.get()) return;
                 if (reason != null) endReason.compareAndSet(null, reason);
                 if (!stopped.compareAndSet(false, true)) return;
-                timelineFollows.remove(harnessSessionId, self.get());
+                timelineFollows.remove(followKey, self.get());
                 terminate(started);
             });
-            timelineFollows.put(harnessSessionId, self.get());
+            timelineFollows.put(followKey, self.get());
         }
         Consumer<String> stop = self.get();
         try {

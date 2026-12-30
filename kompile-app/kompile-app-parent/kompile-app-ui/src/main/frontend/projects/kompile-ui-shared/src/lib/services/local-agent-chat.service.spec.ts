@@ -1297,6 +1297,24 @@ describe('LocalAgentChatService harness transport', () => {
       expect(service.getWorkflowTeam('unnamed-participant')).toBeNull();
       expect(service.getWorkflowTeam('not-json')).toBeNull();
     });
+
+    it('bounds in-memory workflowTeams and finishedRuns maps across many sessions', () => {
+      for (let i = 0; i < 90; i++) {
+        (service as any).rememberWorkflowTeam(`bounded-sess-${i}`, team);
+        (service as any).browserSessionId = `bounded-sess-${i}`;
+        (service as any).currentProcessId = `harness-run-${i}`;
+        (service as any).markRunFinished();
+      }
+      expect((service as any).workflowTeams.size).toBeLessThanOrEqual(64);
+      expect((service as any).finishedRuns.size).toBeLessThanOrEqual(64);
+      expect((service as any).workflowTeams.has('bounded-sess-89')).toBeTrue();
+      expect((service as any).finishedRuns.get('bounded-sess-89')).toBe('harness-run-89');
+      expect((service as any).workflowTeams.has('bounded-sess-0')).toBeFalse();
+      for (let i = 0; i < 90; i++) {
+        sessionStorage.removeItem(`kompile-workflow-team:bounded-sess-${i}`);
+        localStorage.removeItem(`kompile-finished-run:bounded-sess-${i}`);
+      }
+    });
   });
 
   describe('session insights', () => {
@@ -1433,6 +1451,84 @@ describe('LocalAgentChatService harness transport', () => {
       expect(put.request.context.get(SKIP_ERROR_SNACKBAR)).toBeTrue();
       put.flush({ ...view, settings: { ...settings, maxRows: 20 } });
       expect(saved?.settings.maxRows).toBe(20);
+    });
+  });
+
+  describe('multi-client chat control lease', () => {
+    it('acquires, transfers, releases leases and emits live SSE lease events', async () => {
+      const updates: any[] = [];
+      const sub = service.getLeaseChanges().subscribe(v => updates.push(v));
+      const fetchSpy = spyOn(window, 'fetch').and.callFake(async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/agents/chat/lease/acquire')) {
+          return new Response(JSON.stringify({
+            sessionId: 'chat-1',
+            workingDirectory: '/proj',
+            hasControl: false,
+            ownedByOther: true,
+            ownerClientId: 'other-client',
+            ownerLabel: 'Chrome · macOS',
+            epoch: 1
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (u.includes('/agents/chat/lease/transfer')) {
+          const headers = (init?.headers || {}) as Record<string, string>;
+          expect(headers['X-Kompile-Client-Id']).toBe(service.clientId);
+          return new Response(JSON.stringify({
+            sessionId: 'chat-1',
+            workingDirectory: '/proj',
+            hasControl: true,
+            ownedByOther: false,
+            ownerClientId: service.clientId,
+            ownerLabel: service.clientLabel,
+            epoch: 2
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ released: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      });
+
+      const acquired = await service.acquireChatLease('chat-1', '/proj');
+      expect(acquired?.ownedByOther).toBeTrue();
+      expect(acquired?.hasControl).toBeFalse();
+      expect(acquired?.ownerLabel).toBe('Chrome · macOS');
+
+      const transferred = await service.transferChatLease('chat-1', '/proj');
+      expect(transferred?.hasControl).toBeTrue();
+      expect(transferred?.ownedByOther).toBeFalse();
+      expect(transferred?.epoch).toBe(2);
+
+      service.releaseChatLease('chat-1', '/proj', false);
+      expect(fetchSpy.calls.all().some(c => String(c.args[0]).includes('/agents/chat/lease/release'))).toBeTrue();
+      expect(updates.length).toBe(2);
+      sub.unsubscribe();
+    });
+
+    it('emits lease state when /stream returns 409 chat_locked', async () => {
+      const updates: any[] = [];
+      const sub = service.getLeaseChanges().subscribe(v => updates.push(v));
+      spyOn(window, 'fetch').and.resolveTo(new Response(JSON.stringify({
+        error: 'chat_locked',
+        message: 'Another window currently controls this chat.',
+        lease: {
+          sessionId: 'chat-locked',
+          ownerClientId: 'other-tab',
+          ownerLabel: 'Firefox · Linux',
+          epoch: 4
+        }
+      }), { status: 409, headers: { 'Content-Type': 'application/json' } }));
+
+      const session = service.createSession('Locked');
+      session.id = 'chat-locked';
+      await service.sendMessage(session, 'hello', { name: 'coder', displayName: 'Coder', description: '', capabilities: [] } as any, {
+        sessionId: 'chat-locked',
+        workingDirectory: '/proj'
+      });
+
+      expect(updates.length).toBe(1);
+      expect(updates[0].ownedByOther).toBeTrue();
+      expect(updates[0].ownerClientId).toBe('other-tab');
+      expect(updates[0].epoch).toBe(4);
+      sub.unsubscribe();
     });
   });
 });

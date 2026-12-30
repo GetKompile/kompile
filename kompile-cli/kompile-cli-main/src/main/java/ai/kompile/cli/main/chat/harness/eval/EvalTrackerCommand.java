@@ -380,8 +380,13 @@ public final class EvalTrackerCommand {
         public Integer call() throws Exception {
             Path h = home != null ? home : KompileHome.homeDirectory().toPath();
             Path wd = workingDir != null ? workingDir : Path.of(System.getProperty("user.dir", "."));
-            CoordinationStateManager coord = new CoordinationStateManager(wd, "eval-resources", PRETTY);
-            var res = PeerEvalClient.probeAllResources(h, wd, coord, peer);
+            CoordinationStateManager coord = CoordinationStateManager.forCli(wd, "eval-resources", PRETTY);
+            PeerEvalClient.FederatedResourcesResult res;
+            try {
+                res = PeerEvalClient.probeAllResources(h, wd, coord, peer);
+            } finally {
+                coord.closeLocalResources();
+            }
             ObjectNode out = PeerEvalClient.resourcesToJson(res);
             if (json) {
                 System.out.println(PRETTY.writeValueAsString(out));
@@ -474,14 +479,19 @@ public final class EvalTrackerCommand {
         public Integer call() throws Exception {
             Path h = home != null ? home : KompileHome.homeDirectory().toPath();
             Path wd = workingDir != null ? workingDir : Path.of(System.getProperty("user.dir", "."));
-            CoordinationStateManager coord = new CoordinationStateManager(wd, "eval-schedule", PRETTY);
-            PeerTaskScheduler.ScheduleRequest req = new PeerTaskScheduler.ScheduleRequest(
-                    taskType, localOnly, preferredModel, requiredProvider,
-                    allowedPeers == null ? List.of() : allowedPeers,
-                    excludedPeers == null ? List.of() : excludedPeers,
-                    minQualityScore, minFreeVramMb, minFreeRamMb, maxCpuLoad,
-                    weightQuality, weightAvailability, weightPerformance, limit);
-            PeerTaskScheduler.ScheduleDecision decision = PeerTaskScheduler.schedule(h, wd, coord, req);
+            CoordinationStateManager coord = CoordinationStateManager.forCli(wd, "eval-schedule", PRETTY);
+            PeerTaskScheduler.ScheduleDecision decision;
+            try {
+                PeerTaskScheduler.ScheduleRequest req = new PeerTaskScheduler.ScheduleRequest(
+                        taskType, localOnly, preferredModel, requiredProvider,
+                        allowedPeers == null ? List.of() : allowedPeers,
+                        excludedPeers == null ? List.of() : excludedPeers,
+                        minQualityScore, minFreeVramMb, minFreeRamMb, maxCpuLoad,
+                        weightQuality, weightAvailability, weightPerformance, limit);
+                decision = PeerTaskScheduler.schedule(h, wd, coord, req);
+            } finally {
+                coord.closeLocalResources();
+            }
             ObjectNode out = PeerTaskScheduler.toJson(decision);
             if (json) {
                 System.out.println(PRETTY.writeValueAsString(out));

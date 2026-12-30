@@ -68,8 +68,11 @@ import java.util.concurrent.Callable;
                 McpGuardrailSafetyEvalCommand.class,
                 ToolStateEffectsEvalCommand.class,
                 CrawlCheckWebSafetyEvalCommand.class,
+                ExecSafeSanitizerEvalCommand.class,
                 EvidenceRevisionAuditEvalCommand.class,
                 PersonaEvalCommand.class,
+                PersonaInvarianceAuditEvalCommand.class,
+                SocialSimIdentifiabilityEvalCommand.class,
                 EvalTrackerCommand.CategoriesCommand.class,
                 EvalTrackerCommand.TrackerCommand.class,
                 EvalTrackerCommand.LeaderboardCommand.class,
@@ -82,7 +85,7 @@ public class EvalCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
-        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|evidence-revision-audit|persona|categories|tracker|leaderboard|peers-resources|schedule]");
+        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|execsafe-sanitizer-audit|evidence-revision-audit|persona|persona-invariance-audit|social-sim-identifiability|categories|tracker|leaderboard|peers-resources|schedule]");
         System.out.println();
         System.out.println("  run <suite.yaml>          Run an evaluation suite against an agent");
         System.out.println("  report                    Show results from past evaluation runs");
@@ -99,8 +102,11 @@ public class EvalCommand implements Callable<Integer> {
         System.out.println("  mcp-guardrail-safety [o]  Run native exposure-aware MCP tool-poisoning & StepShield/AgentDojo safety eval");
         System.out.println("  tool-state-effects [opt]  Run native Winnilab discrete-event side-effect audit & cost/loop circuit-breaker eval");
         System.out.println("  crawlcheck-web-safety [o] Run native Ed25519-verifiable CrawlCheck web/browser/MCP agent safety eval");
+        System.out.println("  execsafe-sanitizer-audit  Run native ExecSafeBench path-compliance & Delete-to-Deceive sanitizer audit");
         System.out.println("  evidence-revision-audit   Run native EvidenceRevisionBench stateful synthesis & embedding flip-rate audit");
         System.out.println("  persona [opts]            Run native character persona evals (PersonaGym, Persona-Eval, PersonaCLR, Simulator, Safety)");
+        System.out.println("  persona-invariance-audit  Run native CIFR counterfactual persona invariance, neutral-stance & brief-swap audit");
+        System.out.println("  social-sim-identifiability Run native ClassNetBench random-twin, name/order bias, HabitusSim & role-equilibrium audit");
         System.out.println("  categories [opts]         List eval categories and top-ranked models across local & paired peers");
         System.out.println("  tracker [opts]            Browse or record tracked eval results across local & paired peers");
         System.out.println("  leaderboard [opts]        Show per-category model leaderboard across peers");

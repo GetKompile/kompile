@@ -345,6 +345,25 @@ describe('Chat model/vendor dropdowns', () => {
     }
   });
 
+  it('skips NgZone entry on interval ticks when inactive', () => {
+    jasmine.clock().install();
+    try {
+      const inactive = TestBed.createComponent(ChatModelSelectorComponent);
+      inactive.componentRef.setInput('sessionId', 'chat-inactive');
+      inactive.componentRef.setInput('workingDirectory', '/project');
+      inactive.componentRef.setInput('active', false);
+      inactive.detectChanges();
+      const zoneRunSpy = spyOn((inactive.componentInstance as any).zone, 'run').and.callThrough();
+      const pollSpy = spyOn(inactive.componentInstance, 'poll');
+      jasmine.clock().tick(ChatModelSelectorComponent.POLL_MS * 3);
+      expect(zoneRunSpy).not.toHaveBeenCalled();
+      expect(pollSpy).not.toHaveBeenCalled();
+      inactive.destroy();
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
   it('says when the provider was unreachable and the list is its last known good catalog', async () => {
     expect(fixture.nativeElement.querySelector('[data-testid="model-catalog-note"]')).toBeNull();
     service.getSessionConfig.and.returnValue(of(snapshot({ ...menu, liveListingAvailable: false,

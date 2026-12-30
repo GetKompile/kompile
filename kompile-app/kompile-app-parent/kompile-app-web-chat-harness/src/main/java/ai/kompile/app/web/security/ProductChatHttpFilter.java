@@ -119,8 +119,10 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         boolean domainDeclarativeMutation = domainMutation && !domainStaticCommand;
         Set<String> queryFields = path.equals(BASE + "/active-run") || path.equals(BASE + "/product/transcript")
                 ? Set.of("sessionId", "workingDirectory")
+                : path.equals(BASE + "/lease")
+                ? Set.of("sessionId", "workingDirectory", "clientId")
                 : path.startsWith(BASE + "/events/")
-                ? Set.of("after")
+                ? Set.of("after", "clientId")
                 : path.equals(AUTH + "/status")
                 ? Set.of("refresh")
                 : Set.of();
@@ -143,8 +145,11 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         if (Set.of("POST", "PUT", "PATCH", "DELETE").contains(method)) {
             boolean authPost = method.equals("POST") && approvedAuthRoute("POST", path);
             boolean localModelSelectPost = method.equals("POST") && path.equals(BASE + "/product/local-model");
+            boolean leasePost = method.equals("POST") && (path.equals(BASE + "/lease/acquire")
+                    || path.equals(BASE + "/lease/transfer") || path.equals(BASE + "/lease/release"));
+            boolean leaseBeaconRelease = method.equals("POST") && path.equals(BASE + "/lease/release");
             int limit = path.matches(APPROVAL) ? 512
-                    : (authPost || localModelSelectPost) ? AUTH_BODY_LIMIT
+                    : (authPost || localModelSelectPost || leasePost) ? AUTH_BODY_LIMIT
                     : domainDeclarativeMutation ? DECLARATIVE_DOMAIN_BODY_LIMIT
                     : domainMutation ? DOMAIN_BODY_LIMIT : BODY_LIMIT;
             if (request.getContentLengthLong() > limit) { reject(response, 413, "Product request too large"); return; }
@@ -154,13 +159,14 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                 if (body.length != 0) { reject(response, 400, "Domain delete does not accept a body"); return; }
                 chain.doFilter(new BodyRequest(request, body), response); return;
             }
-            if (domainMutation || authPost || localModelSelectPost || path.matches(APPROVAL) || path.equals(BASE + "/stream") || path.matches(BASE + "/control/" + RUN)) {
-                if (!jsonRequest(request)) { reject(response, 415, "UTF-8 JSON required"); return; }
+            if (domainMutation || authPost || localModelSelectPost || leasePost || path.matches(APPROVAL) || path.equals(BASE + "/stream") || path.matches(BASE + "/control/" + RUN)) {
+                boolean validContentType = jsonRequest(request) || (leaseBeaconRelease && plainTextUtf8Request(request));
+                if (!validContentType) { reject(response, 415, "UTF-8 JSON required"); return; }
                 // Forward domain bytes unchanged: only its destination owns command decoding.
                 if (domainMutation) { chain.doFilter(new BodyRequest(request, body), response); return; }
                 try {
                     JsonNode frame = mapper.readTree(body);
-                    if (authPost || localModelSelectPost) {
+                    if (authPost || localModelSelectPost || leasePost) {
                         if (frame == null || !frame.isObject()) {
                             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request must be a JSON object");
                         }
@@ -199,9 +205,12 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
                 || path.equals(BASE + "/product/transcript") || path.equals(BASE + "/product/content-approvals")
                 || path.matches(BASE + "/product/assets/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){0,7}")
                 || path.equals(BASE + "/active-run") || path.matches(BASE + "/events/" + RUN)
+                || path.equals(BASE + "/lease")
                 || path.equals(BASE + "/health");
         if (method.equals("POST")) return path.equals(BASE + "/product/session") || path.equals(BASE + "/product/local-model")
                 || path.equals(BASE + "/stream")
+                || path.equals(BASE + "/lease/acquire") || path.equals(BASE + "/lease/transfer")
+                || path.equals(BASE + "/lease/release")
                 || path.matches(BASE + "/(?:cancel|control)/" + RUN) || path.matches(APPROVAL);
         return method.equals("DELETE") && path.equals(BASE + "/product/session");
     }
@@ -419,6 +428,18 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         try {
             MediaType parsed = MediaType.parseMediaType(types.get(0));
             return parsed.getType().equals("application") && parsed.getSubtype().equals("json")
+                    && parsed.getParameters().keySet().stream().allMatch("charset"::equalsIgnoreCase)
+                    && (parsed.getCharset() == null || parsed.getCharset().equals(StandardCharsets.UTF_8));
+        } catch (IllegalArgumentException invalid) { return false; }
+    }
+
+    private static boolean plainTextUtf8Request(HttpServletRequest request) {
+        if (request.getHeader("Content-Encoding") != null) return false;
+        List<String> types = Collections.list(request.getHeaders("Content-Type"));
+        if (types.size() != 1) return false;
+        try {
+            MediaType parsed = MediaType.parseMediaType(types.get(0));
+            return parsed.getType().equals("text") && parsed.getSubtype().equals("plain")
                     && parsed.getParameters().keySet().stream().allMatch("charset"::equalsIgnoreCase)
                     && (parsed.getCharset() == null || parsed.getCharset().equals(StandardCharsets.UTF_8));
         } catch (IllegalArgumentException invalid) { return false; }

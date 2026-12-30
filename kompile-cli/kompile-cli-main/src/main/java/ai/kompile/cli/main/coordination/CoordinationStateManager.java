@@ -353,10 +353,20 @@ public class CoordinationStateManager {
      * Create a manager for CLI-only use (no heartbeat, read-only queries).
      */
     public static CoordinationStateManager forCli(Path workDir) {
-        ObjectMapper om = JsonUtils.standardMapper();
-        CoordinationStateManager mgr = new CoordinationStateManager(workDir, "cli-" + System.currentTimeMillis(), om);
+        return forCli(workDir, "cli-" + System.currentTimeMillis(), JsonUtils.standardMapper());
+    }
+
+    /**
+     * Create a short-lived manager with a specific session id and mapper (no heartbeat thread or
+     * JVM shutdown hook). Call {@link #closeLocalResources()} in a {@code finally} block when done
+     * so any lazily started local registries are also stopped without touching on-disk registrations
+     * owned by another live session sharing {@code sessionId}.
+     */
+    public static CoordinationStateManager forCli(Path workDir, String sessionId, ObjectMapper mapper) {
+        CoordinationStateManager mgr = new CoordinationStateManager(
+                workDir, sessionId, mapper == null ? JsonUtils.standardMapper() : mapper);
         mgr.heartbeatExecutor.shutdownNow();
-        mgr.removeShutdownHook(); // Query-only managers must not accumulate JVM hooks.
+        mgr.removeShutdownHook(); // Short-lived managers must not accumulate JVM hooks or threads.
         return mgr;
     }
 
@@ -3025,6 +3035,20 @@ public class CoordinationStateManager {
                 notifyWarning("[Coordination] Warning: Could not clean up stop requests: " + e.getMessage());
             }
         }
+    }
+
+    /**
+     * Release only in-JVM resources (shutdown hook, heartbeat executor, and lazy registries)
+     * without deregistering on-disk agent presence or process files for {@link #sessionId}.
+     * Safe for short-lived CLI/tool callers that may inspect a live session's mailbox.
+     */
+    public synchronized void closeLocalResources() {
+        removeShutdownHook();
+        heartbeatExecutor.shutdownNow();
+        wakeOutbox.close();
+        activityWaits.close();
+        editLockMonitors.close();
+        systemActivityCoordinator.close();
     }
 
     private void removeShutdownHook() {

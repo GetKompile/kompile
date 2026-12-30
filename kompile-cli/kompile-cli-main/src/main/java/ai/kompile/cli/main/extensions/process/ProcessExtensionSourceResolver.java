@@ -10,6 +10,7 @@
 package ai.kompile.cli.main.extensions.process;
 
 import ai.kompile.cli.common.gc.SessionTmpPaths;
+import ai.kompile.cli.common.http.KompileHttpClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -142,10 +143,7 @@ public final class ProcessExtensionSourceResolver {
     }
 
     private static void downloadHttps(URI uri, Path target) throws IOException, InterruptedException {
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(30))
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
+        HttpClient client = KompileHttpClient.sharedRedirectingHttpClient(Duration.ofSeconds(30));
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(120))
                 .GET()

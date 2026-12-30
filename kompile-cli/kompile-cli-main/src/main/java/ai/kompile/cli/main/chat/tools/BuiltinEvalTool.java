@@ -94,7 +94,7 @@ public class BuiltinEvalTool implements CliTool {
         addIntProp(props, "error_count", "Error count for record_eval");
         addIntProp(props, "offset", "Pagination offset for tracker");
         addStringProp(props, "suite",
-                "Built-in suite ID or alias for run (e.g. persona-bench, personagym, persona-eval, personaclr, persona-simulator, persona-safety, timechara, incharacter, goose-test, swaybench, mcp-guardrail-safety, agentdojo, stepshield, computer-use-safety, gui-grounding, long-context, graph, qa, hotpotqa, officeqa, longmemeval, locomo, beam-100k, ragbench, squadv1)");
+                "Built-in suite ID or alias for run (e.g. execsafe-sanitizer-audit, execsafe, d2d, persona-bench, personagym, persona-eval, personaclr, persona-simulator, persona-safety, timechara, incharacter, goose-test, swaybench, mcp-guardrail-safety, agentdojo, stepshield, computer-use-safety, gui-grounding, long-context, graph, qa, hotpotqa, officeqa, longmemeval, locomo, beam-100k, ragbench, squadv1)");
         addStringProp(props, "family",
                 "Optional family filter for list_suites / list_reports (core, throughput, long-context, computer-use, security, persona, memory, officeqa, multihop, ragbench, legal, multilingual, reading)");
         addStringProp(props, "query",
@@ -292,10 +292,14 @@ public class BuiltinEvalTool implements CliTool {
                             text(params, "category"), text(params, "peer"), limit);
                 }
                 case "peer_resources", "resources" -> {
-                    CoordinationStateManager coord = new CoordinationStateManager(wd, "builtin-eval-tool", JSON_MAPPER);
-                    var res = PeerEvalClient.probeAllResources(
-                            KompileHome.homeDirectory().toPath(), wd, coord, text(params, "peer"));
-                    yield PeerEvalClient.resourcesToJson(res);
+                    CoordinationStateManager coord = CoordinationStateManager.forCli(wd, "builtin-eval-tool", JSON_MAPPER);
+                    try {
+                        var res = PeerEvalClient.probeAllResources(
+                                KompileHome.homeDirectory().toPath(), wd, coord, text(params, "peer"));
+                        yield PeerEvalClient.resourcesToJson(res);
+                    } finally {
+                        coord.closeLocalResources();
+                    }
                 }
                 case "schedule_task", "schedule" -> {
                     String taskType = text(params, "task_type");
@@ -303,28 +307,32 @@ public class BuiltinEvalTool implements CliTool {
                     if (taskType == null || taskType.isBlank()) {
                         throw new IllegalArgumentException("task_type (or category) is required for schedule_task");
                     }
-                    CoordinationStateManager coord = new CoordinationStateManager(wd, "builtin-eval-schedule", JSON_MAPPER);
-                    String peer = text(params, "peer");
-                    List<String> allowed = (peer != null && !peer.isBlank() && !"all".equalsIgnoreCase(peer.trim()))
-                            ? List.of(peer.trim()) : List.of();
-                    Integer minVram = intOrNull(params, "min_free_vram_mb");
-                    Integer minRam = intOrNull(params, "min_free_ram_mb");
-                    Integer limit = intOrNull(params, "limit");
-                    PeerTaskScheduler.ScheduleRequest req = new PeerTaskScheduler.ScheduleRequest(
-                            taskType,
-                            Boolean.TRUE.equals(boolOrNull(params, "local_only")),
-                            text(params, "model"),
-                            text(params, "provider"),
-                            allowed,
-                            List.of(),
-                            numOrNull(params, "min_score"),
-                            minVram == null ? null : minVram.longValue(),
-                            minRam == null ? null : minRam.longValue(),
-                            numOrNull(params, "max_cpu_load"),
-                            null, null, null,
-                            limit == null ? 10 : limit);
-                    yield PeerTaskScheduler.toJson(PeerTaskScheduler.schedule(
-                            KompileHome.homeDirectory().toPath(), wd, coord, req));
+                    CoordinationStateManager coord = CoordinationStateManager.forCli(wd, "builtin-eval-schedule", JSON_MAPPER);
+                    try {
+                        String peer = text(params, "peer");
+                        List<String> allowed = (peer != null && !peer.isBlank() && !"all".equalsIgnoreCase(peer.trim()))
+                                ? List.of(peer.trim()) : List.of();
+                        Integer minVram = intOrNull(params, "min_free_vram_mb");
+                        Integer minRam = intOrNull(params, "min_free_ram_mb");
+                        Integer limit = intOrNull(params, "limit");
+                        PeerTaskScheduler.ScheduleRequest req = new PeerTaskScheduler.ScheduleRequest(
+                                taskType,
+                                Boolean.TRUE.equals(boolOrNull(params, "local_only")),
+                                text(params, "model"),
+                                text(params, "provider"),
+                                allowed,
+                                List.of(),
+                                numOrNull(params, "min_score"),
+                                minVram == null ? null : minVram.longValue(),
+                                minRam == null ? null : minRam.longValue(),
+                                numOrNull(params, "max_cpu_load"),
+                                null, null, null,
+                                limit == null ? 10 : limit);
+                        yield PeerTaskScheduler.toJson(PeerTaskScheduler.schedule(
+                                KompileHome.homeDirectory().toPath(), wd, coord, req));
+                    } finally {
+                        coord.closeLocalResources();
+                    }
                 }
                 default -> throw new IllegalArgumentException(
                         "Unknown builtin_eval action: " + action

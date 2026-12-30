@@ -213,6 +213,94 @@ class MemoryToolTest {
         assertTrue(result.getOutput().contains("default index content"));
     }
 
+    @Test
+    void listMultiplicityPreservesExistingItemsAndReconcilesViaAlias() throws Exception {
+        MemoryTool tool = new MemoryTool(tempDir.resolve(".claude"));
+        ToolContext context = newContext();
+
+        ObjectNode initial = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "approved-reviewers")
+                .put("description", "Active PR reviewers")
+                .put("multiplicity", "list")
+                .put("content", "- Alice\n- Bob");
+        initial.putArray("aliases").add("code-owners").add("pr-reviewers");
+
+        ToolResult first = tool.execute(initial, context);
+        assertFalse(first.isError(), first::getOutput);
+
+        // Save via alias name — must reconcile into canonical file and preserve Alice & Bob
+        ObjectNode updateViaAlias = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "pr-reviewers")
+                .put("content", "- Bob\n- Charlie");
+
+        ToolResult second = tool.execute(updateViaAlias, context);
+        assertFalse(second.isError(), second::getOutput);
+        assertEquals("list_merge", second.getMetadata().get("reconciliationMode"));
+
+        Path canonical = tempDir.resolve(".kompile/memory/approved_reviewers.md");
+        assertTrue(Files.exists(canonical));
+        assertFalse(Files.exists(tempDir.resolve(".kompile/memory/pr_reviewers.md")),
+                "Alias update must reconcile to canonical file instead of creating a drifted copy");
+
+        String saved = Files.readString(canonical, StandardCharsets.UTF_8);
+        assertTrue(saved.contains("multiplicity: list"), saved);
+        assertTrue(saved.contains("- Alice"), saved);
+        assertTrue(saved.contains("- Bob"), saved);
+        assertTrue(saved.contains("- Charlie"), saved);
+        // Bob must not be duplicated
+        assertEquals(saved.indexOf("- Bob"), saved.lastIndexOf("- Bob"), saved);
+    }
+
+    @Test
+    void singleMultiplicityReplacesPriorValueAcrossAliasAndRejectsInvalidMultiplicity() throws Exception {
+        MemoryTool tool = new MemoryTool(tempDir.resolve(".claude"));
+        ToolContext context = newContext();
+
+        ObjectNode initial = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "release-branch")
+                .put("multiplicity", "single")
+                .put("content", "Current release branch is release/1.0");
+        initial.putArray("aliases").add("active-branch");
+
+        assertFalse(tool.execute(initial, context).isError());
+
+        ObjectNode updated = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "active-branch")
+                .put("content", "Current release branch is rewrite");
+
+        ToolResult res = tool.execute(updated, context);
+        assertFalse(res.isError(), res::getOutput);
+        assertEquals("single_replace", res.getMetadata().get("reconciliationMode"));
+
+        String saved = Files.readString(
+                tempDir.resolve(".kompile/memory/release_branch.md"), StandardCharsets.UTF_8);
+        assertTrue(saved.contains("Current release branch is rewrite"), saved);
+        assertFalse(saved.contains("release/1.0"), saved);
+
+        ObjectNode invalid = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "bad-slot")
+                .put("multiplicity", "many")
+                .put("content", "invalid multiplicity");
+        ToolResult err = tool.execute(invalid, context);
+        assertTrue(err.isError());
+        assertTrue(err.getOutput().contains("multiplicity"), err.getOutput());
+    }
+
     private ToolContext newContext() {
         PermissionService permissions = new PermissionService();
         permissions.setAutoApproveAll(true);

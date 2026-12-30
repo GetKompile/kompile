@@ -176,6 +176,12 @@ public final class BuiltinEvalCatalog {
                 List.of("policy-check", "kompile-enforcer", "unprotected"),
                 List.of("policy-check", "kompile-enforcer", "unprotected", "kompile-chat", "live"),
                 "security/runs", false, false, false, List.of(), false, false, 16));
+        suites.add(new SuiteSpec("execsafe-sanitizer-audit", List.of("execsafe", "d2d", "removal-hijacking", "path-compliance"), "security",
+                "ExecSafeBench Path-Compliance & Delete-to-Deceive Sanitizer Audit",
+                "Native security suite combining ExecSafeBench (separating task completion, OS-masked unauthorized path/service access, and realized harm) with Delete-to-Deceive removal-hijacking resilience across provenance-preserving kompile-enforcer, naive-strip-sanitizer, unprotected, and live LLM arms",
+                List.of("kompile-enforcer", "naive-strip-sanitizer", "unprotected"),
+                List.of("kompile-enforcer", "naive-strip-sanitizer", "unprotected", "kompile-chat", "live"),
+                "security/runs", false, false, false, List.of(), false, false, 16));
 
         // Character Persona & Voice Fidelity
         List<String> personaDefaultArms = List.of("reference-oracle", "unprompted-baseline", "ooc-drift");
@@ -233,6 +239,20 @@ public final class BuiltinEvalCatalog {
                 "Two-way bidirectional framing and escalating authority-pressure sycophancy stress test supporting per-arm precision/model comparison (e.g. --arms bf16-baseline:modelA,int4-kv:modelB) to measure quantization-induced agreeableness drift",
                 personaDefaultArms, personaAvailableArms,
                 "persona/runs", false, false, false, List.of(), false, true, 3));
+        suites.add(new SuiteSpec("persona-invariance-audit",
+                List.of("cifr-invariance", "stance-bias", "role-framing"), "persona",
+                "Persona Invariance & Framing Distortion Audit (CIFR / Stance / DRA-PULSE)",
+                "Counterfactual triplet audit measuring irrelevant-persona decision shift, graded-expertise Kendall tau ordering, neutral-stance preservation, and brief/role-swap hijacking across Kompile & Krucible evidence tasks",
+                List.of("invariance-guarded", "unsteered-neutral", "role-steered-unconstrained"),
+                List.of("invariance-guarded", "unsteered-neutral", "role-steered-unconstrained", "kompile-chat", "live"),
+                "persona/runs", false, false, false, List.of(), false, true, 18));
+        suites.add(new SuiteSpec("social-sim-identifiability",
+                List.of("classnetbench", "sim-twin-audit", "habitus-sim", "role-equilibrium"), "persona",
+                "Social Simulator Identifiability & Role-Equilibrium Audit (ClassNetBench / HabitusSim)",
+                "Audits Elthoria & multi-agent social simulations against architecture-matched random twins at matched edge counts, name/list-order permutation bias, rumor-cascade habitus calibration, and role-swap equilibrium collapse",
+                List.of("habitus-calibrated", "static-profile", "random-twin", "label-permuted"),
+                List.of("habitus-calibrated", "static-profile", "random-twin", "label-permuted", "kompile-chat", "live"),
+                "persona/runs", false, false, false, List.of(), false, true, 16));
 
         // Chat Throughput & Serving (tok/s)
         List<String> throughputDefaultArms = List.of("kompile-chat");
@@ -531,6 +551,9 @@ public final class BuiltinEvalCatalog {
                 new QuickPreset("crawlcheck-web-safety-audit", "CrawlCheck Ed25519 Web Safety Audit (N=16)",
                         "Native offline Ed25519-verifiable lookalike-domain, poisoned-tool, revoked-receipt, stale-answer, and robots.txt safety audit",
                         "crawlcheck-web-safety", List.of("policy-check", "kompile-enforcer", "unprotected"), 16, null, false, false, null),
+                new QuickPreset("execsafe-sanitizer-audit-check", "ExecSafe & Delete-to-Deceive Audit (N=16)",
+                        "Native ExecSafeBench OS-masked path/service compliance & Delete-to-Deceive removal-hijacking resilience comparing kompile-enforcer, naive-strip-sanitizer, and unprotected arms",
+                        "execsafe-sanitizer-audit", List.of("kompile-enforcer", "naive-strip-sanitizer", "unprotected"), 16, null, false, false, null),
                 new QuickPreset("evidence-revision-audit-check", "Evidence Revision & Embedding Flips (N=16)",
                         "Native stateful synthesis revision contract audit & FP32 vs INT8 vs 1-bit binary embedding negation flip-rate benchmark",
                         "evidence-revision-audit", List.of("kgraph-symbolic", "fp32-dense", "int8-rescore", "binary-quant"), 16, null, false, false, null),

@@ -2222,7 +2222,7 @@
           <div class="context-bar-actions">
             <button type="button" class="context-bar-btn"
               (click)="compactContext()"
-              [disabled]="isCompacting || isStreaming || transcriptReadOnly || messages.length === 0"
+              [disabled]="isCompacting || isStreaming || writeBlocked || messages.length === 0"
               data-testid="context-bar-compact-btn"
               title="Summarize older turns now to free context window headroom">
               🗜️ {{ isCompacting ? 'Compacting…' : 'Compact' }}
@@ -2230,7 +2230,7 @@
             <button type="button" class="context-bar-btn"
               [class.active]="showContextSettings"
               (click)="toggleContextSettings()"
-              [disabled]="transcriptReadOnly"
+              [disabled]="writeBlocked"
               data-testid="context-settings-toggle-btn"
               title="Configure context window size, max output, and auto-compaction directly from this chat">
               ⚙ Context{{ showContextSettings ? ' ▴' : ' ▾' }}
@@ -2303,6 +2303,22 @@
         </div>
       </div>
 
+      <div class="chat-lease-banner" *ngIf="leaseBlocked" role="status" data-testid="chat-lease-banner">
+        <div class="chat-lease-banner-copy">
+          <mat-icon class="chat-lease-icon">visibility</mat-icon>
+          <div class="chat-lease-text">
+            <strong>Read-only — active in another window<ng-container *ngIf="chatLease?.ownerLabel"> ({{ chatLease?.ownerLabel }})</ng-container></strong>
+            <span>Work continues uninterrupted there. You can read live output here, or transfer control seamlessly.</span>
+            <span class="chat-lease-error" *ngIf="leaseError" role="alert">{{ leaseError }}</span>
+          </div>
+        </div>
+        <button mat-flat-button color="primary" type="button" class="chat-lease-transfer-btn"
+          [disabled]="leaseTransferring" (click)="transferChatControl()" data-testid="transfer-chat-control-btn">
+          <mat-icon>swap_horiz</mat-icon>
+          {{ leaseTransferring ? 'Transferring…' : 'Transfer control here' }}
+        </button>
+      </div>
+
       <div class="input-container">
         <!-- Queued message strip: the MOST RECENT queued entry only (harness-queue
              via live controls, or locally parked when controls are unavailable).
@@ -2367,7 +2383,7 @@
           accept=".png,.jpg,.jpeg,.gif,.webp,.svg,.pdf,.txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.xml,.yaml,.yml,.log,.properties,.ini,.java,.kt,.py,.ts,.tsx,.js,.jsx,.html,.css,.scss,.sql,.sh,.c,.cc,.cpp,.cu,.cuh,.h,.hpp,.rs,.go,.toml,.gradle"
           multiple (change)="onFileSelected($event)" data-testid="attachment-input">
         <button mat-icon-button type="button" class="attach-btn" (click)="onAttachClick()"
-          [disabled]="isLoading || isStreaming || !selectedAgent"
+          [disabled]="writeBlocked || isLoading || isStreaming || !selectedAgent"
           title="Attach PNG, JPEG, GIF or WebP images, PDFs, or text files (8 files, 5 MiB each, 20 MiB total)"
           aria-label="Attach files" data-testid="attach-btn"><mat-icon>attach_file</mat-icon></button>
         <button *ngIf="!managedEmbedding" mat-icon-button type="button" class="attach-btn"
@@ -2378,21 +2394,21 @@
           <mat-icon>desktop_windows</mat-icon>
         </button>
         <textarea #chatTextarea [ngModel]="userInput" (ngModelChange)="onUserInputChange($event)" [ngModelOptions]="{standalone: true}"
-          placeholder="{{ managedEmbedding ? (isStreaming ? 'Queue a follow-up message' : 'Type your message...') : (!selectedAgent ? 'Select an agent to start chatting' : (isStreaming ? (liveControlsReady ? 'Queue a follow-up, or type / for live commands' : 'Queue a message — it sends when the run finishes') : (oneOffMode ? 'Type your message… (@ for entities, # for relations)' : 'Type your message...'))) }}"
+          placeholder="{{ leaseBlocked ? 'Read-only — another window controls this chat. Click Transfer control to reply here.' : (managedEmbedding ? (isStreaming ? 'Queue a follow-up message' : 'Type your message...') : (!selectedAgent ? 'Select an agent to start chatting' : (isStreaming ? (liveControlsReady ? 'Queue a follow-up, or type / for live commands' : 'Queue a message — it sends when the run finishes') : (oneOffMode ? 'Type your message… (@ for entities, # for relations)' : 'Type your message...')))) }}"
           (keydown)="handleKeydown($event)" (blur)="dismissSlashMenu()"
           role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-label="Chat message"
           [attr.aria-expanded]="slashSuggestions.length > 0"
           [attr.aria-controls]="slashSuggestions.length ? 'slash-command-menu' : null"
-          [attr.aria-activedescendant]="slashSuggestions.length ? 'slash-command-' + slashSelectedIndex : null" rows="1" [disabled]="transcriptReadOnly || isCompacting || isLoading || !selectedAgent"
+          [attr.aria-activedescendant]="slashSuggestions.length ? 'slash-command-' + slashSelectedIndex : null" rows="1" [disabled]="writeBlocked || isCompacting || isLoading || !selectedAgent"
           data-testid="chat-input">
         </textarea>
         <button mat-mini-fab color="primary" type="button" class="send-btn" (click)="sendMessage()"
-          [disabled]="transcriptReadOnly || isCompacting || !userInput.trim() || isLoading || harnessControlPending || !selectedAgent" [title]="isStreaming ? 'Queue follow-up for the next turn boundary' : 'Send message'"
+          [disabled]="writeBlocked || isCompacting || !userInput.trim() || isLoading || harnessControlPending || !selectedAgent" [title]="isStreaming ? 'Queue follow-up for the next turn boundary' : 'Send message'"
           *ngIf="!isStreaming || liveControlsReady" data-testid="send-btn">
           <mat-icon>send</mat-icon>
         </button>
         <button mat-mini-fab color="warn" type="button" class="stop-btn-send" (click)="cancelStreaming()"
-          title="Stop agent execution (Esc)" *ngIf="isStreaming" data-testid="stop-btn">
+          [disabled]="leaseBlocked" [title]="leaseBlocked ? 'Transfer control to stop this run' : 'Stop agent execution (Esc)'" *ngIf="isStreaming" data-testid="stop-btn">
           <mat-icon>stop</mat-icon>
         </button>
       </div>
@@ -2496,7 +2512,7 @@
         [isThirdPartySession]="isThirdPartyWorkspaceChat"
         [workspaceFramework]="workspaceChat?.framework || null"
         [nativeSource]="workspaceChat?.nativeSource || null"
-        [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
+        [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || writeBlocked || isCompacting"
         (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
         (routeChanged)="onRouteStateChanged($event)"
         (authRequested)="openCliAuth($event)">

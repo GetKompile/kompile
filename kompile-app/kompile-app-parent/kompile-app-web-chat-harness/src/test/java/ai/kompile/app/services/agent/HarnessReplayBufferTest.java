@@ -204,4 +204,42 @@ class HarnessReplayBufferTest {
         assertEquals(List.of("resync", "chunk", "complete"), woke.events.stream().map(HarnessReplayBuffer.Event::name).toList());
         assertTrue(woke.completed);
     }
+
+    @Test void distinctClientsReadConcurrentlyWithoutSupersedingEachOtherAndReceiveLeaseBroadcasts() throws Exception {
+        var buffer = new HarnessReplayBuffer(new ObjectMapper());
+        var clientA = new Connection();
+        var clientB = new Connection();
+
+        buffer.attach(0, clientA, "client-a");
+        buffer.send("chunk", "hello ");
+
+        // Client B joins mid-run: replays chunk 1, does NOT supersede Client A!
+        buffer.attach(0, clientB, "client-b");
+        assertFalse(clientA.completed, "Original controller must remain connected uninterrupted");
+        assertEquals(2, buffer.subscriberCount());
+
+        // Live chunks reach BOTH clients simultaneously.
+        buffer.send("chunk", "world");
+        assertEquals(List.of("hello ", "world"), clientA.events.stream().map(e -> e.data().asText()).toList());
+        assertEquals(List.of("hello ", "world"), clientB.events.stream().map(e -> e.data().asText()).toList());
+
+        // Out-of-band lease transfer reaches BOTH clients immediately without shifting replay ids.
+        buffer.broadcastOutOfBand("lease", Map.of("ownerClientId", "client-b", "epoch", 2));
+        assertEquals("lease", clientA.events.get(clientA.events.size() - 1).name());
+        assertEquals(0L, clientA.events.get(clientA.events.size() - 1).id());
+        assertEquals("lease", clientB.events.get(clientB.events.size() - 1).name());
+
+        // Client B reconnecting supersedes ONLY Client B's previous socket, never Client A.
+        var clientBReconnect = new Connection();
+        buffer.attach(2, clientBReconnect, "client-b");
+        assertTrue(clientB.completed);
+        assertFalse(clientA.completed);
+
+        buffer.send("complete", Map.of("content", "hello world"));
+        buffer.complete();
+        assertTrue(clientA.completed);
+        assertTrue(clientBReconnect.completed);
+        assertEquals("complete", clientA.events.get(clientA.events.size() - 1).name());
+        assertEquals("complete", clientBReconnect.events.get(clientBReconnect.events.size() - 1).name());
+    }
 }

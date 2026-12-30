@@ -461,6 +461,18 @@ export interface QueuedToLiveSessionEvent {
   message?: string;
 }
 
+/** Per-chat multi-client control lease state relative to this client instance. */
+export interface ChatLeaseState {
+  sessionId: string;
+  workingDirectory?: string;
+  hasControl: boolean;
+  ownedByOther: boolean;
+  ownerClientId?: string | null;
+  ownerLabel?: string | null;
+  epoch: number;
+  expiresAtMs?: number;
+}
+
 /**
  * Chat statistics from agent response. Omitted measurements are unknown;
  * explicit zero remains a valid measurement.
@@ -591,6 +603,12 @@ export class LocalAgentChatService extends BaseService {
   private runStatus$ = new Subject<HarnessRunStatus | null>();
   private promptContext$ = new Subject<HarnessPromptContext>();
   private queuedToLiveSession$ = new Subject<QueuedToLiveSessionEvent>();
+  private leaseState$ = new Subject<ChatLeaseState>();
+
+  /** Unique per-window/pane client identifier for multi-client chat lease coordination. */
+  readonly clientId: string = LocalAgentChatService.createClientId();
+  /** Human-readable client label shown to colliding windows (no PII). */
+  readonly clientLabel: string = LocalAgentChatService.detectClientLabel();
 
   // Array buffer for efficient string accumulation
   private contentChunks: string[] = [];
@@ -636,6 +654,144 @@ export class LocalAgentChatService extends BaseService {
 
   /** Browser session ids whose CLI transcript now holds more than the live view showed. */
   getTranscriptReloads(): Observable<string> { return this.transcriptReload$.asObservable(); }
+
+  /** Live control-lease transitions pushed over SSE or detected via 409/acquire/transfer. */
+  getLeaseChanges(): Observable<ChatLeaseState> { return this.leaseState$.asObservable(); }
+
+  private static createClientId(): string {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `web-${crypto.randomUUID()}`;
+      }
+    } catch { }
+    return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  private static detectClientLabel(): string {
+    if (typeof navigator === 'undefined' || !navigator.userAgent) return 'Browser window';
+    const ua = navigator.userAgent;
+    const browser = /Edg\//.test(ua) ? 'Edge'
+      : /Firefox\//.test(ua) ? 'Firefox'
+      : /Chrome\//.test(ua) ? 'Chrome'
+      : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+    const os = /iPhone|iPad|iPod/.test(ua) ? 'iOS'
+      : /Android/.test(ua) ? 'Android'
+      : /Mac OS X|Macintosh/.test(ua) ? 'macOS'
+      : /Windows/.test(ua) ? 'Windows'
+      : /Linux/.test(ua) ? 'Linux' : '';
+    return os ? `${browser} · ${os}` : browser;
+  }
+
+  private clientHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      ...extra,
+      'X-Kompile-Client-Id': this.clientId,
+      'X-Kompile-Client-Label': this.clientLabel
+    };
+  }
+
+  normalizeLeasePayload(raw: any, fallbackSessionId = '', fallbackWorkingDirectory?: string): ChatLeaseState | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const sessionId = typeof raw.sessionId === 'string' && raw.sessionId.trim()
+      ? raw.sessionId.trim() : fallbackSessionId;
+    if (!sessionId) return null;
+    const ownerClientId = typeof raw.ownerClientId === 'string' && raw.ownerClientId.trim()
+      ? raw.ownerClientId.trim() : null;
+    const ownerLabel = typeof raw.ownerLabel === 'string' && raw.ownerLabel.trim()
+      ? raw.ownerLabel.trim() : null;
+    const epoch = typeof raw.epoch === 'number' && Number.isFinite(raw.epoch) ? raw.epoch : 0;
+    const expiresAtMs = typeof raw.expiresAtMs === 'number' && Number.isFinite(raw.expiresAtMs) ? raw.expiresAtMs : undefined;
+    const activeOwner = ownerClientId !== null && (expiresAtMs === undefined || expiresAtMs === 0 || expiresAtMs > Date.now());
+    const hasControl = !activeOwner || ownerClientId === this.clientId;
+    const ownedByOther = activeOwner && ownerClientId !== this.clientId;
+    return {
+      sessionId,
+      workingDirectory: typeof raw.workingDirectory === 'string' ? raw.workingDirectory : fallbackWorkingDirectory,
+      hasControl,
+      ownedByOther,
+      ownerClientId: activeOwner ? ownerClientId : null,
+      ownerLabel: activeOwner ? ownerLabel : null,
+      epoch,
+      expiresAtMs
+    };
+  }
+
+  async acquireChatLease(sessionId: string, workingDirectory?: string): Promise<ChatLeaseState | null> {
+    if (!sessionId) return null;
+    try {
+      const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/lease/acquire`), {
+        method: 'POST',
+        headers: this.clientHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId,
+          ...(workingDirectory ? { workingDirectory } : {}),
+          clientId: this.clientId,
+          clientLabel: this.clientLabel
+        })
+      });
+      if (!response.ok) return null;
+      const lease = this.normalizeLeasePayload(await response.json(), sessionId, workingDirectory);
+      if (lease) this.leaseState$.next(lease);
+      return lease;
+    } catch {
+      return null;
+    }
+  }
+
+  async transferChatLease(sessionId: string, workingDirectory?: string): Promise<ChatLeaseState | null> {
+    if (!sessionId) return null;
+    const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/lease/transfer`), {
+      method: 'POST',
+      headers: this.clientHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        sessionId,
+        ...(workingDirectory ? { workingDirectory } : {}),
+        clientId: this.clientId,
+        clientLabel: this.clientLabel
+      })
+    });
+    if (!response.ok) throw new Error(`Could not transfer control (HTTP ${response.status})`);
+    const lease = this.normalizeLeasePayload(await response.json(), sessionId, workingDirectory);
+    if (lease) this.leaseState$.next(lease);
+    return lease;
+  }
+
+  async getChatLease(sessionId: string, workingDirectory?: string): Promise<ChatLeaseState | null> {
+    if (!sessionId) return null;
+    try {
+      const params = new URLSearchParams({ sessionId, clientId: this.clientId });
+      if (workingDirectory) params.set('workingDirectory', workingDirectory);
+      const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/lease?${params.toString()}`));
+      if (!response.ok) return null;
+      const lease = this.normalizeLeasePayload(await response.json(), sessionId, workingDirectory);
+      if (lease) this.leaseState$.next(lease);
+      return lease;
+    } catch {
+      return null;
+    }
+  }
+
+  releaseChatLease(sessionId: string, workingDirectory?: string, useBeacon = false): void {
+    if (!sessionId) return;
+    const url = this.resolveEndpoint(`${this.backendUrl}/agents/chat/lease/release`);
+    const payload = JSON.stringify({
+      sessionId,
+      ...(workingDirectory ? { workingDirectory } : {}),
+      clientId: this.clientId
+    });
+    if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      try {
+        const blob = new Blob([payload], { type: 'text/plain;charset=UTF-8' });
+        if (navigator.sendBeacon(url, blob)) return;
+      } catch { }
+    }
+    void fetch(url, {
+      method: 'POST',
+      headers: this.clientHeaders({ 'Content-Type': 'application/json' }),
+      body: payload,
+      keepalive: true
+    }).catch(() => undefined);
+  }
 
   /** Emits when a message was queued directly into an already-running CLI or web chat instance. */
   getQueuedToLiveSession(): Observable<QueuedToLiveSessionEvent> {
@@ -693,6 +849,17 @@ export class LocalAgentChatService extends BaseService {
     try { sessionStorage.removeItem(key); } catch { }
   }
 
+  private static readonly MAX_TRACKED_SESSIONS = 64;
+  private static setBounded<V>(map: Map<string, V>, key: string, value: V, maxSize = LocalAgentChatService.MAX_TRACKED_SESSIONS): void {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
   private workflowTeams = new Map<string, WorkflowTeam | null>();
 
   /**
@@ -705,14 +872,14 @@ export class LocalAgentChatService extends BaseService {
       let saved: WorkflowTeam | null = null;
       try { saved = LocalAgentChatService.workflowTeamOf(JSON.parse(sessionStorage.getItem('kompile-workflow-team:' + browserSessionId) || 'null')); }
       catch { /* storage is optional; the next run reports the team again */ }
-      this.workflowTeams.set(browserSessionId, saved);
+      LocalAgentChatService.setBounded(this.workflowTeams, browserSessionId, saved);
     }
     return this.workflowTeams.get(browserSessionId) ?? null;
   }
 
   private rememberWorkflowTeam(browserSessionId: string, team: WorkflowTeam | null): void {
     if (!browserSessionId) return;
-    this.workflowTeams.set(browserSessionId, team);
+    LocalAgentChatService.setBounded(this.workflowTeams, browserSessionId, team);
     try {
       if (team) sessionStorage.setItem('kompile-workflow-team:' + browserSessionId, JSON.stringify(team));
       else sessionStorage.removeItem('kompile-workflow-team:' + browserSessionId);
@@ -736,7 +903,7 @@ export class LocalAgentChatService extends BaseService {
   private markRunFinished(): void {
     this.setRunStatus(null);
     if (!this.currentProcessId) return;
-    this.finishedRuns.set(this.browserSessionId, this.currentProcessId);
+    LocalAgentChatService.setBounded(this.finishedRuns, this.browserSessionId, this.currentProcessId);
     try { localStorage.setItem('kompile-finished-run:' + this.browserSessionId, this.currentProcessId); } catch { }
   }
 
@@ -770,7 +937,16 @@ export class LocalAgentChatService extends BaseService {
   async stopReconnectRun(browserSessionId: string): Promise<void> {
     const saved = this.getReconnectBookmark(browserSessionId);
     if (!saved) return;
-    const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/cancel/${encodeURIComponent(saved.runId)}`), { method: 'POST' });
+    const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/cancel/${encodeURIComponent(saved.runId)}`), {
+      method: 'POST',
+      headers: this.clientHeaders()
+    });
+    if (response.status === 409) {
+      const conflict = await response.json().catch(() => null);
+      const lease = this.normalizeLeasePayload(conflict?.lease, browserSessionId);
+      if (lease) this.leaseState$.next(lease);
+      throw new Error(conflict?.message || 'Another window currently controls this chat.');
+    }
     if (!response.ok) throw new Error('Could not stop the saved run');
     this.forgetReconnectBookmark(browserSessionId);
   }
@@ -834,8 +1010,10 @@ export class LocalAgentChatService extends BaseService {
   }
 
   private async fetchReplay(runId: string): Promise<Response> {
-    const response = await this.fetchStream(this.resolveEndpoint(`${this.backendUrl}/agents/chat/events/${encodeURIComponent(runId)}?after=${this.lastEventId}`), {
-      headers: { Accept: 'text/event-stream' }
+    const response = await this.fetchStream(this.resolveEndpoint(
+      `${this.backendUrl}/agents/chat/events/${encodeURIComponent(runId)}?after=${this.lastEventId}&clientId=${encodeURIComponent(this.clientId)}`
+    ), {
+      headers: this.clientHeaders({ Accept: 'text/event-stream' })
     });
     // 410: replay expired or the server restarted. 400/404: this bookmark names nothing replayable.
     if (response.status === 410 || response.status === 404 || response.status === 400) throw new ReplayGoneError(response.status);
@@ -1003,10 +1181,15 @@ export class LocalAgentChatService extends BaseService {
     });
     // Attach the rejection handler immediately, including while fetch is pending.
     const delivery = fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/control/${encodeURIComponent(runId)}`), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: this.clientHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ version: 1, requestId, action, ...(targetId ? { targetId } : {}), ...(text !== undefined ? { text } : {}) })
     }).then(async response => {
       const result = await response.json();
+      if (response.status === 409 && result?.error === 'chat_locked') {
+        const lease = this.normalizeLeasePayload(result.lease, this.browserSessionId);
+        if (lease) this.leaseState$.next(lease);
+        throw new Error(result.message || 'Another window currently controls this chat.');
+      }
       // 409: the run is finishing or gone, so it never saw the control.
       if (response.status === 409) throw new HarnessRunClosedError(result.message || 'Run is no longer taking input');
       if (!response.ok || !result.accepted) throw new Error(result.message || 'Control was not accepted');
@@ -1042,10 +1225,14 @@ export class LocalAgentChatService extends BaseService {
       approved = reply.approved;
     } else {
       const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/workflow/approve`), {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: this.clientHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ sessionId: browserSessionId, ...(workingDirectory ? { workingDirectory } : {}), ...(name ? { gate: name } : {}) })
       });
       const result = await response.json().catch(() => null);
+      if (response.status === 409 && result?.error === 'chat_locked') {
+        const lease = this.normalizeLeasePayload(result.lease, browserSessionId, workingDirectory);
+        if (lease) this.leaseState$.next(lease);
+      }
       const ok = response.ok && result?.ok === true;
       outcome = { ok, message: typeof result?.message === 'string' && result.message ? result.message
         : ok ? 'Gate approved' : `Gate approval failed (HTTP ${response.status})` };
@@ -1374,10 +1561,10 @@ export class LocalAgentChatService extends BaseService {
       let response: Response;
       try { response = await this.fetchStream(this.resolveEndpoint(`${this.backendUrl}/agents/chat/stream`), {
         method: 'POST',
-        headers: {
+        headers: this.clientHeaders({
           'Content-Type': 'application/json',
           'Accept': 'text/event-stream'
-        },
+        }),
         // turnId selects serialization only. The server pins and authorizes the product profile.
         body: JSON.stringify(request.turnId !== undefined ? {
           message: request.message,
@@ -1399,6 +1586,16 @@ export class LocalAgentChatService extends BaseService {
       console.debug('[LocalAgentChat] Response status:', response.status);
 
       if (!response.ok) {
+        if (response.status === 409) {
+          const conflictBody = await response.json().catch(() => null);
+          if (conflictBody?.error === 'chat_locked') {
+            this.forgetReconnectBookmark(this.browserSessionId);
+            const lease = this.normalizeLeasePayload(conflictBody.lease, this.browserSessionId, request.workingDirectory);
+            if (lease) this.leaseState$.next(lease);
+            throw new Error(conflictBody.message || 'Another window currently controls this chat. Click Transfer control to send messages here.');
+          }
+          throw new Error(`HTTP 409: ${conflictBody ? JSON.stringify(conflictBody) : 'Conflict'}`);
+        }
         if (request.runId && LocalAgentChatService.isNetworkFailure(new ReplayHttpError(response.status))) {
           this.reconnectable = true;
           void response.body?.cancel().catch(() => undefined);
@@ -1664,6 +1861,12 @@ export class LocalAgentChatService extends BaseService {
                   if (this.currentStreamingMessage) emitContentUpdate();
                 }
                 break;
+
+              case 'lease': {
+                const lease = this.normalizeLeasePayload(parsed, this.browserSessionId);
+                if (lease) this.leaseState$.next(lease);
+                break;
+              }
 
               case 'superseded':
                 sawTerminalEvent = true;
@@ -2146,11 +2349,18 @@ export class LocalAgentChatService extends BaseService {
   private cancelBackendProcess(processId: string): void {
     fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/cancel/${processId}`), {
       method: 'POST',
-      headers: {
+      headers: this.clientHeaders({
         'Content-Type': 'application/json'
-      }
+      })
     })
-    .then(response => response.json())
+    .then(async response => {
+      const result = await response.json().catch(() => null);
+      if (response.status === 409 && result?.error === 'chat_locked') {
+        const lease = this.normalizeLeasePayload(result.lease, this.browserSessionId);
+        if (lease) this.leaseState$.next(lease);
+      }
+      return result;
+    })
     .then(result => {
       console.debug('[LocalAgentChat] Backend cancel result:', result);
     })
@@ -2583,7 +2793,8 @@ export class LocalAgentChatService extends BaseService {
   updateContextSettings(payload: ContextSettingsRequest): Observable<ContextSettingsResponse> {
     return this.http.post<ContextSettingsResponse>(
       `${this.backendUrl}/agents/chat/context-settings`,
-      payload);
+      payload,
+      { headers: this.clientHeaders() });
   }
 
   /**
@@ -2598,7 +2809,8 @@ export class LocalAgentChatService extends BaseService {
     if (workingDirectory) body['workingDirectory'] = workingDirectory;
     return this.http.post<CompactChatResponse>(
       `${this.backendUrl}/agents/chat/compact`,
-      body);
+      body,
+      { headers: this.clientHeaders() });
   }
 
   /**
@@ -2626,7 +2838,7 @@ export class LocalAgentChatService extends BaseService {
                   selection: object): Observable<T> {
     return this.http.post<T>(`${this.backendUrl}/agents/chat/session-setup`,
       { sessionId, workingDirectory, action, selection },
-      { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) });
+      { headers: this.clientHeaders(), context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) });
   }
 
   /**
@@ -2651,7 +2863,7 @@ export class LocalAgentChatService extends BaseService {
    */
   followTimeline(sessionId: string, workingDirectory?: string): Observable<TimelineFollowEvent> {
     return new Observable<TimelineFollowEvent>(subscriber => {
-      const params = new URLSearchParams({ sessionId });
+      const params = new URLSearchParams({ sessionId, clientId: this.clientId });
       if (workingDirectory) params.set('workingDirectory', workingDirectory);
       const source = new EventSource(this.resolveEndpoint(`${this.backendUrl}/agents/chat/timeline/stream?${params.toString()}`));
       const relay = (type: TimelineFollowEvent['type']) => (event: MessageEvent) => {

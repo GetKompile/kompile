@@ -153,6 +153,14 @@ class AskGraphToolsTest {
         }
 
         @Test
+        @DisplayName("ask_graph_query schema exposes temporalQuery for Temporal Query Rebasing")
+        void querySchemaHasTemporalQuery() {
+            AskGraphQueryTool query = new AskGraphQueryTool((String) null, om);
+            var schema = query.parameterSchema();
+            assertEquals("string", schema.path("properties").path("temporalQuery").path("type").asText());
+        }
+
+        @Test
         @DisplayName("missing atom param returns error")
         void missingAtom_returnsError() throws Exception {
             ObjectNode params = om.createObjectNode(); // no atom field

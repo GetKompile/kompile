@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/harness-supervisor",
+    "src-tauri",
+]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

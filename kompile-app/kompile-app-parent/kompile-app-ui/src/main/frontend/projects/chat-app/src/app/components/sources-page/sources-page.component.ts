@@ -111,6 +111,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   loading = false;
   autoRefresh = true;
   private pollHandle: ReturnType<typeof setInterval> | null = null;
+  private silentRefreshInFlight = false;
+  private destroyed = false;
   private readonly peerProbing = new Set<string>();
   busy = false;
   error = '';
@@ -427,6 +429,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.stopPolling();
     this.closeAllDownloadStreams();
     this.closeAllStartStreams();
@@ -508,10 +511,18 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   private configurePolling(): void {
     this.stopPolling();
     if (this.autoRefresh) {
-      this.pollHandle = setInterval(() => {
-        if (document.visibilityState === 'hidden' || this.loading || this.busy || this.listenerBusy) return;
-        this.refreshAll(true);
-      }, 10_000);
+      const startInterval = () => {
+        this.pollHandle = setInterval(() => {
+          if (this.destroyed || document.visibilityState === 'hidden' || this.loading || this.busy
+              || this.listenerBusy || this.silentRefreshInFlight) return;
+          this.runInZone(() => this.refreshAll(true));
+        }, 10_000);
+      };
+      if (this.ngZone) {
+        this.ngZone.runOutsideAngular(startInterval);
+      } else {
+        startInterval();
+      }
     }
   }
 
@@ -523,12 +534,28 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   }
 
   refreshAll(silent = false): void {
-    if (!silent) {
+    if (this.destroyed) return;
+    if (silent) {
+      if (this.silentRefreshInFlight) return;
+      this.silentRefreshInFlight = true;
+    } else {
       this.loading = true;
       this.error = '';
     }
-    this.api.status(silent).pipe(finalize(() => { if (!silent) this.loading = false; })).subscribe({
+    let pendingSilent = silent ? 4 : 0;
+    const markSilentDone = () => {
+      if (!silent) return;
+      pendingSilent = Math.max(0, pendingSilent - 1);
+      if (pendingSilent === 0) {
+        this.silentRefreshInFlight = false;
+      }
+    };
+    this.api.status(silent).pipe(finalize(() => {
+      if (!silent) this.loading = false;
+      markSilentDone();
+    })).subscribe({
       next: res => {
+        if (this.destroyed) return;
         this.sources = res.sources || [];
         this.discovered = (res.discovered || []).filter(d => !d.alreadyAttached && !d.autoDetected);
         this.defaultWriteTargets = res.defaultWriteTargets || {};
@@ -542,10 +569,11 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           }
         }
       },
-      error: err => { if (!silent) this.error = this.errMsg(err, 'Could not load harness sources.'); }
+      error: err => { if (!silent && !this.destroyed) this.error = this.errMsg(err, 'Could not load harness sources.'); }
     });
-    this.api.listPeers(silent).subscribe({
+    this.api.listPeers(silent).pipe(finalize(markSilentDone)).subscribe({
       next: res => {
+        if (this.destroyed) return;
         if (res.localHomeId) this.localHomeId = res.localHomeId;
         if (res.localKompileHome) this.localKompileHome = res.localKompileHome;
         if (res.localPlatform) this.localPlatform = res.localPlatform;
@@ -563,12 +591,12 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       },
       error: () => { /* Peer store optional */ }
     });
-    this.api.getPeerListenerStatus(silent).subscribe({
-      next: res => this.applyListenerStatus(res),
+    this.api.getPeerListenerStatus(silent).pipe(finalize(markSilentDone)).subscribe({
+      next: res => { if (!this.destroyed) this.applyListenerStatus(res); },
       error: () => { /* Listener status optional */ }
     });
-    this.api.listBlobStores(silent).subscribe({
-      next: res => this.blobStores = res.stores || [],
+    this.api.listBlobStores(silent).pipe(finalize(markSilentDone)).subscribe({
+      next: res => { if (!this.destroyed) this.blobStores = res.stores || []; },
       error: () => { /* Blob store optional */ }
     });
   }

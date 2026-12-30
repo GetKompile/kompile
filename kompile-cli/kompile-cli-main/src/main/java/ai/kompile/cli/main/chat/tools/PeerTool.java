@@ -146,8 +146,16 @@ public final class PeerTool implements CliTool {
                 return ToolResult.error("Delegated children cannot change peer exposure/profile state or authorize remote judge usage.");
             context.checkPermission(write ? "edit" : "webfetch", "Peer operation " + action);
         }
+        CoordinationStateManager ownedCoordinator = null;
         try {
-            var coordinator = coordination != null ? coordination : new CoordinationStateManager(context.getWorkingDirectory(), context.getSessionId(), JsonUtils.standardMapper());
+            CoordinationStateManager coordinator;
+            if (coordination != null) {
+                coordinator = coordination;
+            } else {
+                ownedCoordinator = CoordinationStateManager.forCli(
+                        context.getWorkingDirectory(), context.getSessionId(), JsonUtils.standardMapper());
+                coordinator = ownedCoordinator;
+            }
             Path home = kompileHomeOverride != null ? kompileHomeOverride : KompileHome.homeDirectory().toPath();
             var service = new PeerService(home, context.getWorkingDirectory(), coordinator);
             var result = service.execute(params);
@@ -159,6 +167,10 @@ public final class PeerTool implements CliTool {
         } catch (Exception e) {
             // Never include request bodies, credential contents or remote backend exception details.
             return ToolResult.error("Peer " + action + " failed: " + (e instanceof IllegalArgumentException ? e.getMessage() : "check pairing, listener configuration and selected families"));
+        } finally {
+            if (ownedCoordinator != null) {
+                ownedCoordinator.closeLocalResources();
+            }
         }
     }
 

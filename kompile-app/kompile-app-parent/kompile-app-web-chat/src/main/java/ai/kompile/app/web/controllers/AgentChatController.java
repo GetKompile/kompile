@@ -73,11 +73,64 @@ public class AgentChatController {
     private final IntegrationControlCredentials integrationCredentials;
     private final ChatHarnessClient harnessClient;
     private ProductChatSessionService productService;
+    private ai.kompile.app.services.agent.ChatSessionLeaseRegistry leaseRegistry;
 
     /** Optional only for compatibility with explicit non-Spring controller construction. */
     @Autowired
     public void setProductChatSessionService(ProductChatSessionService productService) {
         this.productService = productService;
+    }
+
+    @Autowired(required = false)
+    public void setChatSessionLeaseRegistry(ai.kompile.app.services.agent.ChatSessionLeaseRegistry leaseRegistry) {
+        this.leaseRegistry = leaseRegistry;
+    }
+
+    @ExceptionHandler(ai.kompile.app.services.agent.ChatSessionLeaseRegistry.LeaseConflictException.class)
+    public ResponseEntity<Map<String, Object>> handleLeaseConflict(
+            ai.kompile.app.services.agent.ChatSessionLeaseRegistry.LeaseConflictException conflict) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(conflict.responseBody());
+    }
+
+    private static HttpServletRequest currentServletRequest(HttpServletRequest explicit) {
+        if (explicit != null) return explicit;
+        var attrs = org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+        return attrs instanceof org.springframework.web.context.request.ServletRequestAttributes sra
+                ? sra.getRequest() : null;
+    }
+
+    private static String requestClientId(HttpServletRequest explicit) {
+        HttpServletRequest req = currentServletRequest(explicit);
+        if (req == null) return null;
+        String header = req.getHeader(ai.kompile.app.services.agent.ChatSessionLeaseRegistry.CLIENT_ID_HEADER);
+        if (header != null && !header.isBlank()) return header.trim();
+        String param = req.getParameter("clientId");
+        return param != null && !param.isBlank() ? param.trim() : null;
+    }
+
+    private static String requestClientLabel(HttpServletRequest explicit) {
+        HttpServletRequest req = currentServletRequest(explicit);
+        if (req == null) return null;
+        String header = req.getHeader(ai.kompile.app.services.agent.ChatSessionLeaseRegistry.CLIENT_LABEL_HEADER);
+        return header != null && !header.isBlank() ? header.trim() : null;
+    }
+
+    private void enforceWriteLease(String workingDirectory, String sessionId, HttpServletRequest explicit) {
+        if (leaseRegistry == null || sessionId == null || sessionId.isBlank()) return;
+        String clientId = requestClientId(explicit);
+        if (clientId == null) return;
+        leaseRegistry.assertWriteAllowed(workingDirectory, sessionId, clientId, requestClientLabel(explicit));
+    }
+
+    private void enforceRunWriteLease(String processId, HttpServletRequest explicit) {
+        if (leaseRegistry == null || harnessClient == null) return;
+        String clientId = requestClientId(explicit);
+        if (clientId == null) return;
+        harnessClient.resolveRunSession(processId).ifPresent(target ->
+                leaseRegistry.assertWriteAllowed(target.workingDirectory(), target.sessionId(),
+                        clientId, requestClientLabel(explicit)));
     }
 
     private boolean productMode() { return productService != null && productService.enabled(); }
@@ -137,6 +190,9 @@ public class AgentChatController {
                 request.getMessage() != null ? request.getMessage().length() : 0);
 
         boolean harnessTurn = harnessClient != null && !isProvisioned(request);
+        if (harnessTurn && request != null) {
+            enforceWriteLease(request.getWorkingDirectory(), request.getSessionId(), servletRequest);
+        }
         // A harness turn is always bounded and its SSE connection outlives the CLI's own timeout.
         // Provisioned/legacy turns retain their existing timeout contract.
         long sseTimeout;
@@ -170,7 +226,12 @@ public class AgentChatController {
         if (isProvisioned(request) || harnessClient == null) {
             chatService.executeChat(request, emitter);
         } else {
-            harnessClient.executeChat(request, emitter);
+            String clientId = requestClientId(servletRequest);
+            if (clientId == null) {
+                harnessClient.executeChat(request, emitter);
+            } else {
+                harnessClient.executeChat(request, emitter, clientId);
+            }
         }
 
         return emitter;
@@ -241,6 +302,9 @@ public class AgentChatController {
         log.info("Cancelling chat process: {}", sanitizeForLog(processId));
 
         boolean harnessProcess = harnessClient != null && processId.startsWith("harness-");
+        if (harnessProcess) {
+            enforceRunWriteLease(processId, servletRequest);
+        }
         boolean cancelled = harnessProcess
                 ? harnessClient.cancel(processId) : chatService.cancelProcess(processId);
 
@@ -266,7 +330,11 @@ public class AgentChatController {
         if (harnessClient == null || !processId.startsWith("harness-"))
             throw new ResponseStatusException(HttpStatus.GONE, "Run replay unavailable");
         SseEmitter emitter = new SseEmitter(MAX_HARNESS_SSE_TIMEOUT);
-        try { harnessClient.reconnect(processId, after, emitter); }
+        String clientId = requestClientId(null);
+        try {
+            if (clientId == null) harnessClient.reconnect(processId, after, emitter);
+            else harnessClient.reconnect(processId, after, emitter, clientId);
+        }
         catch (IllegalArgumentException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage()); }
         catch (IllegalStateException expired) { throw new ResponseStatusException(HttpStatus.GONE, expired.getMessage()); }
         return emitter;
@@ -283,6 +351,7 @@ public class AgentChatController {
         }
         if (harnessClient == null || !processId.startsWith("harness-"))
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("accepted", false, "message", "Unknown harness run"));
+        enforceRunWriteLease(processId, null);
         try {
             Map<String, Object> result = harnessClient.control(processId, frame);
             return ResponseEntity.status(Boolean.TRUE.equals(result.get("accepted"))
@@ -361,6 +430,9 @@ public class AgentChatController {
         }
         if (request == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a chat to configure");
         String action = request.action() == null || request.action().isBlank() ? "catalog" : request.action();
+        if ("update".equals(action)) {
+            enforceWriteLease(request.workingDirectory(), request.sessionId(), null);
+        }
         try {
             JsonNode result = harnessClient.setupSession(request.sessionId(), request.workingDirectory(),
                     action, request.selection());
@@ -413,8 +485,13 @@ public class AgentChatController {
         }
         // A follow ends itself after 30 minutes; the emitter outlives it so the end event arrives.
         SseEmitter emitter = new SseEmitter(TIMELINE_FOLLOW_TIMEOUT_MS);
+        String clientId = requestClientId(null);
         try {
-            harnessClient.followTimeline(sessionId, workingDirectory, emitter);
+            if (clientId == null) {
+                harnessClient.followTimeline(sessionId, workingDirectory, emitter);
+            } else {
+                harnessClient.followTimeline(sessionId, workingDirectory, emitter, clientId);
+            }
         } catch (IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         } catch (IllegalStateException unavailable) {
@@ -439,9 +516,12 @@ public class AgentChatController {
                     HttpStatus.SERVICE_UNAVAILABLE, "Kompile CLI harness is unavailable");
         }
         try {
+            String sessionId = optionalText(body, "sessionId");
+            String workingDirectory = optionalText(body, "workingDirectory");
+            String gate = optionalText(body, "gate");
+            enforceWriteLease(workingDirectory, sessionId, null);
             Map<String, Object> result = harnessClient.approveWorkflowGate(
-                    optionalText(body, "sessionId"), optionalText(body, "workingDirectory"),
-                    optionalText(body, "gate"));
+                    sessionId, workingDirectory, gate);
             return ResponseEntity.status(Boolean.TRUE.equals(result.get("ok"))
                     ? HttpStatus.OK : HttpStatus.CONFLICT).body(result);
         } catch (IllegalArgumentException invalid) {
@@ -517,6 +597,7 @@ public class AgentChatController {
         }
         String sessionId = body.path("sessionId").isTextual() ? body.path("sessionId").asText(null) : null;
         String workingDirectory = body.path("workingDirectory").isTextual() ? body.path("workingDirectory").asText(null) : null;
+        enforceWriteLease(workingDirectory, sessionId, null);
         try {
             return ResponseEntity.ok(harnessClient.updateContextSettings(sessionId, workingDirectory, body));
         } catch (IllegalArgumentException invalid) {
@@ -534,6 +615,9 @@ public class AgentChatController {
     @PostMapping("/compact")
     public ResponseEntity<Map<String, Object>> compact(@RequestBody AgentChatCompactRequest request) {
         if (harnessClient != null) {
+            if (request != null) {
+                enforceWriteLease(request.getWorkingDirectory(), request.getSessionId(), null);
+            }
             return ResponseEntity.ok(harnessClient.compact(
                     request == null ? null : request.getSessionId(),
                     request == null ? null : request.getWorkingDirectory(),

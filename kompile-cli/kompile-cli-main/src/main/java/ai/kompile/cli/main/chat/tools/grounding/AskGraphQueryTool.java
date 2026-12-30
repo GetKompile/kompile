@@ -95,6 +95,9 @@ public class AskGraphQueryTool implements CliTool {
         props.putObject("validAt")
                 .put("type", "string")
                 .put("description", "Local only: ISO-8601 valid-time filter over retained facts. Timeless facts included; does not reconstruct deleted history. Cannot combine with asOf.");
+        props.putObject("temporalQuery")
+                .put("type", "string")
+                .put("description", "Local only: optional natural-language temporal question (e.g. '2 commits before release-v3') to apply Temporal Query Rebasing (TQR) against the graph timeline and include resolved anchor/target state.");
         props.putObject("maxWork")
                 .put("type", "integer").put("minimum", 1).put("maximum", 1000000)
                 .put("description", "Local only: relation-examination budget (default 100000). Exhaustion errors explicitly; never silently truncates joins.");

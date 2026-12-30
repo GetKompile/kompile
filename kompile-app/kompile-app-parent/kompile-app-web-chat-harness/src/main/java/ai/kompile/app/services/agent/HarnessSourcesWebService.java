@@ -1648,7 +1648,19 @@ public class HarnessSourcesWebService {
         return out;
     }
 
+    private static final long SHARED_START_POLL_INTERVAL_MS = 400L;
+    private static final long SHARED_START_HEARTBEAT_INTERVAL_MS = 15_000L;
+    private static final long SHARED_START_MAX_DURATION_MS = TimeUnit.MINUTES.toMillis(30);
+
     private void streamSharedLocalModelStart(String sharedJobId, SseEmitter emitter) {
+        streamSharedLocalModelStart(sharedJobId, emitter,
+                SHARED_START_POLL_INTERVAL_MS,
+                SHARED_START_HEARTBEAT_INTERVAL_MS,
+                SHARED_START_MAX_DURATION_MS);
+    }
+
+    void streamSharedLocalModelStart(String sharedJobId, SseEmitter emitter,
+                                     long pollIntervalMs, long heartbeatIntervalMs, long maxDurationMs) {
         ObjectNode initial = getLocalModelStart(sharedJobId);
         if (initial == null) {
             try {
@@ -1667,27 +1679,35 @@ public class HarnessSourcesWebService {
         }
         String modelId = initial.path("modelId").asText("");
         String source = initial.path("source").asText("chat");
-        java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
-        emitter.onCompletion(() -> closed.set(true));
-        emitter.onTimeout(() -> {
-            closed.set(true);
-            emitter.complete();
-        });
-        emitter.onError(ex -> closed.set(true));
+        long effectivePollMs = Math.max(10L, pollIntervalMs);
+        long effectiveHeartbeatMs = Math.max(effectivePollMs, heartbeatIntervalMs);
+        long effectiveMaxDurationMs = Math.max(effectivePollMs, maxDurationMs);
+        AtomicBoolean closed = new AtomicBoolean(false);
 
         Thread watcher = new Thread(() -> {
+            long startedAtMs = System.currentTimeMillis();
+            long lastEmitAtMs = startedAtMs;
             try {
                 emitter.send(SseEmitter.event().name("progress").data(initial));
                 String lastJson = initial.toString();
-                while (!closed.get()) {
-                    Thread.sleep(400L);
-                    if (closed.get()) break;
+                while (!closed.get() && !Thread.currentThread().isInterrupted()) {
+                    Thread.sleep(effectivePollMs);
+                    if (closed.get() || Thread.currentThread().isInterrupted()) break;
+                    long now = System.currentTimeMillis();
+                    if (now - startedAtMs >= effectiveMaxDurationMs) {
+                        return;
+                    }
                     ObjectNode current = getLocalModelStart(sharedJobId);
                     if (current != null) {
                         String nextJson = current.toString();
                         if (!nextJson.equals(lastJson)) {
                             lastJson = nextJson;
                             emitter.send(SseEmitter.event().name("progress").data(current));
+                            lastEmitAtMs = System.currentTimeMillis();
+                        } else if (now - lastEmitAtMs >= effectiveHeartbeatMs) {
+                            emitter.send(SseEmitter.event().name("heartbeat")
+                                    .data(MAPPER.createObjectNode().put("jobId", sharedJobId)));
+                            lastEmitAtMs = System.currentTimeMillis();
                         }
                         continue;
                     }
@@ -1712,7 +1732,6 @@ public class HarnessSourcesWebService {
                         failed.put("message", "Model load for '" + modelId + "' ended before the server became ready.");
                         emitter.send(SseEmitter.event().name("error").data(failed));
                     }
-                    emitter.complete();
                     return;
                 }
             } catch (InterruptedException ie) {
@@ -1720,6 +1739,7 @@ public class HarnessSourcesWebService {
             } catch (IOException | IllegalStateException ignored) {
                 // Client disconnected.
             } finally {
+                closed.set(true);
                 try {
                     emitter.complete();
                 } catch (RuntimeException ignored) {
@@ -1728,6 +1748,19 @@ public class HarnessSourcesWebService {
             }
         }, "kompile-web-shared-start-" + sharedJobId);
         watcher.setDaemon(true);
+        emitter.onCompletion(() -> {
+            closed.set(true);
+            watcher.interrupt();
+        });
+        emitter.onTimeout(() -> {
+            closed.set(true);
+            watcher.interrupt();
+            emitter.complete();
+        });
+        emitter.onError(ex -> {
+            closed.set(true);
+            watcher.interrupt();
+        });
         watcher.start();
     }
 

@@ -126,9 +126,12 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
 
   ngOnInit(): void {
     // The timer lives outside Angular so a standing interval never keeps the app from settling;
-    // each tick re-enters the zone to poll and render.
+    // only enter the zone when the selector is active, visible, and eligible to poll.
     this.zone.runOutsideAngular(() => {
-      this.pollTimer = setInterval(() => this.zone.run(() => this.poll()), ChatModelSelectorComponent.POLL_MS);
+      this.pollTimer = setInterval(() => {
+        if (!this.canPoll()) return;
+        this.zone.run(() => this.poll());
+      }, ChatModelSelectorComponent.POLL_MS);
     });
   }
 
@@ -201,14 +204,21 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   byId(_: number, model: CommandModelEntry): string { return model.id; }
   byValue(_: number, option: { value: string }): string { return option.value; }
 
+  private canPoll(): boolean {
+    return Boolean(
+      this.active && this.sessionId && !this.busy && !this.loading && this.modelMenu
+      && document.visibilityState !== 'hidden'
+      && !this.userBrowsedVendor
+      && (this.isThirdPartyMetadataActive() || this.selectedVendor === this.currentVendor())
+    );
+  }
+
   /**
    * Quiet re-read of the chat's route: no loading state, so the controls never flicker or close. Skipped while
    * a turn or an explicit load runs, while the page is hidden, and while another vendor is being browsed.
    */
   poll(): void {
-    if (!this.active || !this.sessionId || this.busy || this.loading || !this.modelMenu || document.visibilityState === 'hidden'
-      || this.userBrowsedVendor
-      || (!this.isThirdPartyMetadataActive() && this.selectedVendor !== this.currentVendor())) return;
+    if (!this.canPoll()) return;
     this.pollRequest?.unsubscribe();
     this.pollRequest = this.agentChat.getSessionConfig(this.sessionId, this.workingDirectory).subscribe({
       next: snapshot => {

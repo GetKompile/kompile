@@ -2108,17 +2108,18 @@ public class AgenticChatLoop {
             index++;
         }
         if (closeDanglingToolCalls) {
-            List<ToolCallResultInput> cancellations = new ArrayList<>();
+            List<ToolCallResultInput> interrupted = new ArrayList<>();
             for (CompactionService.ConversationEntry pending : pendingToolCalls.values()) {
-                cancellations.add(new ToolCallResultInput(
+                interrupted.add(new ToolCallResultInput(
                         pending.toolCallId, pending.toolName,
-                        "Tool call was cancelled before execution; no result was recorded.",
+                        InterruptedToolOutcomeFormatter.formatInterruptedUnknownOutcome(
+                                pending.toolName, pending.toolCallId, "ledger recovery"),
                         true));
             }
-            if (!cancellations.isEmpty()) {
-                directLlmClient.addReplayedToolResults(cancellations, replayModel);
+            if (!interrupted.isEmpty()) {
+                directLlmClient.addReplayedToolResults(interrupted, replayModel);
             }
-            replayed += cancellations.size();
+            replayed += interrupted.size();
         }
         resetReportedContextUsage();
         return replayed;

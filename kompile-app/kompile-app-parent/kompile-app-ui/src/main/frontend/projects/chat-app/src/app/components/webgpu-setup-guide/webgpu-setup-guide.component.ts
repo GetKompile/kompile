@@ -8,9 +8,10 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 import { CommonModule } from '@angular/common';
-import { Component, EventEmitter, Input, OnInit, Output } from '@angular/core';
+import { Component, EventEmitter, Input, OnInit, Optional, Output } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
+import { DesktopBridgeService } from '@shared/services/desktop-bridge.service';
 
 export type WebGpuBypassMethod = 'browser-flag' | 'localhost-tunnel' | 'https-gateway';
 export type DetectedBrowserFamily =
@@ -84,6 +85,10 @@ export interface DetectedBrowserProfile {
         </div>
 
         <div class="wgpu-guide-header-actions">
+          <button *ngIf="showDesktopExternalBrowserButton" mat-stroked-button type="button" class="wgpu-small-btn"
+                  (click)="openInSystemBrowser()" data-testid="webgpu-open-system-browser-btn">
+            <mat-icon>open_in_new</mat-icon> Open in Browser
+          </button>
           <button *ngIf="showRetry" mat-stroked-button type="button" class="wgpu-small-btn"
                   (click)="retry.emit()" data-testid="webgpu-guide-retry-btn">
             <mat-icon>refresh</mat-icon> Re-check
@@ -462,6 +467,19 @@ export class WebGpuSetupGuideComponent implements OnInit {
   isExpanded = false;
   copiedKey: string | null = null;
   private copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(@Optional() private desktopBridge?: DesktopBridgeService) {}
+
+  get showDesktopExternalBrowserButton(): boolean {
+    return this.desktopBridge?.shell === 'tauri';
+  }
+
+  openInSystemBrowser(): void {
+    const targetUrl = typeof window !== 'undefined' && window.location?.href
+      ? window.location.href
+      : this.currentOrigin;
+    void this.desktopBridge?.openExternal(targetUrl);
+  }
 
   ngOnInit(): void {
     const nav = typeof navigator !== 'undefined' ? (navigator as NavigatorWithBrowserHints) : undefined;

@@ -18,6 +18,7 @@ package ai.kompile.cli.main.install;
 import ai.kompile.cli.common.SafePaths;
 import ai.kompile.cli.common.blob.ArchiveBlobStore;
 import ai.kompile.cli.common.blob.BlobStoreConfig;
+import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.GitHubCredentials;
 import ai.kompile.cli.main.blob.BlobStoreRegistry;
@@ -623,10 +624,7 @@ public final class ArtifactSourceCatalog {
         String apiBase = System.getProperty(GITHUB_API_BASE_PROP, DEFAULT_GITHUB_API_BASE);
         if (apiBase.endsWith("/")) apiBase = apiBase.substring(0, apiBase.length() - 1);
         URI uri = URI.create(apiBase + "/repos/" + repo + "/releases?per_page=15");
-        HttpClient client = HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(15))
-                .build();
+        HttpClient client = KompileHttpClient.sharedRedirectingHttpClient(Duration.ofSeconds(15));
         HttpRequest.Builder req = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(25))
                 .header("Accept", "application/vnd.github+json")
@@ -994,10 +992,7 @@ public final class ArtifactSourceCatalog {
         if (!"https".equals(scheme) && !isLocalTestHttp(uri)) {
             throw new IOException("Refusing non-HTTPS artifact download URL: " + uri);
         }
-        HttpClient client = HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(20))
-                .build();
+        HttpClient client = KompileHttpClient.sharedRedirectingHttpClient(Duration.ofSeconds(20));
         HttpRequest.Builder req = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofMinutes(10))
                 .header("User-Agent", "kompile-cli")

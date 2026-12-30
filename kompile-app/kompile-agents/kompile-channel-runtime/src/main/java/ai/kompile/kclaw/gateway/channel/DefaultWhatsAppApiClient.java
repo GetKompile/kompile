@@ -15,6 +15,7 @@
  */
 package ai.kompile.kclaw.gateway.channel;
 
+import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.gateway.core.gateway.channel.ChannelMessageChunker;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -52,8 +53,7 @@ public class DefaultWhatsAppApiClient implements WhatsAppApiClient {
     private volatile String lastValidationError;
 
     public DefaultWhatsAppApiClient() {
-        this(HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10)).build(),
+        this(KompileHttpClient.sharedHttpClient(Duration.ofSeconds(10)),
                 JsonUtils.standardMapper(),
                 DEFAULT_API_BASE);
     }

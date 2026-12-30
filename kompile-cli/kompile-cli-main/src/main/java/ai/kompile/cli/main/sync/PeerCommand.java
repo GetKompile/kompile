@@ -245,14 +245,21 @@ public final class PeerCommand implements Callable<Integer> {
         if (components != null) { var array = args.putArray("components"); components.forEach(array::add); }
         if (searchComponents != null) { var array = args.putArray("searchComponents"); searchComponents.forEach(array::add); }
         if (artifacts != null) { var array = args.putArray("artifacts"); artifacts.forEach(array::add); }
-        var coordinator = new CoordinationStateManager(wd, session == null ? "peer-cli" : session, SyncProtocol.mapper());
-        var result = new PeerService(profile, wd, coordinator).execute(args);
-        System.out.println(result.toPrettyString());
-        if ("listen".equals(action)) {
-            System.out.println("Peer listener is running; Ctrl+C stops it. Export only selected families; close active state writers before sync.");
-            try { PeerService.awaitListenerExit(profile); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        String coordSession = session == null ? "peer-cli" : session;
+        var coordinator = "listen".equals(action)
+                ? new CoordinationStateManager(wd, coordSession, SyncProtocol.mapper())
+                : CoordinationStateManager.forCli(wd, coordSession, SyncProtocol.mapper());
+        try {
+            var result = new PeerService(profile, wd, coordinator).execute(args);
+            System.out.println(result.toPrettyString());
+            if ("listen".equals(action)) {
+                System.out.println("Peer listener is running; Ctrl+C stops it. Export only selected families; close active state writers before sync.");
+                try { PeerService.awaitListenerExit(profile); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            return result.path("ok").asBoolean(false) ? 0 : 3;
+        } finally {
+            coordinator.closeLocalResources();
         }
-        return result.path("ok").asBoolean(false) ? 0 : 3;
     }
 }

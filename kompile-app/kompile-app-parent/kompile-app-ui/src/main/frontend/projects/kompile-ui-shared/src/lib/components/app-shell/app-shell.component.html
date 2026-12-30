@@ -107,7 +107,8 @@
          mat-tab-link
          [href]="item.externalUrl"
          target="_blank"
-         rel="noopener">
+         rel="noopener"
+         (click)="onExternalNavClick($event, item)">
         {{ item.label }}
         <mat-icon style="font-size: 14px; width: 14px; height: 14px; margin-left: 4px; opacity: 0.78;">open_in_new</mat-icon>
       </a>
@@ -146,7 +147,8 @@
            class="mobile-bottom-link"
            [href]="item.externalUrl"
            target="_blank"
-           rel="noopener">
+           rel="noopener"
+           (click)="onExternalNavClick($event, item)">
           <span class="mobile-nav-icon-wrap">
             <mat-icon>{{ item.icon || 'open_in_new' }}</mat-icon>
           </span>

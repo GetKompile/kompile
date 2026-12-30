@@ -125,6 +125,7 @@ public class ChatWorkspaceController {
     private volatile long remoteTranscriptTargetFileMtime = Long.MIN_VALUE;
     private volatile String remoteTranscriptTarget = "";
     @Autowired private ai.kompile.app.services.agent.ChatHarnessClient harness;
+    @Autowired(required = false) private ai.kompile.app.services.agent.ChatSessionLeaseRegistry leaseRegistry;
     @Autowired(required = false) private ai.kompile.app.services.agent.HarnessSourcesWebService sourcesWebService;
     public record SetupRequest(String name, com.fasterxml.jackson.databind.JsonNode selection, Boolean refresh) {
         public SetupRequest(String name, com.fasterxml.jackson.databind.JsonNode selection) {
@@ -221,10 +222,17 @@ public class ChatWorkspaceController {
 
     public record TranscriptStatus(String sessionId, String source, String fingerprint,
                                    long lastModifiedMillis, boolean externallyActive, String activeReason,
-                                   boolean liveCliAcceptingInput, List<String> liveQueuedMessages) {
+                                   boolean liveCliAcceptingInput, List<String> liveQueuedMessages,
+                                   ai.kompile.app.services.agent.ChatSessionLeaseRegistry.LeaseView lease) {
         public TranscriptStatus(String sessionId, String source, String fingerprint,
                                 long lastModifiedMillis, boolean externallyActive, String activeReason) {
-            this(sessionId, source, fingerprint, lastModifiedMillis, externallyActive, activeReason, false, List.of());
+            this(sessionId, source, fingerprint, lastModifiedMillis, externallyActive, activeReason, false, List.of(), null);
+        }
+        public TranscriptStatus(String sessionId, String source, String fingerprint,
+                                long lastModifiedMillis, boolean externallyActive, String activeReason,
+                                boolean liveCliAcceptingInput, List<String> liveQueuedMessages) {
+            this(sessionId, source, fingerprint, lastModifiedMillis, externallyActive, activeReason,
+                    liveCliAcceptingInput, liveQueuedMessages, null);
         }
     }
 
@@ -1732,6 +1740,10 @@ public class ChatWorkspaceController {
                     : (initialStatus != null && initialStatus.externallyActive());
             String lastReason = initial != null ? initial.activeReason()
                     : (initialStatus != null ? initialStatus.activeReason() : null);
+            long lastLeaseEpoch = initialStatus != null && initialStatus.lease() != null
+                    ? initialStatus.lease().epoch() : -1L;
+            String lastLeaseOwner = initialStatus != null && initialStatus.lease() != null
+                    ? initialStatus.lease().ownerClientId() : null;
             long startedAt = System.currentTimeMillis();
             long lastHeartbeatAt = startedAt;
             long idleSince = lastActive ? 0L : startedAt;
@@ -1748,6 +1760,13 @@ public class ChatWorkspaceController {
                     break;
                 }
                 TranscriptStatus status = transcriptStatus(workingDirectory, sessionId);
+                if (status.lease() != null
+                        && (status.lease().epoch() != lastLeaseEpoch
+                            || !Objects.equals(status.lease().ownerClientId(), lastLeaseOwner))) {
+                    lastLeaseEpoch = status.lease().epoch();
+                    lastLeaseOwner = status.lease().ownerClientId();
+                    emitter.send(SseEmitter.event().name("lease").data(status.lease().toEventPayload()));
+                }
                 boolean changed = !Objects.equals(status.fingerprint(), lastFingerprint)
                         || status.externallyActive() != lastActive
                         || !Objects.equals(status.activeReason(), lastReason);
@@ -1881,13 +1900,15 @@ public class ChatWorkspaceController {
                     token = token + "|p:" + runningProcs;
                 }
                 reason = combineActiveReason(reason, activeWeb, runningProcs);
+                var lease = leaseRegistry != null ? leaseRegistry.inspect(directory.toString(), reference.id(), null) : null;
                 return new TranscriptStatus(reference.id(), reference.nativeSource(), token, lastMod, active, reason,
-                        liveCliAccepting, queueSnap.messages());
+                        liveCliAccepting, queueSnap.messages(), lease);
             }
             String id = reference != null ? reference.id() : transcripts.resolveSessionId(directory, sessionId);
             if (id.startsWith("subagent-")) {
                 throw new IllegalArgumentException("Select a top-level chat session");
             }
+            var lease = leaseRegistry != null ? leaseRegistry.inspect(directory.toString(), id, null) : null;
             boolean activeWeb = activeWebIds.contains(id) || activeWebIds.contains(sessionId);
             boolean liveCliAccepting = SessionChannelInbox.isLiveListener(transcripts.conversationsDirectory(), id);
             SessionChannelInbox.LiveQueueSnapshot queueSnap = SessionChannelInbox.readLiveQueueSnapshot(
@@ -1905,7 +1926,7 @@ public class ChatWorkspaceController {
                         + (activeWeb ? "|w:1" : "")
                         + (runningProcs > 0 ? "|p:" + runningProcs : "");
                 return new TranscriptStatus(id, "kompile", token,
-                        live.lastModifiedMillis(), active, reason, liveCliAccepting, queueSnap.messages());
+                        live.lastModifiedMillis(), active, reason, liveCliAccepting, queueSnap.messages(), lease);
             }
             boolean liveOwner = liveCliAccepting
                     || ChatTranscriptRetention.isLiveCliSession(transcripts.conversationsDirectory(), id);
@@ -1920,7 +1941,7 @@ public class ChatWorkspaceController {
                     + (activeWeb ? "|w:1" : "")
                     + (runningProcs > 0 ? "|p:" + runningProcs : "");
             return new TranscriptStatus(id, "kompile", token, 0L, active, reason,
-                    liveCliAccepting, queueSnap.messages());
+                    liveCliAccepting, queueSnap.messages(), lease);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }

@@ -47,6 +47,10 @@ buildNumber.properties
 !docs/.vitepress/**/*.json
 !docs-library/package.json
 !docs-library/public/openapi.json
+!kompile-desktop/electron/package.json
+!kompile-desktop/electron/tsconfig.json
+!kompile-desktop/tauri/src-tauri/*.json
+!kompile-desktop/tauri/src-tauri/capabilities/*.json
 
 # Eval tooling: the pinned Harbor venv and per-run job output stay local.
 evals/harbor/.venv/

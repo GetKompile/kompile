@@ -1,0 +1,11 @@
+# Build outputs
+tauri/target/
+electron/node_modules/
+electron/dist/
+electron/release/
+
+# Staged harness sidecar binaries/JARs (populated by scripts/stage-harness.sh --mode bundled)
+tauri/src-tauri/resources/harness/*
+!tauri/src-tauri/resources/harness/.gitkeep
+electron/resources/harness/*
+!electron/resources/harness/.gitkeep

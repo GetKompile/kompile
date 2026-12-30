@@ -751,4 +751,54 @@ describe('Browser conversation lifecycle', () => {
     expect(attachSpy).not.toHaveBeenCalled();
     expect(component.externalUpdateLabel).toBe('CLI active');
   });
+
+  it('blocks writes in colliding window while keeping transcript readable and unlocks seamlessly on Transfer', async () => {
+    openWorkspace().flush({
+      sessionId: workspaceId,
+      turns: [{ role: 'user', content: 'In-flight work' }, { role: 'assistant', content: 'Working...' }],
+      totalTurns: 2
+    });
+
+    // Another window holds control of this chat: colliding window stays readable in spectator mode.
+    component.applyLeaseState({
+      sessionId: workspaceId,
+      workingDirectory: '/tmp/workspace',
+      hasControl: false,
+      ownedByOther: true,
+      ownerClientId: 'other-window',
+      ownerLabel: 'Chrome · macOS',
+      epoch: 1
+    });
+
+    expect(component.leaseBlocked).toBeTrue();
+    expect(component.writeBlocked).toBeTrue();
+    expect(component.messages.length).toBe(2);
+
+    // Sending or stopping is blocked while spectating so the original window continues uninterrupted.
+    const sendSpy = spyOn(service, 'sendMessage');
+    const cancelSpy = spyOn(service, 'cancelStreaming');
+    component.userInput = 'Should not collide';
+    component.sendMessage();
+    component.isStreaming = true;
+    component.cancelStreaming();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    // Clicking Transfer atomically takes control while streaming continues uninterrupted.
+    const transferSpy = spyOn(service, 'transferChatLease').and.resolveTo({
+      sessionId: workspaceId,
+      workingDirectory: '/tmp/workspace',
+      hasControl: true,
+      ownedByOther: false,
+      ownerClientId: service.clientId,
+      ownerLabel: service.clientLabel,
+      epoch: 2
+    });
+    await component.transferChatControl();
+
+    expect(transferSpy).toHaveBeenCalledWith(workspaceId, jasmine.any(String));
+    expect(component.leaseBlocked).toBeFalse();
+    expect(component.writeBlocked).toBeFalse();
+    expect(component.isStreaming).toBeTrue();
+  });
 });

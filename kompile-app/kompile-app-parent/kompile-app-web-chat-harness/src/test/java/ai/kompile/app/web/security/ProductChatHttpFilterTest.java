@@ -572,6 +572,50 @@ class ProductChatHttpFilterTest {
         assertEquals(400, badQueryResp.getStatus());
     }
 
+    @Test void chatLeaseRoutesAndEventsClientIdAreAllowedInProductChat() throws Exception {
+        ProductChatHttpFilter filter = enabled();
+
+        MockHttpServletRequest events = local("GET", "/api/agents/chat/events/" + RUN);
+        events.setQueryString("after=0&clientId=client-abc");
+        events.addParameter("after", "0");
+        events.addParameter("clientId", "client-abc");
+        AtomicBoolean eventsReached = new AtomicBoolean();
+        MockHttpServletResponse eventsResp = new MockHttpServletResponse();
+        filter.doFilter(events, eventsResp, (r, s) -> eventsReached.set(true));
+        assertEquals(200, eventsResp.getStatus());
+        assertTrue(eventsReached.get());
+
+        MockHttpServletRequest leaseGet = local("GET", "/api/agents/chat/lease");
+        leaseGet.setQueryString("sessionId=s1&clientId=client-abc");
+        leaseGet.addParameter("sessionId", "s1");
+        leaseGet.addParameter("clientId", "client-abc");
+        AtomicBoolean leaseGetReached = new AtomicBoolean();
+        MockHttpServletResponse leaseGetResp = new MockHttpServletResponse();
+        filter.doFilter(leaseGet, leaseGetResp, (r, s) -> leaseGetReached.set(true));
+        assertEquals(200, leaseGetResp.getStatus());
+        assertTrue(leaseGetReached.get());
+
+        for (String leasePostPath : List.of("/api/agents/chat/lease/acquire", "/api/agents/chat/lease/transfer", "/api/agents/chat/lease/release")) {
+            MockHttpServletRequest req = local("POST", leasePostPath);
+            req.setContentType("application/json");
+            req.setContent("{\"sessionId\":\"s1\",\"clientId\":\"client-abc\"}".getBytes(StandardCharsets.UTF_8));
+            AtomicBoolean reached = new AtomicBoolean();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter.doFilter(req, resp, (r, s) -> reached.set(true));
+            assertEquals(200, resp.getStatus(), leasePostPath);
+            assertTrue(reached.get(), leasePostPath);
+        }
+
+        MockHttpServletRequest beaconRelease = local("POST", "/api/agents/chat/lease/release");
+        beaconRelease.setContentType("text/plain;charset=UTF-8");
+        beaconRelease.setContent("{\"sessionId\":\"s1\",\"clientId\":\"client-abc\"}".getBytes(StandardCharsets.UTF_8));
+        AtomicBoolean beaconReached = new AtomicBoolean();
+        MockHttpServletResponse beaconResp = new MockHttpServletResponse();
+        filter.doFilter(beaconRelease, beaconResp, (r, s) -> beaconReached.set(true));
+        assertEquals(200, beaconResp.getStatus());
+        assertTrue(beaconReached.get());
+    }
+
     @Test void ordinaryProcessRemainsUnchangedWithoutProductProfile() throws Exception {
         ProductChatSessionService products = mock(ProductChatSessionService.class); when(products.enabled()).thenReturn(false);
         ProductChatHttpFilter filter = new ProductChatHttpFilter(products, new MockEnvironment(), new ObjectMapper());

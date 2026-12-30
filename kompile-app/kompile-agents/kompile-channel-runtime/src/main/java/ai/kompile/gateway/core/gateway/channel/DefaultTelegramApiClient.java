@@ -5,6 +5,7 @@
  */
 package ai.kompile.gateway.core.gateway.channel;
 
+import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -34,7 +35,7 @@ public class DefaultTelegramApiClient implements TelegramApiClient {
     public DefaultTelegramApiClient(String botToken) {
         this(botToken,
                 API_ROOT + botToken,
-                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build(),
+                KompileHttpClient.sharedHttpClient(Duration.ofSeconds(10)),
                 JsonUtils.standardMapper());
     }
 

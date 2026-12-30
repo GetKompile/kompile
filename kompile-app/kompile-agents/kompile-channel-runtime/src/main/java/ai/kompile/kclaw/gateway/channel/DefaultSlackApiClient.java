@@ -15,6 +15,7 @@
  */
 package ai.kompile.kclaw.gateway.channel;
 
+import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.gateway.core.gateway.channel.ChannelMessageChunker;
 import ai.kompile.gateway.core.gateway.channel.SlackApiClient;
@@ -57,8 +58,7 @@ public class DefaultSlackApiClient implements SlackApiClient {
     private ExecutorService dispatchExecutor;
 
     public DefaultSlackApiClient() {
-        this(HttpClient.newBuilder()
-                .connectTimeout(java.time.Duration.ofSeconds(10)).build(),
+        this(KompileHttpClient.sharedHttpClient(java.time.Duration.ofSeconds(10)),
                 JsonUtils.standardMapper(),
                 DEFAULT_API_BASE);
     }

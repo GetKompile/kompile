@@ -4983,3 +4983,57 @@ details[open] > .tool-use-summary::before {
     max-height: 100dvh;
   }
 }
+
+.chat-lease-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent-primary, #2563eb) 35%, var(--border-color, #d0d7de));
+  background: color-mix(in srgb, var(--accent-primary, #2563eb) 10%, var(--bg-surface, #f8fafc));
+  color: var(--text-primary, #0f172a);
+}
+
+.chat-lease-banner-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.chat-lease-icon {
+  color: var(--accent-primary, #2563eb);
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.chat-lease-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+
+.chat-lease-text strong {
+  font-weight: 600;
+}
+
+.chat-lease-text span {
+  color: var(--text-secondary, #475569);
+}
+
+.chat-lease-error {
+  color: var(--status-error-text, #c62828) !important;
+  font-weight: 500;
+}
+
+.chat-lease-transfer-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}

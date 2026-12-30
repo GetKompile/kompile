@@ -43,6 +43,9 @@ public class HarnessModelWorkflowsWebService {
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final int DEFAULT_TIMEOUT_SECONDS = 45;
     private static final int MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
+    private static final long STREAM_POLL_INTERVAL_MS = 1_000L;
+    private static final long STREAM_HEARTBEAT_INTERVAL_MS = 15_000L;
+    private static final long STREAM_MAX_DURATION_MS = TimeUnit.MINUTES.toMillis(30);
     private static final Pattern SAFE_ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$");
     private static final Set<String> VALID_STATUSES = Set.of("all", "running", "completed", "failed", "cancelled");
     private static final Set<String> VALID_WORKFLOWS = Set.of(
@@ -362,46 +365,85 @@ public class HarnessModelWorkflowsWebService {
 
     /**
      * Streams live job status snapshots via SSE until the job reaches a terminal state
-     * ({@code COMPLETED}, {@code FAILED}, {@code CANCELLED}) or the client disconnects.
+     * ({@code COMPLETED}, {@code FAILED}, {@code CANCELLED}), the max stream duration elapses,
+     * or the client disconnects. Periodic heartbeats ensure silently dropped sockets fail fast
+     * and never leak poller threads.
      */
     public SseEmitter streamJob(String jobId) {
+        return streamJob(jobId, STREAM_POLL_INTERVAL_MS, STREAM_HEARTBEAT_INTERVAL_MS, STREAM_MAX_DURATION_MS);
+    }
+
+    SseEmitter streamJob(String jobId, long pollIntervalMs, long heartbeatIntervalMs, long maxDurationMs) {
         String validId = validateSafeId(jobId, "jobId");
-        SseEmitter emitter = new SseEmitter(0L);
+        long effectivePollMs = Math.max(10L, pollIntervalMs);
+        long effectiveHeartbeatMs = Math.max(effectivePollMs, heartbeatIntervalMs);
+        long effectiveMaxDurationMs = Math.max(effectivePollMs, maxDurationMs);
+        SseEmitter emitter = new SseEmitter(effectiveMaxDurationMs);
+        java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
         Thread poller = new Thread(() -> {
             String lastSignature = "";
+            long startedAtMs = System.currentTimeMillis();
+            long lastEmitAtMs = startedAtMs;
             try {
-                while (!Thread.currentThread().isInterrupted()) {
+                while (!closed.get() && !Thread.currentThread().isInterrupted()) {
+                    long now = System.currentTimeMillis();
+                    if (now - startedAtMs >= effectiveMaxDurationMs) {
+                        return;
+                    }
                     ObjectNode snapshot = getJob(validId, 120);
                     String serialized = MAPPER.writeValueAsString(snapshot);
+                    now = System.currentTimeMillis();
                     if (!serialized.equals(lastSignature)) {
                         emitter.send(SseEmitter.event().name("job").data(snapshot));
                         lastSignature = serialized;
+                        lastEmitAtMs = now;
+                    } else if (now - lastEmitAtMs >= effectiveHeartbeatMs) {
+                        emitter.send(SseEmitter.event().name("heartbeat")
+                                .data(MAPPER.createObjectNode().put("jobId", validId)));
+                        lastEmitAtMs = now;
                     }
                     String status = snapshot.path("status").asText("").toUpperCase(Locale.ROOT);
                     if ("COMPLETED".equals(status) || "FAILED".equals(status) || "CANCELLED".equals(status)) {
                         emitter.send(SseEmitter.event().name("complete").data(snapshot));
-                        emitter.complete();
                         return;
                     }
-                    Thread.sleep(1000L);
+                    Thread.sleep(effectivePollMs);
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                emitter.complete();
+            } catch (IOException | IllegalStateException disconnected) {
+                // Client disconnected or emitter already completed.
             } catch (Exception e) {
-                try {
-                    emitter.send(SseEmitter.event().name("error")
-                            .data(MAPPER.createObjectNode().put("ok", false).put("error", e.getMessage())));
-                } catch (Exception ignored) {
-                    // Client disconnected.
+                if (!closed.get()) {
+                    try {
+                        emitter.send(SseEmitter.event().name("error")
+                                .data(MAPPER.createObjectNode().put("ok", false).put("error", e.getMessage())));
+                    } catch (Exception ignored) {
+                        // Client disconnected.
+                    }
                 }
-                emitter.complete();
+            } finally {
+                closed.set(true);
+                try {
+                    emitter.complete();
+                } catch (RuntimeException ignored) {
+                    // Already completed.
+                }
             }
         }, "kompile-web-model-wf-sse-" + validId);
         poller.setDaemon(true);
-        emitter.onCompletion(poller::interrupt);
-        emitter.onTimeout(poller::interrupt);
-        emitter.onError(ex -> poller.interrupt());
+        emitter.onCompletion(() -> {
+            closed.set(true);
+            poller.interrupt();
+        });
+        emitter.onTimeout(() -> {
+            closed.set(true);
+            poller.interrupt();
+        });
+        emitter.onError(ex -> {
+            closed.set(true);
+            poller.interrupt();
+        });
         poller.start();
         return emitter;
     }

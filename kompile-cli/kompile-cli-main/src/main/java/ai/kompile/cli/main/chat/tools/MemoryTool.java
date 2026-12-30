@@ -234,6 +234,15 @@ public class MemoryTool implements CliTool {
         addStringProp(props, "name", "Memory name (save/forget) or entity name");
         addStringProp(props, "description", "One-line MEMORY.md index summary (save)");
         addStringProp(props, "supersedes", "Older memory file/name replaced by this save");
+        ObjectNode multiplicityProp = props.putObject("multiplicity");
+        multiplicityProp.put("type", "string");
+        ArrayNode multEnum = multiplicityProp.putArray("enum");
+        multEnum.add("single").add("list");
+        multiplicityProp.put("description",
+                "Optional write-time reconciliation multiplicity (arXiv:2612.46553): 'single' replaces the prior value "
+                        + "on the same slot/alias; 'list' preserves existing items and merges new non-duplicate entries.");
+        addStringArrayProp(props, "aliases",
+                "Optional slot aliases so updates under alternate names reconcile to this canonical memory instead of drifting");
         addStringArrayProp(props, "paths", "Path globs that auto-surface this memory on read/edit");
         addStringArrayProp(props, "commands", "Command patterns that auto-surface this memory");
         addStringArrayProp(props, "tags", "Topical tags");
@@ -1807,12 +1816,40 @@ public class MemoryTool implements CliTool {
         List<String> paths = stringListParam(params, "paths");
         List<String> commands = stringListParam(params, "commands");
         List<String> tags = stringListParam(params, "tags");
+        List<String> aliases = stringListParam(params, "aliases");
+        String multiplicity = params.path("multiplicity").asText("").trim().toLowerCase(Locale.ROOT);
+        if (!multiplicity.isEmpty() && !"single".equals(multiplicity) && !"list".equals(multiplicity)) {
+            return ToolResult.error("multiplicity must be 'single' or 'list' (got: '" + multiplicity + "')");
+        }
         String supersedes = params.path("supersedes").asText("").trim();
 
         String fileName = slug(name) + ".md";
         Path file = memDir.resolve(fileName);
         boolean existedBefore = Files.exists(file);
         Files.createDirectories(memDir);
+
+        // Write-time alias reconciliation (arXiv:2612.46553): if the requested name or any
+        // supplied alias matches an existing active memory's canonical name or aliases,
+        // reconcile onto that canonical slot instead of drifting into a duplicate file.
+        String aliasReconciledNote = null;
+        if (!existedBefore && supersedes.isEmpty()) {
+            Path aliasTarget = findAliasMatch(memDir, memoryType, name, aliases);
+            if (aliasTarget != null && Files.exists(aliasTarget)) {
+                Frontmatter matchedFm = parseFrontmatter(Files.readString(aliasTarget, StandardCharsets.UTF_8));
+                String canonicalName = (matchedFm != null && !matchedFm.name.isBlank())
+                        ? matchedFm.name : aliasTarget.getFileName().toString().replace(".md", "");
+                aliasReconciledNote = "Reconciled alias '" + name + "' to canonical memory '"
+                        + canonicalName + "' (" + aliasTarget.getFileName() + ").";
+                if (!aliases.contains(name) && !canonicalName.equalsIgnoreCase(name)) {
+                    aliases = new ArrayList<>(aliases);
+                    aliases.add(name);
+                }
+                name = canonicalName;
+                fileName = aliasTarget.getFileName().toString();
+                file = aliasTarget;
+                existedBefore = true;
+            }
+        }
 
         // A new memory that repeats an existing one updates that one instead: every copy
         // saved here is one 'compact' would otherwise have to collapse later.
@@ -1829,7 +1866,9 @@ public class MemoryTool implements CliTool {
             file = duplicate.file();
         }
 
-        // Preserve existing scopes when updating an existing file without passing new scopes.
+        // Preserve existing scopes/schema and apply multiplicity reconciliation when updating an existing file.
+        String reconciliationMode = null;
+        String reconciliationNote = null;
         if ((existedBefore || duplicate != null) && Files.exists(file)) {
             Frontmatter prev = parseFrontmatter(Files.readString(file, StandardCharsets.UTF_8));
             if (prev != null) {
@@ -1837,6 +1876,25 @@ public class MemoryTool implements CliTool {
                 if (commands.isEmpty() && !prev.commands.isEmpty()) commands = prev.commands;
                 if (tags.isEmpty() && !prev.tags.isEmpty()) tags = prev.tags;
                 if (supersedes.isEmpty() && !prev.supersedes.isEmpty()) supersedes = prev.supersedes;
+                if (multiplicity.isEmpty() && !prev.multiplicity.isEmpty()) {
+                    multiplicity = prev.multiplicity;
+                }
+                if (!prev.aliases.isEmpty()) {
+                    LinkedHashSet<String> mergedAliases = new LinkedHashSet<>(prev.aliases);
+                    mergedAliases.addAll(aliases);
+                    aliases = new ArrayList<>(mergedAliases);
+                }
+                if ("list".equals(multiplicity) && duplicate == null) {
+                    ListMergeOutcome listMerge = mergeListSlotBody(prev.body, content);
+                    content = listMerge.mergedBody();
+                    reconciliationMode = "list_merge";
+                    reconciliationNote = "Reconciled multiplicity=list: preserved "
+                            + listMerge.preservedCount() + " existing item(s), added "
+                            + listMerge.addedCount() + " new item(s).";
+                } else if ("single".equals(multiplicity) && duplicate == null) {
+                    reconciliationMode = "single_replace";
+                    reconciliationNote = "Reconciled multiplicity=single: newer statement replaced prior value.";
+                }
             }
         }
 
@@ -1846,6 +1904,12 @@ public class MemoryTool implements CliTool {
         mem.append("description: ").append(yamlEscape(description)).append("\n");
         mem.append("type: ").append(memoryType).append("\n");
         mem.append("status: active\n");
+        if (!multiplicity.isEmpty()) {
+            mem.append("multiplicity: ").append(multiplicity).append("\n");
+        }
+        if (!aliases.isEmpty()) {
+            mem.append("aliases: ").append(formatYamlList(aliases)).append("\n");
+        }
         if (!paths.isEmpty()) {
             mem.append("paths: ").append(formatYamlList(paths)).append("\n");
         }
@@ -1902,6 +1966,8 @@ public class MemoryTool implements CliTool {
             if (!commands.isEmpty()) scopes.add("commands=" + commands);
             output.append(String.join(", ", scopes));
         }
+        if (aliasReconciledNote != null) output.append("\n").append(aliasReconciledNote);
+        if (reconciliationNote != null) output.append("\n").append(reconciliationNote);
         if (mergedNote != null) output.append("\n").append(mergedNote);
         if (supersededNote != null) output.append("\n").append(supersededNote);
         if (feedbackHygieneNote != null) output.append("\n").append(feedbackHygieneNote);
@@ -1915,6 +1981,9 @@ public class MemoryTool implements CliTool {
         meta.put("file", fileName);
         meta.put("name", name);
         meta.put("type", memoryType);
+        if (!multiplicity.isEmpty()) meta.put("multiplicity", multiplicity);
+        if (!aliases.isEmpty()) meta.put("aliases", aliases);
+        if (reconciliationMode != null) meta.put("reconciliationMode", reconciliationMode);
         if (mergedNote != null) meta.put("merged", true);
         if (!paths.isEmpty()) meta.put("paths", paths);
         if (!commands.isEmpty()) meta.put("commands", commands);
@@ -3487,6 +3556,100 @@ public class MemoryTool implements CliTool {
         }
     }
 
+    // ---- Write-time alias & list-slot reconciliation (arXiv:2612.46553) ----
+
+    private record ListMergeOutcome(String mergedBody, int preservedCount, int addedCount) { }
+
+    /**
+     * Find an existing active typed memory in {@code memDir} whose canonical name or declared
+     * {@code aliases} matches the incoming {@code name} or any incoming alias (slug-normalized).
+     */
+    private static Path findAliasMatch(Path memDir, String memoryType, String name, List<String> incomingAliases)
+            throws IOException {
+        if (!Files.isDirectory(memDir)) return null;
+        Set<String> needles = new LinkedHashSet<>();
+        addNormalizedKey(needles, name);
+        if (incomingAliases != null) {
+            for (String a : incomingAliases) addNormalizedKey(needles, a);
+        }
+        if (needles.isEmpty()) return null;
+
+        try (var stream = Files.list(memDir)) {
+            List<Path> candidates = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".md"))
+                    .filter(p -> !DEFAULT_FILE.equalsIgnoreCase(p.getFileName().toString()))
+                    .sorted()
+                    .toList();
+            for (Path candidate : candidates) {
+                Frontmatter fm = parseFrontmatter(Files.readString(candidate, StandardCharsets.UTF_8));
+                if (fm == null) continue;
+                if (!"active".equalsIgnoreCase(fm.status)) continue;
+                if (!memoryType.isEmpty() && !fm.type.isEmpty() && !memoryType.equalsIgnoreCase(fm.type)) {
+                    continue;
+                }
+                Set<String> existingKeys = new LinkedHashSet<>();
+                addNormalizedKey(existingKeys, fm.name);
+                for (String a : fm.aliases) addNormalizedKey(existingKeys, a);
+                for (String needle : needles) {
+                    if (existingKeys.contains(needle)) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void addNormalizedKey(Set<String> keys, String raw) {
+        if (raw == null || raw.isBlank()) return;
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        keys.add(trimmed);
+        String slugged = slug(trimmed);
+        if (!slugged.isEmpty()) keys.add(slugged);
+    }
+
+    /**
+     * Preserve existing non-empty items in a {@code multiplicity=list} memory body and append
+     * incoming items not already present (case-insensitive, bullet-prefix normalized).
+     */
+    private static ListMergeOutcome mergeListSlotBody(String existingBody, String incomingBody) {
+        List<String> preserved = new ArrayList<>();
+        Set<String> seenNormalized = new LinkedHashSet<>();
+        if (existingBody != null && !existingBody.isBlank()) {
+            for (String rawLine : existingBody.split("\n")) {
+                String trimmed = rawLine.trim();
+                if (trimmed.isEmpty()) continue;
+                String norm = normalizeListItem(trimmed);
+                if (seenNormalized.add(norm)) {
+                    preserved.add(trimmed);
+                }
+            }
+        }
+        int preservedCount = preserved.size();
+        int addedCount = 0;
+        if (incomingBody != null && !incomingBody.isBlank()) {
+            for (String rawLine : incomingBody.split("\n")) {
+                String trimmed = rawLine.trim();
+                if (trimmed.isEmpty()) continue;
+                String norm = normalizeListItem(trimmed);
+                if (seenNormalized.add(norm)) {
+                    preserved.add(trimmed);
+                    addedCount++;
+                }
+            }
+        }
+        return new ListMergeOutcome(String.join("\n", preserved), preservedCount, addedCount);
+    }
+
+    private static String normalizeListItem(String line) {
+        String s = line.trim();
+        if (s.startsWith("- ") || s.startsWith("* ")) {
+            s = s.substring(2).trim();
+        }
+        return s.replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+    }
+
     // ---- Frontmatter parsing (simple YAML subset) -------------------------
 
     static final class Frontmatter {
@@ -3494,7 +3657,9 @@ public class MemoryTool implements CliTool {
         String description = "";
         String type = "";
         String status = "active";
+        String multiplicity = "";
         String supersedes = "";
+        List<String> aliases = new ArrayList<>();
         List<String> paths = new ArrayList<>();
         List<String> commands = new ArrayList<>();
         List<String> tags = new ArrayList<>();
@@ -3536,8 +3701,9 @@ public class MemoryTool implements CliTool {
                     String parsed = stripYamlQuotes(val).toLowerCase(Locale.ROOT);
                     if (!parsed.isEmpty()) fm.status = parsed;
                 }
+                case "multiplicity" -> fm.multiplicity = stripYamlQuotes(val).toLowerCase(Locale.ROOT);
                 case "supersedes" -> fm.supersedes = stripYamlQuotes(val);
-                case "paths", "commands", "tags" -> {
+                case "aliases", "paths", "commands", "tags" -> {
                     if (val.isEmpty()) {
                         currentListKey = key;
                     } else {
@@ -3571,6 +3737,7 @@ public class MemoryTool implements CliTool {
 
     private static void addFrontmatterList(Frontmatter fm, String key, String item) {
         switch (key) {
+            case "aliases" -> fm.aliases.add(item);
             case "paths" -> fm.paths.add(item);
             case "commands" -> fm.commands.add(item);
             case "tags" -> fm.tags.add(item);

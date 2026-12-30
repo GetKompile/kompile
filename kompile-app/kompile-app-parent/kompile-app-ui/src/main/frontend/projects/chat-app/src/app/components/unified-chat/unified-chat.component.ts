@@ -41,7 +41,7 @@ export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 import { isHarnessBackendMode } from '@shared/services/config.service';
 import { ServiceEndpointRouter, siblingUrlForBrowser } from '@shared/services/service-endpoint-routing';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
-import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessPromptContext, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
+import { LocalAgentChatService, projectProductToolPresentations, ChatLeaseState, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessPromptContext, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
 import { BrowserWebGpuChatMessage, BrowserWebGpuChatService, BrowserWebGpuState } from '../../services/browser-webgpu-chat.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
@@ -1656,6 +1656,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const reloads = this.agentChatService.getTranscriptReloads?.();
     if (reloads) this.subscriptions.push(reloads.subscribe(sessionId => this.reloadAfterRun(sessionId)));
 
+    // Multi-client per-chat control lease updates (live SSE broadcasts, 409 conflicts, acquire/transfer).
+    const leaseChanges = this.agentChatService.getLeaseChanges?.();
+    if (leaseChanges) {
+      this.subscriptions.push(leaseChanges.subscribe(lease => this.applyLeaseState(lease)));
+    }
+    this.initLeaseBroadcastChannel();
+
     // Server-side auto-compaction (the backend compacted the history it was sent):
     // surface it as the same in-flow divider banner as a client-initiated compact.
     this.subscriptions.push(
@@ -1684,6 +1691,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.oneOffMessageListener = undefined;
     }
     this.unregisterSessionConfigOpener();
+    this.teardownChatLease(true);
     this.detachRunView();
     this.subscriptions.forEach(sub => sub.unsubscribe());
     this.computerStatusSub?.unsubscribe();
@@ -2236,6 +2244,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.ngZone.runOutsideAngular(() => {
       this.transcriptPollTimer = setTimeout(() => {
         this.transcriptPollTimer = undefined;
+        if (this.harnessViewDestroyed || !this.sessionChat || this.sessionChat.id !== sessionId) return;
+        // Stay outside Angular's zone when hidden or busy so passive timers never trigger change detection.
+        if (document.visibilityState === 'hidden' || this.workspaceTranscriptLoading
+            || this.isLoadingMore || this.lifecycleBusy || this.transcriptPollInFlight
+            || (this.isStreaming && !this.liveTranscriptSource && !this.externalUpdateLabel && this.lastTranscriptFingerprint === null)) {
+          this.scheduleTranscriptPoll(sessionId, this.viewActive === false ? 12_000 : 4_000);
+          return;
+        }
         this.ngZone.run(() => this.pollTranscriptStatus(sessionId));
       }, delayMs);
     });
@@ -2277,6 +2293,19 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
       this.liveTranscriptSource = es;
       this.liveTranscriptSessionId = sessionId;
+
+      es.addEventListener('lease', (event: MessageEvent) => {
+        this.ngZone.run(() => {
+          if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) return;
+          try {
+            const payload = JSON.parse(event.data);
+            const lease = this.agentChatService.normalizeLeasePayload?.(payload, sessionId, dir);
+            if (lease) this.applyLeaseState(lease);
+          } catch {
+            // Ignore malformed SSE frames.
+          }
+        });
+      });
 
       es.addEventListener('snapshot', (event: MessageEvent) => {
         this.ngZone.run(() => {
@@ -2370,6 +2399,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       activeReason?: string | null;
       liveCliAcceptingInput?: boolean;
       liveQueuedMessages?: string[];
+      lease?: Record<string, unknown> | null;
     }>(`${this.agentChatService.backendUrl}/agents/chat/workspace/transcript/status`, {
       params: { workingDirectory: dir, sessionId },
       context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
@@ -2378,6 +2408,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.transcriptPollInFlight = false;
         if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
           return;
+        }
+        if (status.lease) {
+          const lease = this.agentChatService.normalizeLeasePayload?.(status.lease, sessionId, dir);
+          if (lease) this.applyLeaseState(lease);
         }
         if (revision !== this.lifecycleRevision || this.isStreaming) {
           this.scheduleTranscriptPoll(sessionId, 4_000);
@@ -2660,6 +2694,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
       this.shouldScrollToBottom = true;
       this.scrollForcePin = true;
+      this.syncChatLeaseForCurrentSession();
       this.resumeSavedRun();
     }
 
@@ -2702,6 +2737,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.messages = fromInMemory && !this.managedEmbedding ? previousMessages : [];
     this.currentConversationId = session.conversationId || null;
     this.agentSession = null;
+    this.syncChatLeaseForCurrentSession();
     if (!sameSession) {
       this.pendingAttachments = [];
       this.renderedMarkdownCache.clear();
@@ -3111,8 +3147,226 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return this.isStreaming || this.isLoading || this.isCompacting || this.harnessControlPending || this.workspaceTranscriptLoading || this.discoveringRun;
   }
 
+  chatLease: ChatLeaseState | null = null;
+  leaseTransferring = false;
+  leaseError = '';
+  private leasedSessionId: string | null = null;
+  private leasedWorkingDir: string | undefined;
+  private leaseTimer?: ReturnType<typeof setInterval>;
+  private leasePollInFlight = false;
+  private leaseChannel?: BroadcastChannel;
+
+  get leaseBlocked(): boolean {
+    return this.chatLease?.ownedByOther === true;
+  }
+
+  get writeBlocked(): boolean {
+    return this.transcriptReadOnly || this.leaseBlocked;
+  }
+
   get transcriptReadOnly(): boolean {
     return this.currentSession?.synced === true;
+  }
+
+  private initLeaseBroadcastChannel(): void {
+    if (this.managedEmbedding || typeof BroadcastChannel === 'undefined') return;
+    try {
+      this.leaseChannel = new BroadcastChannel('kompile-chat-lease');
+      this.leaseChannel.onmessage = (event: MessageEvent) => {
+        const data = event?.data;
+        if (!data || data.senderClientId === this.agentChatService.clientId) return;
+        const currentId = this.currentSession?.id;
+        if (!currentId || data.sessionId !== currentId) return;
+        this.ngZone.run(() => {
+          void this.refreshChatLease();
+        });
+      };
+    } catch {
+      this.leaseChannel = undefined;
+    }
+  }
+
+  private postLeaseBroadcast(sessionId: string): void {
+    if (!this.leaseChannel) return;
+    try {
+      this.leaseChannel.postMessage({
+        type: 'lease-changed',
+        sessionId,
+        senderClientId: this.agentChatService.clientId
+      });
+    } catch {
+      // Ignore closed/unsupported broadcast channel.
+    }
+  }
+
+  private syncChatLeaseForCurrentSession(): void {
+    if (!this.mounted || !this.ngZone || this.managedEmbedding || this.transcriptReadOnly || this.harnessViewDestroyed) return;
+    if (typeof this.agentChatService.acquireChatLease !== 'function') return;
+    const sessionId = this.currentSession?.id;
+    const dir = this.agentWorkingDirectory();
+    if (!sessionId) return;
+    if (this.leasedSessionId && (this.leasedSessionId !== sessionId || this.leasedWorkingDir !== dir)) {
+      this.agentChatService.releaseChatLease?.(this.leasedSessionId, this.leasedWorkingDir, false);
+      this.postLeaseBroadcast(this.leasedSessionId);
+      this.chatLease = null;
+      this.leaseError = '';
+    }
+    this.leasedSessionId = sessionId;
+    this.leasedWorkingDir = dir;
+    void this.agentChatService.acquireChatLease(sessionId, dir).then(lease => {
+      if (this.harnessViewDestroyed || this.currentSession?.id !== sessionId) return;
+      if (lease) this.applyLeaseState(lease);
+    });
+    if (this.leaseTimer) {
+      clearInterval(this.leaseTimer);
+      this.leaseTimer = undefined;
+    }
+    this.ngZone.runOutsideAngular(() => {
+      this.leaseTimer = setInterval(() => {
+        if (this.harnessViewDestroyed || !this.leasedSessionId || this.leasePollInFlight) return;
+        // Do not poll inactive panes or spectators while the browser tab is hidden.
+        if (document.visibilityState === 'hidden' && (this.leaseBlocked || this.viewActive === false)) return;
+        const targetId = this.leasedSessionId;
+        const targetDir = this.leasedWorkingDir;
+        this.leasePollInFlight = true;
+        if (this.leaseBlocked) {
+          const req = this.agentChatService.getChatLease?.(targetId, targetDir);
+          if (!req) {
+            this.leasePollInFlight = false;
+            return;
+          }
+          void req.then(lease => {
+            if (!lease || this.harnessViewDestroyed || this.currentSession?.id !== targetId) return;
+            const shouldClaim = !lease.ownedByOther && !lease.ownerClientId && this.viewActive !== false;
+            if (!shouldClaim && this.isLeaseStateUnchanged(lease)) return;
+            this.ngZone.run(() => {
+              this.applyLeaseState(lease);
+              // Previous owner closed/expired: smoothly claim control if this pane is active.
+              if (shouldClaim) {
+                void this.agentChatService.acquireChatLease?.(targetId, targetDir);
+              }
+            });
+          }).finally(() => {
+            this.leasePollInFlight = false;
+          });
+        } else {
+          const req = this.agentChatService.acquireChatLease?.(targetId, targetDir);
+          if (!req) {
+            this.leasePollInFlight = false;
+            return;
+          }
+          void req.then(lease => {
+            if (!lease || this.harnessViewDestroyed || this.currentSession?.id !== targetId) return;
+            if (this.isLeaseStateUnchanged(lease)) return;
+            this.ngZone.run(() => this.applyLeaseState(lease));
+          }).finally(() => {
+            this.leasePollInFlight = false;
+          });
+        }
+      }, 10_000);
+    });
+  }
+
+  private isLeaseStateUnchanged(lease: ChatLeaseState): boolean {
+    const prev = this.chatLease;
+    return Boolean(
+      prev
+      && prev.sessionId === lease.sessionId
+      && prev.epoch === lease.epoch
+      && prev.hasControl === lease.hasControl
+      && prev.ownedByOther === lease.ownedByOther
+      && prev.ownerClientId === lease.ownerClientId
+      && prev.ownerLabel === lease.ownerLabel
+      && (lease.ownedByOther || !this.leaseError)
+    );
+  }
+
+  private async refreshChatLease(): Promise<void> {
+    const sessionId = this.currentSession?.id;
+    if (!sessionId || this.managedEmbedding || this.transcriptReadOnly || this.harnessViewDestroyed) return;
+    const dir = this.agentWorkingDirectory();
+    const lease = await this.agentChatService.getChatLease?.(sessionId, dir);
+    if (!lease || this.harnessViewDestroyed || this.currentSession?.id !== sessionId) return;
+    this.applyLeaseState(lease);
+    if (!lease.ownedByOther && !lease.ownerClientId && this.viewActive !== false) {
+      await this.agentChatService.acquireChatLease?.(sessionId, dir);
+    }
+  }
+
+  applyLeaseState(lease: ChatLeaseState): void {
+    const currentId = this.currentSession?.id;
+    if (!lease || !currentId || lease.sessionId !== currentId) return;
+    if (this.chatLease && lease.epoch < this.chatLease.epoch) return;
+    const unchanged = this.isLeaseStateUnchanged(lease);
+    this.chatLease = lease;
+    if (!lease.ownedByOther) {
+      this.leaseError = '';
+    }
+    if (!unchanged) {
+      this.cdr.markForCheck();
+    }
+  }
+
+  async transferChatControl(): Promise<void> {
+    const sessionId = this.currentSession?.id;
+    if (!sessionId || this.leaseTransferring || this.managedEmbedding || this.transcriptReadOnly) return;
+    if (typeof this.agentChatService.transferChatLease !== 'function') return;
+    const dir = this.agentWorkingDirectory();
+    this.leaseTransferring = true;
+    this.leaseError = '';
+    this.cdr.markForCheck();
+    try {
+      const lease = await this.agentChatService.transferChatLease(sessionId, dir);
+      if (this.harnessViewDestroyed || this.currentSession?.id !== sessionId) return;
+      if (lease) {
+        this.applyLeaseState(lease);
+      } else {
+        this.chatLease = {
+          sessionId,
+          workingDirectory: dir,
+          hasControl: true,
+          ownedByOther: false,
+          ownerClientId: this.agentChatService.clientId,
+          ownerLabel: this.agentChatService.clientLabel,
+          epoch: (this.chatLease?.epoch ?? 0) + 1
+        };
+      }
+      this.leasedSessionId = sessionId;
+      this.leasedWorkingDir = dir;
+      this.postLeaseBroadcast(sessionId);
+      // Seamlessly attach to any live run if we were not already spectating it.
+      if (!this.isStreaming) {
+        this.resumeSavedRun();
+      }
+    } catch (error) {
+      if (!this.harnessViewDestroyed) {
+        this.leaseError = error instanceof Error ? error.message : 'Failed to transfer chat control';
+      }
+    } finally {
+      this.leaseTransferring = false;
+      if (!this.harnessViewDestroyed) this.cdr.markForCheck();
+    }
+  }
+
+  private teardownChatLease(useBeacon: boolean): void {
+    if (this.leaseTimer) {
+      clearInterval(this.leaseTimer);
+      this.leaseTimer = undefined;
+    }
+    if (this.leasedSessionId) {
+      const sessionId = this.leasedSessionId;
+      const dir = this.leasedWorkingDir;
+      if (!this.leaseBlocked) {
+        this.agentChatService.releaseChatLease?.(sessionId, dir, useBeacon);
+        this.postLeaseBroadcast(sessionId);
+      }
+      this.leasedSessionId = null;
+      this.leasedWorkingDir = undefined;
+    }
+    if (this.leaseChannel) {
+      try { this.leaseChannel.close(); } catch { }
+      this.leaseChannel = undefined;
+    }
   }
 
   private invalidateLifecycle(): number {
@@ -3287,6 +3541,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.shouldScrollToBottom = true;
     this.scrollForcePin = true;
     this.updateMonitorSubscription();
+    this.syncChatLeaseForCurrentSession();
     this.resumeSavedRun();
   }
 
@@ -3461,6 +3716,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   /** Navigation detaches this view, never the server's work, including browser back/forward cache. */
   @HostListener('window:pagehide')
   detachRunView(): void {
+    if (this.leasedSessionId && !this.leaseBlocked) {
+      this.agentChatService.releaseChatLease?.(this.leasedSessionId, this.leasedWorkingDir, true);
+      this.postLeaseBroadcast(this.leasedSessionId);
+    }
     if (this.isStreaming || this.isLoading || this.discoveringRun || this.agentChatService.isCurrentlyStreaming?.()) {
       this.transcriptAfterAbsence = true;
       this.invalidateLifecycle();
@@ -3537,7 +3796,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     });
   }
   async stopSavedRun(): Promise<void> {
-    if (!this.currentSession || this.lifecycleBusy) return;
+    if (!this.currentSession || this.lifecycleBusy || this.leaseBlocked) return;
     try { await this.agentChatService.stopReconnectRun(this.currentSession.id); }
     catch (error) { this.harnessControlMessage = error instanceof Error ? error.message : 'Stop failed'; }
     this.cdr.detectChanges();
@@ -3797,6 +4056,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    * terminal: the live run takes it at once, and between runs it is recorded for the next run.
    */
   async approveWorkflowGate(gate?: string): Promise<void> {
+    if (this.leaseBlocked) {
+      this.workflowApprovalMessage = 'Another window controls this chat. Click Transfer control to approve gates here.';
+      return;
+    }
     const sessionId = this.harnessSessionKey();
     if (!sessionId || this.workflowApprovalPending) return;
     this.workflowApprovalPending = true;
@@ -3829,6 +4092,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   async sendHarnessControl(action: HarnessControlAction, targetId?: string, text?: string): Promise<void> {
+    if (this.leaseBlocked) {
+      this.harnessControlMessage = 'Another window controls this chat. Click Transfer control to run actions here.';
+      return;
+    }
     if (this.managedEmbedding && (action === 'command' || action === 'input')) {
       this.harnessControlMessage = action === 'input'
         ? 'Wait for the current response to finish or stop it before sending another message.'
@@ -3978,7 +4245,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         return;
       }
     }
-    if (!this.userInput.trim() || this.isLoading || this.isCompacting || this.transcriptReadOnly
+    if (!this.userInput.trim() || this.isLoading || this.isCompacting || this.writeBlocked
         || this.workspaceTranscriptLoading || this.workspaceTranscriptFailed || this.discoveringRun) return;
     if (this.isStreaming) {
       if (this.liveControlsReady) {
@@ -4939,6 +5206,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   cancelStreaming(): void {
+    if (this.leaseBlocked) {
+      this.harnessControlMessage = 'Another window controls this chat. Click Transfer control to stop this run.';
+      return;
+    }
     this.invalidateLifecycle();
     this.harnessControlPending = false;
     console.log('[UnifiedChat] Cancel streaming requested');
@@ -7097,17 +7368,32 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
     if (this.liveControlsReady && this.isStreaming) return; // reply arrives via applyCommandReply
     // Between runs /usage resolves as a command-only turn.
+    let settled = false;
+    let timeoutId: number | undefined;
     const poll = window.setInterval(() => {
-      if (this.harnessViewDestroyed || revision !== this.lifecycleRevision) { window.clearInterval(poll); this.vendorUsageLoading = false; this.cdr.markForCheck(); return; }
+      if (this.harnessViewDestroyed || revision !== this.lifecycleRevision) {
+        settled = true;
+        window.clearInterval(poll);
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        this.vendorUsageLoading = false;
+        this.cdr.markForCheck();
+        return;
+      }
       const outcome = this.latestUsageOutcome();
       if (outcome) {
+        settled = true;
         window.clearInterval(poll);
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
         this.vendorUsage = { command: '/usage', text: outcome.text ?? '', ok: outcome.ok };
         this.vendorUsageLoading = false;
+        this.cdr.markForCheck();
       }
-      this.cdr.markForCheck();
     }, 150);
-    window.setTimeout(() => {
+    timeoutId = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(poll);
+      if (this.harnessViewDestroyed || revision !== this.lifecycleRevision) return;
       if (this.vendorUsageLoading && this.vendorUsage === null) {
         this.vendorUsage = { command: '/usage', text: 'Vendor usage lookup did not return in time. Try again.', ok: false };
         this.vendorUsageLoading = false;

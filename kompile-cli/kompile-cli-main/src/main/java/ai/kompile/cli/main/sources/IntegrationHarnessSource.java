@@ -16,6 +16,7 @@
 package ai.kompile.cli.main.sources;
 
 import ai.kompile.cli.common.auth.ManagedCredential;
+import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
@@ -725,23 +726,37 @@ public final class IntegrationHarnessSource implements HarnessSource {
         return client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
-    private static HttpClient obsidianHttpClient(String baseUrl) throws Exception {
+    /** Lazy native-image-safe holder for Obsidian's self-signed loopback HTTPS client. */
+    private static final class LoopbackObsidianHttpClient {
+        static final HttpClient INSTANCE = create();
+
+        private static HttpClient create() {
+            try {
+                // Obsidian Local REST API plugin serves a self-signed certificate on 127.0.0.1:27124.
+                SSLContext ssl = SSLContext.getInstance("TLS");
+                ssl.init(null, new TrustManager[]{new X509TrustManager() {
+                    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) { }
+                    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) { }
+                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                }}, new SecureRandom());
+                return HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(10))
+                        .sslContext(ssl)
+                        .build();
+            } catch (Exception e) {
+                throw new IllegalStateException("Failed to initialize loopback TLS HttpClient for Obsidian REST API", e);
+            }
+        }
+    }
+
+    private static HttpClient obsidianHttpClient(String baseUrl) {
         URI uri = URI.create(baseUrl);
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
         boolean isLoopbackHttps = "https".equalsIgnoreCase(uri.getScheme())
                 && ("127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host));
-        HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10));
-        if (isLoopbackHttps) {
-            // Obsidian Local REST API plugin serves a self-signed certificate on 127.0.0.1:27124.
-            SSLContext ssl = SSLContext.getInstance("TLS");
-            ssl.init(null, new TrustManager[]{new X509TrustManager() {
-                @Override public void checkClientTrusted(X509Certificate[] chain, String authType) { }
-                @Override public void checkServerTrusted(X509Certificate[] chain, String authType) { }
-                @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-            }}, new SecureRandom());
-            builder.sslContext(ssl);
-        }
-        return builder.build();
+        return isLoopbackHttps
+                ? LoopbackObsidianHttpClient.INSTANCE
+                : KompileHttpClient.sharedHttpClient(Duration.ofSeconds(10));
     }
 
     private static String encodeVaultPath(String relativePath) {

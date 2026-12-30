@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
 
+import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -73,8 +74,7 @@ public class DefaultDiscordApiClient implements DiscordApiClient {
     private volatile boolean heartbeatAcked = true;
 
     public DefaultDiscordApiClient() {
-        this(HttpClient.newBuilder()
-                .connectTimeout(java.time.Duration.ofSeconds(10)).build(),
+        this(KompileHttpClient.sharedHttpClient(java.time.Duration.ofSeconds(10)),
                 JsonUtils.standardMapper(),
                 DEFAULT_API_BASE,
                 DEFAULT_GATEWAY_URL,

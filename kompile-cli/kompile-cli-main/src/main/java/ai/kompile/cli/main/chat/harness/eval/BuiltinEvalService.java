@@ -406,6 +406,16 @@ public final class BuiltinEvalService {
 
         if (BuiltinEvalCatalog.isNativeBuiltin(spec)) {
             if ("persona".equalsIgnoreCase(spec.family())) {
+                if ("persona-invariance-audit".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "persona-invariance-audit",
+                            PersonaInvarianceAuditRunner.defaultRunsDirectory(),
+                            PersonaInvarianceAuditEvalCommand::new, false);
+                }
+                if ("social-sim-identifiability".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "social-sim-identifiability",
+                            SocialSimIdentifiabilityRunner.defaultRunsDirectory(),
+                            SocialSimIdentifiabilityEvalCommand::new, false);
+                }
                 return startNativeCommandRun(spec, req, "persona",
                         PersonaEvalRunner.defaultRunsDirectory(),
                         PersonaEvalCommand::new, false);
@@ -420,6 +430,11 @@ public final class BuiltinEvalService {
                     return startNativeCommandRun(spec, req, "crawlcheck-web-safety",
                             CrawlCheckWebSafetyRunner.defaultRunsDirectory(),
                             CrawlCheckWebSafetyEvalCommand::new, false);
+                }
+                if ("execsafe-sanitizer-audit".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "execsafe-sanitizer-audit",
+                            ExecSafeSanitizerRunner.defaultRunsDirectory(),
+                            ExecSafeSanitizerEvalCommand::new, false);
                 }
                 return startNativeCommandRun(spec, req, "mcp-guardrail-safety",
                         McpGuardrailSafetyRunner.defaultRunsDirectory(),
@@ -1382,7 +1397,9 @@ public final class BuiltinEvalService {
                     || norm.startsWith("mcp-poisoning") || norm.startsWith("tool-state-effects")
                     || norm.startsWith("winnilab") || norm.startsWith("side-effect-audit")
                     || norm.startsWith("cost-guardrail") || norm.startsWith("crawlcheck")
-                    || norm.startsWith("lookalike-domain") || norm.startsWith("robots-compliance")) {
+                    || norm.startsWith("lookalike-domain") || norm.startsWith("robots-compliance")
+                    || norm.startsWith("execsafe") || norm.startsWith("d2d")
+                    || norm.startsWith("removal-hijacking") || norm.startsWith("path-compliance")) {
                 return "security";
             }
             if (norm.startsWith("evidence-revision") || norm.startsWith("embedding-flips")

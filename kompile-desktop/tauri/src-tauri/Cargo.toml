@@ -1,0 +1,22 @@
+[package]
+name = "kompile-desktop-tauri"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Thin Tauri v2 desktop wrapper around the Kompile CLI Web Harness."
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+kompile-harness-supervisor = { path = "../crates/harness-supervisor" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+url = "2"

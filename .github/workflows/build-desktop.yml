@@ -1,0 +1,455 @@
+name: "Build & Publish Desktop Wrappers (Tauri v2 + Thin Electron)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Packaging mode: both, thin (uses existing ~/.kompile), or bundled (includes sidecar harness)"
+        type: choice
+        options:
+          - both
+          - thin
+          - bundled
+        default: both
+      shell:
+        description: "Which desktop shell(s) to build"
+        type: choice
+        options:
+          - both
+          - tauri
+          - electron
+        default: both
+      release_tag:
+        description: "Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release."
+        type: string
+        default: ""
+      publish:
+        description: "Upload built installers + .sha256 checksums to the target GitHub Release"
+        type: boolean
+        default: true
+      clobber:
+        description: "Overwrite existing desktop assets on the target release"
+        type: boolean
+        default: true
+      mirror_r2:
+        description: "Refresh the Cloudflare R2 release mirror after publishing"
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: both
+      shell:
+        type: string
+        default: both
+      release_tag:
+        type: string
+        default: ""
+      publish:
+        type: boolean
+        default: true
+      clobber:
+        type: boolean
+        default: true
+      mirror_r2:
+        type: boolean
+        default: true
+    secrets:
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-desktop-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: "Resolve target release & build matrix"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      release_tag: ${{ steps.target.outputs.release_tag }}
+      version: ${{ steps.target.outputs.version }}
+      modes_json: ${{ steps.target.outputs.modes_json }}
+    steps:
+      - name: Resolve release tag and modes
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_MODE: ${{ inputs.mode || 'both' }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG//[[:space:]]/}"
+          if [[ -z "${TAG}" ]]; then
+            TAG="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 20 --json tagName \
+              --jq '[.[] | select(.tagName | startswith("v"))][0].tagName // ""' 2>/dev/null || true)"
+          fi
+          if [[ -z "${TAG}" ]]; then
+            TAG="v0.1.0-SNAPSHOT"
+          fi
+          VERSION="${TAG#v}"
+          case "${INPUT_MODE}" in
+            both)    MODES_JSON='["thin","bundled"]' ;;
+            thin)    MODES_JSON='["thin"]' ;;
+            bundled) MODES_JSON='["bundled"]' ;;
+            *) echo "ERROR: invalid mode '${INPUT_MODE}'" >&2; exit 2 ;;
+          esac
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "modes_json=${MODES_JSON}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved desktop release: ${TAG} (version ${VERSION}, modes=${MODES_JSON})"
+
+  supervisor-tests:
+    name: "Supervisor unit tests (Rust + Electron TS)"
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run pure-Rust harness-supervisor tests
+        working-directory: kompile-desktop/tauri
+        run: cargo test -p kompile-harness-supervisor
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Electron harness supervisor tests
+        working-directory: kompile-desktop/electron
+        run: |
+          npm install --no-audit --no-fund
+          npm test
+
+  build-tauri:
+    name: "Tauri v2 (${{ matrix.platform.label }} · ${{ matrix.mode }})"
+    if: ${{ (inputs.shell || 'both') == 'both' || (inputs.shell || 'both') == 'tauri' }}
+    needs: [resolve, supervisor-tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ fromJSON(needs.resolve.outputs.modes_json) }}
+        platform:
+          - label: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - label: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: kompile-desktop/tauri -> target
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Generate Tauri v2 icons from shared PNG
+        working-directory: kompile-desktop/tauri/src-tauri
+        shell: bash
+        run: npx --yes @tauri-apps/cli@2 icon ../../shared/icons/icon.png
+
+      - name: Download & stage bundled harness (mode=bundled)
+        if: ${{ matrix.mode == 'bundled' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/kompile-stage"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}/unpacked"
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "kompile-dist-${VERSION}-cli-harness-any.zip" \
+            --dir "${STAGE_DIR}"
+          unzip -q "${STAGE_DIR}"/*.zip -d "${STAGE_DIR}/unpacked"
+          LIB_DIR="$(find "${STAGE_DIR}/unpacked" -maxdepth 3 -type d -name 'lib' | head -n 1 || true)"
+          if [[ -n "${LIB_DIR}" ]]; then
+            HARNESS_ROOT="$(dirname "${LIB_DIR}")"
+          else
+            HARNESS_ROOT="${STAGE_DIR}/unpacked"
+          fi
+          ./kompile-desktop/scripts/stage-harness.sh --mode bundled --target tauri --from "${HARNESS_ROOT}"
+
+      - name: Clear sidecar directory (mode=thin)
+        if: ${{ matrix.mode == 'thin' }}
+        shell: bash
+        run: ./kompile-desktop/scripts/stage-harness.sh --mode thin --target tauri
+
+      - name: Build Tauri v2 bundle
+        working-directory: kompile-desktop/tauri/src-tauri
+        env:
+          CI: "true"
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        shell: bash
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.platform.target }}
+
+      - name: Normalize release assets & checksums
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PLATFORM: ${{ matrix.platform.label }}
+          MODE: ${{ matrix.mode }}
+          TARGET: ${{ matrix.platform.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          BUNDLE_DIR="kompile-desktop/tauri/target/${TARGET}/release/bundle"
+          OUT_DIR="desktop-release-assets"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd "$(dirname "$1")" && sha256sum "$(basename "$1")" > "$(basename "$1").sha256")
+            else
+              (cd "$(dirname "$1")" && shasum -a 256 "$(basename "$1")" > "$(basename "$1").sha256")
+            fi
+          }
+
+          publish_one() {
+            local src="$1"
+            local ext="$2"
+            local dst="${OUT_DIR}/kompile-desktop-${VERSION}-tauri-${PLATFORM}-${MODE}.${ext}"
+            cp -f "${src}" "${dst}"
+            sha256_file "${dst}"
+          }
+
+          for f in "${BUNDLE_DIR}"/dmg/*.dmg; do publish_one "$f" "dmg"; break; done
+          for f in "${BUNDLE_DIR}"/nsis/*.exe; do publish_one "$f" "exe"; break; done
+          for f in "${BUNDLE_DIR}"/msi/*.msi; do publish_one "$f" "msi"; break; done
+          for f in "${BUNDLE_DIR}"/appimage/*.AppImage; do publish_one "$f" "AppImage"; break; done
+          for f in "${BUNDLE_DIR}"/deb/*.deb; do publish_one "$f" "deb"; break; done
+
+          ls -la "${OUT_DIR}"
+          COUNT="$(find "${OUT_DIR}" -maxdepth 1 -type f ! -name '*.sha256' | wc -l)"
+          if [[ "${COUNT}" -eq 0 ]]; then
+            echo "ERROR: No Tauri v2 bundle files were produced under ${BUNDLE_DIR}" >&2
+            find "${BUNDLE_DIR}" -maxdepth 3 || true
+            exit 1
+          fi
+
+      - name: Upload Tauri v2 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-tauri-${{ matrix.platform.label }}-${{ matrix.mode }}
+          path: desktop-release-assets/*
+          if-no-files-found: error
+
+  build-electron:
+    name: "Thin Electron (${{ matrix.platform.label }} · ${{ matrix.mode }})"
+    if: ${{ (inputs.shell || 'both') == 'both' || (inputs.shell || 'both') == 'electron' }}
+    needs: [resolve, supervisor-tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ fromJSON(needs.resolve.outputs.modes_json) }}
+        platform:
+          - label: linux-x64
+            os: ubuntu-22.04
+            script: dist:linux
+          - label: macos-arm64
+            os: macos-15
+            script: dist:mac
+          - label: windows-x64
+            os: windows-latest
+            script: dist:win
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download & stage bundled harness (mode=bundled)
+        if: ${{ matrix.mode == 'bundled' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/kompile-stage"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}/unpacked"
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "kompile-dist-${VERSION}-cli-harness-any.zip" \
+            --dir "${STAGE_DIR}"
+          unzip -q "${STAGE_DIR}"/*.zip -d "${STAGE_DIR}/unpacked"
+          LIB_DIR="$(find "${STAGE_DIR}/unpacked" -maxdepth 3 -type d -name 'lib' | head -n 1 || true)"
+          if [[ -n "${LIB_DIR}" ]]; then
+            HARNESS_ROOT="$(dirname "${LIB_DIR}")"
+          else
+            HARNESS_ROOT="${STAGE_DIR}/unpacked"
+          fi
+          ./kompile-desktop/scripts/stage-harness.sh --mode bundled --target electron --from "${HARNESS_ROOT}"
+
+      - name: Clear sidecar directory (mode=thin)
+        if: ${{ matrix.mode == 'thin' }}
+        shell: bash
+        run: ./kompile-desktop/scripts/stage-harness.sh --mode thin --target electron
+
+      - name: Install dependencies and build Electron package
+        working-directory: kompile-desktop/electron
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm test
+          npm run ${{ matrix.platform.script }}
+
+      - name: Normalize release assets & checksums
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          PLATFORM: ${{ matrix.platform.label }}
+          MODE: ${{ matrix.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          REL_DIR="kompile-desktop/electron/release"
+          OUT_DIR="desktop-release-assets"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd "$(dirname "$1")" && sha256sum "$(basename "$1")" > "$(basename "$1").sha256")
+            else
+              (cd "$(dirname "$1")" && shasum -a 256 "$(basename "$1")" > "$(basename "$1").sha256")
+            fi
+          }
+
+          publish_one() {
+            local src="$1"
+            local ext="$2"
+            local dst="${OUT_DIR}/kompile-desktop-${VERSION}-electron-${PLATFORM}-${MODE}.${ext}"
+            cp -f "${src}" "${dst}"
+            sha256_file "${dst}"
+          }
+
+          for f in "${REL_DIR}"/*.AppImage; do publish_one "$f" "AppImage"; break; done
+          for f in "${REL_DIR}"/*.deb; do publish_one "$f" "deb"; break; done
+          for f in "${REL_DIR}"/*.dmg; do publish_one "$f" "dmg"; break; done
+          for f in "${REL_DIR}"/*.exe; do publish_one "$f" "exe"; break; done
+          for f in "${REL_DIR}"/*.zip; do publish_one "$f" "zip"; break; done
+
+          ls -la "${OUT_DIR}"
+          COUNT="$(find "${OUT_DIR}" -maxdepth 1 -type f ! -name '*.sha256' | wc -l)"
+          if [[ "${COUNT}" -eq 0 ]]; then
+            echo "ERROR: No Electron bundle files were produced under ${REL_DIR}" >&2
+            ls -la "${REL_DIR}" || true
+            exit 1
+          fi
+
+      - name: Upload Electron artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-electron-${{ matrix.platform.label }}-${{ matrix.mode }}
+          path: desktop-release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: "Publish desktop installers to ${{ needs.resolve.outputs.release_tag }}"
+    needs: [resolve, build-tauri, build-electron]
+    if: ${{ !cancelled() && (inputs.publish != false) && (needs.build-tauri.result == 'success' || needs.build-tauri.result == 'skipped') && (needs.build-electron.result == 'success' || needs.build-electron.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    environment: release
+    outputs:
+      published: ${{ steps.upload.outputs.published }}
+    steps:
+      - name: Download built desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload desktop assets to GitHub Release
+        id: upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          CLOBBER: ${{ inputs.clobber }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(artifacts/kompile-desktop-*)
+          if [[ "${#ASSETS[@]}" -eq 0 ]]; then
+            echo "ERROR: no built desktop assets found under artifacts/" >&2
+            ls -la artifacts || true
+            exit 1
+          fi
+          UPLOAD_FLAGS=()
+          if [[ "${CLOBBER}" == "true" ]]; then
+            UPLOAD_FLAGS+=(--clobber)
+          fi
+          gh release upload "${RELEASE_TAG}" \
+            "${ASSETS[@]}" \
+            "${UPLOAD_FLAGS[@]}" \
+            --repo "${GITHUB_REPOSITORY}"
+          echo "published=true" >> "${GITHUB_OUTPUT}"
+          echo "Published ${#ASSETS[@]} desktop asset(s) to ${RELEASE_TAG}:"
+          for f in "${ASSETS[@]}"; do
+            echo "  - $(basename "${f}")"
+          done
+
+  mirror-r2:
+    name: "Mirror release to R2"
+    needs: [resolve, publish]
+    if: ${{ !cancelled() && (inputs.publish != false) && (inputs.mirror_r2 != false) && needs.publish.outputs.published == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mirror-release-to-r2.yml
+    with:
+      tag: ${{ needs.resolve.outputs.release_tag }}
+    secrets:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

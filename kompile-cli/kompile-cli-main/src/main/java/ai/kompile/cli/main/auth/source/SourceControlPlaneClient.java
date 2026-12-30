@@ -37,8 +37,7 @@ public final class SourceControlPlaneClient {
     public SourceControlPlaneClient(KompileHttpClient routes, String adminToken) {
         this.routes = routes;
         this.adminToken = adminToken;
-        this.transport = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10)).build();
+        this.transport = KompileHttpClient.sharedHttpClient(Duration.ofSeconds(10));
     }
 
     public JsonNode oauthProviders() throws Exception { return get("/api/oauth/providers"); }

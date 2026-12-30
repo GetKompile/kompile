@@ -4,11 +4,20 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
-/** Bounded, process-local event replay. A socket is a subscriber, not the owner of the run. */
+/**
+ * Bounded, process-local event replay supporting multiple concurrent subscribers (e.g., an active
+ * controller plus read-only spectators on other tabs/devices). A socket is a subscriber, not the
+ * owner of the run.
+ */
 final class HarnessReplayBuffer implements KompileCliHarnessClient.HarnessEventSink {
     /** Id of the out-of-band marker that says events were skipped; it never advances a client cursor. */
     static final long RESYNC_ID = 0;
+    private static final int MAX_SUBSCRIBERS = 16;
     record Event(long id, String name, JsonNode data, int bytes) { }
     interface Connection {
         void send(Event event) throws IOException;
@@ -25,10 +34,11 @@ final class HarnessReplayBuffer implements KompileCliHarnessClient.HarnessEventS
     // Activity is state, not a delta: a caught-up cursor or an overflow must not hide running work.
     private Event latestActivity;
     private Event evictedEnding;
-    private Connection connection;
+    private final Map<String, Connection> connections = new LinkedHashMap<>();
     private final long heartbeatMillis;
     private Thread heartbeatThread;
     final long createdAt = System.currentTimeMillis();
+    volatile java.util.concurrent.ScheduledFuture<?> expirationTask;
 
     HarnessReplayBuffer(ObjectMapper mapper) { this(mapper, 4_194_304, 2000); }
     HarnessReplayBuffer(ObjectMapper mapper, int maxBytes, int maxEvents) {
@@ -39,28 +49,37 @@ final class HarnessReplayBuffer implements KompileCliHarnessClient.HarnessEventS
         this.mapper = mapper; this.maxBytes = maxBytes; this.maxEvents = maxEvents;
         this.heartbeatMillis = heartbeatMillis;
     }
-    /** Liveness belongs to this subscriber, not the replay log or the underlying agent run. */
-    private void startHeartbeat(Connection expected) {
-        heartbeatThread = new Thread(() -> {
+    /** Liveness belongs to each subscriber, not the replay log or the underlying agent run. */
+    private void ensureHeartbeatLocked() {
+        if (terminal || connections.isEmpty() || (heartbeatThread != null && heartbeatThread.isAlive())) {
+            return;
+        }
+        Thread thread = new Thread(() -> {
             try {
                 while (!Thread.currentThread().isInterrupted()) {
                     Thread.sleep(heartbeatMillis);
+                    List<Connection> snapshot;
                     synchronized (this) {
-                        if (terminal || connection != expected || Thread.currentThread().isInterrupted()) return;
+                        if (terminal || connections.isEmpty() || heartbeatThread != Thread.currentThread()) return;
+                        snapshot = new ArrayList<>(connections.values());
                     }
                     // A liveness probe must never hold the replay/publish monitor during socket I/O.
                     // It is out of band: a late probe on an already detached socket changes no state.
-                    try { expected.send(new Event(RESYNC_ID, "heartbeat", mapper.createObjectNode(), 0)); }
-                    catch (IOException | RuntimeException disconnected) { detach(expected); return; }
+                    Event beat = new Event(RESYNC_ID, "heartbeat", mapper.createObjectNode(), 0);
+                    for (Connection conn : snapshot) {
+                        try { conn.send(beat); }
+                        catch (IOException | RuntimeException disconnected) { detach(conn); }
+                    }
                 }
             } catch (InterruptedException detached) {
                 Thread.currentThread().interrupt();
             }
         }, "chat-sse-heartbeat");
-        heartbeatThread.setDaemon(true);
-        heartbeatThread.start();
+        thread.setDaemon(true);
+        heartbeatThread = thread;
+        thread.start();
     }
-    private void stopHeartbeat() {
+    private void stopHeartbeatLocked() {
         if (heartbeatThread != null) { heartbeatThread.interrupt(); heartbeatThread = null; }
     }
     @Override public synchronized void send(String name, Object value) throws IOException {
@@ -74,51 +93,113 @@ final class HarnessReplayBuffer implements KompileCliHarnessClient.HarnessEventS
                     ? "Run ended while the page was away; reload its saved transcript." : java.util.Map.of()), 0);
         events.addLast(event); bytes += event.bytes();
         while (bytes > maxBytes || events.size() > maxEvents) bytes -= events.removeFirst().bytes();
-        deliver(event);
+        deliverAllLocked(event);
     }
-    private void deliver(Event event) {
-        if (connection == null) return;
-        try { connection.send(event); }
-        catch (IOException | RuntimeException disconnected) { detach(connection); }
+
+    /** Push an out-of-band state event (e.g. control lease transfer) to every attached subscriber. */
+    void broadcastOutOfBand(String name, Object value) {
+        Event event = new Event(RESYNC_ID, name, mapper.valueToTree(value), 0);
+        List<Connection> snapshot;
+        synchronized (this) {
+            if (connections.isEmpty()) return;
+            snapshot = new ArrayList<>(connections.values());
+        }
+        for (Connection conn : snapshot) {
+            try { conn.send(event); }
+            catch (IOException | RuntimeException disconnected) { detach(conn); }
+        }
     }
+
+    private void deliverAllLocked(Event event) {
+        if (connections.isEmpty()) return;
+        List<Map.Entry<String, Connection>> snapshot = new ArrayList<>(connections.entrySet());
+        for (Map.Entry<String, Connection> entry : snapshot) {
+            Connection conn = entry.getValue();
+            try { conn.send(event); }
+            catch (IOException | RuntimeException disconnected) {
+                connections.remove(entry.getKey(), conn);
+            }
+        }
+        if (connections.isEmpty()) stopHeartbeatLocked();
+    }
+
+    private boolean deliverToOneLocked(String key, Connection target, Event event) {
+        if (connections.get(key) != target) return false;
+        try {
+            target.send(event);
+            return true;
+        } catch (IOException | RuntimeException disconnected) {
+            connections.remove(key, target);
+            if (connections.isEmpty()) stopHeartbeatLocked();
+            return false;
+        }
+    }
+
+    /** Legacy single-client attach (default client key supersedes prior default connection). */
+    synchronized void attach(long after, Connection next) {
+        attach(after, next, "");
+    }
+
     /**
      * Cursor validation and replay share the publish lock: no gap between replay and live delivery.
-     * A cursor older than the window (a phone asleep through a long turn) still follows the run: it
-     * first gets a resync marker naming the new cursor, so the client knows to reload the transcript.
+     * Reconnecting with the same {@code clientId} supersedes only that client's previous socket;
+     * distinct {@code clientId}s coexist as concurrent live subscribers without interrupting one
+     * another.
      */
-    synchronized void attach(long after, Connection next) {
+    synchronized void attach(long after, Connection next, String clientId) {
         long requestedAfter = after;
         long oldest = events.isEmpty() ? sequence + 1 : events.getFirst().id();
         if (after < 0 || after > sequence) throw new IllegalArgumentException("Invalid replay cursor");
-        Connection previous = connection;
-        stopHeartbeat();
-        connection = next;
+        String key = clientId == null ? "" : clientId.trim();
+        Connection previous = connections.get(key);
+        if (previous == null && connections.size() >= MAX_SUBSCRIBERS) {
+            var oldestEntry = connections.entrySet().iterator().next();
+            Connection evicted = oldestEntry.getValue();
+            connections.remove(oldestEntry.getKey());
+            if (evicted != null) evicted.complete();
+        }
+        connections.put(key, next);
         if (previous != null && previous != next) previous.superseded();
         if (after < oldest - 1) {
             after = oldest - 1;
             JsonNode data = mapper.valueToTree(java.util.Map.of("after", after));
-            deliver(new Event(RESYNC_ID, "resync", data, 0));
+            if (!deliverToOneLocked(key, next, new Event(RESYNC_ID, "resync", data, 0))) return;
         }
-        for (Event event : events) if (event.id() > after) deliver(event);
-        if (evictedEnding != null && evictedEnding.id() > requestedAfter)
-            deliver(new Event(RESYNC_ID, evictedEnding.name(), evictedEnding.data(), 0));
+        for (Event event : events) {
+            if (event.id() > after && !deliverToOneLocked(key, next, event)) return;
+        }
+        if (evictedEnding != null && evictedEnding.id() > requestedAfter) {
+            if (!deliverToOneLocked(key, next, new Event(RESYNC_ID, evictedEnding.name(), evictedEnding.data(), 0))) return;
+        }
         // Out-of-band state does not advance the replay cursor. Send after deltas so old activity
         // in the window cannot overwrite the current snapshot, including when the cursor is caught up.
-        if (!terminal && evictedEnding == null && latestActivity != null)
-            deliver(new Event(RESYNC_ID, "activity", latestActivity.data(), 0));
-        if (terminal && connection != null) {
-            Connection done = connection; connection = null; done.complete();
+        if (!terminal && evictedEnding == null && latestActivity != null) {
+            if (!deliverToOneLocked(key, next, new Event(RESYNC_ID, "activity", latestActivity.data(), 0))) return;
         }
-        if (!terminal && connection == next) startHeartbeat(next);
+        if (terminal && connections.remove(key, next)) {
+            next.complete();
+            return;
+        }
+        if (!terminal && connections.get(key) == next) ensureHeartbeatLocked();
     }
+
     synchronized void detach(Connection expected) {
-        if (connection == expected) { connection = null; stopHeartbeat(); }
+        if (expected == null) return;
+        connections.values().removeIf(conn -> conn == expected);
+        if (connections.isEmpty()) stopHeartbeatLocked();
     }
+
+    synchronized int subscriberCount() { return connections.size(); }
+
     synchronized boolean isTerminal() { return terminal; }
+
     @Override public synchronized void complete() {
         terminal = true;
-        stopHeartbeat();
-        Connection done = connection; connection = null;
-        if (done != null) done.complete();
+        stopHeartbeatLocked();
+        List<Connection> done = new ArrayList<>(connections.values());
+        connections.clear();
+        for (Connection conn : done) {
+            conn.complete();
+        }
     }
 }

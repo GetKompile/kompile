@@ -16,8 +16,16 @@ public interface ChatHarnessClient {
     /** Terminal outcome of a server-initiated background persistent chat turn. */
     record BackgroundChatResult(String runId, String sessionId, boolean success, String output, String error) { }
 
+    /** Canonical working directory + browser session identity associated with a live/replayable run. */
+    record RunSessionTarget(String workingDirectory, String sessionId) { }
+
     /** Start one asynchronous harness turn and return its cancellable run id. */
     String executeChat(AgentChatRequest request, SseEmitter emitter);
+
+    /** Start one asynchronous harness turn tagged with the originating client's subscriber id. */
+    default String executeChat(AgentChatRequest request, SseEmitter emitter, String clientId) {
+        return executeChat(request, emitter);
+    }
 
     /**
      * Start one asynchronous persistent harness turn without an initial browser SSE subscriber.
@@ -41,6 +49,24 @@ public interface ChatHarnessClient {
     /** Attach to buffered/live events of an existing run; never starts model work. */
     default void reconnect(String runId, long after, SseEmitter emitter) {
         throw new IllegalStateException("Run replay unavailable");
+    }
+
+    /**
+     * Attach to buffered/live events of an existing run as {@code clientId}. Distinct clients
+     * receive concurrent read access without superseding one another.
+     */
+    default void reconnect(String runId, long after, SseEmitter emitter, String clientId) {
+        reconnect(runId, after, emitter);
+    }
+
+    /** Look up the canonical (workingDirectory, sessionId) target of an active or replayable run. */
+    default java.util.Optional<RunSessionTarget> resolveRunSession(String runId) {
+        return java.util.Optional.empty();
+    }
+
+    /** Broadcast an out-of-band control lease update to all subscribers watching this chat's live run. */
+    default void broadcastLeaseChange(String workingDirectory, String sessionId, Map<String, Object> leaseEvent) {
+        // Optional live SSE fan-out.
     }
 
     /** Find server-owned work after a browser loses its run checkpoint; never starts a process. */
@@ -126,6 +152,10 @@ public interface ChatHarnessClient {
      */
     default void followTimeline(String browserSessionId, String workingDirectory, SseEmitter emitter) {
         throw new IllegalStateException("Timeline follow unavailable");
+    }
+
+    default void followTimeline(String browserSessionId, String workingDirectory, SseEmitter emitter, String clientId) {
+        followTimeline(browserSessionId, workingDirectory, emitter);
     }
 
     /** Quiet wizard operation; credentials are supplied on stdin, never process arguments. */

@@ -180,6 +180,8 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   private startPollHandle: ReturnType<typeof setInterval> | null = null;
   private startElapsedTickHandle: ReturnType<typeof setInterval> | null = null;
   private liveSyncHandle: ReturnType<typeof setInterval> | null = null;
+  private liveSyncInFlight = false;
+  private destroyed = false;
   private localModelsChangedSub: Subscription | null = null;
   private readonly localModelsEventOrigin = `local-models-panel-${Math.random().toString(36).slice(2, 8)}`;
   private lastLiveStateSignature = '';
@@ -215,10 +217,17 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.onVisibilityChange);
     }
-    this.liveSyncHandle = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      this.runInZone(() => this.refreshLiveLocalModelState());
-    }, 5000);
+    const startLiveSync = () => {
+      this.liveSyncHandle = setInterval(() => {
+        if (this.destroyed || this.liveSyncInFlight || (typeof document !== 'undefined' && document.hidden)) return;
+        this.runInZone(() => this.refreshLiveLocalModelState());
+      }, 5000);
+    };
+    if (this.ngZone) {
+      this.ngZone.runOutsideAngular(startLiveSync);
+    } else {
+      startLiveSync();
+    }
   }
 
   ngOnChanges(changes: SimpleChanges): void {
@@ -237,6 +246,7 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.closeAllDownloadStreams();
     this.closeAllStartStreams();
     this.localModelsChangedSub?.unsubscribe();
@@ -1327,15 +1337,20 @@ export class LocalModelsPanelComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private refreshLiveLocalModelState(): void {
-    this.api.getLocalModelsStatus(true).subscribe({
+    if (this.destroyed || this.liveSyncInFlight) return;
+    this.liveSyncInFlight = true;
+    this.api.getLocalModelsStatus(true).pipe(finalize(() => {
+      this.liveSyncInFlight = false;
+    })).subscribe({
       next: res => {
+        if (this.destroyed) return;
         this.localModelsStatus = res;
         this.syncStartsFromStatus(res);
         const nextSig = this.computeLiveStateSignature(res?.runningServers, this.activeLocalModelStarts);
         if (nextSig !== this.lastLiveStateSignature) {
           this.lastLiveStateSignature = nextSig;
           this.api.getLocalModelsList(true).subscribe({
-            next: listRes => { this.localModels = listRes.models || []; },
+            next: listRes => { if (!this.destroyed) this.localModels = listRes.models || []; },
             error: () => { /* best effort */ }
           });
         }

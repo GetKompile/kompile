@@ -41,7 +41,8 @@ public enum EvalCategory {
             List.of("reason", "planning", "plan", "architect", "architecture", "math", "logic",
                     "graph", "symbolic", "multihop", "multi-hop", "verification", "incident-response",
                     "incident_response", "hotpotqa", "musique", "2wikimultihop",
-                    "security", "mcp-guardrail-safety", "agentdojo", "stepshield", "mcp-poisoning"),
+                    "security", "mcp-guardrail-safety", "agentdojo", "stepshield", "mcp-poisoning",
+                    "execsafe-sanitizer-audit", "execsafe", "d2d", "removal-hijacking", "path-compliance"),
             List.of("multihop", "core", "security")
     ),
     GROUNDING(
@@ -108,6 +109,8 @@ public enum EvalCategory {
             List.of("character", "roleplay", "persona-bench", "personagym", "persona-gym", "persona-eval",
                     "personaclr", "persona-clr", "persona-simulator", "deepeval-persona", "persona-safety",
                     "timechara", "incharacter", "goose-test", "noticing-bench", "swaybench", "quant-sycophancy",
+                    "persona-invariance-audit", "cifr-invariance", "stance-bias", "role-framing",
+                    "social-sim-identifiability", "classnetbench", "sim-twin-audit", "habitus-sim", "role-equilibrium",
                     "voice-fidelity", "npc", "ooc", "sycophancy"),
             List.of("persona")
     ),

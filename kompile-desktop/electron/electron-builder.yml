@@ -1,0 +1,40 @@
+appId: ai.kompile.desktop.chromium
+productName: Kompile
+copyright: Copyright © 2026 Kompile Inc.
+publish: null
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+  - "!dist/**/*.test.js"
+  - "!dist/**/*.test.js.map"
+extraResources:
+  - from: ../shared/splash.html
+    to: shared/splash.html
+  - from: ../shared/icons
+    to: shared/icons
+  - from: resources/harness
+    to: harness
+protocols:
+  - name: Kompile
+    schemes:
+      - kompile
+mac:
+  icon: ../shared/icons/icon.png
+  category: public.app-category.developer-tools
+  target:
+    - dmg
+    - zip
+win:
+  icon: ../shared/icons/icon.png
+  target:
+    - nsis
+    - zip
+linux:
+  icon: ../shared/icons/icon.png
+  category: Development
+  maintainer: Kompile Inc.
+  target:
+    - AppImage
+    - deb

@@ -1,0 +1,2 @@
+# Placeholder directory for optional bundled Kompile harness sidecar binaries/JARs.
+# Populated by kompile-desktop/scripts/stage-harness.sh --mode bundled.

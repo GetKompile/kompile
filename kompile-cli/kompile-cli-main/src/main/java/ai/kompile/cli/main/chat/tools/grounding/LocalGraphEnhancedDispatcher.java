@@ -376,58 +376,74 @@ public final class LocalGraphEnhancedDispatcher {
         ToolResult base = baseBackend.executeOfflineTool("ask_graph_query", params, context);
         if (base.isError()) return base;
 
+        String temporalQuery = firstNonBlank(text(params, "temporalQuery"), text(params, "temporal_query"));
         LoadedGraph loaded = loadSelectedGraph(context, params);
         UnifiedGraph graph = loaded.graph();
-        if (LocalGraphReasoningBridge.loadDatalogRules(graph).isEmpty()) {
+        boolean hasDatalogRules = !LocalGraphReasoningBridge.loadDatalogRules(graph).isEmpty();
+        if (!hasDatalogRules && temporalQuery == null) {
             return base;
         }
-        LocalGraphReasoningBridge.LocalKb kb = LocalGraphReasoningBridge.buildLocalKb(graph, true);
-        if (kb.inferredStore().isEmpty()) {
-            return base;
-        }
-
-        // Run ConjunctiveQueryEngine over combined observed + Datalog-derived facts
-        List<ConjunctiveQueryEngine.AtomPattern> conjuncts = new ArrayList<>();
-        for (JsonNode c : params.path("conjuncts")) {
-            List<String> args = new ArrayList<>();
-            c.path("args").forEach(a -> args.add(a.asText()));
-            conjuncts.add(new ConjunctiveQueryEngine.AtomPattern(c.path("predicate").asText(""), args));
-        }
-        double threshold = params.hasNonNull("minConfidence") ? params.path("minConfidence").asDouble(0.3) : 0.3;
-        int maxResults = Math.max(1, Math.min(500, params.path("maxResults").asInt(50)));
-        InMemoryInferredFactStore combined = new InMemoryInferredFactStore();
-        for (Fact f : kb.allFacts()) {
-            combined.store(InferredFact.of(f.atomKey(), f.value(), List.of(), List.of("observed"), "local-edb", 1L));
-        }
-        for (InferredFact inf : kb.inferredStore().allLatest()) {
-            combined.store(inf);
-        }
-        List<QueryBinding> derivedBindings = ConjunctiveQueryEngine.query(conjuncts, combined, maxResults).stream()
-                .filter(qb -> qb.confidence() >= threshold)
-                .toList();
 
         ObjectNode result = (ObjectNode) mapper.readTree(base.getOutput());
         ArrayNode rows = result.has("bindings") && result.get("bindings").isArray()
                 ? (ArrayNode) result.get("bindings") : result.putArray("bindings");
-        Set<String> seen = new LinkedHashSet<>();
-        rows.forEach(row -> seen.add(row.path("variables").toString()));
-        for (QueryBinding qb : derivedBindings) {
-            ObjectNode vars = mapper.createObjectNode();
-            qb.bindings().forEach((k, v) -> vars.put(k.startsWith("?") ? k.substring(1) : k, v));
-            if (seen.add(vars.toString()) && rows.size() < maxResults) {
-                ObjectNode row = rows.addObject();
-                row.put("confidence", qb.confidence());
-                row.put("heuristicEvidence", false);
-                row.put("derived", true);
-                row.set("variables", vars);
-                row.set("displayVariables", vars.deepCopy());
+        int materializedCount = 0;
+
+        if (hasDatalogRules) {
+            LocalGraphReasoningBridge.LocalKb kb = LocalGraphReasoningBridge.buildLocalKb(graph, true);
+            materializedCount = kb.inferredStore().size();
+            if (!kb.inferredStore().isEmpty()) {
+                // Run ConjunctiveQueryEngine over combined observed + Datalog-derived facts
+                List<ConjunctiveQueryEngine.AtomPattern> conjuncts = new ArrayList<>();
+                for (JsonNode c : params.path("conjuncts")) {
+                    List<String> args = new ArrayList<>();
+                    c.path("args").forEach(a -> args.add(a.asText()));
+                    conjuncts.add(new ConjunctiveQueryEngine.AtomPattern(c.path("predicate").asText(""), args));
+                }
+                double threshold = params.hasNonNull("minConfidence") ? params.path("minConfidence").asDouble(0.3) : 0.3;
+                int maxResults = Math.max(1, Math.min(500, params.path("maxResults").asInt(50)));
+                InMemoryInferredFactStore combined = new InMemoryInferredFactStore();
+                for (Fact f : kb.allFacts()) {
+                    combined.store(InferredFact.of(f.atomKey(), f.value(), List.of(), List.of("observed"), "local-edb", 1L));
+                }
+                for (InferredFact inf : kb.inferredStore().allLatest()) {
+                    combined.store(inf);
+                }
+                List<QueryBinding> derivedBindings = ConjunctiveQueryEngine.query(conjuncts, combined, maxResults).stream()
+                        .filter(qb -> qb.confidence() >= threshold)
+                        .toList();
+
+                Set<String> seen = new LinkedHashSet<>();
+                rows.forEach(row -> seen.add(row.path("variables").toString()));
+                for (QueryBinding qb : derivedBindings) {
+                    ObjectNode vars = mapper.createObjectNode();
+                    qb.bindings().forEach((k, v) -> vars.put(k.startsWith("?") ? k.substring(1) : k, v));
+                    if (seen.add(vars.toString()) && rows.size() < maxResults) {
+                        ObjectNode row = rows.addObject();
+                        row.put("confidence", qb.confidence());
+                        row.put("heuristicEvidence", false);
+                        row.put("derived", true);
+                        row.set("variables", vars);
+                        row.set("displayVariables", vars.deepCopy());
+                    }
+                }
+                result.put("total", rows.size());
+                result.put("datalogMaterializedFacts", materializedCount);
             }
         }
-        result.put("total", rows.size());
-        result.put("datalogMaterializedFacts", kb.inferredStore().size());
-        return jsonSuccess("ask_graph_query: " + rows.size() + " binding(s)", result, mapper,
-                Map.of("backend", "project-local", "total", rows.size(),
-                        "datalogMaterializedFacts", kb.inferredStore().size()));
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("backend", "project-local");
+        meta.put("total", rows.size());
+        meta.put("datalogMaterializedFacts", materializedCount);
+        if (temporalQuery != null) {
+            List<TemporalQueryRebaser.TimelineEvent> timeline = TemporalQueryRebaser.extractTimelineFromGraph(graph);
+            TemporalQueryRebaser.RebasedQuery rebased = TemporalQueryRebaser.rebase(temporalQuery, timeline);
+            result.set("temporalRebase", rebased.toJson(mapper));
+            meta.put("temporalOffsetDetected", rebased.temporalOffsetDetected());
+            meta.put("temporalResolvedCompletely", rebased.resolvedCompletely());
+        }
+        return jsonSuccess("ask_graph_query: " + rows.size() + " binding(s)", result, mapper, meta);
     }
 
     // ── Retract (dryRun ATMS preview + mode=revise + JustificationIndex) ─────

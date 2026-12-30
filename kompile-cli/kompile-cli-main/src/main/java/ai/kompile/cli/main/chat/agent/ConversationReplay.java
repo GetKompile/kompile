@@ -25,7 +25,6 @@ import ai.kompile.cli.main.chat.config.TokenCountResult;
 import ai.kompile.cli.main.chat.config.ToolCallOutput;
 import ai.kompile.cli.main.chat.config.ToolCallResultInput;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
-import ai.kompile.cli.main.chat.config.DirectLlmClient;
 
 import ai.kompile.cli.main.chat.render.CompactionService;
 
@@ -38,9 +37,10 @@ import java.util.Map;
  * Protocol-correct envelope replay of a portable conversation projection into a
  * {@link DirectLlmClient} wire history. Extracted from
  * {@link DirectSubagentCompactor} so Tier-2 compaction and subagent resume share
- * one implementation: dangling tool calls are closed with synthetic cancellation
- * results so the wire stays valid, and SYSTEM summaries replay as the established
- * user/assistant acknowledgement pair.
+ * one implementation: dangling tool calls are closed with epistemic-honesty
+ * {@code outcome=unknown} interrupted notices (arXiv:2612.46686) so the wire stays
+ * valid without misleading models into repeating side effects, and SYSTEM summaries
+ * replay as the established user/assistant acknowledgement pair.
  */
 final class ConversationReplay {
 
@@ -107,13 +107,15 @@ final class ConversationReplay {
             index++;
         }
         if (!pendingCalls.isEmpty()) {
-            List<ToolCallResultInput> cancellations = new ArrayList<>();
+            List<ToolCallResultInput> interrupted = new ArrayList<>();
             for (CompactionService.ConversationEntry pending : pendingCalls.values()) {
-                cancellations.add(new ToolCallResultInput(
+                interrupted.add(new ToolCallResultInput(
                         pending.toolCallId, pending.toolName,
-                        "Tool call was cancelled before execution; no result was recorded.", true));
+                        InterruptedToolOutcomeFormatter.formatInterruptedUnknownOutcome(
+                                pending.toolName, pending.toolCallId, "conversation replay"),
+                        true));
             }
-            client.addReplayedToolResults(cancellations, modelOverride);
+            client.addReplayedToolResults(interrupted, modelOverride);
         }
     }
 }

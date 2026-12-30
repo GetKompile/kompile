@@ -2,6 +2,7 @@ import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, Input, NgZone,
 import { HttpClient, HttpContext } from '@angular/common/http';
 import { ActivatedRoute, Params, Router } from '@angular/router';
 import { BaseService } from '@shared/services/base.service';
+import { DesktopBridgeService } from '@shared/services/desktop-bridge.service';
 import { MainPanelNavigationService } from '@shared/services/main-panel-navigation.service';
 import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
@@ -1157,6 +1158,20 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   }
   openFolderDialog(startNewFolder = false): void {
     if (!this.enabled || this.saving) return;
+    if (!startNewFolder && this.desktopBridge?.isDesktop) {
+      void this.desktopBridge.pickDirectory({
+        title: 'Connect Project Directory',
+        defaultPath: this.directory.trim() || this.parentDirectory || undefined
+      }).then(selectedPath => {
+        if (typeof selectedPath === 'string' && selectedPath.trim()) {
+          this.zone.run(() => {
+            this.loadProjectFolder(selectedPath.trim());
+            this.cdr.markForCheck();
+          });
+        }
+      }).catch(() => undefined);
+      return;
+    }
     const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
       WorkspaceFolderDialogComponent,
       {
@@ -1193,6 +1208,20 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   }
   pickParentDirectory(): void {
     if (!this.enabled || this.saving) return;
+    if (this.desktopBridge?.isDesktop) {
+      void this.desktopBridge.pickDirectory({
+        title: 'Select Parent Directory',
+        defaultPath: this.parentDirectory.trim() || undefined
+      }).then(selectedPath => {
+        if (typeof selectedPath === 'string' && selectedPath.trim()) {
+          this.zone.run(() => {
+            this.parentDirectory = selectedPath.trim();
+            this.cdr.markForCheck();
+          });
+        }
+      }).catch(() => undefined);
+      return;
+    }
     const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
       WorkspaceFolderDialogComponent,
       {
@@ -1321,7 +1350,8 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private pendingDeepLink: Params | null = null;
   constructor(private http: HttpClient, private cdr: ChangeDetectorRef, private dialogs: MatDialog,
               private zone: NgZone, @Optional() private mainPanelNav?: MainPanelNavigationService,
-              @Optional() private route?: ActivatedRoute, @Optional() private router?: Router) { super(); }
+              @Optional() private route?: ActivatedRoute, @Optional() private router?: Router,
+              @Optional() private desktopBridge?: DesktopBridgeService) { super(); }
   ngOnInit(): void {
     if (this.route) {
       this.subscriptions.add(this.route.queryParams.subscribe(params => {

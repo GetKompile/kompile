@@ -28,6 +28,7 @@ import { MatDialog } from '@angular/material/dialog';
 
 import { AppInteropService } from '../../services/app-interop.service';
 import { ConfigService } from '../../services/config.service';
+import { DesktopBridgeService } from '../../services/desktop-bridge.service';
 import { siblingUrlForBrowser } from '../../services/service-endpoint-routing';
 import { FactSheetService } from '../../services/fact-sheet.service';
 import { DocumentService } from '../../services/document.service';
@@ -275,9 +276,21 @@ export class AppShellComponent implements OnInit, OnDestroy {
     }
   }
 
+  onExternalNavClick(event: MouseEvent, item: ShellNavItem): void {
+    if (!item.externalUrl || !this.desktopBridge?.isDesktop) {
+      return;
+    }
+    event.preventDefault();
+    void this.desktopBridge.openCompanionWindow(item.externalUrl, item.label);
+  }
+
   navigateFromMobileMore(route: string, externalUrl?: string, queryParams?: Record<string, string>): void {
     this.mainPanelNavigationService.setMobileChatsOpen?.(false);
     if (externalUrl) {
+      if (this.desktopBridge?.isDesktop) {
+        void this.desktopBridge.openCompanionWindow(externalUrl);
+        return;
+      }
       window.open(externalUrl, '_blank', 'noopener');
       return;
     }
@@ -335,7 +348,8 @@ export class AppShellComponent implements OnInit, OnDestroy {
     private themeService: ThemeService,
     private dialog: MatDialog,
     @Inject(DOCUMENT) private document: Document,
-    @Optional() private appInterop?: AppInteropService
+    @Optional() private appInterop?: AppInteropService,
+    @Optional() private desktopBridge?: DesktopBridgeService
   ) { }
 
   /** Narrowed window handle for tab hand-off. */
