@@ -512,78 +512,80 @@ struct PeerChatTranscriptSheet: View {
         NavigationStack {
             Group {
                 if let transcript = harnessVm.activePeerChat {
-                    VStack(spacing: 0) {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 10) {
-                                metadataHeader(transcript)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            metadataHeader(transcript)
 
-                                if let err = harnessVm.peerChatError, !err.isEmpty {
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(.red)
-                                        .padding(10)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(Color.red.opacity(0.1))
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                }
-
-                                if transcript.hasMore && transcript.nextBefore != nil {
-                                    Button {
-                                        Task { await harnessVm.loadOlderPeerChatTurns() }
-                                    } label: {
-                                        HStack {
-                                            Spacer()
-                                            if harnessVm.peerChatLoading {
-                                                ProgressView()
-                                            } else {
-                                                Text("Load older messages (\(transcript.startIndex) earlier)")
-                                                    .font(.caption.bold())
-                                            }
-                                            Spacer()
-                                        }
-                                        .padding(.vertical, 8)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .disabled(harnessVm.peerChatLoading)
-                                }
-
-                                if transcript.turns.isEmpty && !harnessVm.peerChatLoading {
-                                    Text("No messages recorded in this peer chat yet.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.vertical, 16)
-                                } else {
-                                    ForEach(transcript.turns) { turn in
-                                        PeerChatTurnRow(turn: turn)
-                                    }
-                                }
+                            if let err = harnessVm.peerChatError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.red.opacity(0.1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
                             }
-                            .padding(12)
-                        }
 
-                        Divider()
-                        HStack(spacing: 8) {
-                            TextField("Send follow-up to \(transcript.peer) session…", text: $replyText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                            if harnessVm.peerChatReplying {
-                                ProgressView()
-                            } else {
+                            if transcript.hasMore && transcript.nextBefore != nil {
                                 Button {
-                                    let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !text.isEmpty else { return }
-                                    replyText = ""
-                                    Task { await harnessVm.replyToActivePeerChat(prompt: text) }
+                                    Task { await harnessVm.loadOlderPeerChatTurns() }
                                 } label: {
-                                    Image(systemName: "arrow.up.circle.fill")
-                                        .font(.title2)
+                                    HStack {
+                                        Spacer()
+                                        if harnessVm.peerChatLoading {
+                                            ProgressView()
+                                        } else {
+                                            Text("Load older messages (\(transcript.startIndex) earlier)")
+                                                .font(.caption.bold())
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.vertical, 8)
                                 }
-                                .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .buttonStyle(.bordered)
+                                .disabled(harnessVm.peerChatLoading)
+                            }
+
+                            if transcript.turns.isEmpty && !harnessVm.peerChatLoading {
+                                Text("No messages recorded in this peer chat yet.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 16)
+                            } else {
+                                ForEach(transcript.turns) { turn in
+                                    PeerChatTurnRow(turn: turn)
+                                }
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemBackground))
+                        .padding(12)
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        VStack(spacing: 0) {
+                            Divider()
+                            HStack(spacing: 8) {
+                                TextField("Send follow-up to \(transcript.peer) session…", text: $replyText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                if harnessVm.peerChatReplying {
+                                    ProgressView()
+                                } else {
+                                    Button {
+                                        let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !text.isEmpty else { return }
+                                        replyText = ""
+                                        Task { await harnessVm.replyToActivePeerChat(prompt: text) }
+                                    } label: {
+                                        Image(systemName: "arrow.up.circle.fill")
+                                            .font(.title2)
+                                    }
+                                    .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.bar)
+                        }
                     }
                     .navigationTitle(transcript.title.isEmpty ? transcript.sessionId : transcript.title)
                     .navigationBarTitleDisplayMode(.inline)

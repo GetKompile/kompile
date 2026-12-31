@@ -396,6 +396,10 @@ final class HarnessViewModel: ObservableObject {
         turnStartedAt = nil
     }
 
+    func refreshSessions() async {
+        sessions = await gateway.listSessions()
+    }
+
     func createSession(title: String) async {
         if let created = await gateway.createSession(title: title) {
             sessions.insert(created, at: 0)

@@ -24,7 +24,8 @@ struct ChatView: View {
 
     // MARK: - Harness Sheets & Pickers
     @State private var showSessionConfig = false
-    @State private var showSessionsSheet = false
+    @State private var showChatSidebar = false
+    @State private var showPeerChatSheet = false
     @State private var showSessionInsights = false
     @State private var showAttachmentImporter = false
     @FocusState private var isInputFocused: Bool
@@ -38,67 +39,119 @@ struct ChatView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                harnessControlBar
+        ZStack(alignment: .leading) {
+            NavigationStack {
+                VStack(spacing: 0) {
+                    harnessControlBar
 
-                LocalModelLoadBannerView(
-                    sdxService: inferenceRouter.sdxService,
-                    isGenerating: isGenerating
-                )
+                    LocalModelLoadBannerView(
+                        sdxService: inferenceRouter.sdxService,
+                        isGenerating: isGenerating
+                    )
 
-                if graphReasoningService.isLoaded, let overview = graphReasoningService.overviewSummary {
-                    graphBannerView(overview: overview)
-                }
+                    if graphReasoningService.isLoaded, let overview = graphReasoningService.overviewSummary {
+                        graphBannerView(overview: overview)
+                    }
 
-                if harnessVm.activeConfig.isPeerRoute && harnessVm.activeConfig.model.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Pick a peer model (<peer>/<model>) before chatting via Kompile Peer.")
+                    if harnessVm.activeConfig.isPeerRoute && harnessVm.activeConfig.model.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Pick a peer model (<peer>/<model>) before chatting via Kompile Peer.")
+                                .font(.caption)
+                            Spacer()
+                            Button("Pick Model") {
+                                harnessVm.selectedTab = 3
+                            }
+                            .buttonStyle(.borderedProminent)
                             .font(.caption)
-                        Spacer()
-                        Button("Pick Model") {
-                            harnessVm.selectedTab = 3
                         }
-                        .buttonStyle(.borderedProminent)
-                        .font(.caption)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(0.12))
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.orange.opacity(0.12))
-                }
 
-                if let err = errorMessage ?? harnessVm.errorBanner {
-                    errorBannerView(message: err)
-                }
+                    if let err = errorMessage ?? harnessVm.errorBanner {
+                        errorBannerView(message: err)
+                    }
 
-                messageListView
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                composerBarView
-            }
-            .toolbar(isInputFocused ? .hidden : .visible, for: .tabBar)
-            .navigationTitle("Kompile Chat")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    routeBadgeView
+                    messageListView
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        clearHistory()
-                    } label: {
-                        Image(systemName: "trash")
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    composerBarView
+                }
+                .toolbar(isInputFocused ? .hidden : .visible, for: .tabBar)
+                .navigationTitle("Kompile Chat")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        HStack(spacing: 6) {
+                            Button {
+                                isInputFocused = false
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    showChatSidebar.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "sidebar.left")
+                            }
+                            .accessibilityLabel("Open chat sidebar")
+                            routeBadgeView
+                        }
                     }
-                    .disabled((messages.isEmpty && harnessVm.harnessMessages.isEmpty) || isGenerating || harnessVm.isStreamingTurn)
-                }
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("Done") {
-                        isInputFocused = false
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button {
+                            clearHistory()
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .disabled((messages.isEmpty && harnessVm.harnessMessages.isEmpty) || isGenerating || harnessVm.isStreamingTurn)
+                    }
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("Done") {
+                            isInputFocused = false
+                        }
                     }
                 }
+            }
+
+            if showChatSidebar {
+                Color.black.opacity(0.38)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            showChatSidebar = false
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(1)
+
+                ChatHistorySidebarView(
+                    isPresented: $showChatSidebar,
+                    onOpenPeerChat: { chat in
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            showChatSidebar = false
+                        }
+                        showPeerChatSheet = true
+                        Task { await harnessVm.openPeerChat(chat) }
+                    },
+                    onOpenPeersTab: {
+                        harnessVm.selectedTab = 3
+                    }
+                )
+                .frame(maxWidth: 320)
+                .shadow(color: .black.opacity(0.25), radius: 12, x: 4, y: 0)
+                .gesture(
+                    DragGesture(minimumDistance: 24).onEnded { value in
+                        if value.translation.width < -60 {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showChatSidebar = false
+                            }
+                        }
+                    }
+                )
+                .transition(.move(edge: .leading))
+                .zIndex(2)
             }
         }
         .onAppear {
@@ -107,8 +160,11 @@ struct ChatView: View {
         .sheet(isPresented: $showSessionConfig) {
             SessionConfigView()
         }
-        .sheet(isPresented: $showSessionsSheet) {
-            SessionsSheetView()
+        .sheet(isPresented: $showPeerChatSheet, onDismiss: {
+            harnessVm.closePeerChat()
+        }) {
+            PeerChatTranscriptSheet()
+                .environmentObject(harnessVm)
         }
         .sheet(isPresented: $showSessionInsights) {
             SessionInsightsSheet()
@@ -128,9 +184,12 @@ struct ChatView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Button {
-                    showSessionsSheet = true
+                    isInputFocused = false
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        showChatSidebar = true
+                    }
                 } label: {
-                    Label("Sessions", systemImage: "tray.full")
+                    Label("Chats (\(harnessVm.sessions.count))", systemImage: "sidebar.left")
                 }
                 .buttonStyle(.bordered)
 
@@ -888,97 +947,6 @@ private struct LocalLivePhaseCard: View {
     private static func formatElapsed(seconds: Int) -> String {
         if seconds < 60 { return "\(seconds)s" }
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-private struct SessionsSheetView: View {
-    @EnvironmentObject var harnessVm: HarnessViewModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var newTitle = ""
-    @State private var renameTitle = ""
-    @State private var renameTargetId: String?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("New Session") {
-                    HStack {
-                        TextField("Session title", text: $newTitle)
-                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .layoutPriority(1)
-                        Button("Create") {
-                            let t = newTitle.isEmpty ? "Mobile Session" : newTitle
-                            newTitle = ""
-                            Task { await harnessVm.createSession(title: t) }
-                        }
-                    }
-                    Button {
-                        dismiss()
-                        harnessVm.selectedTab = 3
-                    } label: {
-                        Label("Browse Peer Chats & Models", systemImage: "network")
-                    }
-                }
-
-                Section("Sessions") {
-                    ForEach(harnessVm.sessions) { session in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(session.title).font(.headline)
-                                Spacer()
-                                if session.id == harnessVm.activeSessionId {
-                                    Text("Active").font(.caption.bold()).foregroundStyle(.green)
-                                }
-                            }
-                            Text("\(session.messageCount) messages • \(session.updatedAt)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
-                                Button("Open") {
-                                    Task {
-                                        await harnessVm.selectSession(session.id)
-                                        dismiss()
-                                    }
-                                }
-                                Button("Rename") {
-                                    renameTargetId = session.id
-                                    renameTitle = session.title
-                                }
-                                Button("Clear Ctx") {
-                                    Task { await harnessVm.clearSessionContext(sessionId: session.id) }
-                                }
-                                Button("Delete", role: .destructive) {
-                                    Task { await harnessVm.deleteSession(sessionId: session.id) }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .font(.caption)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-
-                if let targetId = renameTargetId {
-                    Section("Rename Session") {
-                        TextField("New title", text: $renameTitle)
-                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                        Button("Save Name") {
-                            let t = renameTitle
-                            renameTargetId = nil
-                            Task { await harnessVm.renameSession(sessionId: targetId, title: t) }
-                        }
-                    }
-                }
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .navigationTitle("Chat Sessions")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
     }
 }
 

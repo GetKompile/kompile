@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -56,20 +57,24 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -324,11 +329,21 @@ fun ChatScreen(
     val harnessStreaming by (harnessVm?.streamingState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
     val harnessError by (harnessVm?.errorBanner ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
     val harnessSessions by (harnessVm?.sessions ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessActiveSessionId by (harnessVm?.activeSessionId ?: remember { kotlinx.coroutines.flow.MutableStateFlow("default") }).collectAsState()
+    val harnessPeers by (harnessVm?.peers ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessPeerChats by (harnessVm?.peerChats ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessPeerChatsLoading by (harnessVm?.peerChatsLoading ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    val harnessPeerChatsErrors by (harnessVm?.peerChatsErrors ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessActivePeerChat by (harnessVm?.activePeerChat ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
+    val harnessPeerChatLoading by (harnessVm?.peerChatLoading ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    val harnessPeerChatResuming by (harnessVm?.peerChatResuming ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    val harnessPeerChatReplying by (harnessVm?.peerChatReplying ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    val harnessPeerChatError by (harnessVm?.peerChatError ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
     val harnessSlashCommands by (harnessVm?.slashCommands ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     val harnessSessionState by (harnessVm?.sessionState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessSessionStateUi()) }).collectAsState()
     val harnessContextBudget by (harnessVm?.contextBudget ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessContextBudgetUi()) }).collectAsState()
     val harnessAttachments by (harnessVm?.pendingAttachments ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
-    var showSessionsDialog by remember { mutableStateOf(false) }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     var showSessionConfigDialog by remember { mutableStateOf(false) }
     var showSessionInsightsDialog by remember { mutableStateOf(false) }
 
@@ -500,6 +515,71 @@ fun ChatScreen(
         if (target > 0) listState.animateScrollToItem(target - 1)
     }
 
+    // Refresh local sessions and peer chats automatically whenever the chat sidebar opens.
+    LaunchedEffect(drawerState.isOpen, harnessVm) {
+        if (drawerState.isOpen && harnessVm != null) {
+            harnessVm.refreshSessions()
+            if (harnessPeers.isNotEmpty() && harnessPeerChats.isEmpty() && !harnessPeerChatsLoading) {
+                harnessVm.loadPeerChats("all")
+            }
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = harnessVm != null,
+        drawerContent = {
+            if (harnessVm != null) {
+                ModalDrawerSheet(
+                    modifier = Modifier.widthIn(min = 280.dp, max = 336.dp),
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                ) {
+                    ChatHistorySidebar(
+                        sessions = harnessSessions,
+                        activeSessionId = harnessActiveSessionId,
+                        peers = harnessPeers,
+                        peerChats = harnessPeerChats,
+                        peerChatsLoading = harnessPeerChatsLoading,
+                        peerChatsErrors = harnessPeerChatsErrors,
+                        onNewChat = {
+                            harnessVm.newSession()
+                            scope.launch { drawerState.close() }
+                        },
+                        onSelectSession = { sessionId ->
+                            harnessVm.openSession(sessionId)
+                            scope.launch { drawerState.close() }
+                        },
+                        onRenameSession = { sessionId, title ->
+                            harnessVm.renameSession(sessionId, title)
+                        },
+                        onClearSessionContext = { sessionId ->
+                            harnessVm.clearSessionContext(sessionId)
+                        },
+                        onDeleteSession = { sessionId ->
+                            harnessVm.deleteSession(sessionId)
+                        },
+                        onSelectPeerChat = { chat ->
+                            scope.launch { drawerState.close() }
+                            harnessVm.openPeerChat(chat.peer, chat.sessionId, chat.source)
+                        },
+                        onRefreshAll = { peerFilter ->
+                            harnessVm.refreshSessions()
+                            if (harnessPeers.isNotEmpty()) {
+                                harnessVm.loadPeerChats(peerFilter.ifBlank { "all" })
+                            }
+                        },
+                        onOpenPeersScreen = {
+                            scope.launch { drawerState.close() }
+                            onOpenPeers()
+                        },
+                        onClose = {
+                            scope.launch { drawerState.close() }
+                        },
+                    )
+                }
+            }
+        },
+    ) {
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
@@ -544,7 +624,7 @@ fun ChatScreen(
             }
         },
         topBar = {
-            CenterAlignedTopAppBar(
+            TopAppBar(
                 title = {
                     // Brand lockup mirrors the kompile-app-main header: mark + wordmark.
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -552,13 +632,15 @@ fun ChatScreen(
                             painter = painterResource(id = R.drawable.kompile_logo),
                             contentDescription = stringResource(R.string.brand_logo_description),
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(30.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                         Spacer(Modifier.width(8.dp))
                         Column {
                             Text(
                                 text = "Kompile Chat",
-                                style = MaterialTheme.typography.titleMedium
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             // Route badge names the exact device backend even before a model loads.
                             RouteBadge(
@@ -569,7 +651,16 @@ fun ChatScreen(
                         }
                     }
                 },
-                navigationIcon = {},
+                navigationIcon = {
+                    if (harnessVm != null) {
+                        IconButton(
+                            onClick = { scope.launch { drawerState.open() } },
+                            modifier = Modifier.testTag("open_chat_sidebar_button"),
+                        ) {
+                            Icon(Icons.Default.Menu, contentDescription = "Open chat sidebar")
+                        }
+                    }
+                },
                 actions = {
                     IconButton(
                         onClick = copyTranscript,
@@ -577,18 +668,14 @@ fun ChatScreen(
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy transcript")
                     }
-                    OutlinedButton(
+                    IconButton(
                         onClick = copyDebugTranscript,
                         modifier = Modifier.testTag("copy_debug_log_button"),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                     ) {
                         Icon(
                             Icons.Default.Build,
                             contentDescription = "Copy debug log",
-                            modifier = Modifier.size(16.dp)
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Debug log", maxLines = 1)
                     }
                     IconButton(
                         onClick = shareDebugTranscript,
@@ -610,7 +697,7 @@ fun ChatScreen(
                         Icon(Icons.Default.Settings, contentDescription = "Settings")
                     }
                 },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface
                 )
             )
@@ -695,18 +782,15 @@ fun ChatScreen(
                             )
                         }
                     }
-                    if (useHarnessRoute) {
-                        item {
-                            OutlinedButton(
-                                onClick = {
-                                    harnessVm.refreshSessions()
-                                    showSessionsDialog = true
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            ) {
-                                Text("Sessions (${harnessSessions.size})", style = MaterialTheme.typography.labelMedium)
-                            }
+                    item {
+                        OutlinedButton(
+                            onClick = { scope.launch { drawerState.open() } },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text("Chats (${harnessSessions.size})", style = MaterialTheme.typography.labelMedium)
                         }
+                    }
+                    if (useHarnessRoute) {
                         item {
                             OutlinedButton(
                                 onClick = { harnessVm.compactSession() },
@@ -903,6 +987,7 @@ fun ChatScreen(
             }
         }
     }
+    } // ModalNavigationDrawer
 
     if (showSessionConfigDialog && harnessVm != null) {
         SessionConfigDialog(
@@ -918,85 +1003,25 @@ fun ChatScreen(
         )
     }
 
-    if (showSessionsDialog && harnessVm != null) {
-        var renameTitle by remember { mutableStateOf("") }
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { showSessionsDialog = false },
-            title = { Text("Saved Conversations") },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .imePadding(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                harnessVm.newSession()
-                                showSessionsDialog = false
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("+ New") }
-                        OutlinedButton(
-                            onClick = { harnessVm.clearSessionContext() },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Clear Ctx") }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            showSessionsDialog = false
-                            onOpenPeers()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Browse Peer Chats & Models") }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = renameTitle,
-                            onValueChange = { renameTitle = it },
-                            label = { Text("Rename current") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 56.dp),
-                        )
-                        TextButton(onClick = {
-                            if (renameTitle.isNotBlank()) {
-                                harnessVm.renameSession(harnessVm.activeSessionId.value, renameTitle)
-                                renameTitle = ""
-                            }
-                        }) { Text("Save") }
-                    }
-                    if (harnessSessions.isEmpty()) {
-                        Text("No saved conversations yet.", style = MaterialTheme.typography.bodySmall)
-                    } else {
-                        harnessSessions.take(15).forEach { s ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                TextButton(
-                                    onClick = {
-                                        harnessVm.openSession(s.id)
-                                        showSessionsDialog = false
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text("${s.title} (${s.agent.ifBlank { "chat" }})", maxLines = 1)
-                                }
-                                TextButton(onClick = { harnessVm.deleteSession(s.id) }) {
-                                    Text("Delete")
-                                }
-                            }
-                        }
-                    }
-                }
+    if (harnessVm != null && harnessActivePeerChat != null) {
+        val transcript = harnessActivePeerChat!!
+        PeerChatTranscriptDialog(
+            transcript = transcript,
+            loading = harnessPeerChatLoading,
+            resuming = harnessPeerChatResuming,
+            replying = harnessPeerChatReplying,
+            error = harnessPeerChatError,
+            onRefresh = { harnessVm.refreshActivePeerChat() },
+            onLoadOlder = { harnessVm.loadOlderPeerChatTurns() },
+            onContinueInChat = {
+                harnessVm.resumePeerChat(
+                    peerName = transcript.peer,
+                    sessionId = transcript.sessionId,
+                    source = transcript.source,
+                )
             },
-            confirmButton = {
-                TextButton(onClick = { showSessionsDialog = false }) { Text("Close") }
-            },
+            onSendReply = { text -> harnessVm.replyToActivePeerChat(text) },
+            onDismiss = { harnessVm.closePeerChat() },
         )
     }
 }

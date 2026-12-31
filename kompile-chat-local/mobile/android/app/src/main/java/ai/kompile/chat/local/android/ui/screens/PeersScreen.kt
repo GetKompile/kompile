@@ -936,7 +936,7 @@ private fun PeerChatSummaryCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PeerChatTranscriptDialog(
+internal fun PeerChatTranscriptDialog(
     transcript: HarnessPeerChatTranscriptUi,
     loading: Boolean,
     resuming: Boolean,
@@ -952,9 +952,14 @@ private fun PeerChatTranscriptDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 TopAppBar(
                     title = {
