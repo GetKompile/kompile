@@ -502,15 +502,24 @@ jobs:
 
           spec_path = ios_root / "project.yml"
           text = spec_path.read_text(encoding="utf-8")
-          deps_block = ["    dependencies:"]
-          for name in xcframeworks:
-              deps_block.append(f"      - framework: Frameworks/{name}")
-              deps_block.append("        embed: true")
-              deps_block.append("        link: true")
+          pkg_anchor = "      - package: MarkdownUI"
           anchor = "    # Optional xcframeworks"
-          if anchor not in text:
-              raise SystemExit("Could not locate optional xcframeworks anchor in project.yml")
-          text = text.replace(anchor, "\n".join(deps_block) + "\n\n" + anchor, 1)
+          if pkg_anchor in text:
+              app_deps = [pkg_anchor]
+              for name in xcframeworks:
+                  app_deps.append(f"      - framework: Frameworks/{name}")
+                  app_deps.append("        embed: true")
+                  app_deps.append("        link: true")
+              text = text.replace(pkg_anchor, "\n".join(app_deps), 1)
+          elif anchor in text:
+              deps_block = ["    dependencies:"]
+              for name in xcframeworks:
+                  deps_block.append(f"      - framework: Frameworks/{name}")
+                  deps_block.append("        embed: true")
+                  deps_block.append("        link: true")
+              text = text.replace(anchor, "\n".join(deps_block) + "\n\n" + anchor, 1)
+          else:
+              raise SystemExit("Could not locate dependencies anchor in project.yml")
 
           test_anchor = "      - target: KompileChatLocal"
           if test_anchor not in text:

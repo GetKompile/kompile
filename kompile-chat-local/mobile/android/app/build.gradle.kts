@@ -432,6 +432,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.animation:animation")
 
+    // ── CommonMark / GFM Markdown renderer (JetBrains markdown AST + syntax highlighting) ──
+    implementation("com.mikepenz:multiplatform-markdown-renderer-m3:0.28.0")
+    implementation("com.mikepenz:multiplatform-markdown-renderer-code:0.28.0")
+
     // ── Activity / Lifecycle ──────────────────────────────────────────────────
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")

@@ -35,6 +35,11 @@ settings:
     SDX_TARGET_PROFILE: ios-arm64-metal
     DEVELOPMENT_TEAM: ""   # <-- fill in your Apple Team ID
 
+packages:
+  MarkdownUI:
+    url: https://github.com/gonzalezreal/swift-markdown-ui
+    from: 2.4.1
+
 targets:
   KompileChatLocal:
     type: application
@@ -48,6 +53,8 @@ targets:
       - path: KompileChatLocal/Resources
         excludes:
           - "**/.gitkeep"
+    dependencies:
+      - package: MarkdownUI
     # Optional xcframeworks — add ONLY when the artifacts exist.
     # Uncomment each block after dropping the xcframework into Frameworks/
     # and re-running `xcodegen generate`.
