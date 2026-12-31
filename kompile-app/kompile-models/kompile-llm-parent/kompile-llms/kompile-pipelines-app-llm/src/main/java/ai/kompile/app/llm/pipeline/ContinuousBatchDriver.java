@@ -52,6 +52,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -150,6 +151,7 @@ public final class ContinuousBatchDriver implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicInteger expectedEngineRequestId = new AtomicInteger(1);
     private final AtomicLong preDispatchCancelled = new AtomicLong(0L);
+    private final long idleCoalesceNanos;
     private final Thread loopThread;
 
     public ContinuousBatchDriver(
@@ -162,9 +164,29 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         this.tokenizer = tokenizer;
         this.deviceBinder = deviceBinder;
         this.postDrainHook = postDrainHook;
+        this.idleCoalesceNanos = resolveIdleCoalesceNanos(engine);
         this.loopThread = new Thread(this::runLoop, threadName == null ? "kompile-continuous-batch" : threadName);
         this.loopThread.setDaemon(true);
         this.loopThread.start();
+    }
+
+    private static long resolveIdleCoalesceNanos(ContinuousBatchEngine engine) {
+        String prop = System.getProperty("kompile.local.serving.batchCoalesceMs");
+        if (prop != null && !prop.isBlank()) {
+            try {
+                long ms = Long.parseLong(prop.trim());
+                return ms > 0L ? TimeUnit.MILLISECONDS.toNanos(ms) : 0L;
+            } catch (NumberFormatException ignored) {
+                // Fall back to backend-aware default below.
+            }
+        }
+        // On self-managed hybrid slab backends (no paged KV pools) with maxStreams > 1, a brief
+        // 5 ms coalesce window on idle->active wakeups lets concurrently arriving HTTP/SSE bursts
+        // enter Tick 1 together at lane 0 instead of staggering into mismatched decode positions.
+        if (engine.getConfig().getMaxStreams() > 1 && engine.getLayerKvCacheCount() == 0) {
+            return TimeUnit.MILLISECONDS.toNanos(5L);
+        }
+        return 0L;
     }
 
     public ContinuousBatchEngine engine() {
@@ -774,6 +796,18 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         try {
             while (!closed.get() && pendingQueue.isEmpty() && !engine.getScheduler().hasWork()) {
                 wakeCondition.awaitUninterruptibly();
+            }
+            if (!closed.get() && idleCoalesceNanos > 0L && !engine.getScheduler().hasWork()) {
+                int targetBatch = Math.max(2, engine.getConfig().getMaxStreams());
+                long remaining = idleCoalesceNanos;
+                while (!closed.get() && remaining > 0L && pendingQueue.size() < targetBatch) {
+                    try {
+                        remaining = wakeCondition.awaitNanos(remaining);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
             }
         } finally {
             wakeLock.unlock();
