@@ -643,4 +643,113 @@ class HeadlessPassthroughRunnerTest {
         assertEquals(1, resumedTitles.size());
         assertEquals("Fix authentication fast", resumedTitles.get(0).text());
     }
+
+    @Test void persistentWorkerReusesOneRunnerAcrossTurnsAndCancelsWithoutClosing() throws Exception {
+        var created = new AtomicInteger();
+        var injected = new AtomicInteger();
+        var cleaned = new AtomicInteger();
+        var cancelled = new AtomicInteger();
+        var turnCount = new AtomicInteger();
+        var cancelTurnEntered = new java.util.concurrent.CountDownLatch(1);
+        var cancelTurnReleased = new java.util.concurrent.CountDownLatch(1);
+
+        SubprocessAgentRunner persistentStub = new SubprocessAgentRunner("agy", directory.toString(),
+                false, false, null, 0, null, null, null) {
+            @Override public void injectMcpTools() { injected.incrementAndGet(); }
+            @Override public void cleanup() { cleaned.incrementAndGet(); }
+            @Override public void cancelHeadless() {
+                cancelled.incrementAndGet();
+                cancelTurnReleased.countDown();
+            }
+            @Override public void restoreNativeSession(String id) { }
+            @Override public NativeResult runHeadless(String prompt, long timeout,
+                                                      Consumer<PassthroughStreamParser.PassthroughEvent> events) {
+                int n = turnCount.incrementAndGet();
+                events.accept(new PassthroughStreamParser.SessionInit("agy-native-1"));
+                if ("cancel-me".equals(prompt)) {
+                    cancelTurnEntered.countDown();
+                    try { cancelTurnReleased.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    return new NativeResult(130, "cancelled", "agy-native-1");
+                }
+                events.accept(new PassthroughStreamParser.TextChunk("reply-" + n + ":" + prompt));
+                return new NativeResult(0, null, "agy-native-1");
+            }
+        };
+
+        var runner = new HeadlessPassthroughRunner(directory.resolve("native"), (framework, cwd, cfg, skip) -> {
+            created.incrementAndGet();
+            return persistentStub;
+        }, new ChatWorkspaceStore(directory.resolve("workspace.json")), routed -> null, (f, t, c) -> "agy-native-1");
+
+        String session = UUID.randomUUID().toString();
+        var inPipe = new java.io.PipedOutputStream();
+        var workerIn = new java.io.PipedInputStream(inPipe);
+        var outPipe = new java.io.PipedOutputStream();
+        var workerOut = new java.io.PipedInputStream(outPipe);
+        var errOut = new java.io.ByteArrayOutputStream();
+
+        HeadlessAgentRunner.Options baseOpts = new HeadlessAgentRunner.Options(
+                "", session, false, "agy", null, HeadlessAgentRunner.OutputMode.JSON,
+                directory, 10_000, null, null, null, null, config("agy"),
+                null, false, false, null, true);
+
+        var workerDone = java.util.concurrent.CompletableFuture.supplyAsync(() -> runner.runWorker(
+                baseOpts, workerIn,
+                new java.io.PrintStream(outPipe, true, java.nio.charset.StandardCharsets.UTF_8),
+                new java.io.PrintStream(errOut, true, java.nio.charset.StandardCharsets.UTF_8)));
+
+        var reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                workerOut, java.nio.charset.StandardCharsets.UTF_8));
+        String readyLine = reader.readLine();
+        assertNotNull(readyLine);
+        assertTrue(readyLine.contains("\"type\":\"worker_ready\""), readyLine);
+
+        // Turn 1
+        inPipe.write(("{\"version\":1,\"action\":\"turn\",\"rawInput\":\"one\",\"sessionId\":\"" + session + "\"}\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        String t1Result = null;
+        for (String line; (line = reader.readLine()) != null; ) {
+            if (line.contains("\"type\":\"result\"")) { t1Result = line; break; }
+        }
+        assertNotNull(t1Result);
+        assertTrue(t1Result.contains("reply-1:one"), t1Result);
+        assertEquals(0, cleaned.get(), "worker must NOT call cleanup() between turns");
+
+        // Turn 2: cancelled mid-flight cooperatively
+        inPipe.write(("{\"version\":1,\"action\":\"turn\",\"rawInput\":\"cancel-me\",\"sessionId\":\"" + session + "\"}\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        assertTrue(cancelTurnEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        inPipe.write("{\"version\":1,\"action\":\"cancel\"}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        String cancelTerminal = null;
+        for (String line; (line = reader.readLine()) != null; ) {
+            if (line.contains("\"type\":\"error\"")) { cancelTerminal = line; break; }
+        }
+        assertNotNull(cancelTerminal);
+        assertEquals(0, cleaned.get(), "cooperative cancel must NOT destroy the runner");
+
+        // Turn 3: still reuses the exact same runner!
+        inPipe.write(("{\"version\":1,\"action\":\"turn\",\"rawInput\":\"three\",\"sessionId\":\"" + session + "\"}\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        String t3Result = null;
+        for (String line; (line = reader.readLine()) != null; ) {
+            if (line.contains("\"type\":\"result\"")) { t3Result = line; break; }
+        }
+        assertNotNull(t3Result);
+        assertTrue(t3Result.contains("reply-3:three"), t3Result);
+
+        assertEquals(1, created.get(), "all 3 turns must share one SubprocessAgentRunner");
+        assertEquals(1, injected.get(), "MCP tools must be injected once for the worker lifetime");
+        assertEquals(0, cleaned.get(), "cleanup() must wait until worker shutdown");
+
+        inPipe.write("{\"version\":1,\"action\":\"close\"}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        inPipe.close();
+        assertEquals(0, workerDone.get(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(1, cleaned.get(), "cleanup() must run once when the worker exits");
+    }
 }

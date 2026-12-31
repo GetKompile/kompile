@@ -111,26 +111,40 @@ class AgyNativeToolGuardTest {
             assertEquals("deny", decision.path("decision").asText());
             assertEquals(AgyNativeToolGuard.reason(tool), decision.path("reason").asText());
 
-            if (("read_file".equals(tool) || "view_file".equals(tool))
-                    && !System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
+            if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
                 Path agentsDir = workspace.resolve(".agents");
-                // Text/code reads remain denied.
-                String deniedText = runHook(agentsDir, command, null,
-                        "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"/repo/src/App.java\"}}}");
-                assertEquals(AgyNativeToolGuard.reason(tool), json.readTree(deniedText).path("reason").asText());
-                String deniedSvg = runHook(agentsDir, command, null,
-                        "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"/repo/logo.svg\"}}}");
-                assertEquals("deny", json.readTree(deniedSvg).path("decision").asText());
-                // Binary media/screenshots are allowed so agy can view computer/browser/phone screenshots.
-                for (String mediaPath : List.of(
-                        "/home/u/.kompile/tmp/kompile-desktop-123.png",
-                        "/home/u/.gemini/antigravity-cli/brain/123/.system_generated/steps/9/media_0.jpg",
-                        "/repo/assets/diagram.webp",
-                        "/repo/docs/spec.pdf",
-                        "/repo/demo.mp4")) {
-                    assertEquals("", runHook(agentsDir, command, null,
-                            "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"" + mediaPath + "\"}}}"),
-                            tool + " should allow binary media: " + mediaPath);
+                Path readyMarker = home.resolve("kompile-tools.ready");
+                Files.deleteIfExists(readyMarker);
+                String samplePayload = ("read_file".equals(tool) || "view_file".equals(tool))
+                        ? "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"/repo/src/App.java\"}}}"
+                        : "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{}}}";
+
+                // Without KOMPILE_MCP_TOOLS_READY_FILE (e.g., standalone Antigravity Desktop or
+                // failed kompile mcp-stdio), the hook must pass through instead of bricking agy.
+                assertEquals("", runHook(agentsDir, command, null, null, samplePayload),
+                        tool + " must not block when KOMPILE_MCP_TOOLS_READY_FILE is unset");
+                assertEquals("", runHook(agentsDir, command, null, readyMarker, samplePayload),
+                        tool + " must not block when KOMPILE_MCP_TOOLS_READY_FILE does not exist yet");
+
+                Files.writeString(readyMarker, "1234", StandardCharsets.UTF_8);
+                String denied = runHook(agentsDir, command, null, readyMarker, samplePayload);
+                assertEquals(AgyNativeToolGuard.reason(tool), json.readTree(denied).path("reason").asText());
+
+                if ("read_file".equals(tool) || "view_file".equals(tool)) {
+                    String deniedSvg = runHook(agentsDir, command, null, readyMarker,
+                            "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"/repo/logo.svg\"}}}");
+                    assertEquals("deny", json.readTree(deniedSvg).path("decision").asText());
+                    // Binary media/screenshots are allowed so agy can view computer/browser/phone screenshots.
+                    for (String mediaPath : List.of(
+                            "/home/u/.kompile/tmp/kompile-desktop-123.png",
+                            "/home/u/.gemini/antigravity-cli/brain/123/.system_generated/steps/9/media_0.jpg",
+                            "/repo/assets/diagram.webp",
+                            "/repo/docs/spec.pdf",
+                            "/repo/demo.mp4")) {
+                        assertEquals("", runHook(agentsDir, command, null, readyMarker,
+                                "{\"toolCall\":{\"name\":\"" + tool + "\",\"arguments\":{\"Path\":\"" + mediaPath + "\"}}}"),
+                                tool + " should allow binary media: " + mediaPath);
+                    }
                 }
             }
         }
@@ -223,6 +237,12 @@ class AgyNativeToolGuardTest {
             return;
         }
         String command = brainEntries.get(0).path("hooks").get(0).path("command").asText();
+        Path readyMarker = home.resolve("brain-tools.ready");
+        Files.deleteIfExists(readyMarker);
+        // Without Kompile tools ready, brain-guard must not block standalone Antigravity Desktop.
+        assertEquals("", runHook(agentsDir, command, null, null,
+                "{\"toolCall\":{\"name\":\"read_file\",\"arguments\":{\"Path\":\"~/.gemini/antigravity/brain/123/plan.md\"}}}"));
+        Files.writeString(readyMarker, "1234", StandardCharsets.UTF_8);
 
         for (String blockedPayload : List.of(
                 "{\"toolCall\":{\"name\":\"mcp_kompile_read\",\"arguments\":{\"file_path\":\"/home/u/.gemini/antigravity-cli/brain/123/notes.md\"}}}",
@@ -234,7 +254,7 @@ class AgyNativeToolGuardTest {
                 "{\"toolCall\":{\"name\":\"read_resource\",\"arguments\":{\"Uri\":\"file:///home/u/.gemini/antigravity-cli/brain/123/out.txt\"}}}",
                 "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"read_batch\",\"Arguments\":{\"files\":[\"a.txt\",\"/home/u/.gemini/antigravity-cli/brain/123/notes.md\"]}}}}",
                 "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"grep_batch\",\"Arguments\":{\"queries\":[{\"pattern\":\"x\",\"path\":\"~/.gemini/antigravity-cli/brain\"}]}}}}")) {
-            String out = runHook(agentsDir, command, null, blockedPayload);
+            String out = runHook(agentsDir, command, null, readyMarker, blockedPayload);
             assertFalse(out.isBlank(), "expected deny for " + blockedPayload);
             JsonNode denied = json.readTree(out);
             assertEquals("deny", denied.path("decision").asText(), out);
@@ -252,17 +272,26 @@ class AgyNativeToolGuardTest {
                 "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"transcript_search\",\"Arguments\":{\"query\":\"antigravity-cli/brain\"}}}}",
                 "{\"toolCall\":{\"name\":\"read_file\",\"arguments\":{\"Path\":\"/home/u/.gemini/antigravity-cli/brain/123/.system_generated/steps/327/media_0.jpg\"}}}",
                 "{\"toolCall\":{\"name\":\"view_file\",\"arguments\":{\"AbsolutePath\":\"/home/u/.gemini/antigravity/brain/abc/.system_generated/steps/12/media_1.png\"}}}")) {
-            assertEquals("", runHook(agentsDir, command, null, allowedPayload), allowedPayload);
+            assertEquals("", runHook(agentsDir, command, null, readyMarker, allowedPayload), allowedPayload);
         }
         assertFalse(Files.readString(agentsDir.resolve("deny-brain-guard.json")).isBlank());
     }
 
     private static String runHook(Path agentsDir, String command, Path gateFile, String stdin) throws Exception {
+        return runHook(agentsDir, command, gateFile, null, stdin);
+    }
+
+    private static String runHook(Path agentsDir, String command, Path gateFile, Path toolsReadyFile, String stdin)
+            throws Exception {
         ProcessBuilder pb = new ProcessBuilder("/bin/sh", "-c", command);
         pb.directory(agentsDir.toFile());
         pb.environment().remove(AgyNativeToolGuard.MEMORY_GATE_ENV);
+        pb.environment().remove(McpToolsReady.ENV);
         if (gateFile != null) {
             pb.environment().put(AgyNativeToolGuard.MEMORY_GATE_ENV, gateFile.toString());
+        }
+        if (toolsReadyFile != null) {
+            pb.environment().put(McpToolsReady.ENV, toolsReadyFile.toString());
         }
         Process process = pb.start();
         try (OutputStream out = process.getOutputStream()) {

@@ -200,6 +200,12 @@ public class McpToolInjection {
     /** This JVM's leases on shared settings files, by registry key, newest last. */
     private static final Map<Path, Deque<Lease>> HELD_LEASES = new HashMap<>();
 
+    /**
+     * Secondary Antigravity Desktop {@code mcp_config.json} leases paired with each primary
+     * {@code ~/.gemini/config/mcp_config.json} injection so {@link #removeTools(Path)} releases both.
+     */
+    private static final Map<Path, Deque<Path>> AGY_PAIRED_DESKTOP_LEASES = new HashMap<>();
+
     private static final AtomicBoolean LEASE_HOOK_REGISTERED = new AtomicBoolean();
 
     /** Whether the installed Qwen Code takes {@code --mcp-config}; null until probed. Tests pin it. */
@@ -430,7 +436,7 @@ public class McpToolInjection {
             return;
         }
         applyKompileTmp(environment);
-        if (isAgyMcpConfig(injectedSettingsFile)) {
+        if (isAgyMcpConfig(injectedSettingsFile, environment)) {
             applyAgyServerEnvironment(environment, agyServerEnvironment(null));
             return;
         }
@@ -696,7 +702,17 @@ public class McpToolInjection {
             return;
         }
         try {
-            if (releaseSharedSettings(settingsFile)) {
+            Path pairedDesktop = pollPairedAgyDesktopLease(settingsFile);
+            boolean released = releaseSharedSettings(settingsFile);
+            if (pairedDesktop != null) {
+                try {
+                    releaseSharedSettings(pairedDesktop);
+                } catch (IOException e) {
+                    McpDiagnostics.log("[MCP] Warning: Could not restore Antigravity Desktop settings "
+                            + pairedDesktop + ": " + e.getMessage());
+                }
+            }
+            if (released) {
                 return;
             }
             if (!McpConfigStore.PROJECT_CONFIG_FILE.equals(String.valueOf(settingsFile.getFileName()))) {
@@ -1601,13 +1617,73 @@ public class McpToolInjection {
      * Antigravity reads its MCP servers from the user-wide
      * {@code ~/.gemini/config/mcp_config.json}, which every project and every live agy shares:
      * over ACP it reads no {@code .agents/mcp_config.json} of its working directory or of an
-     * added one (agy 1.5.18, verified live). So the Kompile server written there is the same for
-     * every session ({@link #writeAgyConfig}), and each agy launch makes it its own: agy starts
-     * a stdio server in agy's working directory with agy's environment, where the launch puts
-     * the transcript and workflow identity ({@link #agyServerEnvironment}).
+     * added one (agy 1.5.18, verified live). When Antigravity Desktop is also installed
+     * ({@code ~/.gemini/antigravity} exists), Kompile injects the same constant entry into
+     * {@code ~/.gemini/antigravity/mcp_config.json} as well so a running Antigravity Desktop
+     * process (and any Desktop-scoped resume) sees Kompile's MCP tools too.
      */
     private static Path injectForAgy(McpToolInjectionSupport.CliLauncher launcher) throws IOException {
-        return acquireSharedSettings(agyMcpConfig(), settingsFile -> writeAgyConfig(settingsFile, launcher));
+        Path primary = acquireSharedSettings(agyMcpConfig(), settingsFile -> writeAgyConfig(settingsFile, launcher));
+        Path desktopConfig = agyDesktopMcpConfig();
+        if (Files.isDirectory(desktopConfig.getParent())) {
+            try {
+                Path injectedDesktop = acquireSharedSettings(desktopConfig,
+                        settingsFile -> writeAgyConfig(settingsFile, launcher));
+                recordPairedAgyDesktopLease(primary, injectedDesktop);
+            } catch (IOException e) {
+                McpDiagnostics.log("[MCP] Warning: Could not inject Antigravity Desktop MCP config "
+                        + desktopConfig + ": " + e.getMessage());
+            }
+        }
+        return primary;
+    }
+
+    /**
+     * Inject Kompile's stdio MCP server into an Antigravity app-data directory's
+     * {@code mcp_config.json} (for example {@code ~/.gemini/antigravity/mcp_config.json} when
+     * resuming an Antigravity Desktop session with {@code --app-data-dir antigravity}).
+     * Returns the injected path (to pass to {@link #removeTools(Path)} on cleanup), or null
+     * when {@code appDataDir} is blank/CLI-default or no CLI launcher is installed.
+     */
+    public static Path injectAgyAppDataDir(String appDataDir) throws IOException {
+        return injectAgyAppDataDir(appDataDir, null);
+    }
+
+    /**
+     * {@link #injectAgyAppDataDir(String)} resolving {@code GEMINI_HOME} from {@code environment}
+     * overlaid over this process's environment.
+     */
+    public static Path injectAgyAppDataDir(String appDataDir, Map<String, String> environment) throws IOException {
+        if (appDataDir == null || appDataDir.isBlank()
+                || ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDataDir.trim())
+                || !ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport.isSafeRelativeAppDataDir(appDataDir.trim())) {
+            return null;
+        }
+        McpToolInjectionSupport.CliLauncher launcher = McpToolInjectionSupport.findCliLauncher();
+        if (launcher == null) {
+            return null;
+        }
+        Path target = agyAppDataDirMcpConfig(appDataDir.trim(), environment);
+        return acquireSharedSettings(target, settingsFile -> writeAgyConfig(settingsFile, launcher));
+    }
+
+    private static void recordPairedAgyDesktopLease(Path primary, Path desktopConfig) {
+        synchronized (LEASE_MONITOR) {
+            AGY_PAIRED_DESKTOP_LEASES
+                    .computeIfAbsent(leaseKey(primary), ignored -> new ArrayDeque<>())
+                    .addLast(desktopConfig);
+        }
+    }
+
+    private static Path pollPairedAgyDesktopLease(Path primary) {
+        synchronized (LEASE_MONITOR) {
+            Path key = leaseKey(primary);
+            Deque<Path> paired = AGY_PAIRED_DESKTOP_LEASES.get(key);
+            if (paired == null) return null;
+            Path desktop = paired.pollLast();
+            if (paired.isEmpty()) AGY_PAIRED_DESKTOP_LEASES.remove(key);
+            return desktop;
+        }
     }
 
     /**
@@ -1641,12 +1717,51 @@ public class McpToolInjection {
     }
 
     static Path agyMcpConfig() {
-        return AgyAccountPolicy.geminiDir(System.getenv()).resolve("config").resolve("mcp_config.json");
+        return agyMcpConfig(null);
     }
 
-    private static boolean isAgyMcpConfig(Path settingsFile) {
-        return settingsFile != null && settingsFile.toAbsolutePath().normalize()
-                .equals(agyMcpConfig().toAbsolutePath().normalize());
+    static Path agyMcpConfig(Map<String, String> environment) {
+        return effectiveGeminiDir(environment).resolve("config").resolve("mcp_config.json");
+    }
+
+    static Path agyDesktopMcpConfig() {
+        return agyDesktopMcpConfig(null);
+    }
+
+    static Path agyDesktopMcpConfig(Map<String, String> environment) {
+        return effectiveGeminiDir(environment).resolve("antigravity").resolve("mcp_config.json");
+    }
+
+    static Path agyAppDataDirMcpConfig(String appDataDir, Map<String, String> environment) {
+        return effectiveGeminiDir(environment).resolve(appDataDir).resolve("mcp_config.json");
+    }
+
+    private static Path effectiveGeminiDir(Map<String, String> environment) {
+        if (environment == null || environment.isEmpty()) {
+            return AgyAccountPolicy.geminiDir(System.getenv());
+        }
+        Map<String, String> merged = new HashMap<>(System.getenv());
+        merged.putAll(environment);
+        return AgyAccountPolicy.geminiDir(merged);
+    }
+
+    private static boolean isAgyMcpConfig(Path settingsFile, Map<String, String> environment) {
+        if (settingsFile == null) return false;
+        Path normalized = settingsFile.toAbsolutePath().normalize();
+        if (normalized.equals(agyMcpConfig().toAbsolutePath().normalize())
+                || normalized.equals(agyDesktopMcpConfig().toAbsolutePath().normalize())) {
+            return true;
+        }
+        if (environment != null && !environment.isEmpty()) {
+            if (normalized.equals(agyMcpConfig(environment).toAbsolutePath().normalize())
+                    || normalized.equals(agyDesktopMcpConfig(environment).toAbsolutePath().normalize())) {
+                return true;
+            }
+        }
+        Path geminiDir = effectiveGeminiDir(environment).toAbsolutePath().normalize();
+        return "mcp_config.json".equals(String.valueOf(normalized.getFileName()))
+                && normalized.getParent() != null
+                && geminiDir.equals(normalized.getParent().getParent());
     }
 
     /** The custom agent a Kompile worker runs as on Antigravity: no Antigravity tool, only Kompile's. */
@@ -2292,6 +2407,7 @@ public class McpToolInjection {
             Path.of(System.getProperty("user.home"), ".codex", "config.toml"),
             Path.of(System.getProperty("user.home"), ".gemini", "settings.json"),
             agyMcpConfig(),
+            agyDesktopMcpConfig(),
             // Where earlier versions wrote Antigravity's server.
             Path.of(System.getProperty("user.home"), ".agy", "settings.json")
         );

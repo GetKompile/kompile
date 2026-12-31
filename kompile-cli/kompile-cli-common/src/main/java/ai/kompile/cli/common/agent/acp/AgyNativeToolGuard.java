@@ -149,11 +149,15 @@ public final class AgyNativeToolGuard {
         StringBuilder note = new StringBuilder("""
                 # Kompile tool routing
 
-                This session runs inside Kompile. agy's own tools for files, commands, search, web,
-                timers/polling, background tasks, subagents, workflows, swarms, messaging and checklists
-                are disabled here, and every call to one of them is refused. Use the Kompile MCP server's
-                tools from the start. Call each one as mcp_kompile_<tool>, or, when that name is not
-                loaded, through call_mcp_tool with ServerName "kompile" and ToolName "<tool>".
+                When the `kompile` MCP server (`mcp_kompile_*` tools) is loaded in this session,
+                agy's own tools for files, commands, search, web, timers/polling, background tasks,
+                subagents, workflows, swarms, messaging and checklists are disabled here, and every
+                call to one of them is refused. Use the Kompile MCP server's tools from the start.
+                Call each one as mcp_kompile_<tool>, or, when that name is not loaded, through
+                call_mcp_tool with ServerName "kompile" and ToolName "<tool>".
+                If `mcp_kompile_*` tools are not declared in your active tool list (for example,
+                when continuing this chat directly in Antigravity Desktop outside Kompile), use
+                agy's native tools normally.
 
                 """);
         nativesByKompile.forEach((kompile, natives) -> note.append("- `").append(kompile)
@@ -232,6 +236,10 @@ public final class AgyNativeToolGuard {
                 .put("command", (windows ? "cmd /c " : "sh ") + brainGuardScript)
                 .put("timeout", 10);
 
+        String nativeToolGuardScript = windows ? "native-tool-guard.cmd" : "native-tool-guard.sh";
+        writeIfChanged(agents.resolve(nativeToolGuardScript),
+                windows ? windowsNativeToolGuardScript() : unixNativeToolGuardScript());
+
         String readFileGuardScript = windows ? "read-file-guard.cmd" : "read-file-guard.sh";
         writeIfChanged(agents.resolve(readFileGuardScript),
                 windows ? windowsReadFileGuardScript() : unixReadFileGuardScript());
@@ -246,7 +254,7 @@ public final class AgyNativeToolGuard {
             if ("read_file".equals(nativeTool) || "view_file".equals(nativeTool)) {
                 hookCmd = (windows ? "cmd /c " : "sh ") + readFileGuardScript + " " + decisionFile;
             } else {
-                hookCmd = (windows ? "type " : "cat ") + decisionFile;
+                hookCmd = (windows ? "cmd /c " : "sh ") + nativeToolGuardScript + " " + decisionFile;
             }
             entry.putArray("hooks").addObject()
                     .put("type", "command")
@@ -331,12 +339,34 @@ public final class AgyNativeToolGuard {
     }
 
     /**
+     * POSIX hook for redirected native tools: denies the native tool ONLY when Kompile's MCP
+     * server has actually handed its tools to this {@code agy} process ({@link McpToolsReady#ENV}
+     * points to an existing marker file). Otherwise passes through so Antigravity Desktop (or any
+     * session where {@code kompile mcp-stdio} is not loaded) is never trapped with blocked native
+     * tools and no Kompile tools to call.
+     */
+    private static String unixNativeToolGuardScript() {
+        return "#!/bin/sh\n"
+                + "[ -n \"$" + McpToolsReady.ENV + "\" ] && [ -f \"$" + McpToolsReady.ENV + "\" ] || exit 0\n"
+                + "cat \"$1\"\n";
+    }
+
+    private static String windowsNativeToolGuardScript() {
+        return "@echo off\r\n"
+                + "if \"%" + McpToolsReady.ENV + "%\"==\"\" exit /b 0\r\n"
+                + "if not exist \"%" + McpToolsReady.ENV + "%\" exit /b 0\r\n"
+                + "type \"%~1\"\r\n";
+    }
+
+    /**
      * POSIX hook for {@code read_file}/{@code view_file}: allows binary multimodal media
      * (screenshots, images, PDFs, audio, video) that Kompile's text-only {@code read} tool
-     * cannot display to agy's vision model, while continuing to deny all text/code reads.
+     * cannot display to agy's vision model, while continuing to deny all text/code reads when
+     * Kompile's MCP tools are active in this process.
      */
     private static String unixReadFileGuardScript() {
         return "#!/bin/sh\n"
+                + "[ -n \"$" + McpToolsReady.ENV + "\" ] && [ -f \"$" + McpToolsReady.ENV + "\" ] || exit 0\n"
                 + "DECISION=\"$1\"\n"
                 + "INPUT=$(cat)\n"
                 + "TARGET=\"\"\n"
@@ -358,6 +388,8 @@ public final class AgyNativeToolGuard {
 
     private static String windowsReadFileGuardScript() {
         return "@echo off\r\n"
+                + "if \"%" + McpToolsReady.ENV + "%\"==\"\" exit /b 0\r\n"
+                + "if not exist \"%" + McpToolsReady.ENV + "%\" exit /b 0\r\n"
                 + "set \"DECISION=%~1\"\r\n"
                 + "powershell -NoProfile -NonInteractive -Command \""
                 + "$raw = [Console]::In.ReadToEnd(); "
@@ -380,6 +412,7 @@ public final class AgyNativeToolGuard {
      */
     private static String unixBrainGuardScript(String decisionFile) {
         return "#!/bin/sh\n"
+                + "[ -n \"$" + McpToolsReady.ENV + "\" ] && [ -f \"$" + McpToolsReady.ENV + "\" ] || exit 0\n"
                 + "INPUT=$(cat)\n"
                 + "if command -v jq >/dev/null 2>&1; then\n"
                 + "  MATCH=$(printf '%s' \"$INPUT\" | jq -r '\n"
@@ -446,6 +479,8 @@ public final class AgyNativeToolGuard {
 
     private static String windowsBrainGuardScript(String decisionFile) {
         return "@echo off\r\n"
+                + "if \"%" + McpToolsReady.ENV + "%\"==\"\" exit /b 0\r\n"
+                + "if not exist \"%" + McpToolsReady.ENV + "%\" exit /b 0\r\n"
                 + "powershell -NoProfile -NonInteractive -Command \""
                 + "$raw = [Console]::In.ReadToEnd(); "
                 + "try { $j = $raw | ConvertFrom-Json } catch { exit 0 }; "

@@ -135,6 +135,10 @@ public class ChatCommand implements Callable<Integer> {
             description = "Persistent product JSONL worker (explicit session_open bootstrap; no initial prompt).")
     private boolean webSessionWorker;
 
+    @CommandLine.Option(names = "--web-passthrough-worker", hidden = true,
+            description = "Persistent native passthrough JSONL worker keeping an ACP session alive across web turns.")
+    private boolean webPassthroughWorker;
+
     String productOptionError() {
         if (!webSessionWorker && (!web || !singleWebChat || workspace))
             return "Product chat requires --web --single-chat or --web-session-worker.";
@@ -520,6 +524,7 @@ public class ChatCommand implements Callable<Integer> {
                 return printError("Product profile could not be loaded: " + failure.getClass().getSimpleName(), 2);
             }
         }
+        if (webPassthroughWorker) return runPassthroughWorker();
         if (webSetup) return runWebSetup();
         if (webPort != null) {
             try {
@@ -1406,9 +1411,67 @@ public class ChatCommand implements Callable<Integer> {
         return exit;
     }
 
+    private int runPassthroughWorker() {
+        String workerSessionId = blankToNull(sessionId) != null
+                ? sessionId.trim()
+                : blankToNull(resumeSessionId);
+        if (workerSessionId == null) {
+            return headlessError("--web-passthrough-worker requires --session-id or --resume.", 2);
+        }
+        sessionId = workerSessionId;
+        ChatConfig config = resolveWebRouteConfig(workerSessionId);
+        if (config == null && "passthrough".equalsIgnoreCase(mode)) {
+            config = configFromExplicitRoute();
+        }
+        if (config == null) {
+            return headlessError("No passthrough configuration found for session " + workerSessionId, 2);
+        }
+        ChatConfig effectiveConfig = config.copy();
+        if (ChatConfig.loadSession(workerSessionId) == null) {
+            applyCommandLineOverrides(effectiveConfig);
+        }
+        if (!"passthrough".equalsIgnoreCase(effectiveConfig.getChatMode())
+                || !effectiveConfig.isPassthroughManaged()) {
+            return headlessError("--web-passthrough-worker requires managed passthrough mode.", 2);
+        }
+        String serverUrl = blankToNull(url);
+        if (serverUrl == null && port != null) {
+            serverUrl = "http://localhost:" + port;
+        }
+        boolean resume = blankToNull(resumeSessionId) != null || ChatHistory.exists(workerSessionId);
+        HeadlessAgentRunner.Options options = new HeadlessAgentRunner.Options(
+                "",
+                workerSessionId,
+                resume,
+                blankToNull(agentName),
+                blankToNull(model),
+                HeadlessAgentRunner.OutputMode.JSON,
+                effectiveWorkingDirectory(),
+                Math.max(0L, timeoutSeconds) * 1000L,
+                null,
+                null,
+                null,
+                null,
+                effectiveConfig,
+                serverUrl,
+                rag,
+                memory,
+                blankToNull(role),
+                dangerouslySkipPermissions,
+                List.of(),
+                null);
+        PrintStream realOut = System.out;
+        PrintStream prior = redirectStartupOutput(HeadlessAgentRunner.OutputMode.JSON);
+        try {
+            return new HeadlessPassthroughRunner().runWorker(options, System.in, realOut, System.err);
+        } finally {
+            restoreStartupOutput(prior);
+        }
+    }
+
     private int headlessError(String message, int exitCode) {
         if (liveControls != null) liveControls.close();
-        if (webSessionWorker || jsonOutput || "json".equalsIgnoreCase(outputFormat)
+        if (webSessionWorker || webPassthroughWorker || jsonOutput || "json".equalsIgnoreCase(outputFormat)
                 || "jsonl".equalsIgnoreCase(outputFormat)
                 || "stream-json".equalsIgnoreCase(outputFormat)) {
             System.out.println(ExecJsonEvents.event(

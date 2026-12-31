@@ -62,10 +62,10 @@ public class McpCliInjectionController {
                     "OpenAI Codex CLI"
             ),
             "agy", new AgentConfig(
-                    "Antigravity CLI",
+                    "Antigravity",
                     ".gemini/config/mcp_config.json",
                     "mcpServers.kompile",
-                    "Antigravity CLI"
+                    "Antigravity CLI & Desktop"
             ),
             "opencode", new AgentConfig(
                     "OpenCode",
@@ -82,6 +82,8 @@ public class McpCliInjectionController {
     );
 
     record AgentConfig(String displayName, String configPath, String jsonPath, String description) {}
+
+    private static final String AGY_DESKTOP_CONFIG_PATH = ".gemini/antigravity/mcp_config.json";
 
     @GetMapping("/status")
     public ResponseEntity<?> getInjectionStatus(@RequestParam(required = false) String workDir) {
@@ -106,12 +108,24 @@ public class McpCliInjectionController {
 
             boolean injectedProject = isKompileInjected(projectConfig, agentId);
             boolean injectedHome = isKompileInjected(homeConfig, agentId);
+            boolean homeConfigExists = Files.exists(homeConfig);
+
+            if ("agy".equals(agentId)) {
+                Path desktopConfig = homeDir.resolve(AGY_DESKTOP_CONFIG_PATH);
+                boolean injectedDesktop = isKompileInjected(desktopConfig, agentId);
+                boolean desktopConfigExists = Files.exists(desktopConfig);
+                agentInfo.put("desktopConfigFile", AGY_DESKTOP_CONFIG_PATH);
+                agentInfo.put("injectedDesktop", injectedDesktop);
+                agentInfo.put("desktopConfigExists", desktopConfigExists);
+                injectedHome = injectedHome || injectedDesktop;
+                homeConfigExists = homeConfigExists || desktopConfigExists;
+            }
 
             agentInfo.put("injectedProject", injectedProject);
             agentInfo.put("injectedHome", injectedHome);
             agentInfo.put("injected", injectedProject || injectedHome);
             agentInfo.put("projectConfigExists", Files.exists(projectConfig));
-            agentInfo.put("homeConfigExists", Files.exists(homeConfig));
+            agentInfo.put("homeConfigExists", homeConfigExists);
 
             // Check for backup files (indicates active injection)
             Path backup = workingDir.resolve(config.configPath() + ".kompile-backup");
@@ -138,7 +152,19 @@ public class McpCliInjectionController {
         }
 
         Path workingDir = workDir != null ? Paths.get(workDir) : Paths.get(System.getProperty("user.dir"));
+        Path homeDir = Paths.get(System.getProperty("user.home"));
         Path configFile = workingDir.resolve(config.configPath());
+        if (!Files.exists(configFile)) {
+            Path homeConfig = homeDir.resolve(config.configPath());
+            if (Files.exists(homeConfig)) {
+                configFile = homeConfig;
+            } else if ("agy".equals(agentId)) {
+                Path desktopConfig = homeDir.resolve(AGY_DESKTOP_CONFIG_PATH);
+                if (Files.exists(desktopConfig)) {
+                    configFile = desktopConfig;
+                }
+            }
+        }
 
         if (!Files.exists(configFile)) {
             return ResponseEntity.ok(Map.of(

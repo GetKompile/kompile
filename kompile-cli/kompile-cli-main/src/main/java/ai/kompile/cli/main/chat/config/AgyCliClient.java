@@ -10,6 +10,7 @@ import ai.kompile.cli.common.agent.acp.AcpEvent;
 import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
+import ai.kompile.cli.common.agent.acp.AgyKompileServer;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.agent.acp.McpToolsReady;
 import ai.kompile.cli.common.chat.sources.adapters.AgyAdapter;
@@ -83,6 +84,10 @@ final class AgyCliClient implements AutoCloseable {
     /** The agy conversation this client keeps; null until a session is open. */
     private volatile String nativeSessionId;
     private volatile boolean firstMessageSent;
+    /** Resolved non-default {@code --app-data-dir} (e.g. {@code antigravity} for Desktop), preserved across turns. */
+    private volatile String resolvedAppDataDir;
+    /** Optional Desktop/app-data-dir {@code mcp_config.json} lease acquired for a cross-app resume. */
+    private volatile Path injectedAppDataMcpConfig;
     private volatile boolean skipPermissions = true;
     /** KOMPILE_SUBAGENT_DEPTH of the agent this client serves; 0 for a top-level chat. */
     private volatile int subagentDepth;
@@ -442,6 +447,7 @@ final class AgyCliClient implements AutoCloseable {
         }
         if (!Objects.equals(nativeSessionId, sessionId)) {
             acp.forgetSession();
+            resolvedAppDataDir = null;
         }
         nativeSessionId = sessionId;
         firstMessageSent = true;
@@ -450,6 +456,9 @@ final class AgyCliClient implements AutoCloseable {
     @Override
     public void close() {
         acp.close();
+        Path appDataMcp = injectedAppDataMcpConfig;
+        injectedAppDataMcpConfig = null;
+        McpToolInjection.removeTools(appDataMcp);
         Path gate;
         synchronized (memoryGateLock) {
             gate = memoryGateFile;
@@ -496,11 +505,13 @@ final class AgyCliClient implements AutoCloseable {
             return arguments;
         }
         if (skipPermissions) arguments.add("--dangerously-skip-permissions");
-        try {
-            arguments.addAll(AgyNativeToolGuard.launchArguments());
-        } catch (IOException e) {
-            throw new TurnNotStartedException("BLOCKED: could not prepare the guard that keeps agy on Kompile's "
-                    + "tools, so agy is not launched: " + e.getMessage());
+        if (mcpServerEnvironment != null) {
+            try {
+                arguments.addAll(AgyNativeToolGuard.launchArguments());
+            } catch (IOException e) {
+                throw new TurnNotStartedException("BLOCKED: could not prepare the guard that keeps agy on Kompile's "
+                        + "tools, so agy is not launched: " + e.getMessage());
+            }
         }
         if (subagentDepth > 0) {
             try {
@@ -592,13 +603,17 @@ final class AgyCliClient implements AutoCloseable {
         Map<String, String> extraEnvironment = extraLaunchEnvironment;
         String parentSession = utilityToolFree ? null : parentSessionId(processPanel);
         Path gateFile = utilityToolFree || depth > 0 ? null : ensureMemoryGateFile();
-        List<String> arguments = new ArrayList<>(launchArguments());
+        List<String> baseArguments = launchArguments();
+        String initialAppDataDir = null;
         if (firstMessageSent && nativeSessionId != null && !nativeSessionId.isBlank()
-                && AgyAppDataDirSupport.currentAppDataDir(arguments) == null) {
-            String appDataDir = new AgyAdapter().resolveAppDataDir(nativeSessionId).orElse(null);
-            if (appDataDir != null && !AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDataDir)) {
-                arguments.add(AgyAppDataDirSupport.APP_DATA_DIR_FLAG);
-                arguments.add(appDataDir);
+                && AgyAppDataDirSupport.currentAppDataDir(baseArguments) == null) {
+            initialAppDataDir = resolvedAppDataDir;
+            if (initialAppDataDir == null) {
+                initialAppDataDir = new AgyAdapter().resolveAppDataDir(nativeSessionId).orElse(null);
+                if (initialAppDataDir != null
+                        && !AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(initialAppDataDir)) {
+                    resolvedAppDataDir = initialAppDataDir;
+                }
             }
         }
         Map<String, String> effectiveGeminiEnv = new HashMap<>(System.getenv());
@@ -606,31 +621,68 @@ final class AgyCliClient implements AutoCloseable {
         Path geminiDir = AgyAccountPolicy.geminiDir(effectiveGeminiEnv);
         boolean allowLiveStatusProbe = (binaryOverride == null || binaryOverride.isBlank())
                 && !extraEnvironment.containsKey("GEMINI_HOME");
-        List<AgyAcpSession.McpServer> sessionMcpServers = utilityToolFree
-                ? List.of() : toAgyMcpServers(additionalMcpServers);
-        String identity = String.join("\u0000", arguments) + "|"
-                + loginIdentity(selected, binary, geminiDir, allowLiveStatusProbe)
-                + "|toolFree=" + utilityToolFree
-                + "|parent=" + (parentSession == null ? "" : parentSession)
-                + "|depth=" + depth + "|" + new TreeMap<>(runEnvironment)
-                + "|" + (serverEnvironment == null ? "no-kompile-server" : new TreeMap<>(serverEnvironment))
-                + "|" + new TreeMap<>(extraEnvironment)
-                + "|mcp=" + sessionMcpServers
-                + "|gate=" + (gateFile == null ? "" : gateFile);
         Path launchWorkDir = utilityToolFree ? resolveUtilityWorkDir(workingDirectory) : Path.of(workingDirectory);
-        AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, launchWorkDir,
-                environment -> {
-                    populateLaunchEnvironment(environment, selected, parentSession, depth,
-                            runEnvironment, serverEnvironment, gateFile);
-                    environment.putAll(extraEnvironment);
-                    return List.of();
-                }, identity, effectiveSkipPermissions, sessionMcpServers, instructions);
-        if (serverEnvironment != null) launch = launch.awaitingKompileTools();
+        List<AgyAcpSession.McpServer> sessionMcpServers = new ArrayList<>(utilityToolFree
+                ? List.of() : toAgyMcpServers(additionalMcpServers));
+        if (!utilityToolFree && serverEnvironment != null
+                && sessionMcpServers.stream().noneMatch(s -> AgyKompileServer.NAME.equals(s.name()))) {
+            String cliLauncher = AgyKompileServer.installedLauncher();
+            if (cliLauncher != null) {
+                AgyAcpSession.McpServer kompileServer = AgyKompileServer.forSession(
+                        cliLauncher, launchWorkDir, null, serverEnvironment);
+                if (kompileServer != null) {
+                    sessionMcpServers.add(kompileServer);
+                }
+            }
+        }
+        String loginId = loginIdentity(selected, binary, geminiDir, allowLiveStatusProbe);
+        String resolvedBinary = binary;
+        java.util.function.Function<String, AgyAcpSession.Launch> launchForAppDataDir = appDir -> {
+            List<String> args = new ArrayList<>(baseArguments);
+            boolean nonDefaultAppDir = appDir != null && !appDir.isBlank()
+                    && !AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDir)
+                    && AgyAppDataDirSupport.currentAppDataDir(args) == null;
+            if (nonDefaultAppDir) {
+                args.add(AgyAppDataDirSupport.APP_DATA_DIR_FLAG);
+                args.add(appDir);
+                if (!utilityToolFree && serverEnvironment != null && injectedAppDataMcpConfig == null) {
+                    try {
+                        injectedAppDataMcpConfig = McpToolInjection.injectAgyAppDataDir(appDir, extraEnvironment);
+                    } catch (IOException e) {
+                        McpDiagnostics.log("[MCP] Warning: could not inject Antigravity app-data-dir MCP config ("
+                                + appDir + "): " + e.getMessage());
+                    }
+                }
+            }
+            String id = String.join("\u0000", args) + "|"
+                    + loginId
+                    + "|toolFree=" + utilityToolFree
+                    + "|parent=" + (parentSession == null ? "" : parentSession)
+                    + "|depth=" + depth + "|" + new TreeMap<>(runEnvironment)
+                    + "|" + (serverEnvironment == null ? "no-kompile-server" : new TreeMap<>(serverEnvironment))
+                    + "|" + new TreeMap<>(extraEnvironment)
+                    + "|mcp=" + sessionMcpServers
+                    + "|gate=" + (gateFile == null ? "" : gateFile);
+            AgyAcpSession.Launch built = new AgyAcpSession.Launch(resolvedBinary, args, launchWorkDir,
+                    environment -> {
+                        populateLaunchEnvironment(environment, selected, parentSession, depth,
+                                runEnvironment, serverEnvironment, gateFile);
+                        environment.putAll(extraEnvironment);
+                        return List.of();
+                    }, id, effectiveSkipPermissions, sessionMcpServers, instructions);
+            return serverEnvironment != null ? built.awaitingKompileTools() : built;
+        };
+        AgyAcpSession.Launch launch = launchForAppDataDir.apply(initialAppDataDir);
 
         String sessionId;
         acp.setContextUsageListener(onContextUsage);
         try {
-            sessionId = AgyAppDataDirSupport.openWithAppDataDirRetry(acp, launch, firstMessageSent ? nativeSessionId : null);
+            sessionId = AgyAppDataDirSupport.openWithAppDataDirRetry(
+                    acp, launch, firstMessageSent ? nativeSessionId : null,
+                    requiredDir -> {
+                        resolvedAppDataDir = requiredDir;
+                        return launchForAppDataDir.apply(requiredDir);
+                    });
             acp.selectOption("model", model);
             String effort = preferredEffort;
             if (utilityToolFree && !effort.isBlank()) {

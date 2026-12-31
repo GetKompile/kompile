@@ -21,10 +21,14 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -38,6 +42,9 @@ import java.util.Map;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -97,21 +104,228 @@ public final class HeadlessPassthroughRunner {
         this.sources = sources;
     }
 
+    /**
+     * Persistent JSONL worker for web passthrough chats (primarily Antigravity {@code agy} over ACP):
+     * keeps one {@link SubprocessAgentRunner}, its live {@code agy acp} process, and its MCP config
+     * lease alive across turns so background daemons are not killed and restarted between turns.
+     */
+    public int runWorker(HeadlessAgentRunner.Options baseOpts, InputStream input, PrintStream out, PrintStream err) {
+        Objects.requireNonNull(baseOpts, "Missing worker options");
+        SubprocessAgentRunner runner = null;
+        Thread shutdown = null;
+        Thread stdinReader = null;
+        AtomicBoolean closing = new AtomicBoolean(false);
+        try {
+            Path cwd = baseOpts.workingDirectory().toRealPath();
+            ChatConfig config = Objects.requireNonNull(baseOpts.chatConfig(), "Missing passthrough config");
+            if (!config.isPassthroughManaged()) {
+                throw new IllegalArgumentException("Direct passthrough styles are terminal-only");
+            }
+            String framework = config.getPassthroughAgent();
+            if (!SubprocessAgentRunner.supportsHeadless(framework)) {
+                throw new IllegalArgumentException("No verified structured/exact-resume contract for native agent: " + framework);
+            }
+            framework = framework.toLowerCase(Locale.ROOT);
+            SubprocessAgentRunner[] runnerRef = {null};
+            shutdown = new Thread(() -> {
+                closing.set(true);
+                SubprocessAgentRunner active = runnerRef[0];
+                if (active != null) {
+                    active.cancelHeadless();
+                    active.cleanup();
+                }
+            }, "native-passthrough-worker-shutdown");
+            Runtime.getRuntime().addShutdownHook(shutdown);
+
+            final class WorkerFrame {
+                final String rawInput;
+                final String supplementalContext;
+                final String sessionId;
+                final long timeoutMs;
+                final boolean configQuery;
+                final String modelVendor;
+                final boolean close;
+
+                WorkerFrame(String rawInput, String supplementalContext, String sessionId,
+                            long timeoutMs, boolean configQuery, String modelVendor, boolean close) {
+                    this.rawInput = rawInput;
+                    this.supplementalContext = supplementalContext;
+                    this.sessionId = sessionId;
+                    this.timeoutMs = timeoutMs;
+                    this.configQuery = configQuery;
+                    this.modelVendor = modelVendor;
+                    this.close = close;
+                }
+            }
+            WorkerFrame closeSentinel = new WorkerFrame("", "", "", 0L, false, null, true);
+            BlockingQueue<WorkerFrame> queue = new LinkedBlockingQueue<>();
+
+            stdinReader = new Thread(() -> {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (line.isBlank()) continue;
+                        JsonNode frame;
+                        try {
+                            frame = JsonUtils.standardMapper().readTree(line);
+                        } catch (Exception malformed) {
+                            err.println("Ignoring malformed worker frame: " + malformed.getMessage());
+                            continue;
+                        }
+                        String action = frame.path("action").asText("");
+                        if ("cancel".equalsIgnoreCase(action)) {
+                            SubprocessAgentRunner active = runnerRef[0];
+                            if (active != null) active.cancelHeadless();
+                            continue;
+                        }
+                        if ("close".equalsIgnoreCase(action)) {
+                            closing.set(true);
+                            SubprocessAgentRunner active = runnerRef[0];
+                            if (active != null) active.cancelHeadless();
+                            queue.offer(closeSentinel);
+                            return;
+                        }
+                        if ("turn".equalsIgnoreCase(action) || (action.isEmpty() && frame.has("rawInput"))) {
+                            String rawInput = frame.path("rawInput").asText("");
+                            String supplemental = frame.path("supplementalContext").asText("");
+                            String turnSessionId = frame.path("sessionId").asText("");
+                            if (turnSessionId.isBlank()) turnSessionId = baseOpts.sessionId();
+                            long timeoutMs = frame.has("timeoutMs")
+                                    ? Math.max(0L, frame.path("timeoutMs").asLong(baseOpts.timeoutMs()))
+                                    : baseOpts.timeoutMs();
+                            boolean configQuery = frame.path("configQuery").asBoolean(false);
+                            String modelVendor = frame.path("modelVendor").isTextual()
+                                    ? frame.path("modelVendor").asText() : null;
+                            queue.offer(new WorkerFrame(rawInput, supplemental, turnSessionId,
+                                    timeoutMs, configQuery, modelVendor, false));
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Parent closed stdin or exited.
+                } finally {
+                    closing.set(true);
+                    SubprocessAgentRunner active = runnerRef[0];
+                    if (active != null) active.cancelHeadless();
+                    queue.offer(closeSentinel);
+                }
+            }, "native-passthrough-worker-stdin");
+            stdinReader.setDaemon(true);
+            stdinReader.start();
+
+            ObjectNode ready = JsonUtils.standardMapper().createObjectNode();
+            ready.put("type", "worker_ready");
+            ready.put("version", 1);
+            ready.put("sessionId", baseOpts.sessionId());
+            ready.put("framework", framework);
+            synchronized (out) {
+                out.println(ready.toString());
+                out.flush();
+            }
+
+            String[] boundNativeId = {null};
+            boolean hasRanTurn = false;
+            while (!closing.get()) {
+                WorkerFrame req;
+                try {
+                    req = queue.take();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                if (req.close) break;
+
+                ChatConfig loaded = ChatConfig.loadSession(req.sessionId);
+                if (loaded != null) {
+                    if (!"passthrough".equalsIgnoreCase(loaded.getChatMode())
+                            || !loaded.isPassthroughManaged()
+                            || loaded.getPassthroughAgent() == null
+                            || !framework.equalsIgnoreCase(loaded.getPassthroughAgent())) {
+                        emitWorkerEvent(out, baseOpts.eventSink(), new AtomicLong(),
+                                HeadlessRunEvent.failed(req.sessionId,
+                                        "Session route switched away from " + framework + "; restarting turn", 1));
+                        break;
+                    }
+                    config = loaded;
+                    SubprocessAgentRunner active = runnerRef[0];
+                    if (active != null) {
+                        active.setLaunchOverrides(config.getModel(), config.getThinking());
+                    }
+                }
+
+                WebChatInput webInput = new WebChatInput(WebChatInput.VERSION, req.rawInput,
+                        req.supplementalContext, req.sessionId, req.configQuery, req.modelVendor);
+                HeadlessAgentRunner.Options turnOpts = new HeadlessAgentRunner.Options(
+                        req.rawInput,
+                        req.sessionId,
+                        hasRanTurn || baseOpts.resume(),
+                        framework,
+                        config.getModel(),
+                        HeadlessAgentRunner.OutputMode.JSON,
+                        cwd,
+                        req.timeoutMs,
+                        null,
+                        baseOpts.crawlBaseUrl(),
+                        baseOpts.runController(),
+                        baseOpts.eventSink(),
+                        config,
+                        baseOpts.serverBaseUrl(),
+                        baseOpts.ragEnabled(),
+                        baseOpts.memoryEnabled(),
+                        baseOpts.roleName(),
+                        baseOpts.autoApproveTools(),
+                        List.of(),
+                        webInput,
+                        baseOpts.sessionStateStore());
+
+                executeTurn(turnOpts, cwd, config, framework, runnerRef, boundNativeId, true, out, err);
+                runner = runnerRef[0];
+                hasRanTurn = true;
+                if (!req.configQuery) {
+                    WebCommandResolver.publishRoute(req.sessionId, cwd);
+                }
+
+                ChatConfig after = ChatConfig.loadSession(req.sessionId);
+                if (after != null && (!"passthrough".equalsIgnoreCase(after.getChatMode())
+                        || !after.isPassthroughManaged()
+                        || after.getPassthroughAgent() == null
+                        || !framework.equalsIgnoreCase(after.getPassthroughAgent()))) {
+                    // Route switched away from this framework (for example via /model): exit cleanly after the turn.
+                    break;
+                }
+            }
+            return 0;
+        } catch (Exception e) {
+            emitWorkerEvent(out, baseOpts.eventSink(), new AtomicLong(),
+                    HeadlessRunEvent.failed(baseOpts.sessionId(), e.getMessage(), 1));
+            err.println(e.getMessage());
+            return 1;
+        } finally {
+            closing.set(true);
+            if (shutdown != null) {
+                try { Runtime.getRuntime().removeShutdownHook(shutdown); } catch (IllegalStateException ignored) { }
+            }
+            if (runner != null) {
+                runner.cancelHeadless();
+                runner.cleanup();
+            }
+        }
+    }
+
+    private static void emitWorkerEvent(PrintStream out, HeadlessRunEventSink sink, AtomicLong sequence,
+                                        HeadlessRunEvent event) {
+        HeadlessRunEvent ordered = event.withSequence(sequence.incrementAndGet());
+        if (sink != null) sink.accept(ordered);
+        synchronized (out) {
+            out.println(ExecJsonEvents.event(JsonUtils.standardMapper(), ordered));
+            out.flush();
+        }
+    }
+
     public HeadlessAgentRunner.Result run(HeadlessAgentRunner.Options opts) {
         PrintStream out = System.out;
         PrintStream err = System.err;
-        AtomicLong sequence = new AtomicLong();
-        Consumer<HeadlessRunEvent> events = event -> {
-            HeadlessRunEvent ordered = event.withSequence(sequence.incrementAndGet());
-            if (opts.eventSink() != null) opts.eventSink().accept(ordered);
-            if (opts.outputMode() == HeadlessAgentRunner.OutputMode.JSON)
-                out.println(ExecJsonEvents.event(JsonUtils.standardMapper(), ordered));
-        };
-        SubprocessAgentRunner runner = null;
+        SubprocessAgentRunner[] runnerRef = {null};
         Thread shutdown = null;
-        ChatHistory history = null;
-        ChatTitleGenerator titleGeneration = null;
-        StringBuilder answer = new StringBuilder();
         try {
             Path cwd = opts.workingDirectory().toRealPath();
             ChatConfig config = Objects.requireNonNull(opts.chatConfig(), "Missing passthrough config");
@@ -120,10 +334,59 @@ public final class HeadlessPassthroughRunner {
             if (!SubprocessAgentRunner.supportsHeadless(framework))
                 throw new IllegalArgumentException("No verified structured/exact-resume contract for native agent: " + framework);
             framework = framework.toLowerCase(Locale.ROOT);
+            shutdown = new Thread(() -> {
+                SubprocessAgentRunner active = runnerRef[0];
+                if (active != null) active.cancelHeadless();
+            }, "native-headless-shutdown");
+            Runtime.getRuntime().addShutdownHook(shutdown);
+            return executeTurn(opts, cwd, config, framework, runnerRef, new String[]{null}, false, out, err);
+        } catch (Exception e) {
+            int exit = e instanceof NativeFailure nativeFailure ? nativeFailure.exit : 1;
+            AtomicLong sequence = new AtomicLong();
+            HeadlessRunEvent ordered = HeadlessRunEvent.failed(opts.sessionId(), e.getMessage(), exit)
+                    .withSequence(sequence.incrementAndGet());
+            if (opts.eventSink() != null) opts.eventSink().accept(ordered);
+            if (opts.outputMode() == HeadlessAgentRunner.OutputMode.JSON) {
+                synchronized (out) {
+                    out.println(ExecJsonEvents.event(JsonUtils.standardMapper(), ordered));
+                    out.flush();
+                }
+            } else {
+                err.println(e.getMessage());
+            }
+            return new HeadlessAgentRunner.Result(exit, "", opts.sessionId());
+        } finally {
+            if (shutdown != null) {
+                try { Runtime.getRuntime().removeShutdownHook(shutdown); } catch (IllegalStateException ignored) { }
+            }
+            SubprocessAgentRunner runner = runnerRef[0];
+            if (runner != null) { runner.cancelHeadless(); runner.cleanup(); }
+        }
+    }
+
+    private HeadlessAgentRunner.Result executeTurn(HeadlessAgentRunner.Options opts, Path cwd, ChatConfig config,
+                                                   String framework, SubprocessAgentRunner[] runnerRef,
+                                                   String[] boundNativeId, boolean persistentWorker,
+                                                   PrintStream out, PrintStream err) {
+        AtomicLong sequence = new AtomicLong();
+        Consumer<HeadlessRunEvent> events = event -> {
+            HeadlessRunEvent ordered = event.withSequence(sequence.incrementAndGet());
+            if (opts.eventSink() != null) opts.eventSink().accept(ordered);
+            if (opts.outputMode() == HeadlessAgentRunner.OutputMode.JSON) {
+                synchronized (out) {
+                    out.println(ExecJsonEvents.event(JsonUtils.standardMapper(), ordered));
+                    out.flush();
+                }
+            }
+        };
+        ChatHistory history = null;
+        ChatTitleGenerator titleGeneration = null;
+        StringBuilder answer = new StringBuilder();
+        try {
             WebCommandResolver.Resolution command = resolveCommand(opts, config, cwd, modelDiscovery, nativeSessions);
             events.accept(HeadlessRunEvent.started(opts.sessionId(), config.getModel(), cwd.toString(),
                     Map.of("mode", "passthrough", "framework", framework, "web_controls", "unsupported",
-                            "cancellation", "process-tree-kill")));
+                            "cancellation", persistentWorker ? "cooperative" : "process-tree-kill")));
             if (command != null && command.isCommandOutcome()) {
                 events.accept(HeadlessRunEvent.commandOutcome(opts.sessionId(), command));
                 String renamed = HeadlessAgentRunner.renamedTitle(command);
@@ -159,16 +422,20 @@ public final class HeadlessPassthroughRunner {
             if (opts.roleName() != null && !opts.roleName().isBlank())
                 throw new IllegalArgumentException("Kompile harness roles are unsupported for native web passthrough");
             String prompt = withMissedTurns(missed, command == null ? opts.prompt() : command.modelPrompt());
-            runner = factory.create(framework, cwd, config, opts.autoApproveTools());
-            runner.setOutputConsumer(err::println);
-            runner.setExactResumeRequired(true);
-            runner.setLaunchOverrides(config.getModel(), config.getThinking());
-            runner.setExtraEnvironment(Map.of("KOMPILE_TOOL_SESSION_ID", opts.sessionId()));
-            if (nativeId != null) runner.restoreNativeSession(nativeId);
-            runner.injectMcpTools();
-            SubprocessAgentRunner active = runner;
-            shutdown = new Thread(active::cancelHeadless, "native-headless-shutdown");
-            Runtime.getRuntime().addShutdownHook(shutdown);
+            SubprocessAgentRunner runner = runnerRef[0];
+            if (runner == null) {
+                runner = factory.create(framework, cwd, config, opts.autoApproveTools());
+                runner.setOutputConsumer(err::println);
+                runner.setExactResumeRequired(true);
+                runner.setLaunchOverrides(config.getModel(), config.getThinking());
+                runner.setExtraEnvironment(Map.of("KOMPILE_TOOL_SESSION_ID", opts.sessionId()));
+                runner.injectMcpTools();
+                runnerRef[0] = runner;
+            }
+            if (nativeId != null && !nativeId.equals(boundNativeId[0])) {
+                runner.restoreNativeSession(nativeId);
+                boundNativeId[0] = nativeId;
+            }
             history = new ChatHistory(opts.sessionId());
             history.open(null, framework, false, cwd);
             // Same first-prompt title policy as the standard headless runner: a
@@ -217,6 +484,7 @@ public final class HeadlessPassthroughRunner {
             boolean[] thinkingBoundary = {false};
             var result = runner.runHeadless(prompt, opts.timeoutMs(), event -> {
                 if (event instanceof PassthroughStreamParser.SessionInit init) {
+                    boundNativeId[0] = init.sessionId();
                     try { saveNativeId(opts.sessionId(), cwd, pinnedFramework, init.sessionId()); }
                     catch (IOException e) { throw new IllegalStateException("Cannot persist native session id", e); }
                 } else if (event instanceof PassthroughStreamParser.TextChunk text) {
@@ -345,10 +613,6 @@ public final class HeadlessPassthroughRunner {
             if (opts.outputMode() != HeadlessAgentRunner.OutputMode.JSON) err.println(e.getMessage());
             return new HeadlessAgentRunner.Result(exit, answer.toString(), opts.sessionId());
         } finally {
-            if (shutdown != null) {
-                try { Runtime.getRuntime().removeShutdownHook(shutdown); } catch (IllegalStateException ignored) { }
-            }
-            if (runner != null) { runner.cancelHeadless(); runner.cleanup(); }
             if (titleGeneration != null) titleGeneration.close();
             if (history != null) history.close();
         }

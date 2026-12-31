@@ -39,6 +39,16 @@ public final class AgyKompileServer {
      * project-local ones); null when there is no launcher.
      */
     public static AgyAcpSession.McpServer forSession(String launcher, Path workingDirectory, String kompileUrl) {
+        return forSession(launcher, workingDirectory, kompileUrl, Map.of());
+    }
+
+    /**
+     * {@link #forSession(String, Path, String)} carrying {@code environment} (for example
+     * {@code KOMPILE_TRANSCRIPT_UUID}, {@code KOMPILE_TOOL_SESSION_ID}, or workflow identity)
+     * into the stdio MCP server process.
+     */
+    public static AgyAcpSession.McpServer forSession(String launcher, Path workingDirectory, String kompileUrl,
+                                                     Map<String, String> environment) {
         if (launcher == null || launcher.isBlank()) return null;
         List<String> args = new ArrayList<>(List.of("mcp-stdio", "--work-dir",
                 (workingDirectory == null ? Path.of(".") : workingDirectory).toAbsolutePath().normalize().toString()));
@@ -46,7 +56,7 @@ public final class AgyKompileServer {
             args.add("--url");
             args.add(kompileUrl.trim());
         }
-        return AgyAcpSession.McpServer.stdio(NAME, launcher, args, Map.of());
+        return AgyAcpSession.McpServer.stdio(NAME, launcher, args, environment == null ? Map.of() : environment);
     }
 
     /** The installed kompile launcher ({@link #launcher}); null when none is installed. */

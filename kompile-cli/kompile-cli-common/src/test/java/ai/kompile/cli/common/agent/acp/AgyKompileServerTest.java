@@ -40,6 +40,10 @@ class AgyKompileServerTest {
                 AgyKompileServer.forSession("/opt/kompile/bin/kompile", work, null).args(),
                 "no Kompile URL keeps the tools project-local");
         assertNull(AgyKompileServer.forSession(null, work, null), "no launcher, no server");
+
+        AgyAcpSession.McpServer withEnv = AgyKompileServer.forSession("/opt/kompile/bin/kompile", work, null,
+                Map.of("KOMPILE_TOOL_SESSION_ID", "sess-123"));
+        assertEquals(Map.of("KOMPILE_TOOL_SESSION_ID", "sess-123"), withEnv.env());
     }
 
     @Test

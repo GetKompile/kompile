@@ -210,4 +210,93 @@ class SubprocessAgentRunnerAgyAcpTest {
                 "pi", "pi", "follow up", true, "pi-uuid-1", true, dir, null);
         assertTrue(pi.contains("--session") && pi.contains("pi-uuid-1"), pi.toString());
     }
+
+    @Test
+    void crossAppDesktopResumeRetriesOnceInjectsDesktopMcpAndReusesServerOnTurnTwo() throws Exception {
+        String previousBinary = System.getProperty("kompile.cli.binary");
+        Path fakeKompile = dir.resolve("fake-kompile-cli");
+        Files.writeString(fakeKompile, "#!/usr/bin/env bash\nexit 0\n");
+        assertTrue(fakeKompile.toFile().setExecutable(true));
+
+        Path geminiHome = dir.resolve("desktop-gemini-home");
+        Files.createDirectories(geminiHome.resolve("antigravity"));
+        Path customLog = dir.resolve("cross-app-acp.log");
+        Path fakeCrossApp = dir.resolve("fake-agy-cross-app.sh");
+        Files.writeString(fakeCrossApp, """
+                #!/usr/bin/env bash
+                log="$FAKE_ACP_LOG"
+                echo "ARGS $*" >> "$log"
+                if [[ -n "$KOMPILE_MCP_TOOLS_READY_FILE" ]]; then : > "$KOMPILE_MCP_TOOLS_READY_FILE"; fi
+                app_dir="antigravity-cli"
+                prev=""
+                for a in "$@"; do
+                  if [[ "$prev" == "--app-data-dir" ]]; then app_dir="$a"; fi
+                  prev="$a"
+                done
+                while IFS= read -r line; do
+                  id=""; method=""; sid=""
+                  [[ $line =~ \\"id\\":([0-9]+) ]] && id="${BASH_REMATCH[1]}"
+                  [[ $line =~ \\"method\\":\\"([^\\"]+)\\" ]] && method="${BASH_REMATCH[1]}"
+                  [[ $line =~ \\"sessionId\\":\\"([^\\"]+)\\" ]] && sid="${BASH_REMATCH[1]}"
+                  echo "METHOD $method $line" >> "$log"
+                  case "$method" in
+                    initialize)
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentInfo":{"name":"Fake ACP"},"agentCapabilities":{},"authMethods":[{"id":"oauth-personal"}]}}' ;;
+                    session/resume)
+                      if [[ "$app_dir" != "antigravity" ]]; then
+                        echo '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32602,"message":"Session not found: '"$sid"' belongs to another app (app data dir \\"antigravity\\") and cannot be loaded or resumed here"}}'
+                      else
+                        echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"'"$sid"'"}}'
+                      fi ;;
+                    session/prompt)
+                      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$sid"'","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}' ;;
+                  esac
+                done
+                """);
+        assertTrue(fakeCrossApp.toFile().setExecutable(true));
+
+        System.setProperty("kompile.cli.binary", fakeKompile.toString());
+        SubprocessAgentRunner runner = new SubprocessAgentRunner("agy", dir.toString(), false, true,
+                null, 0, null, null, null) {
+            @Override
+            protected String resolveHeadlessBinary() {
+                return fakeCrossApp.toString();
+            }
+
+            @Override
+            protected String resolveAgyAppDataDir(String sessionId) {
+                return null; // Force discovery via cross-app retry.
+            }
+        };
+        runner.setExtraEnvironment(new HashMap<>(Map.of(
+                "FAKE_ACP_LOG", customLog.toString(),
+                "GEMINI_HOME", geminiHome.toString(),
+                "KOMPILE_TOOL_SESSION_ID", "web-session-desktop")));
+        try {
+            runner.restoreNativeSession("d1e0501f-65cc-4f22-86ea-6dfd3ceb03a8");
+            SubprocessAgentRunner.NativeResult turn1 = runner.runHeadless("first", 10_000, event -> { });
+            assertEquals(0, turn1.exitCode(), turn1.error());
+
+            Path desktopMcp = geminiHome.resolve("antigravity").resolve("mcp_config.json");
+            assertTrue(Files.isRegularFile(desktopMcp),
+                    "cross-app Desktop resume must inject antigravity/mcp_config.json");
+            String desktopJson = Files.readString(desktopMcp);
+            assertTrue(desktopJson.contains(fakeKompile.toString()), desktopJson);
+
+            SubprocessAgentRunner.NativeResult turn2 = runner.runHeadless("second", 10_000, event -> { });
+            assertEquals(0, turn2.exitCode(), turn2.error());
+
+            List<String> lines = FakeAcpServer.logLines(customLog);
+            long spawns = lines.stream().filter(l -> l.startsWith("ARGS ")).count();
+            assertEquals(2, spawns, "Turn 2 must reuse the retried antigravity ACP server without a 3rd spawn: " + lines);
+            assertTrue(lines.stream().anyMatch(l -> l.startsWith("METHOD session/resume ")
+                    && l.contains("\"mcpServers\"") && l.contains("\"kompile\"")),
+                    "session/resume must carry the Kompile stdio MCP server over ACP: " + lines);
+        } finally {
+            runner.cleanup();
+            if (previousBinary == null) System.clearProperty("kompile.cli.binary");
+            else System.setProperty("kompile.cli.binary", previousBinary);
+        }
+    }
 }

@@ -7,6 +7,7 @@ package ai.kompile.cli.common.agent.acp;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -109,6 +110,20 @@ public final class AgyAppDataDirSupport {
      */
     public static String openWithAppDataDirRetry(AgyAcpSession session, AgyAcpSession.Launch launch,
                                                  String resumeSessionId) throws AgyAcpSession.NotStartedException {
+        return openWithAppDataDirRetry(session, launch, resumeSessionId, null);
+    }
+
+    /**
+     * {@link #openWithAppDataDirRetry(AgyAcpSession, AgyAcpSession.Launch, String)} with an
+     * optional {@code retryLaunch} builder invoked when a cross-app retry resolves
+     * {@code requiredDir}. Callers use this to inject {@code <geminiDir>/<requiredDir>/mcp_config.json}
+     * and record {@code requiredDir} so subsequent turns keep the same launch identity and reuse
+     * the live {@code agy acp} process without restarting it.
+     */
+    public static String openWithAppDataDirRetry(AgyAcpSession session, AgyAcpSession.Launch launch,
+                                                 String resumeSessionId,
+                                                 Function<String, AgyAcpSession.Launch> retryLaunch)
+            throws AgyAcpSession.NotStartedException {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(launch, "launch");
         try {
@@ -121,7 +136,13 @@ public final class AgyAppDataDirSupport {
             if (requiredDir == null || requiredDir.equals(currentAppDataDir(launch.arguments()))) {
                 throw failure;
             }
-            return session.open(withAppDataDir(launch, requiredDir), resumeSessionId);
+            AgyAcpSession.Launch retry = retryLaunch != null
+                    ? retryLaunch.apply(requiredDir)
+                    : withAppDataDir(launch, requiredDir);
+            if (retry == null) {
+                retry = withAppDataDir(launch, requiredDir);
+            }
+            return session.open(retry, resumeSessionId);
         }
     }
 }

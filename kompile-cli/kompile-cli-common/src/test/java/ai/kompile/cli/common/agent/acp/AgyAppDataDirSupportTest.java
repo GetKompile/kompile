@@ -98,4 +98,74 @@ class AgyAppDataDirSupportTest {
         assertEquals("ARGS acp", lines.get(0));
         assertEquals("ARGS acp --app-data-dir antigravity", lines.get(1));
     }
+
+    @Test
+    void openWithAppDataDirRetryCallbackRebuildsLaunchSoSubsequentTurnReusesServer() throws Exception {
+        Path log = dir.resolve("retry-callback.log");
+        Path fakeAgy = dir.resolve("fake-agy-callback.sh");
+        Files.writeString(fakeAgy, """
+                #!/usr/bin/env bash
+                log="$FAKE_ACP_LOG"
+                echo "ARGS $*" >> "$log"
+                app_dir="antigravity-cli"
+                prev=""
+                for a in "$@"; do
+                  if [[ "$prev" == "--app-data-dir" ]]; then app_dir="$a"; fi
+                  prev="$a"
+                done
+                while IFS= read -r line; do
+                  id=""; method=""; sid=""
+                  [[ $line =~ \\"id\\":([0-9]+) ]] && id="${BASH_REMATCH[1]}"
+                  [[ $line =~ \\"method\\":\\"([^\\"]+)\\" ]] && method="${BASH_REMATCH[1]}"
+                  [[ $line =~ \\"sessionId\\":\\"([^\\"]+)\\" ]] && sid="${BASH_REMATCH[1]}"
+                  case "$method" in
+                    initialize)
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentInfo":{"name":"Fake ACP"},"agentCapabilities":{},"authMethods":[{"id":"oauth-personal"}]}}' ;;
+                    session/resume)
+                      if [[ "$app_dir" != "antigravity" ]]; then
+                        echo '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32602,"message":"Session not found: '"$sid"' belongs to another app (app data dir \\"antigravity\\") and cannot be loaded or resumed here"}}'
+                      else
+                        echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"'"$sid"'"}}'
+                      fi ;;
+                  esac
+                done
+                """, StandardCharsets.UTF_8);
+        Files.setPosixFilePermissions(fakeAgy, PosixFilePermissions.fromString("rwxr-xr-x"));
+
+        java.util.concurrent.atomic.AtomicReference<String> resolvedDir = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.function.Function<String, AgyAcpSession.Launch> buildLaunch = appDataDir -> {
+            List<String> args = appDataDir == null
+                    ? List.of("acp")
+                    : List.of("acp", "--app-data-dir", appDataDir);
+            String identity = "canonical:" + (appDataDir == null ? "default" : appDataDir);
+            return new AgyAcpSession.Launch(fakeAgy.toString(), args, dir, env -> {
+                env.put("FAKE_ACP_LOG", log.toString());
+                return List.of();
+            }, identity, true);
+        };
+
+        String targetSession = "d1e0501f-65cc-4f22-86ea-6dfd3ceb03a8";
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            String first = AgyAppDataDirSupport.openWithAppDataDirRetry(
+                    session, buildLaunch.apply(resolvedDir.get()), targetSession, requiredDir -> {
+                        resolvedDir.set(requiredDir);
+                        return buildLaunch.apply(requiredDir);
+                    });
+            assertEquals(targetSession, first);
+            assertEquals("antigravity", resolvedDir.get());
+
+            // Second turn builds the same canonical Launch and must NOT restart the ACP server.
+            String second = AgyAppDataDirSupport.openWithAppDataDirRetry(
+                    session, buildLaunch.apply(resolvedDir.get()), targetSession, requiredDir -> {
+                        resolvedDir.set(requiredDir);
+                        return buildLaunch.apply(requiredDir);
+                    });
+            assertEquals(targetSession, second);
+        }
+
+        List<String> lines = Files.readAllLines(log, StandardCharsets.UTF_8);
+        assertEquals(2, lines.size(), "second turn must reuse the retried antigravity ACP server: " + lines);
+        assertEquals("ARGS acp", lines.get(0));
+        assertEquals("ARGS acp --app-data-dir antigravity", lines.get(1));
+    }
 }

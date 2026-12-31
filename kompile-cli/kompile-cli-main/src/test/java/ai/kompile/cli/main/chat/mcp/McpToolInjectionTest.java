@@ -1326,6 +1326,58 @@ class McpToolInjectionTest {
     }
 
     @Test
+    void antigravityAlsoInjectsAndRestoresDesktopMcpConfigWhenAntigravityDesktopDirExists() throws Exception {
+        String previousBinary = System.getProperty("kompile.cli.binary");
+        Path workDir = Files.createDirectories(tempDir.resolve("agy-desktop-work"));
+        Path binary = createExecutable("agy-desktop-kompile");
+        Path cliConfig = McpToolInjection.agyMcpConfig();
+        Path desktopConfig = McpToolInjection.agyDesktopMcpConfig();
+        Files.createDirectories(desktopConfig.getParent());
+        String existingDesktop = "{\n  \"mcpServers\": {\n"
+                + "    \"desktop-custom\": { \"command\": \"custom-mcp\" }\n  }\n}\n";
+        Files.writeString(desktopConfig, existingDesktop);
+        ObjectMapper mapper = new ObjectMapper();
+        Path written = null;
+        Path explicitAppDir = null;
+        try {
+            System.setProperty("kompile.cli.binary", binary.toString());
+
+            written = McpToolInjection.injectTools(workDir, "agy", null);
+            assertEquals(cliConfig.toAbsolutePath().normalize(), written);
+            JsonNode cliKompile = mapper.readTree(cliConfig.toFile()).path("mcpServers").path("kompile");
+            JsonNode desktopServers = mapper.readTree(desktopConfig.toFile()).path("mcpServers");
+            assertEquals(binary.toString(), cliKompile.path("command").asText());
+            assertEquals(binary.toString(), desktopServers.path("kompile").path("command").asText(),
+                    "Antigravity Desktop mcp_config.json must receive Kompile tools alongside CLI config");
+            assertEquals("custom-mcp", desktopServers.path("desktop-custom").path("command").asText(),
+                    "Existing Desktop MCP servers must be preserved");
+
+            McpToolInjection.removeTools(written);
+            written = null;
+            assertEquals(existingDesktop, Files.readString(desktopConfig),
+                    "Releasing the agy lease must restore Antigravity Desktop mcp_config.json");
+
+            // Also verify direct app-data-dir injection under a custom GEMINI_HOME.
+            Path customGemini = tempDir.resolve("custom-gemini-home");
+            explicitAppDir = McpToolInjection.injectAgyAppDataDir("antigravity",
+                    Map.of("GEMINI_HOME", customGemini.toString()));
+            assertEquals(customGemini.resolve("antigravity").resolve("mcp_config.json").toAbsolutePath().normalize(),
+                    explicitAppDir);
+            JsonNode customKompile = mapper.readTree(explicitAppDir.toFile()).path("mcpServers").path("kompile");
+            assertEquals(binary.toString(), customKompile.path("command").asText());
+            McpToolInjection.removeTools(explicitAppDir);
+            explicitAppDir = null;
+            assertFalse(Files.exists(customGemini.resolve("antigravity").resolve("mcp_config.json")));
+        } finally {
+            McpToolInjection.removeTools(written);
+            McpToolInjection.removeTools(explicitAppDir);
+            deleteWithCopies(cliConfig);
+            deleteWithCopies(desktopConfig);
+            restoreProperty("kompile.cli.binary", previousBinary);
+        }
+    }
+
+    @Test
     void aFileThatDoesNotParseRunsWithItsBackupsServersAndGetsItsBytesBack() throws Exception {
         String previousBinary = System.getProperty("kompile.cli.binary");
         Path workDir = Files.createDirectories(tempDir.resolve("unparsed-backup-work"));

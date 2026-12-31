@@ -25,6 +25,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.Reader;
 import java.time.Instant;
 import java.nio.charset.StandardCharsets;
@@ -130,6 +131,13 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private final Map<String, CachedCapabilities> setupCatalogCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<JsonNode>> setupCatalogProbes = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<JsonNode>> insightProbes = new ConcurrentHashMap<>();
+    /** Idle TTL for warm persistent passthrough workers (default 30 min). */
+    private static final long DEFAULT_PASSTHROUGH_WORKER_IDLE_MS = TimeUnit.MINUTES.toMillis(30);
+    private static final int MAX_WORKER_READY_PREFIX_LINES = 64;
+
+    private final Map<String, PersistentPassthroughWorker> passthroughWorkers = new ConcurrentHashMap<>();
+    private volatile boolean closed;
+
     /**
      * One timeline follow per harness session, by the call that stops it with the end reason its
      * browser gets (null when the browser left): a reloaded tab replaces the follow it left open.
@@ -176,6 +184,11 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         this.runExecutor = runExecutor;
         this.scheduler = scheduler;
         this.folderContextResolver = folderContextResolver;
+        if (scheduler != null && !scheduler.isShutdown()) {
+            try {
+                scheduler.scheduleAtFixedRate(this::evictIdlePassthroughWorkers, 1, 1, TimeUnit.MINUTES);
+            } catch (RejectedExecutionException ignored) { }
+        }
     }
 
     @Autowired(required = false)
@@ -540,7 +553,16 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             runExecutor.remove(run.queuedTask);
             backgroundRunExecutor.remove(run.queuedTask);
         }
-        terminate(run.process);
+        PersistentPassthroughWorker worker = run.persistentWorker;
+        if (worker != null && worker.isAlive()) {
+            if (!worker.sendCancel(mapper)) {
+                evictPassthroughWorker(worker.sessionId, worker);
+            } else {
+                scheduleCancelEscalation(worker, run);
+            }
+        } else {
+            terminate(run.process);
+        }
         cancelTimeout(run);
         activeRuns.remove(runId, run);
         emitTerminal(run, "cancelled", Map.of("processId", runId, "content", ""));
@@ -810,7 +832,12 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         run.timedOut.set(true);
         run.cancelled.set(true);
         if (run.queuedTask != null) runExecutor.remove(run.queuedTask);
-        terminate(run.process);
+        PersistentPassthroughWorker worker = run.persistentWorker;
+        if (worker != null) {
+            evictPassthroughWorker(worker.sessionId, worker);
+        } else {
+            terminate(run.process);
+        }
         activeRuns.remove(run.runId, run);
         emitTerminal(run, "error", "Kompile harness timed out after "
                 + timeoutSeconds + " seconds");
@@ -1084,7 +1111,11 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         JsonNode result = setupChat(workingDirectory, payload);
         if ("update".equals(action)) {
             try {
-                invalidateSessionCaches(resolveWorkingDirectory(workingDirectory), browserSessionId);
+                Path workDir = resolveWorkingDirectory(workingDirectory);
+                invalidateSessionCaches(workDir, browserSessionId);
+                if (!isAgyPassthroughSession(workDir, browserSessionId, harnessId)) {
+                    closePassthroughWorker(harnessId);
+                }
             } catch (IOException ignored) {
                 // Best-effort invalidation.
             }
@@ -2049,6 +2080,23 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
 
             prepared = materializeAttachments(request.getAttachments());
             boolean resume = transcriptExists(harnessSessionId);
+            String browserId = browserSessionId(request);
+            int timeoutSeconds = effectiveTimeoutSeconds(request.getTimeoutSeconds());
+            String supplementalContext = withAttachmentReferences(
+                    buildSupplementalContext(request, resume), prepared.paths);
+
+            if (prepared.paths.isEmpty() && isAgyPassthroughSession(workDir, browserId, harnessSessionId)) {
+                PersistentPassthroughWorker worker = acquireOrStartPassthroughWorker(
+                        request, workDir, browserId, harnessSessionId, resume, timeoutSeconds);
+                if (worker != null) {
+                    runTurnOnPersistentWorker(active, request, worker, workDir, browserId,
+                            harnessSessionId, supplementalContext, timeoutSeconds);
+                    return;
+                }
+            } else {
+                closePassthroughWorker(harnessSessionId);
+            }
+
             ObjectNode input = mapper.createObjectNode();
             input.put("version", 1);
             input.put("rawInput", request.getMessage());
@@ -2057,9 +2105,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             // re-applies the stored model to MODEL_INPUT turns, so every turn of
             // a browser session must carry the same value.
             input.put("sessionId", harnessSessionId);
-            input.put("supplementalContext", withAttachmentReferences(
-                    buildSupplementalContext(request, resume), prepared.paths));
-            int timeoutSeconds = effectiveTimeoutSeconds(request.getTimeoutSeconds());
+            input.put("supplementalContext", supplementalContext);
             List<String> command = buildCommand(
                     launcherResolver.resolve(), request, workDir, harnessSessionId,
                     resume, timeoutSeconds, prepared.paths);
@@ -2139,10 +2185,14 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             active.cancelled.set(true);
-            terminate(active.process);
+            if (active.persistentWorker != null) {
+                evictPassthroughWorker(active.persistentWorker.sessionId, active.persistentWorker);
+            } else {
+                terminate(active.process);
+            }
             emitTerminal(active, "cancelled", Map.of("processId", runId, "content", ""));
         } catch (Exception failure) {
-            if (active.process != null) {
+            if (active.process != null && active.persistentWorker == null) {
                 terminate(active.process);
                 String detail = lastDiagnostic(diagnostics);
                 String message = failure.getMessage() == null
@@ -2159,6 +2209,378 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             activeRuns.remove(runId, active);
             prepared.close();
             if (sessionLock != null) releaseSessionLock(harnessSessionId, sessionLock);
+        }
+    }
+
+    private void runTurnOnPersistentWorker(
+            ActiveRun active,
+            AgentChatRequest request,
+            PersistentPassthroughWorker worker,
+            Path workDir,
+            String browserId,
+            String harnessSessionId,
+            String supplementalContext,
+            int timeoutSeconds) throws IOException {
+        String runId = active.runId;
+        active.persistentWorker = worker;
+        active.process = worker.process;
+        worker.busy = true;
+        worker.activeRunId = runId;
+        worker.lastUsedMs = System.currentTimeMillis();
+        boolean sawTerminal = false;
+        boolean keepAlive = false;
+        try {
+            if (active.cancelled.get()) {
+                keepAlive = worker.isAlive();
+                emitTerminal(active, "cancelled", Map.of("processId", runId, "content", ""));
+                return;
+            }
+            active.sink.send("start", Map.of(
+                    "processId", runId,
+                    "sessionId", harnessSessionId,
+                    "agent", effectiveSelector(request),
+                    "engine", "kompile-cli-main",
+                    "ragEnabled", request.isEnableRag(),
+                    "graphRagEnabled", request.isEnableGraphRag()));
+
+            ObjectNode turnFrame = mapper.createObjectNode();
+            turnFrame.put("version", 1);
+            turnFrame.put("action", "turn");
+            turnFrame.put("requestId", runId);
+            turnFrame.put("rawInput", request.getMessage());
+            turnFrame.put("sessionId", harnessSessionId);
+            turnFrame.put("supplementalContext", supplementalContext);
+            turnFrame.put("timeoutMs", timeoutSeconds > 0 ? TimeUnit.SECONDS.toMillis(timeoutSeconds) : 0L);
+            worker.writeFrame(mapper, turnFrame);
+
+            long lastSequence = 0;
+            String line;
+            while ((line = worker.stdout.readLine()) != null) {
+                if (line.isBlank()) continue;
+                JsonNode event;
+                try {
+                    event = mapper.readTree(line);
+                } catch (Exception malformed) {
+                    throw new IOException("Persistent passthrough worker emitted non-JSON stdout: "
+                            + bounded(line, 300));
+                }
+                long sequence = event.path("seq").asLong(0);
+                if (sequence <= lastSequence) {
+                    throw new IOException("Kompile harness event sequence is not increasing: "
+                            + sequence + " after " + lastSequence);
+                }
+                lastSequence = sequence;
+                if (active.cancelled.get()) {
+                    if (isTerminalHarnessEvent(event)) {
+                        sawTerminal = true;
+                        break;
+                    }
+                    continue;
+                }
+                scheduleTimeout(active, active.timeoutSeconds);
+                if (adaptEvent(active, event)) {
+                    sawTerminal = true;
+                    break;
+                }
+            }
+
+            if (active.cancelled.get()) {
+                keepAlive = sawTerminal && worker.isAlive();
+                emitTerminal(active, "cancelled", Map.of("processId", runId, "content", ""));
+            } else if (active.timedOut.get()) {
+                keepAlive = false;
+                emitTerminal(active, "error", "Kompile harness timed out after "
+                        + timeoutSeconds + " seconds");
+            } else if (!sawTerminal) {
+                keepAlive = false;
+                String detail = lastDiagnostic(worker.diagnostics);
+                emitTerminal(active, "error", detail.isBlank()
+                        ? "Kompile harness exited without a terminal event" : detail);
+            } else {
+                keepAlive = worker.isAlive() && isAgyPassthroughSession(workDir, browserId, harnessSessionId);
+            }
+        } catch (IOException failure) {
+            keepAlive = false;
+            String detail = lastDiagnostic(worker.diagnostics);
+            String message = failure.getMessage() == null
+                    ? failure.getClass().getSimpleName() : failure.getMessage();
+            if (!detail.isBlank() && !message.contains(detail)) message += " (" + detail + ")";
+            emitTerminal(active, "error", bounded(message, 1_000));
+        } finally {
+            worker.lastUsedMs = System.currentTimeMillis();
+            worker.activeRunId = null;
+            worker.busy = false;
+            active.persistentWorker = null;
+            if (!keepAlive || closed) {
+                evictPassthroughWorker(harnessSessionId, worker);
+            }
+        }
+    }
+
+    private PersistentPassthroughWorker acquireOrStartPassthroughWorker(
+            AgentChatRequest request,
+            Path workDir,
+            String browserId,
+            String harnessSessionId,
+            boolean resume,
+            int timeoutSeconds) {
+        if (closed) return null;
+        PersistentPassthroughWorker existing = passthroughWorkers.get(harnessSessionId);
+        if (existing != null) {
+            if (existing.isAlive() && existing.workDir.equals(workDir)) {
+                return existing;
+            }
+            evictPassthroughWorker(harnessSessionId, existing);
+        }
+        try {
+            List<String> command = buildPassthroughWorkerCommand(
+                    launcherResolver.resolve(), request, workDir, browserId, harnessSessionId, resume, timeoutSeconds);
+            Process process = processStarter.start(command, workDir);
+            PersistentPassthroughWorker worker = new PersistentPassthroughWorker(
+                    harnessSessionId, workDir, "agy", process);
+            if (!awaitPassthroughWorkerReady(worker)) {
+                worker.close(mapper);
+                return null;
+            }
+            if (closed) {
+                worker.close(mapper);
+                return null;
+            }
+            PersistentPassthroughWorker previous = passthroughWorkers.put(harnessSessionId, worker);
+            if (previous != null && previous != worker) {
+                previous.close(mapper);
+            }
+            return worker;
+        } catch (Exception unavailable) {
+            log.debug("Could not start persistent agy passthrough worker for {}: {} (falling back to one-shot)",
+                    harnessSessionId, unavailable.getMessage());
+            return null;
+        }
+    }
+
+    private boolean awaitPassthroughWorkerReady(PersistentPassthroughWorker worker) {
+        try {
+            int prefixLines = 0;
+            String line;
+            while ((line = worker.stdout.readLine()) != null) {
+                if (line.isBlank()) continue;
+                JsonNode node;
+                try {
+                    node = mapper.readTree(line);
+                } catch (Exception nonJson) {
+                    if (++prefixLines > MAX_WORKER_READY_PREFIX_LINES) return false;
+                    continue;
+                }
+                if ("worker_ready".equals(node.path("type").asText(""))) {
+                    return true;
+                }
+                // Older CLI binaries or unexpected startup errors will not emit worker_ready.
+                return false;
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    List<String> buildPassthroughWorkerCommand(
+            List<String> launcher,
+            AgentChatRequest request,
+            Path workDir,
+            String browserId,
+            String harnessSessionId,
+            boolean resume,
+            int timeoutSeconds) {
+        List<String> command = new ArrayList<>(launcher);
+        command.add("chat");
+        if (WebChatContext.globalConfig()) command.add("--global-config");
+        command.add("--web-passthrough-worker");
+        command.add("--output-format");
+        command.add("stream-json");
+        command.add("--working-dir");
+        command.add(workDir.toString());
+        command.add(resume ? "--resume" : "--session-id");
+        command.add(harnessSessionId);
+        var route = workspaceRoute(workDir, browserId);
+        command.add("--mode");
+        command.add("passthrough");
+        command.add("--agent");
+        command.add(route != null && isAgyFramework(route.framework()) ? route.framework() : "agy");
+        if (!resume && route != null && route.model() != null && !route.model().isBlank()) {
+            command.add("--model");
+            command.add(route.model());
+        }
+        command.add(request.isEnableRag() || request.isEnableGraphRag() ? "--rag" : "--no-rag");
+        command.add(request.isEnableMemory() ? "--memory" : "--no-memory");
+        if (request.isSkipPermissions()) command.add("--dangerously-skip-permissions");
+        if (timeoutSeconds > 0) {
+            command.add("--timeout");
+            command.add(Integer.toString(timeoutSeconds));
+        }
+        return List.copyOf(command);
+    }
+
+    private boolean isAgyPassthroughSession(Path workDir, String browserId, String harnessSessionId) {
+        Path kompileHome = KompileHome.homeDirectory().toPath();
+        Path sessionConfig = kompileHome.resolve("conversations").resolve(harnessSessionId + ".chat-config.json");
+        Boolean pinned = readAgyPassthroughFlag(sessionConfig);
+        if (pinned != null) {
+            return pinned;
+        }
+        var route = workspaceRoute(workDir, browserId);
+        if (route != null && route.framework() != null && !route.framework().isBlank()) {
+            return isAgyFramework(route.framework());
+        }
+        Boolean global = readAgyPassthroughFlag(kompileHome.resolve("chat-config.json"));
+        return Boolean.TRUE.equals(global);
+    }
+
+    private Boolean readAgyPassthroughFlag(Path configFile) {
+        if (configFile == null || !Files.isRegularFile(configFile)) return null;
+        try {
+            JsonNode root = mapper.readTree(configFile.toFile());
+            String chatMode = root.path("chatMode").asText("");
+            if (chatMode.isBlank()) return null;
+            if (!"passthrough".equalsIgnoreCase(chatMode)) return Boolean.FALSE;
+            if (!root.path("passthroughManaged").asBoolean(true)) return Boolean.FALSE;
+            return isAgyFramework(root.path("passthroughAgent").asText(""));
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isAgyFramework(String framework) {
+        if (framework == null || framework.isBlank()) return false;
+        String lower = framework.trim().toLowerCase(Locale.ROOT);
+        return lower.equals("agy") || lower.equals("antigravity");
+    }
+
+    private static boolean isTerminalHarnessEvent(JsonNode event) {
+        String type = event.path("type").asText("");
+        return "result".equals(type) || "error".equals(type) || "detached".equals(type);
+    }
+
+    private void scheduleCancelEscalation(PersistentPassthroughWorker worker, ActiveRun run) {
+        if (scheduler == null || scheduler.isShutdown()) return;
+        try {
+            scheduler.schedule(() -> {
+                if (worker.busy && run.runId.equals(worker.activeRunId) && worker.isAlive()) {
+                    log.warn("Persistent agy passthrough worker for {} did not settle cancel; recycling",
+                            worker.sessionId);
+                    evictPassthroughWorker(worker.sessionId, worker);
+                }
+            }, 10, TimeUnit.SECONDS);
+        } catch (RejectedExecutionException ignored) { }
+    }
+
+    private void closePassthroughWorker(String harnessSessionId) {
+        if (harnessSessionId == null) return;
+        PersistentPassthroughWorker worker = passthroughWorkers.remove(harnessSessionId);
+        if (worker != null) {
+            worker.close(mapper);
+        }
+    }
+
+    private void evictPassthroughWorker(String harnessSessionId, PersistentPassthroughWorker worker) {
+        if (harnessSessionId != null && worker != null) {
+            passthroughWorkers.remove(harnessSessionId, worker);
+        }
+        if (worker != null) {
+            worker.close(mapper);
+        }
+    }
+
+    private void evictIdlePassthroughWorkers() {
+        long idleLimitMs = passthroughWorkerIdleMs();
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, PersistentPassthroughWorker> entry : passthroughWorkers.entrySet()) {
+            PersistentPassthroughWorker worker = entry.getValue();
+            if (!worker.isAlive() || (!worker.busy && (now - worker.lastUsedMs) >= idleLimitMs)) {
+                evictPassthroughWorker(entry.getKey(), worker);
+            }
+        }
+    }
+
+    private static long passthroughWorkerIdleMs() {
+        String configured = System.getProperty("kompile.web.chat.passthrough.workerIdleMinutes");
+        if (configured != null && !configured.isBlank()) {
+            try {
+                long minutes = Long.parseLong(configured.trim());
+                if (minutes > 0) return TimeUnit.MINUTES.toMillis(minutes);
+            } catch (NumberFormatException ignored) { }
+        }
+        return DEFAULT_PASSTHROUGH_WORKER_IDLE_MS;
+    }
+
+    private static final class PersistentPassthroughWorker {
+        final String sessionId;
+        final Path workDir;
+        final String framework;
+        final Process process;
+        final BufferedReader stdout;
+        final OutputStream stdin;
+        final StringBuffer diagnostics = new StringBuffer();
+        final Thread stderrReader;
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        volatile long lastUsedMs = System.currentTimeMillis();
+        volatile boolean busy;
+        volatile String activeRunId;
+
+        PersistentPassthroughWorker(String sessionId, Path workDir, String framework, Process process) {
+            this.sessionId = sessionId;
+            this.workDir = workDir;
+            this.framework = framework;
+            this.process = process;
+            this.stdout = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+            this.stdin = process.getOutputStream();
+            this.stderrReader = drain(process.getErrorStream(), diagnostics,
+                    "web-passthrough-worker-stderr-" + shortId(sessionId));
+        }
+
+        boolean isAlive() {
+            return !closed.get() && process != null && process.isAlive();
+        }
+
+        synchronized void writeFrame(ObjectMapper mapper, ObjectNode frame) throws IOException {
+            byte[] bytes = mapper.writeValueAsBytes(frame);
+            stdin.write(bytes);
+            stdin.write('\n');
+            stdin.flush();
+        }
+
+        synchronized boolean sendCancel(ObjectMapper mapper) {
+            if (!isAlive()) return false;
+            try {
+                ObjectNode cancel = mapper.createObjectNode();
+                cancel.put("version", 1);
+                cancel.put("action", "cancel");
+                writeFrame(mapper, cancel);
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+
+        void close(ObjectMapper mapper) {
+            if (!closed.compareAndSet(false, true)) return;
+            try {
+                if (process != null && process.isAlive()) {
+                    synchronized (this) {
+                        ObjectNode close = mapper.createObjectNode();
+                        close.put("version", 1);
+                        close.put("action", "close");
+                        writeFrame(mapper, close);
+                    }
+                    process.waitFor(2, TimeUnit.SECONDS);
+                }
+            } catch (Exception ignored) {
+                if (ignored instanceof InterruptedException) Thread.currentThread().interrupt();
+            } finally {
+                terminate(process);
+                try { stdout.close(); } catch (IOException ignored) { }
+                try { stdin.close(); } catch (IOException ignored) { }
+                join(stderrReader, 1_000L);
+            }
         }
     }
 
@@ -3140,12 +3562,16 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     @PreDestroy
     @Override
     public void close() {
+        closed = true;
         List<Consumer<String>> follows;
         synchronized (timelineFollows) {
             timelineFollowsClosed = true;
             follows = List.copyOf(timelineFollows.values());
         }
         follows.forEach(stop -> stop.accept("The chat server is shutting down; follow again once it is back."));
+        List<PersistentPassthroughWorker> workers = List.copyOf(passthroughWorkers.values());
+        passthroughWorkers.clear();
+        workers.forEach(worker -> worker.close(mapper));
         activeRuns.values().forEach(run -> {
             run.cancelled.set(true);
             if (run.queuedTask != null) {
@@ -3153,7 +3579,9 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 backgroundRunExecutor.remove(run.queuedTask);
             }
             cancelTimeout(run);
-            terminate(run.process);
+            if (run.persistentWorker == null) {
+                terminate(run.process);
+            }
         });
         activeRuns.clear();
         replays.values().forEach(HarnessReplayBuffer::complete);
@@ -3261,6 +3689,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         private String initialMessage;
         private volatile String sessionId;
         private volatile Process process;
+        private volatile PersistentPassthroughWorker persistentWorker;
         private volatile boolean controlReady;
         private volatile Runnable queuedTask;
         private volatile int timeoutSeconds;

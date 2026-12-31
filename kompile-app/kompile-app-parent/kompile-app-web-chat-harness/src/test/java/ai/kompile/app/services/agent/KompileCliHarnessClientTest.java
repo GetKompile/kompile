@@ -2074,4 +2074,205 @@ class KompileCliHarnessClientTest {
         stdoutPipe.write("{\"seq\":2,\"type\":\"result\",\"text\":\"done\",\"exit\":0}\n".getBytes(StandardCharsets.UTF_8));
         stdoutPipe.close();
     }
+
+    @Test
+    void agyPassthroughReusesOnePersistentWorkerAcrossTurnsAndCancelsCooperatively() throws Exception {
+        String prevMode = System.getProperty(WebChatContext.MODE);
+        Path workDir = tempDir.toRealPath();
+        System.setProperty(WebChatContext.MODE, "workspace");
+        try {
+            var store = new ai.kompile.cli.common.ChatWorkspaceStore();
+            var project = store.register(workDir);
+            var chat = store.createChat(project.id(), "Antigravity Chat", "agy", null);
+
+            var workerStdoutWrite = new java.io.PipedOutputStream();
+            var workerStdoutRead = new java.io.PipedInputStream(workerStdoutWrite);
+            var workerStdinRead = new java.io.PipedInputStream();
+            var workerStdinWrite = new java.io.PipedOutputStream(workerStdinRead);
+            AtomicInteger spawnCount = new AtomicInteger();
+            AtomicReference<List<String>> launchedCommand = new AtomicReference<>();
+            CountDownLatch cancelReceived = new CountDownLatch(1);
+            CountDownLatch closeReceived = new CountDownLatch(1);
+
+            Process fakeWorker = new Process() {
+                volatile boolean alive = true;
+                @Override public OutputStream getOutputStream() { return workerStdinWrite; }
+                @Override public InputStream getInputStream() { return workerStdoutRead; }
+                @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+                @Override public int waitFor() { alive = false; return 0; }
+                @Override public boolean waitFor(long timeout, TimeUnit unit) {
+                    long end = System.nanoTime() + unit.toNanos(timeout);
+                    while (alive && System.nanoTime() < end) {
+                        try { Thread.sleep(10); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                    }
+                    return !alive;
+                }
+                @Override public int exitValue() { return 0; }
+                @Override public void destroy() { alive = false; try { workerStdoutWrite.close(); } catch (Exception ignored) { } }
+                @Override public Process destroyForcibly() { destroy(); return this; }
+                @Override public boolean isAlive() { return alive; }
+            };
+
+            ObjectMapper mapper = new ObjectMapper();
+            Thread responder = new Thread(() -> {
+                try (var in = new java.io.BufferedReader(new java.io.InputStreamReader(workerStdinRead, StandardCharsets.UTF_8))) {
+                    workerStdoutWrite.write("{\"type\":\"worker_ready\",\"version\":1,\"framework\":\"agy\"}\n".getBytes(StandardCharsets.UTF_8));
+                    workerStdoutWrite.flush();
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        JsonNode frame = mapper.readTree(line);
+                        String action = frame.path("action").asText("");
+                        if ("turn".equals(action)) {
+                            String raw = frame.path("rawInput").asText("");
+                            if ("slow-turn".equals(raw)) {
+                                workerStdoutWrite.write("{\"seq\":1,\"type\":\"text\",\"text\":\"working\"}\n".getBytes(StandardCharsets.UTF_8));
+                                workerStdoutWrite.flush();
+                                // Wait for cancel frame before emitting turn error.
+                                String next = in.readLine();
+                                if (next != null && next.contains("\"action\":\"cancel\"")) {
+                                    cancelReceived.countDown();
+                                }
+                                workerStdoutWrite.write("{\"seq\":2,\"type\":\"error\",\"message\":\"cancelled\",\"exit\":130}\n".getBytes(StandardCharsets.UTF_8));
+                                workerStdoutWrite.flush();
+                            } else {
+                                workerStdoutWrite.write(("{\"seq\":1,\"type\":\"text\",\"text\":\"echo:" + raw + "\"}\n").getBytes(StandardCharsets.UTF_8));
+                                workerStdoutWrite.write(("{\"seq\":2,\"type\":\"result\",\"text\":\"echo:" + raw + "\",\"exit\":0,\"tools\":0}\n").getBytes(StandardCharsets.UTF_8));
+                                workerStdoutWrite.flush();
+                            }
+                        } else if ("close".equals(action)) {
+                            closeReceived.countDown();
+                            fakeWorker.destroy();
+                            return;
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }, "fake-agy-worker");
+            responder.setDaemon(true);
+            responder.start();
+
+            client = new KompileCliHarnessClient(
+                    mapper,
+                    () -> List.of("fake-kompile"),
+                    (command, dir) -> {
+                        spawnCount.incrementAndGet();
+                        launchedCommand.set(command);
+                        return fakeWorker;
+                    },
+                    executor,
+                    scheduler);
+
+            // Turn 1
+            List<String> turn1Events = new CopyOnWriteArrayList<>();
+            AgentChatRequest req1 = new AgentChatRequest();
+            req1.setMessage("hello-1");
+            req1.setSessionId(chat.id());
+            req1.setWorkingDirectory(workDir.toString());
+            client.runTurn("harness-11111111111111111111111111111111", req1, new KompileCliHarnessClient.HarnessEventSink() {
+                @Override public void send(String event, Object data) { turn1Events.add(event + ":" + data); }
+                @Override public void complete() { }
+            });
+            assertTrue(launchedCommand.get().contains("--web-passthrough-worker"), String.valueOf(launchedCommand.get()));
+            assertTrue(turn1Events.stream().anyMatch(e -> e.contains("echo:hello-1")), turn1Events.toString());
+
+            // Turn 2: reuses the SAME worker process!
+            List<String> turn2Events = new CopyOnWriteArrayList<>();
+            AgentChatRequest req2 = new AgentChatRequest();
+            req2.setMessage("hello-2");
+            req2.setSessionId(chat.id());
+            req2.setWorkingDirectory(workDir.toString());
+            client.runTurn("harness-22222222222222222222222222222222", req2, new KompileCliHarnessClient.HarnessEventSink() {
+                @Override public void send(String event, Object data) { turn2Events.add(event + ":" + data); }
+                @Override public void complete() { }
+            });
+            assertEquals(1, spawnCount.get(), "Turn 2 must reuse the live persistent agy worker");
+            assertTrue(turn2Events.stream().anyMatch(e -> e.contains("echo:hello-2")), turn2Events.toString());
+
+            // Turn 3: cancel mid-turn cooperatively without destroying the worker!
+            CountDownLatch slowChunk = new CountDownLatch(1);
+            AgentChatRequest req3 = new AgentChatRequest();
+            req3.setMessage("slow-turn");
+            req3.setSessionId(chat.id());
+            req3.setWorkingDirectory(workDir.toString());
+            String slowRunId = "harness-33333333333333333333333333333333";
+            CompletableFuture<Void> slowFuture = CompletableFuture.runAsync(() ->
+                    client.runTurn(slowRunId, req3, new KompileCliHarnessClient.HarnessEventSink() {
+                        @Override public void send(String event, Object data) {
+                            if ("chunk".equals(event)) slowChunk.countDown();
+                        }
+                        @Override public void complete() { }
+                    }));
+            assertTrue(slowChunk.await(5, TimeUnit.SECONDS), "slow turn must start streaming");
+            assertTrue(client.cancel(slowRunId));
+            assertTrue(cancelReceived.await(5, TimeUnit.SECONDS), "cancel must be delivered as a JSONL cancel frame");
+            slowFuture.get(5, TimeUnit.SECONDS);
+            assertTrue(fakeWorker.isAlive(), "cooperative cancel must NOT kill the persistent worker process");
+
+            // Turn 4: still reuses the SAME live worker!
+            List<String> turn4Events = new CopyOnWriteArrayList<>();
+            AgentChatRequest req4 = new AgentChatRequest();
+            req4.setMessage("after-cancel");
+            req4.setSessionId(chat.id());
+            req4.setWorkingDirectory(workDir.toString());
+            client.runTurn("harness-44444444444444444444444444444444", req4, new KompileCliHarnessClient.HarnessEventSink() {
+                @Override public void send(String event, Object data) { turn4Events.add(event + ":" + data); }
+                @Override public void complete() { }
+            });
+            assertEquals(1, spawnCount.get(), "Turn after cancel must still reuse the live persistent worker");
+            assertTrue(turn4Events.stream().anyMatch(e -> e.contains("echo:after-cancel")), turn4Events.toString());
+
+            client.close();
+            assertTrue(closeReceived.await(5, TimeUnit.SECONDS), "client.close() must send close frame to persistent workers");
+            assertFalse(fakeWorker.isAlive());
+        } finally {
+            if (prevMode == null) System.clearProperty(WebChatContext.MODE);
+            else System.setProperty(WebChatContext.MODE, prevMode);
+        }
+    }
+
+    @Test
+    void agyPassthroughFallsBackToOneShotWhenWorkerExitsBeforeReady() throws Exception {
+        String prevMode = System.getProperty(WebChatContext.MODE);
+        Path workDir = tempDir.toRealPath();
+        System.setProperty(WebChatContext.MODE, "workspace");
+        try {
+            var store = new ai.kompile.cli.common.ChatWorkspaceStore();
+            var project = store.register(workDir);
+            var chat = store.createChat(project.id(), "Older CLI Agy Chat", "agy", null);
+
+            List<List<String>> commands = new CopyOnWriteArrayList<>();
+            client = new KompileCliHarnessClient(
+                    new ObjectMapper(),
+                    () -> List.of("fake-kompile"),
+                    (command, dir) -> {
+                        commands.add(command);
+                        if (command.contains("--web-passthrough-worker")) {
+                            return new FakeProcess("", "Unknown option: --web-passthrough-worker", 2);
+                        }
+                        return new FakeProcess(
+                                "{\"seq\":1,\"type\":\"text\",\"text\":\"fallback-ok\"}\n"
+                                        + "{\"seq\":2,\"type\":\"result\",\"text\":\"fallback-ok\",\"exit\":0,\"tools\":0}\n",
+                                "", 0);
+                    },
+                    executor,
+                    scheduler);
+
+            List<String> events = new CopyOnWriteArrayList<>();
+            AgentChatRequest req = new AgentChatRequest();
+            req.setMessage("hello");
+            req.setSessionId(chat.id());
+            req.setWorkingDirectory(workDir.toString());
+            client.runTurn("harness-55555555555555555555555555555555", req, new KompileCliHarnessClient.HarnessEventSink() {
+                @Override public void send(String event, Object data) { events.add(event + ":" + data); }
+                @Override public void complete() { }
+            });
+
+            assertEquals(2, commands.size(), "must attempt persistent worker then fall back to one-shot");
+            assertTrue(commands.get(0).contains("--web-passthrough-worker"));
+            assertFalse(commands.get(1).contains("--web-passthrough-worker"));
+            assertTrue(events.stream().anyMatch(e -> e.contains("fallback-ok")), events.toString());
+        } finally {
+            if (prevMode == null) System.clearProperty(WebChatContext.MODE);
+            else System.setProperty(WebChatContext.MODE, prevMode);
+        }
+    }
 }

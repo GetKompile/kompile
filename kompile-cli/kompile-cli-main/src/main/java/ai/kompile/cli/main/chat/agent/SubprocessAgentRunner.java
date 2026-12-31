@@ -45,6 +45,7 @@ import ai.kompile.core.agent.CliAgentRegistry;
 import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
+import ai.kompile.cli.common.agent.acp.AgyKompileServer;
 import ai.kompile.cli.common.chat.sources.adapters.AgyAdapter;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.main.auth.AgyNativeLogin;
@@ -216,6 +217,10 @@ public class SubprocessAgentRunner {
     private volatile String agentSessionId = null;
     /** agy's turns ride its ACP server: one long-lived process holds the conversation. */
     private final AgyAcpSession agyAcp = new AgyAcpSession();
+    /** Resolved non-default agy {@code --app-data-dir} (e.g. {@code antigravity} for Desktop) kept stable across turns. */
+    private volatile String resolvedAgyAppDataDir;
+    /** Optional Desktop/app-data-dir {@code mcp_config.json} lease acquired for a cross-app agy resume. */
+    private volatile Path injectedAgyAppDataConfig;
     /** Never use provider-global latest/continue fallbacks when another native session may be active. */
     private volatile boolean exactResumeRequired = false;
 
@@ -446,6 +451,9 @@ public class SubprocessAgentRunner {
         if (nativeId == null || nativeId.isBlank()) {
             throw new IllegalArgumentException("Missing native session id for exact resume");
         }
+        if (!Objects.equals(agentSessionId, nativeId)) {
+            resolvedAgyAppDataDir = null;
+        }
         agentSessionId = nativeId;
         firstMessageSent = true;
         exactResumeRequired = true;
@@ -613,6 +621,7 @@ public class SubprocessAgentRunner {
 
     public void cancelHeadless() {
         cancelSignal.set(true);
+        agyAcp.cancel();
         destroyHeadlessTree(activeProcess);
     }
 
@@ -764,6 +773,7 @@ public class SubprocessAgentRunner {
         this.agent = agent;
         this.firstMessageSent = false;
         this.agentSessionId = null;
+        this.resolvedAgyAppDataDir = null;
     }
 
     /**
@@ -912,6 +922,8 @@ public class SubprocessAgentRunner {
             tuiProcess = null;
         }
         agyAcp.close();
+        McpToolInjection.removeTools(injectedAgyAppDataConfig);
+        injectedAgyAppDataConfig = null;
         McpToolInjection.removeTools(injectedSettingsFile);
         injectedSettingsFile = null;
         managedLaunchConfig = null;
@@ -2453,13 +2465,81 @@ public class SubprocessAgentRunner {
      * level. Returns the session id.
      */
     private String openAgyAcp(String binary) throws AgyAcpSession.NotStartedException {
+        boolean canResume = firstMessageSent && agentSessionId != null;
+        String appDataDir = null;
+        if (canResume) {
+            appDataDir = resolvedAgyAppDataDir;
+            if (appDataDir == null) {
+                appDataDir = resolveAgyAppDataDir(agentSessionId);
+                if (appDataDir != null && !AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDataDir)) {
+                    resolvedAgyAppDataDir = appDataDir;
+                }
+            }
+        }
+        AgyAcpSession.Launch launch = buildAgyAcpLaunch(binary, appDataDir);
+        AtomicReference<AgyAcpSession.NotStartedException> retryError = new AtomicReference<>();
+        String sessionId = AgyAppDataDirSupport.openWithAppDataDirRetry(
+                agyAcp, launch, canResume ? agentSessionId : null, requiredDir -> {
+                    resolvedAgyAppDataDir = requiredDir;
+                    try {
+                        return buildAgyAcpLaunch(binary, requiredDir);
+                    } catch (AgyAcpSession.NotStartedException e) {
+                        retryError.set(e);
+                        return null;
+                    }
+                });
+        if (retryError.get() != null) {
+            throw retryError.get();
+        }
+        if (canResume && !Objects.equals(agentSessionId, sessionId)) {
+            throw new AgyAcpSession.NotStartedException("agy changed the exact resumed conversation id");
+        }
+        AgentLaunchDefaults.Selection selection = AgentLaunchDefaults.resolve(
+                agent, Path.of(workingDir), modelOverride, thinkingOverride);
+        agyAcp.selectOption("model", selection.model());
+        agyAcp.selectOption("thought_level", selection.thinking());
+        agentSessionId = sessionId;
+        return sessionId;
+    }
+
+    private AgyAcpSession.Launch buildAgyAcpLaunch(String binary, String appDataDir)
+            throws AgyAcpSession.NotStartedException {
         List<String> arguments = new ArrayList<>(AgyAcpSession.serverArguments(skipPermissions));
-        try {
-            // agy's file, shell, search and web tools redirect to Kompile's.
-            arguments.addAll(AgyNativeToolGuard.launchArguments());
-        } catch (IOException e) {
-            throw new AgyAcpSession.NotStartedException("BLOCKED: could not prepare the guard that keeps '"
-                    + agent + "' on Kompile's tools, so it is not launched: " + e.getMessage());
+        Map<String, String> environment = new TreeMap<>();
+        if (systemPromptManager != null) environment.putAll(systemPromptManager.getExtraEnv(agent));
+        environment.putAll(extraEnvironment);
+        Path launchConfig = mcpLaunchConfig();
+        boolean nonDefaultAppDataDir = appDataDir != null && !appDataDir.isBlank()
+                && !AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDataDir);
+        if (nonDefaultAppDataDir && (injectTools || launchConfig != null)) {
+            ensureAgyAppDataDirMcpInjected(appDataDir, environment);
+        }
+        List<AgyAcpSession.McpServer> mcpServers = new ArrayList<>();
+        if (injectTools || launchConfig != null) {
+            String cliLauncher = AgyKompileServer.installedLauncher();
+            if (cliLauncher != null) {
+                Map<String, String> serverEnv = new LinkedHashMap<>(McpToolInjection.agyServerEnvironment(
+                        WorkflowSessionContext.workflowEnvironmentOf(extraEnvironment)));
+                String toolSessionId = environment.get("KOMPILE_TOOL_SESSION_ID");
+                if (toolSessionId != null && !toolSessionId.isBlank()) {
+                    serverEnv.put("KOMPILE_TOOL_SESSION_ID", toolSessionId);
+                }
+                AgyAcpSession.McpServer kompileServer = AgyKompileServer.forSession(
+                        cliLauncher, Path.of(workingDir), kompileUrl, serverEnv);
+                if (kompileServer != null) {
+                    mcpServers.add(kompileServer);
+                }
+            }
+        }
+        boolean kompileToolsAttached = launchConfig != null || !mcpServers.isEmpty();
+        if (kompileToolsAttached) {
+            try {
+                // agy's file, shell, search and web tools redirect to Kompile's.
+                arguments.addAll(AgyNativeToolGuard.launchArguments());
+            } catch (IOException e) {
+                throw new AgyAcpSession.NotStartedException("BLOCKED: could not prepare the guard that keeps '"
+                        + agent + "' on Kompile's tools, so it is not launched: " + e.getMessage());
+            }
         }
         if (SubagentContainment.isChild(extraEnvironment)) {
             String refusal = SubagentContainment.refusal(agent);
@@ -2472,18 +2552,10 @@ public class SubprocessAgentRunner {
             }
         }
         arguments.addAll(managedCommandPrefixArguments);
-        boolean canResume = firstMessageSent && agentSessionId != null;
-        if (canResume) {
-            String appDataDir = resolveAgyAppDataDir(agentSessionId);
-            if (appDataDir != null && !"antigravity-cli".equals(appDataDir)) {
-                arguments.add("--app-data-dir");
-                arguments.add(appDataDir);
-            }
+        if (nonDefaultAppDataDir) {
+            arguments.add(AgyAppDataDirSupport.APP_DATA_DIR_FLAG);
+            arguments.add(appDataDir);
         }
-        Map<String, String> environment = new TreeMap<>();
-        if (systemPromptManager != null) environment.putAll(systemPromptManager.getExtraEnv(agent));
-        environment.putAll(extraEnvironment);
-        Path launchConfig = mcpLaunchConfig();
         Map<String, String> effectiveEnv = new HashMap<>(System.getenv());
         effectiveEnv.putAll(environment);
         String ownLogin = AgyAccountPolicy.launchLogin(effectiveEnv) == AgyAccountPolicy.Login.OWN_SIGN_IN
@@ -2491,37 +2563,36 @@ public class SubprocessAgentRunner {
                         binary, AgyAccountPolicy.geminiDir(effectiveEnv),
                         !environment.containsKey("GEMINI_HOME"))
                 : "";
-        String identity = String.join("\u0000", arguments) + ownLogin + "|" + environment + "|" + launchConfig;
+        String identity = String.join("\u0000", arguments) + ownLogin + "|" + environment + "|" + launchConfig
+                + "|mcp=" + mcpServers;
         AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, Path.of(workingDir), env -> {
             env.put("GEMINI_CLI_TRUST_WORKSPACE", "true");
             env.putAll(environment);
             McpToolInjection.applyLaunchEnvironment(env, launchConfig);
             applyChildContainment(env);
             return List.of();
-        }, identity, skipPermissions);
+        }, identity, skipPermissions, mcpServers);
         // agy connects the Kompile server in the background; a new server's first turn waits for it.
-        if (launchConfig != null) launch = launch.awaitingKompileTools();
-        String sessionId = openAgyAcpWithAppDataDirFallback(launch, canResume ? agentSessionId : null);
-        if (canResume && !Objects.equals(agentSessionId, sessionId)) {
-            throw new AgyAcpSession.NotStartedException("agy changed the exact resumed conversation id");
+        if (kompileToolsAttached) launch = launch.awaitingKompileTools();
+        return launch;
+    }
+
+    private void ensureAgyAppDataDirMcpInjected(String appDataDir, Map<String, String> environment) {
+        if (injectedAgyAppDataConfig != null) {
+            return;
         }
-        AgentLaunchDefaults.Selection selection = AgentLaunchDefaults.resolve(
-                agent, Path.of(workingDir), modelOverride, thinkingOverride);
-        agyAcp.selectOption("model", selection.model());
-        agyAcp.selectOption("thought_level", selection.thinking());
-        agentSessionId = sessionId;
-        return sessionId;
+        try {
+            injectedAgyAppDataConfig = McpToolInjection.injectAgyAppDataDir(appDataDir, environment);
+        } catch (IOException e) {
+            McpDiagnostics.log("[MCP] Warning: could not inject Antigravity app-data-dir MCP config ("
+                    + appDataDir + "): " + e.getMessage());
+        }
     }
 
     /** Resolve the owning Antigravity relative app data dir (e.g. {@code antigravity} for Desktop). */
     protected String resolveAgyAppDataDir(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) return null;
         return new AgyAdapter().resolveAppDataDir(sessionId).orElse(null);
-    }
-
-    private String openAgyAcpWithAppDataDirFallback(AgyAcpSession.Launch launch, String resumeSessionId)
-            throws AgyAcpSession.NotStartedException {
-        return AgyAppDataDirSupport.openWithAppDataDirRetry(agyAcp, launch, resumeSessionId);
     }
 
     /** {@link #runHeadless} on agy's ACP server: the same events, exit codes and resume contract. */
