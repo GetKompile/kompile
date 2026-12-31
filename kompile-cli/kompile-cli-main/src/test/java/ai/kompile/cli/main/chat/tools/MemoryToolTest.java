@@ -301,6 +301,69 @@ class MemoryToolTest {
         assertTrue(err.getOutput().contains("multiplicity"), err.getOutput());
     }
 
+    @Test
+    void sparseMemAssociativeExpandRecoversIndirectAndChangelogNeighborMemories() throws Exception {
+        MemoryTool tool = new MemoryTool(tempDir.resolve(".claude"));
+        ToolContext context = newContext();
+
+        // 1. Seed memory matching query "blackwell kernel" and introducing rare bridge terms
+        ObjectNode seed = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "blackwell-kernel-tuning")
+                .put("description", "Blackwell SM121 warp scheduling notes")
+                .put("content", "Blackwell kernel performance depends on sm121_regbank and warp_occupancy limits.");
+        assertFalse(tool.execute(seed, context).isError());
+
+        // 2. Temporally adjacent changelog neighbor (no lexical overlap with query "blackwell kernel")
+        ObjectNode neighbor = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "profiler-trace-recipe")
+                .put("description", "Capture Nsight timeline")
+                .put("content", "Run nsys profile with --cuda-graph-trace=node to inspect latency stalls.");
+        assertFalse(tool.execute(neighbor, context).isError());
+
+        // 3. Distant associative memory sharing rare semantic units (sm121_regbank, warp_occupancy)
+        //    but NOT containing the query words "blackwell" or "kernel".
+        ObjectNode associative = MAPPER.createObjectNode()
+                .put("action", "save")
+                .put("scope", "project")
+                .put("memoryType", "project")
+                .put("name", "register-spill-fix")
+                .put("description", "Fix register spills")
+                .put("content", "Reducing unroll factor fixes sm121_regbank pressure and restores warp_occupancy.");
+        assertFalse(tool.execute(associative, context).isError());
+
+        // Default recall (associative_expand omitted/false) returns only direct lexical hit
+        ObjectNode baselineParams = MAPPER.createObjectNode()
+                .put("action", "recall")
+                .put("scope", "project")
+                .put("query", "blackwell kernel")
+                .put("top_k", 3);
+        ToolResult baseline = tool.execute(baselineParams, context);
+        assertFalse(baseline.isError(), baseline::getOutput);
+        assertTrue(baseline.getOutput().contains("blackwell-kernel-tuning"), baseline.getOutput());
+        assertFalse(baseline.getOutput().contains("Associative & Local-Context Expansion"), baseline.getOutput());
+
+        // With associative_expand=true, recovers BOTH associative bridge and changelog neighbor
+        ObjectNode expandedParams = MAPPER.createObjectNode()
+                .put("action", "recall")
+                .put("scope", "project")
+                .put("query", "blackwell kernel")
+                .put("top_k", 3)
+                .put("associative_expand", true);
+        ToolResult expanded = tool.execute(expandedParams, context);
+        assertFalse(expanded.isError(), expanded::getOutput);
+        assertTrue(expanded.getOutput().contains("Associative & Local-Context Expansion (SparseMem)"),
+                expanded.getOutput());
+        assertTrue(expanded.getOutput().contains("register-spill-fix"), expanded.getOutput());
+        assertTrue(expanded.getOutput().contains("profiler-trace-recipe"), expanded.getOutput());
+        assertEquals(2, expanded.getMetadata().get("associativeExpandedCount"));
+    }
+
     private ToolContext newContext() {
         PermissionService permissions = new PermissionService();
         permissions.setAutoApproveAll(true);

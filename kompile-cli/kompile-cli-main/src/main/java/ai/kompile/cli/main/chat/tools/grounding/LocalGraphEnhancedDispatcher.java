@@ -198,14 +198,21 @@ public final class LocalGraphEnhancedDispatcher {
                     GraphRuleBookAuditor.assessFused(fusedScore, modalityScores, 0.5);
             out.set("uncertaintyPreservation", uncertainty.toJson(mapper));
         }
+        Map<String, Object> fusedMeta = new LinkedHashMap<>();
+        fusedMeta.put("backend", "project-local");
+        fusedMeta.put("target", target);
+        fusedMeta.put("fusionMethod", out.path("fusionMethod").asText("NONE"));
         if (params.path("audit_rules").asBoolean(false)) {
             GraphRuleBookAuditor.AuditReport audit = GraphRuleBookAuditor.induceAndAudit(graph);
             out.set("ruleBookAudit", audit.toJson(mapper));
+            fusedMeta.put("ruleAuditAnomalyCount", audit.anomalies().size());
+            fusedMeta.put("polysemyFindingCount", audit.polysemyFindings().size());
+            if (!audit.relationReliability().isEmpty()) {
+                fusedMeta.put("weakestRelationType", audit.relationReliability().get(0).relationType());
+            }
         }
         attachEnvelope(out, loaded);
-        return jsonSuccess("ask_graph_explain_fused: " + target, out, mapper,
-                Map.of("backend", "project-local", "target", target,
-                        "fusionMethod", out.path("fusionMethod").asText("NONE")));
+        return jsonSuccess("ask_graph_explain_fused: " + target, out, mapper, fusedMeta);
     }
 
     // ── Answer Synthesis (AnswerSynthesizer + PPR + Dense Vectors + Opinions) ─

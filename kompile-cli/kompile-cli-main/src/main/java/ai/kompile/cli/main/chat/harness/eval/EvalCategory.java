@@ -42,7 +42,10 @@ public enum EvalCategory {
                     "graph", "symbolic", "multihop", "multi-hop", "verification", "incident-response",
                     "incident_response", "hotpotqa", "musique", "2wikimultihop",
                     "security", "mcp-guardrail-safety", "agentdojo", "stepshield", "mcp-poisoning",
-                    "execsafe-sanitizer-audit", "execsafe", "d2d", "removal-hijacking", "path-compliance"),
+                    "execsafe-sanitizer-audit", "execsafe", "d2d", "removal-hijacking", "path-compliance",
+                    "rasc-tool-cascade", "rasc", "speculative-cascade", "pre-exec-check", "fh-audit",
+                    "cryptoarena-silent-failures", "cryptoarena", "silent-crypto-failures", "slmesh-tool-fp",
+                    "polysemy-graphrag", "polysemyqa", "denom", "entity-disambiguation"),
             List.of("multihop", "core", "security")
     ),
     GROUNDING(
@@ -111,6 +114,8 @@ public enum EvalCategory {
                     "timechara", "incharacter", "goose-test", "noticing-bench", "swaybench", "quant-sycophancy",
                     "persona-invariance-audit", "cifr-invariance", "stance-bias", "role-framing",
                     "social-sim-identifiability", "classnetbench", "sim-twin-audit", "habitus-sim", "role-equilibrium",
+                    "user-sim-clarification-audit", "asking-or-confirming", "menu-exit-sim", "user-sim-calibration",
+                    "persona-memory-consent-audit", "auth2state", "memory-consent", "savor-retention",
                     "voice-fidelity", "npc", "ooc", "sycophancy"),
             List.of("persona")
     ),

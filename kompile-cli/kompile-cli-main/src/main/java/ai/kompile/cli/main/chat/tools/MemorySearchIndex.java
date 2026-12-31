@@ -1183,6 +1183,241 @@ public class MemorySearchIndex implements AutoCloseable {
         return lower;
     }
 
+    // ── SparseMem-style LLM-free associative + local-neighbor expansion (arXiv:2612.47959) ─
+
+    private static final Set<String> SPARSE_STOPWORDS = Set.of(
+            "the", "and", "for", "that", "this", "with", "from", "into", "when", "where",
+            "what", "which", "have", "has", "had", "not", "are", "was", "were", "will",
+            "would", "could", "should", "can", "may", "our", "your", "their", "them",
+            "then", "than", "also", "only", "more", "most", "some", "such", "each",
+            "all", "any", "use", "used", "using", "file", "files", "memory", "project",
+            "active", "status", "name", "type", "description", "true", "false");
+
+    private static final Pattern SPARSE_TOKEN_SPLIT = Pattern.compile("[^\\p{L}\\p{N}_-]+");
+
+    /**
+     * Expand a list of primary recall seed hits using SparseMem's LLM-free two-channel
+     * recovery (arXiv:2612.47959):
+     * <ol>
+     *   <li><b>Long-range associative links:</b> shared high-IDF sparse semantic units
+     *       (body/name/description/tags/aliases) between seed memories and non-seed memories
+     *       that did not lexically match the original query.</li>
+     *   <li><b>Local contextual neighbors:</b> immediately preceding/following files written
+     *       around a seed memory in {@link MemoryChangeLog}.</li>
+     * </ol>
+     *
+     * @return newly recovered indirect memory maps annotated with {@code expansionSource},
+     *         {@code sharedUnits}, {@code linkedFrom}, and {@code expansionScore}
+     */
+    public static List<Map<String, Object>> expandAssociative(
+            Path memDir,
+            List<Map<String, Object>> seedMatches,
+            String typeFilter,
+            int maxExpanded) throws IOException {
+        if (memDir == null || !Files.isDirectory(memDir)
+                || seedMatches == null || seedMatches.isEmpty() || maxExpanded <= 0) {
+            return List.of();
+        }
+
+        Set<String> seedFiles = new LinkedHashSet<>();
+        for (Map<String, Object> m : seedMatches) {
+            String f = String.valueOf(m.getOrDefault("file", m.getOrDefault("file_name", ""))).trim();
+            if (!f.isEmpty()) seedFiles.add(f);
+        }
+        if (seedFiles.isEmpty()) {
+            return List.of();
+        }
+
+        // 1. Load active typed memories from memDir
+        Map<String, Map<String, Object>> catalog = new LinkedHashMap<>();
+        Map<String, Map<String, Integer>> docTf = new LinkedHashMap<>();
+        Map<String, Integer> docFreq = new LinkedHashMap<>();
+
+        try (var stream = Files.list(memDir)) {
+            List<Path> files = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().endsWith(".md"))
+                    .filter(p -> !"MEMORY.md".equalsIgnoreCase(p.getFileName().toString()))
+                    .sorted()
+                    .toList();
+            for (Path p : files) {
+                String fileName = p.getFileName().toString();
+                String raw = Files.readString(p, StandardCharsets.UTF_8);
+                MemoryTool.Frontmatter fm = MemoryTool.parseFrontmatter(raw);
+                if (fm == null || !"active".equalsIgnoreCase(fm.status)) continue;
+                if (typeFilter != null && !typeFilter.isBlank()
+                        && !typeFilter.equalsIgnoreCase(fm.type)
+                        && !seedFiles.contains(fileName)) {
+                    continue;
+                }
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("file", fileName);
+                entry.put("name", fm.name.isEmpty() ? fileName.replace(".md", "") : fm.name);
+                entry.put("description", fm.description);
+                entry.put("type", fm.type.isEmpty() ? "project" : fm.type);
+                entry.put("body", fm.body);
+                entry.put("last_modified", Files.getLastModifiedTime(p).toMillis());
+                catalog.put(fileName, entry);
+
+                Map<String, Integer> tf = extractSparseUnits(fm);
+                docTf.put(fileName, tf);
+                for (String unit : tf.keySet()) {
+                    docFreq.merge(unit, 1, Integer::sum);
+                }
+            }
+        }
+        if (catalog.size() <= seedFiles.size()) {
+            return List.of();
+        }
+
+        int totalDocs = catalog.size();
+        Map<String, Double> idf = new LinkedHashMap<>();
+        for (Map.Entry<String, Integer> e : docFreq.entrySet()) {
+            idf.put(e.getKey(), Math.log((totalDocs + 1.0) / (e.getValue() + 1.0)) + 1.0);
+        }
+
+        // Build normalized sparse vector for each document
+        Map<String, Map<String, Double>> sparseVectors = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, Integer>> e : docTf.entrySet()) {
+            Map<String, Double> vec = new LinkedHashMap<>();
+            double normSq = 0.0;
+            for (Map.Entry<String, Integer> term : e.getValue().entrySet()) {
+                double w = (1.0 + Math.log(term.getValue())) * idf.getOrDefault(term.getKey(), 1.0);
+                vec.put(term.getKey(), w);
+                normSq += w * w;
+            }
+            double norm = Math.sqrt(normSq);
+            if (norm > 0.0) {
+                for (Map.Entry<String, Double> term : vec.entrySet()) {
+                    term.setValue(term.getValue() / norm);
+                }
+            }
+            sparseVectors.put(e.getKey(), vec);
+        }
+
+        // 2. Collect local contextual neighbors from MemoryChangeLog
+        Map<String, String> localNeighborOf = findChangeLogNeighbors(memDir, seedFiles);
+
+        // 3. Score every non-seed candidate by associative shared-unit similarity + local-neighbor boost
+        List<Map<String, Object>> candidates = new ArrayList<>();
+        for (Map.Entry<String, Map<String, Object>> candEntry : catalog.entrySet()) {
+            String candFile = candEntry.getKey();
+            if (seedFiles.contains(candFile)) continue;
+
+            Map<String, Double> candVec = sparseVectors.getOrDefault(candFile, Map.of());
+            double bestAssocScore = 0.0;
+            String bestSeedFile = null;
+            List<String> bestSharedUnits = List.of();
+
+            for (String seedFile : seedFiles) {
+                Map<String, Double> seedVec = sparseVectors.getOrDefault(seedFile, Map.of());
+                if (seedVec.isEmpty() || candVec.isEmpty()) continue;
+                double dot = 0.0;
+                List<Map.Entry<String, Double>> shared = new ArrayList<>();
+                for (Map.Entry<String, Double> st : seedVec.entrySet()) {
+                    Double cw = candVec.get(st.getKey());
+                    if (cw != null) {
+                        double contrib = st.getValue() * cw;
+                        dot += contrib;
+                        shared.add(Map.entry(st.getKey(), contrib));
+                    }
+                }
+                if (shared.size() >= 2 && dot >= 0.04 && dot > bestAssocScore) {
+                    bestAssocScore = dot;
+                    bestSeedFile = seedFile;
+                    shared.sort(Map.Entry.<String, Double>comparingByValue().reversed());
+                    bestSharedUnits = shared.stream().limit(5).map(Map.Entry::getKey).toList();
+                }
+            }
+
+            String neighborSeed = localNeighborOf.get(candFile);
+            boolean hasAssoc = bestAssocScore > 0.0;
+            boolean hasNeighbor = neighborSeed != null;
+            if (!hasAssoc && !hasNeighbor) continue;
+
+            double combinedScore = bestAssocScore + (hasNeighbor ? 0.35 : 0.0);
+            String source = (hasAssoc && hasNeighbor)
+                    ? "associative+local-neighbor"
+                    : (hasAssoc ? "associative" : "local-neighbor");
+
+            Map<String, Object> hit = new LinkedHashMap<>(candEntry.getValue());
+            hit.put("expansionSource", source);
+            hit.put("expansionScore", Math.round(combinedScore * 1000.0) / 1000.0);
+            hit.put("sharedUnits", bestSharedUnits);
+            hit.put("linkedFrom", hasAssoc ? bestSeedFile : neighborSeed);
+            candidates.add(hit);
+        }
+
+        candidates.sort((a, b) -> {
+            int cmp = Double.compare(
+                    ((Number) b.get("expansionScore")).doubleValue(),
+                    ((Number) a.get("expansionScore")).doubleValue());
+            if (cmp != 0) return cmp;
+            return Long.compare(
+                    ((Number) b.getOrDefault("last_modified", 0L)).longValue(),
+                    ((Number) a.getOrDefault("last_modified", 0L)).longValue());
+        });
+
+        return candidates.subList(0, Math.min(candidates.size(), maxExpanded));
+    }
+
+    private static Map<String, Integer> extractSparseUnits(MemoryTool.Frontmatter fm) {
+        Map<String, Integer> tf = new LinkedHashMap<>();
+        addUnits(tf, fm.name, 2);
+        addUnits(tf, fm.description, 2);
+        for (String tag : fm.tags) addUnits(tf, tag, 3);
+        for (String alias : fm.aliases) addUnits(tf, alias, 3);
+        addUnits(tf, fm.body, 1);
+        return tf;
+    }
+
+    private static void addUnits(Map<String, Integer> tf, String text, int weight) {
+        if (text == null || text.isBlank()) return;
+        for (String raw : SPARSE_TOKEN_SPLIT.split(text.toLowerCase(Locale.ROOT))) {
+            if (raw.length() < 3 || SPARSE_STOPWORDS.contains(raw)) continue;
+            tf.merge(raw, weight, Integer::sum);
+        }
+    }
+
+    private static Map<String, String> findChangeLogNeighbors(Path memDir, Set<String> seedFiles) {
+        Path changelog = memDir.resolve(MemoryChangeLog.CHANGELOG_FILE);
+        if (!Files.exists(changelog)) return Map.of();
+        List<String> fileSequence = new ArrayList<>();
+        try {
+            for (String line : Files.readAllLines(changelog, StandardCharsets.UTF_8)) {
+                if (line == null || line.isBlank()) continue;
+                try {
+                    var node = MAPPER.readTree(line);
+                    String action = node.path("action").asText("");
+                    if (!"save".equals(action) && !"write".equals(action) && !"append".equals(action)) continue;
+                    String file = node.path("file").asText("").trim();
+                    if (!file.isEmpty() && !"MEMORY.md".equalsIgnoreCase(file)) {
+                        if (fileSequence.isEmpty() || !fileSequence.get(fileSequence.size() - 1).equals(file)) {
+                            fileSequence.add(file);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (IOException ignored) {
+            return Map.of();
+        }
+        Map<String, String> neighbors = new LinkedHashMap<>();
+        for (int i = 0; i < fileSequence.size(); i++) {
+            String f = fileSequence.get(i);
+            if (!seedFiles.contains(f)) continue;
+            if (i > 0) {
+                String prev = fileSequence.get(i - 1);
+                if (!seedFiles.contains(prev)) neighbors.putIfAbsent(prev, f);
+            }
+            if (i + 1 < fileSequence.size()) {
+                String next = fileSequence.get(i + 1);
+                if (!seedFiles.contains(next)) neighbors.putIfAbsent(next, f);
+            }
+        }
+        return neighbors;
+    }
+
     @Override
     public void close() {
         if (conn != null) {

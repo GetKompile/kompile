@@ -199,6 +199,11 @@ public class TaskTool implements CliTool {
                         + "When supplied without explicit model+provider (or with model='auto'), PeerTaskScheduler automatically selects the best peer and model given live resource availability.");
         props.putObject("local_only").put("type", "boolean").put("default", false).put("description",
                 "When using peer-scheduled task_type / model='auto', restrict candidates to locally hosted models on local or paired peers.");
+        props.putObject("peer").put("type", "string").put("description",
+                "Optional paired TLS peer name on which to execute this subagent (e.g. 'fedora.tail883e56.ts.net'). "
+                        + "Runs the subagent on that peer using its configured providers/subscriptions, streams output live over mTLS, and copies the transcript locally.");
+        props.putObject("project_dir").put("type", "string").put("description",
+                "Optional absolute project/working directory on the target peer when peer= is set (e.g. '/home/user/repo'). Must be an existing directory on the peer.");
         props.putObject("background").put("type", "boolean").put("default", true).put("description",
                 "Background by default so the parent continues immediately; the final result "
                         + "arrives as a system message on completion. Set false to wait for the result. "
@@ -254,7 +259,7 @@ public class TaskTool implements CliTool {
         if (params.hasNonNull("agent")) {
             return ToolResult.error("Chat task uses agent_type/role for a Kompile-managed child, with provider/authentication_method for routing; CLI agent selection requires the MCP task tool.");
         }
-        for (String selector : List.of("model", "thinking", "provider", "authentication_method", "credential", "role", "purpose", "name", "task_type")) {
+        for (String selector : List.of("model", "thinking", "provider", "authentication_method", "credential", "role", "purpose", "name", "task_type", "peer", "project_dir")) {
             if (params.hasNonNull(selector) && !params.get(selector).isTextual()) {
                 return ToolResult.error(selector + " must be a string");
             }
@@ -267,6 +272,8 @@ public class TaskTool implements CliTool {
         String roleName = params.path("role").asText("").trim();
         String name = params.path("name").asText("").trim();
         String taskType = params.path("task_type").asText("").trim();
+        String targetPeer = params.path("peer").asText("").trim();
+        String remoteProjectDir = params.path("project_dir").asText("").trim();
         boolean localOnly = params.path("local_only").asBoolean(false);
         Long tokenBudget = params.hasNonNull("token_budget") && params.get("token_budget").isNumber()
                 ? params.get("token_budget").asLong() : null;
@@ -285,6 +292,57 @@ public class TaskTool implements CliTool {
         if (!name.isEmpty()) {
             String nameError = ai.kompile.cli.main.chat.agent.SubagentResumeMetadata.nameError(name);
             if (nameError != null) return ToolResult.error("name: " + nameError);
+        }
+
+        // Direct remote peer subagent execution when peer= is specified
+        if (!targetPeer.isEmpty()) {
+            try {
+                var req = JsonUtils.standardMapper().createObjectNode();
+                req.put("agent", "kompile");
+                req.put("prompt", prompt);
+                req.put("description", desc.isBlank() ? "Peer subagent task" : desc);
+                if (!remoteProjectDir.isEmpty()) req.put("projectDir", remoteProjectDir);
+                if (!roleName.isEmpty()) req.put("role", roleName);
+                if (!provider.isEmpty()
+                        && !"kompile-peer".equalsIgnoreCase(provider)
+                        && !ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider)) {
+                    req.put("provider", provider);
+                }
+                if (!model.isEmpty()) req.put("model", model);
+                if (!auth.isEmpty()) req.put("authentication_method", auth);
+                if (!thinking.isEmpty()) req.put("thinking", thinking);
+                if (!credential.isEmpty()) req.put("credential", credential);
+                if (tokenBudget != null) req.put("tokenBudget", tokenBudget);
+                if (costBudgetUsd != null) req.put("costBudgetUsd", costBudgetUsd);
+                if (contextCeilingTok != null) req.put("contextCeilingTok", contextCeilingTok);
+
+                java.nio.file.Path home = ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+                java.nio.file.Path localWorkDir = context != null && context.getWorkingDirectory() != null
+                        ? context.getWorkingDirectory() : java.nio.file.Path.of(".").toAbsolutePath().normalize();
+                var resp = ai.kompile.cli.main.sync.PeerModelClient.runPeerSubagentStreaming(
+                        home, localWorkDir, targetPeer, req, java.time.Duration.ofMinutes(10),
+                        delta -> {
+                            if (context != null) context.emitOutput(delta);
+                        },
+                        status -> {
+                            if (context != null) context.emitOutput("  [peer:" + targetPeer + "] " + status + "\n");
+                        });
+                java.util.Map<String, Object> metadata = new java.util.LinkedHashMap<>();
+                metadata.put("agent", resp.agent());
+                metadata.put("peer", resp.peerName());
+                metadata.put("mode", "peer-subagent");
+                metadata.put("via", resp.via());
+                metadata.put("description", desc);
+                metadata.put("sessionId", resp.localSessionId());
+                metadata.put("remoteSessionId", resp.remoteSessionId());
+                metadata.put("turnsCopied", resp.turnsCopied());
+                metadata.put("streamedLive", resp.streamedLive());
+                metadata.put("provider", resp.provider());
+                metadata.put("model", resp.model());
+                return ToolResult.success("task:peer:" + targetPeer + ":" + resp.agent(), resp.output(), metadata);
+            } catch (Exception e) {
+                return ToolResult.error("Peer subagent execution on '" + targetPeer + "' failed: " + e.getMessage());
+            }
         }
 
         // Workflow team: the team decides who handles the task. Its purposes,

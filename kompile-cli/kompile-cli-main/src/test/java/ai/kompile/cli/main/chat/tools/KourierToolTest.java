@@ -153,10 +153,89 @@ class KourierToolTest {
         assertNotNull(enriched.subject());
         assertTrue(enriched.subject().contains("Morning Knowledge Graphs Watch"), enriched.subject());
         assertTrue(enriched.subject().contains("Kourier"), enriched.subject());
-        assertTrue(enriched.message().contains("Peer: "), enriched.message());
-        assertTrue(enriched.message().contains("Morning Knowledge Graphs Watch (kourier-ksc-abc12345)"), enriched.message());
-        assertTrue(enriched.message().contains("Reply in Web Harness: https://"), enriched.message());
+        assertTrue(enriched.message().contains("**Host:**"), enriched.message());
+        assertTrue(enriched.message().contains("Morning Knowledge Graphs Watch (`kourier-ksc-abc12345`)"), enriched.message());
+        assertTrue(enriched.message().contains("[Open in Kompile Web Harness]("), enriched.message());
         assertTrue(enriched.message().contains("/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=kourier-ksc-abc12345"),
                 enriched.message());
+    }
+
+    @Test
+    void listChatsPreservesPeerAndSessionIdAndListRunsFiltersByScheduleId(@TempDir Path tmp) throws Exception {
+        java.nio.file.Path convDir = tmp.resolve("conversations");
+        java.nio.file.Files.createDirectories(convDir);
+        java.nio.file.Files.writeString(convDir.resolve("sess-alpha-1.txt"),
+                "Started: 2026-12-31T07:30:00Z\nAgent: coder\nCWD: " + tmp + "\n"
+                        + "[title] Elthoria Bot Bridge\n\n> hello\n\nDone.\n");
+
+        try (KourierScheduleRunner runner = new KourierScheduleRunner(
+                tmp, null, null, null,
+                req -> new KourierScheduleRunner.HeadlessTurnResult(true, 0, "ok " + req.scheduleId(), null))) {
+            KourierTool tool = new KourierTool(null, tmp, runner);
+            PermissionService perms = new PermissionService();
+            perms.setAutoApproveAll(true);
+            ToolContext ctx = new ToolContext("caller-1", null, perms, tmp, null);
+
+            // list_chats must put peer="local" and sessionId="sess-alpha-1" (not swapped!)
+            ToolResult chatsRes = tool.execute(MAPPER.createObjectNode()
+                    .put("action", "list_chats")
+                    .put("query", "sess-alpha-1"), ctx);
+            assertFalse(chatsRes.isError(), chatsRes.getOutput());
+            JsonNode chatsJson = MAPPER.readTree(chatsRes.getOutput());
+            assertEquals("local", chatsJson.path("peer").asText());
+            assertEquals(1, chatsJson.path("count").asInt(), chatsRes.getOutput());
+            JsonNode chat = chatsJson.path("chats").get(0);
+            assertEquals("local", chat.path("peer").asText());
+            assertEquals("sess-alpha-1", chat.path("sessionId").asText());
+
+            // Create and run two schedules, then verify list_runs filters by id
+            String idA = MAPPER.readTree(tool.execute(MAPPER.createObjectNode()
+                    .put("action", "create_reminder").put("title", "Job A")
+                    .put("dueAt", "2026-12-31T10:00:00Z").put("prompt", "Run A"), ctx).getOutput())
+                    .path("schedule").path("id").asText();
+            String idB = MAPPER.readTree(tool.execute(MAPPER.createObjectNode()
+                    .put("action", "create_reminder").put("title", "Job B")
+                    .put("dueAt", "2026-12-31T10:05:00Z").put("prompt", "Run B"), ctx).getOutput())
+                    .path("schedule").path("id").asText();
+            assertFalse(tool.execute(MAPPER.createObjectNode().put("action", "run_now").put("id", idA).put("wait", true), ctx).isError());
+            assertFalse(tool.execute(MAPPER.createObjectNode().put("action", "run_now").put("id", idB).put("wait", true), ctx).isError());
+
+            JsonNode allRuns = MAPPER.readTree(tool.execute(MAPPER.createObjectNode().put("action", "list_runs"), ctx).getOutput());
+            assertEquals(2, allRuns.path("count").asInt());
+
+            JsonNode filteredRuns = MAPPER.readTree(tool.execute(MAPPER.createObjectNode()
+                    .put("action", "list_runs").put("id", idA), ctx).getOutput());
+            assertEquals(1, filteredRuns.path("count").asInt(), filteredRuns.toPrettyString());
+            assertEquals(idA, filteredRuns.path("runs").get(0).path("scheduleId").asText());
+        }
+    }
+
+    @Test
+    void peerToolSurfacesPeerRejectedErrorInsteadOfGenericMessage(@TempDir Path tmp) throws Exception {
+        PermissionService perms = new PermissionService();
+        perms.setAutoApproveAll(true);
+        ToolContext ctx = new ToolContext("caller-2", null, perms, tmp, null);
+
+        PeerTool rejectedTool = new PeerTool(null, tmp, (svc, params) -> {
+            throw new ai.kompile.cli.main.sync.SyncProtocol.PeerRejectedException(
+                    "kourier_session_prompt", "Target session 'abc' has no live interactive inbox listener.");
+        });
+        ToolResult res = rejectedTool.execute(MAPPER.createObjectNode()
+                .put("action", "kourier_session_prompt")
+                .put("peer", "fedora")
+                .put("sessionId", "abc")
+                .put("prompt", "hi"), ctx);
+        assertTrue(res.isError());
+        assertTrue(res.getOutput().contains("Target session 'abc' has no live interactive inbox listener."), res.getOutput());
+        assertFalse(res.getOutput().contains("check pairing, listener configuration"), res.getOutput());
+
+        PeerTool genericIoTool = new PeerTool(null, tmp, (svc, params) -> {
+            throw new java.io.IOException("raw socket error with secret=xyz");
+        });
+        ToolResult genericRes = genericIoTool.execute(MAPPER.createObjectNode()
+                .put("action", "status").put("peer", "fedora"), ctx);
+        assertTrue(genericRes.isError());
+        assertTrue(genericRes.getOutput().contains("check pairing, listener configuration"), genericRes.getOutput());
+        assertFalse(genericRes.getOutput().contains("secret=xyz"), genericRes.getOutput());
     }
 }

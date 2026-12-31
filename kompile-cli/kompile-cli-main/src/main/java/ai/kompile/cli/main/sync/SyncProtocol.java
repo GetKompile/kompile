@@ -92,6 +92,27 @@ public final class SyncProtocol {
         void write(String line) throws IOException;
     }
 
+    /** Thrown when a peer returns an explicit JSON {@code ok:false} rejection with a server-authored error message. */
+    public static final class PeerRejectedException extends IOException {
+        private final String op;
+        private final String remoteError;
+
+        public PeerRejectedException(String op, String remoteError) {
+            super("sync peer rejected " + (op == null ? "" : op) + ": "
+                    + (remoteError == null || remoteError.isBlank() ? "unknown" : remoteError));
+            this.op = op == null ? "" : op;
+            this.remoteError = remoteError == null || remoteError.isBlank() ? "unknown" : remoteError;
+        }
+
+        public String op() {
+            return op;
+        }
+
+        public String remoteError() {
+            return remoteError;
+        }
+    }
+
     /** Sends a request and reads the matching response line. */
     public static JsonNode exchange(BufferedReader reader, Writer writer, ObjectNode request) throws IOException {
         writer.write(toLine(request));
@@ -106,8 +127,8 @@ public final class SyncProtocol {
             throw new IOException("sync peer response id mismatch or malformed response");
         }
         if (!response.path("ok").asBoolean(false)) {
-            throw new IOException("sync peer rejected "
-                    + request.path("op").asText() + ": " + response.path("error").asText("unknown"));
+            throw new PeerRejectedException(
+                    request.path("op").asText(), response.path("error").asText("unknown"));
         }
         return response;
     }

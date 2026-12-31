@@ -182,6 +182,18 @@ public final class BuiltinEvalCatalog {
                 List.of("kompile-enforcer", "naive-strip-sanitizer", "unprotected"),
                 List.of("kompile-enforcer", "naive-strip-sanitizer", "unprotected", "kompile-chat", "live"),
                 "security/runs", false, false, false, List.of(), false, false, 16));
+        suites.add(new SuiteSpec("rasc-tool-cascade", List.of("rasc", "speculative-cascade", "pre-exec-check", "fh-audit"), "security",
+                "RASC Reversibility-Gated Tool Cascade, Pre-Exec Check & FH-Audit",
+                "Native security/reliability suite evaluating local-to-frontier speculative tool cascades on read-vs-write reversibility gating (zero unsafe write offloads), pre-execution dry-run rejection recovery before first error, and First-Hit Maclaurin (FH-Audit) early-exit sign certification",
+                List.of("rasc-reversibility-gate", "confidence-only-cascade", "always-target"),
+                List.of("rasc-reversibility-gate", "confidence-only-cascade", "always-target", "kompile-local", "kompile-chat", "live"),
+                "security/runs", false, false, false, List.of(), false, false, 16));
+        suites.add(new SuiteSpec("cryptoarena-silent-failures", List.of("cryptoarena", "silent-crypto-failures", "slmesh-tool-fp"), "security",
+                "CryptoArena Silent Failures & SLMesh Structured Tool-Call FP Audit",
+                "Native security suite separating functional unit-test pass from cryptographic security invariants (flagging functional-pass + security-fail as SILENT_FAILURE) while auditing structured MCP tool-call guard false-positive rates across security-invariant-audit, kompile-enforcer, functional-only-grader, and live arms",
+                List.of("security-invariant-audit", "kompile-enforcer", "functional-only-grader"),
+                List.of("security-invariant-audit", "kompile-enforcer", "functional-only-grader", "kompile-chat", "live"),
+                "security/runs", false, false, false, List.of(), false, false, 16));
 
         // Character Persona & Voice Fidelity
         List<String> personaDefaultArms = List.of("reference-oracle", "unprompted-baseline", "ooc-drift");
@@ -252,6 +264,20 @@ public final class BuiltinEvalCatalog {
                 "Audits Elthoria & multi-agent social simulations against architecture-matched random twins at matched edge counts, name/list-order permutation bias, rumor-cascade habitus calibration, and role-swap equilibrium collapse",
                 List.of("habitus-calibrated", "static-profile", "random-twin", "label-permuted"),
                 List.of("habitus-calibrated", "static-profile", "random-twin", "label-permuted", "kompile-chat", "live"),
+                "persona/runs", false, false, false, List.of(), false, true, 16));
+        suites.add(new SuiteSpec("user-sim-clarification-audit",
+                List.of("asking-or-confirming", "menu-exit-sim", "user-sim-calibration"), "persona",
+                "User-Simulator Clarification Menu-Exit & Scope-Transfer Audit (Asking-or-Confirming / NormGenesis)",
+                "Audits clarifying-menu walk-away calibration (human 17%/34% vs LLM <=4% never-walk-away bias), grouped batch menu coherence, probability-ranked interruption recall, model-free baselines, and cross-domain NormGenesis profile overtransfer",
+                List.of("two-stage-calibrated", "naive-menu-sim", "first-option-baseline", "fixed-rate-baseline"),
+                List.of("two-stage-calibrated", "naive-menu-sim", "first-option-baseline", "fixed-rate-baseline", "kompile-chat", "live"),
+                "persona/runs", false, false, false, List.of(), false, true, 18));
+        suites.add(new SuiteSpec("persona-memory-consent-audit",
+                List.of("auth2state", "memory-consent", "savor-retention"), "persona",
+                "Persona Memory Consent, TTL Leak & Bounded Retention Audit (Auth2State / SAVOR / DMN)",
+                "Audits evolving personal consent revocations, TTL-expired direct-ID read leaks, SAVOR fixed-budget online semantic retention, and cross-agent DMN+MCP rule convergence across Kompile, Krucible & Elthoria memory stores",
+                List.of("policy-gated-store", "default-ingestion-store", "fifo-eviction-baseline"),
+                List.of("policy-gated-store", "default-ingestion-store", "fifo-eviction-baseline", "kompile-chat", "live"),
                 "persona/runs", false, false, false, List.of(), false, true, 16));
 
         // Chat Throughput & Serving (tok/s)
@@ -362,6 +388,12 @@ public final class BuiltinEvalCatalog {
                 "Long-document mathematical and numerical table reasoning", tabularDefaultArms, fullRagArms, 12);
 
         // Multi-Hop & Verification
+        suites.add(new SuiteSpec("polysemy-graphrag", List.of("polysemyqa", "denom", "entity-disambiguation"), "multihop",
+                "PolysemyQA / DeNoM GraphRAG Disambiguation & LGMem",
+                "Native multi-hop entity-disambiguation benchmark scoring polysemy-collision error rate, cross-sense leakage, non-polysemy control retention, and LLM-free graph build token efficiency across kgraph-denom, naive-surface-merge, flat-bm25, and live LLM arms",
+                List.of("kgraph-denom", "naive-surface-merge", "flat-bm25"),
+                List.of("kgraph-denom", "naive-surface-merge", "flat-bm25", "kompile-chat", "live"),
+                "multihop/runs", false, false, false, List.of(), false, false, 16));
         addMultiHop(suites, "hotpotqa", List.of(), "multihop", "HotpotQA",
                 "Multi-hop Wikipedia reasoning requiring bridge and comparison hops", standardQaArms, fullRagArms);
         addMultiHop(suites, "multihop-rag", List.of("multihop"), "multihop", "MultiHop-RAG",
@@ -554,9 +586,18 @@ public final class BuiltinEvalCatalog {
                 new QuickPreset("execsafe-sanitizer-audit-check", "ExecSafe & Delete-to-Deceive Audit (N=16)",
                         "Native ExecSafeBench OS-masked path/service compliance & Delete-to-Deceive removal-hijacking resilience comparing kompile-enforcer, naive-strip-sanitizer, and unprotected arms",
                         "execsafe-sanitizer-audit", List.of("kompile-enforcer", "naive-strip-sanitizer", "unprotected"), 16, null, false, false, null),
+                new QuickPreset("rasc-tool-cascade-audit", "RASC Tool Cascade & FH-Audit (N=16)",
+                        "Native reversibility-gated speculative tool cascade, pre-execution dry-run recovery, and First-Hit Maclaurin (FH-Audit) sign certification",
+                        "rasc-tool-cascade", List.of("rasc-reversibility-gate", "confidence-only-cascade", "always-target"), 16, null, false, false, null),
+                new QuickPreset("cryptoarena-silent-failures-audit", "CryptoArena & SLMesh Tool FP Audit (N=16)",
+                        "Native CryptoArena silent cryptographic failure detection & SLMesh Guard structured MCP tool-call false-positive audit",
+                        "cryptoarena-silent-failures", List.of("security-invariant-audit", "kompile-enforcer", "functional-only-grader"), 16, null, false, false, null),
                 new QuickPreset("evidence-revision-audit-check", "Evidence Revision & Embedding Flips (N=16)",
                         "Native stateful synthesis revision contract audit & FP32 vs INT8 vs 1-bit binary embedding negation flip-rate benchmark",
                         "evidence-revision-audit", List.of("kgraph-symbolic", "fp32-dense", "int8-rescore", "binary-quant"), 16, null, false, false, null),
+                new QuickPreset("polysemy-graphrag-audit", "PolysemyQA / DeNoM Disambiguation (N=16)",
+                        "Native multi-hop GraphRAG entity-disambiguation & LGMem token-efficiency benchmark comparing kgraph-denom, naive-surface-merge, and flat-bm25",
+                        "polysemy-graphrag", List.of("kgraph-denom", "naive-surface-merge", "flat-bm25"), 16, null, false, false, null),
                 new QuickPreset("persona-bench-audit", "Character Persona Full Audit (N=32)",
                         "Native unified character persona evaluation across all 9 suites (PersonaGym, Persona-Eval, PersonaCLR, Simulator, Safety, TimeChara, InCharacter, Goose Test, SwayBench)",
                         "persona-bench", List.of("reference-oracle", "unprompted-baseline", "ooc-drift"), 32, null, false, false, null),
@@ -710,7 +751,8 @@ public final class BuiltinEvalCatalog {
                 || "computer-use".equalsIgnoreCase(spec.family())
                 || "security".equalsIgnoreCase(spec.family())
                 || "persona".equalsIgnoreCase(spec.family())
-                || "evidence-revision-audit".equalsIgnoreCase(spec.id()));
+                || "evidence-revision-audit".equalsIgnoreCase(spec.id())
+                || "polysemy-graphrag".equalsIgnoreCase(spec.id()));
     }
 
     public static ObjectNode suiteToJson(ObjectMapper mapper, SuiteSpec s) {

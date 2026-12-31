@@ -584,9 +584,10 @@ public final class PeerRemoteProviderSupport {
         String requestedDir = optText(request, "projectDir");
         if (requestedDir != null) {
             Path candidate = Path.of(requestedDir).toAbsolutePath().normalize();
-            if (Files.isDirectory(candidate)) {
-                effectiveWorkDir = candidate;
+            if (!Files.isDirectory(candidate)) {
+                throw new IllegalArgumentException("Requested projectDir does not exist on peer: " + requestedDir);
             }
+            effectiveWorkDir = candidate;
         }
 
         if (statusConsumer != null) {

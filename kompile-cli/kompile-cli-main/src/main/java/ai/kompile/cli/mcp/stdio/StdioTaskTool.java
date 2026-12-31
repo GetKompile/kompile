@@ -169,6 +169,8 @@ public class StdioTaskTool {
         props.putObject("peer").put("type", "string").put("description",
                 "Optional paired TLS peer name on which to execute this subagent (e.g. 'macbook'). "
                         + "Runs the subagent on that peer using its configured providers/subscriptions, streams output live over mTLS, and copies the transcript locally.");
+        props.putObject("project_dir").put("type", "string").put("description",
+                "Optional absolute project/working directory on the target peer when peer= is set (e.g. '/home/user/repo'). Must be an existing directory on the peer.");
         schema.putArray("required").add("description").add("prompt");
         return schema;
     }
@@ -202,6 +204,8 @@ public class StdioTaskTool {
         String roleName = (String) arguments.get("role"); // optional
         String taskType = arguments.get("task_type") instanceof String s ? s.trim() : null;
         String targetPeer = arguments.get("peer") instanceof String s && !s.isBlank() ? s.trim() : null;
+        String remoteProjectDir = firstNonBlankString(arguments.get("project_dir"),
+                arguments.get("projectDir"), arguments.get("working_directory"));
         boolean localOnly = Boolean.TRUE.equals(arguments.get("local_only"));
         Long minFreeVramMb = longArgument(arguments, "min_free_vram_mb");
         Long tokenBudget = longArgument(arguments, "token_budget");
@@ -290,7 +294,7 @@ public class StdioTaskTool {
             }
         }
         if (targetPeer != null) {
-            return executeOnRemotePeer(targetPeer, desc, prompt, requestedAgent, roleName,
+            return executeOnRemotePeer(targetPeer, remoteProjectDir, desc, prompt, requestedAgent, roleName,
                     provider, model, authenticationMethod, thinking, credential,
                     tokenBudget, costBudgetUsd, contextCeilingTok, context);
         }
@@ -411,8 +415,17 @@ public class StdioTaskTool {
         }
     }
 
+    private static String firstNonBlankString(Object... candidates) {
+        if (candidates == null) return null;
+        for (Object c : candidates) {
+            if (c instanceof String s && !s.isBlank()) return s.trim();
+        }
+        return null;
+    }
+
     private ToolResult executeOnRemotePeer(
             String peerName,
+            String remoteProjectDir,
             String desc,
             String prompt,
             String agent,
@@ -434,6 +447,7 @@ public class StdioTaskTool {
             req.put("agent", agent == null || agent.isBlank() ? "kompile" : agent);
             req.put("prompt", prompt);
             req.put("description", desc == null || desc.isBlank() ? "Peer subagent task" : desc);
+            if (remoteProjectDir != null && !remoteProjectDir.isBlank()) req.put("projectDir", remoteProjectDir);
             if (roleName != null && !roleName.isBlank()) req.put("role", roleName);
             if (provider != null && !provider.isBlank()
                     && !"kompile-peer".equalsIgnoreCase(provider)

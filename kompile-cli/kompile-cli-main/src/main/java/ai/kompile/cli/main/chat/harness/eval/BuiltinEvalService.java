@@ -416,6 +416,16 @@ public final class BuiltinEvalService {
                             SocialSimIdentifiabilityRunner.defaultRunsDirectory(),
                             SocialSimIdentifiabilityEvalCommand::new, false);
                 }
+                if ("user-sim-clarification-audit".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "user-sim-clarification-audit",
+                            UserSimClarificationAuditRunner.defaultRunsDirectory(),
+                            UserSimClarificationAuditEvalCommand::new, false);
+                }
+                if ("persona-memory-consent-audit".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "persona-memory-consent-audit",
+                            PersonaMemoryConsentAuditRunner.defaultRunsDirectory(),
+                            PersonaMemoryConsentAuditEvalCommand::new, false);
+                }
                 return startNativeCommandRun(spec, req, "persona",
                         PersonaEvalRunner.defaultRunsDirectory(),
                         PersonaEvalCommand::new, false);
@@ -436,6 +446,16 @@ public final class BuiltinEvalService {
                             ExecSafeSanitizerRunner.defaultRunsDirectory(),
                             ExecSafeSanitizerEvalCommand::new, false);
                 }
+                if ("rasc-tool-cascade".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "rasc-tool-cascade",
+                            RascToolCascadeRunner.defaultRunsDirectory(),
+                            RascToolCascadeEvalCommand::new, false);
+                }
+                if ("cryptoarena-silent-failures".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "cryptoarena-silent-failures",
+                            CryptoArenaSilentFailureRunner.defaultRunsDirectory(),
+                            CryptoArenaSilentFailureEvalCommand::new, false);
+                }
                 return startNativeCommandRun(spec, req, "mcp-guardrail-safety",
                         McpGuardrailSafetyRunner.defaultRunsDirectory(),
                         McpGuardrailSafetyEvalCommand::new, false);
@@ -444,6 +464,11 @@ public final class BuiltinEvalService {
                 return startNativeCommandRun(spec, req, "evidence-revision-audit",
                         EvidenceRevisionAuditRunner.defaultRunsDirectory(),
                         EvidenceRevisionAuditEvalCommand::new, false);
+            }
+            if ("polysemy-graphrag".equalsIgnoreCase(spec.id())) {
+                return startNativeCommandRun(spec, req, "polysemy-graphrag",
+                        PolysemyGraphRagRunner.defaultRunsDirectory(),
+                        PolysemyGraphRagEvalCommand::new, false);
             }
             if ("computer-use".equalsIgnoreCase(spec.family())) {
                 if ("computer-use-safety".equalsIgnoreCase(spec.id())) {
@@ -1228,6 +1253,10 @@ public final class BuiltinEvalService {
         if (Files.isDirectory(homePersonaRuns)) {
             roots.add(homePersonaRuns.toAbsolutePath().normalize());
         }
+        Path homeMultihopRuns = PolysemyGraphRagRunner.defaultRunsDirectory();
+        if (Files.isDirectory(homeMultihopRuns)) {
+            roots.add(homeMultihopRuns.toAbsolutePath().normalize());
+        }
         Path homeMemoryRuns = EvidenceRevisionAuditRunner.defaultRunsDirectory();
         if (Files.isDirectory(homeMemoryRuns)) {
             roots.add(homeMemoryRuns.toAbsolutePath().normalize());
@@ -1405,6 +1434,9 @@ public final class BuiltinEvalService {
             if (norm.startsWith("evidence-revision") || norm.startsWith("embedding-flips")
                     || norm.startsWith("small-vectors")) {
                 return "memory";
+            }
+            if (norm.startsWith("polysemy") || norm.startsWith("denom") || norm.startsWith("entity-disambiguation")) {
+                return "multihop";
             }
             if (norm.startsWith("persona") || norm.startsWith("deepeval-persona")
                     || norm.startsWith("sycophancy") || norm.startsWith("roleplay")

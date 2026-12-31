@@ -255,20 +255,51 @@ public final class GraphRuleBookAuditor {
             String explanation) {
     }
 
+    public record PolysemyFinding(
+            String entityId,
+            String entityLabel,
+            String entityType,
+            int clusterCount,
+            List<List<String>> contextClusters,
+            String explanation) {
+    }
+
+    public record RelationReliabilityMetric(
+            String relationType,
+            int edgeCount,
+            double meanConfidence,
+            double localEvidenceRate,
+            double protagonistEdgeShare,
+            int supportingEdgeCount,
+            double priorityReviewScore,
+            String recommendation) {
+    }
+
     public record AuditReport(
             int entityCount,
             int relationCount,
             List<RuleSpec> rules,
-            List<Anomaly> anomalies) {
+            List<Anomaly> anomalies,
+            List<PolysemyFinding> polysemyFindings,
+            List<RelationReliabilityMetric> relationReliability) {
+
+        public AuditReport(int entityCount, int relationCount, List<RuleSpec> rules, List<Anomaly> anomalies) {
+            this(entityCount, relationCount, rules, anomalies, List.of(), List.of());
+        }
 
         public boolean hasAnomalies() {
             return !anomalies.isEmpty();
         }
 
+        public boolean hasPolysemyFindings() {
+            return !polysemyFindings.isEmpty();
+        }
+
         public String summary() {
             return String.format(Locale.ROOT,
-                    "Audited %d entities and %d relations against %d readable rule(s): %d anomaly/anomalies found.",
-                    entityCount, relationCount, rules.size(), anomalies.size());
+                    "Audited %d entities and %d relations against %d readable rule(s): %d anomaly/anomalies, %d polysemy conflation(s), %d relation reliability profile(s).",
+                    entityCount, relationCount, rules.size(), anomalies.size(),
+                    polysemyFindings.size(), relationReliability.size());
         }
 
         public String formatMarkdown() {
@@ -284,6 +315,29 @@ public final class GraphRuleBookAuditor {
                     sb.append("\n  - ").append(anomaly.explanation());
                 }
             }
+            if (!polysemyFindings.isEmpty()) {
+                sb.append("\n**Polysemy / node-conflation audit (DeNoM):**");
+                int shown = 0;
+                for (PolysemyFinding pf : polysemyFindings) {
+                    if (shown++ >= 5) {
+                        sb.append("\n  - ... (").append(polysemyFindings.size() - 5).append(" more conflated nodes)");
+                        break;
+                    }
+                    sb.append("\n  - ").append(pf.explanation());
+                }
+            }
+            if (!relationReliability.isEmpty()) {
+                sb.append("\n**Per-relation reliability audit (weakest first):**");
+                int shown = 0;
+                for (RelationReliabilityMetric rel : relationReliability) {
+                    if (shown++ >= 5) break;
+                    sb.append(String.format(Locale.ROOT,
+                            "\n  - `%s` (n=%d, meanConf=%.2f, localEvidence=%.0f%%, protagonistShare=%.0f%%, reviewPriority=%.2f): %s",
+                            rel.relationType(), rel.edgeCount(), rel.meanConfidence(),
+                            rel.localEvidenceRate() * 100.0, rel.protagonistEdgeShare() * 100.0,
+                            rel.priorityReviewScore(), rel.recommendation()));
+                }
+            }
             return sb.toString();
         }
 
@@ -293,6 +347,8 @@ public final class GraphRuleBookAuditor {
             root.put("relationCount", relationCount);
             root.put("ruleCount", rules.size());
             root.put("anomalyCount", anomalies.size());
+            root.put("polysemyFindingCount", polysemyFindings.size());
+            root.put("relationProfileCount", relationReliability.size());
             root.put("summary", summary());
             ArrayNode rulesArr = root.putArray("rules");
             for (RuleSpec r : rules) {
@@ -319,6 +375,32 @@ public final class GraphRuleBookAuditor {
                 an.put("relationType", a.rule().relationType());
                 an.put("observedValue", a.observedValue());
                 an.put("explanation", a.explanation());
+            }
+            ArrayNode polyArr = root.putArray("polysemyFindings");
+            for (PolysemyFinding pf : polysemyFindings) {
+                ObjectNode pn = polyArr.addObject();
+                pn.put("entityId", pf.entityId());
+                pn.put("entityLabel", pf.entityLabel());
+                pn.put("entityType", pf.entityType());
+                pn.put("clusterCount", pf.clusterCount());
+                ArrayNode clustersNode = pn.putArray("contextClusters");
+                for (List<String> cluster : pf.contextClusters()) {
+                    ArrayNode cn = clustersNode.addArray();
+                    cluster.forEach(cn::add);
+                }
+                pn.put("explanation", pf.explanation());
+            }
+            ArrayNode relArr = root.putArray("relationReliability");
+            for (RelationReliabilityMetric rel : relationReliability) {
+                ObjectNode rn = relArr.addObject();
+                rn.put("relationType", rel.relationType());
+                rn.put("edgeCount", rel.edgeCount());
+                rn.put("meanConfidence", round3(rel.meanConfidence()));
+                rn.put("localEvidenceRate", round3(rel.localEvidenceRate()));
+                rn.put("protagonistEdgeShare", round3(rel.protagonistEdgeShare()));
+                rn.put("supportingEdgeCount", rel.supportingEdgeCount());
+                rn.put("priorityReviewScore", round3(rel.priorityReviewScore()));
+                rn.put("recommendation", rel.recommendation());
             }
             return root;
         }
@@ -488,7 +570,294 @@ public final class GraphRuleBookAuditor {
             }
         }
 
-        return new AuditReport(graph.entities().size(), graph.relations().size(), safeRules, anomalies);
+        List<PolysemyFinding> polysemy = detectPolysemyConflation(graph);
+        List<RelationReliabilityMetric> reliability = auditRelationReliability(graph);
+        return new AuditReport(
+                graph.entities().size(), graph.relations().size(),
+                safeRules, anomalies, polysemy, reliability);
+    }
+
+    // ── DeNoM Polysemy / Node-Conflation Detection (arXiv:2612.48147) ────────
+
+    private static final List<String> CONTEXT_ATTR_KEYS = List.of(
+            "communityId", "domain", "documentId", "source", "namespace");
+
+    private static final List<String> LOCAL_EVIDENCE_ATTR_KEYS = List.of(
+            "evidence", "evidenceText", "span", "sourceSentence", "quote",
+            "chunkId", "sourceChunk", "textUnit", "provenance");
+
+    /**
+     * Detect entity nodes that bridge two or more disjoint neighbor-context clusters
+     * (distinct neighbor types/contexts with zero direct cross-links), indicating
+     * potential same-surface-name polysemy conflation (DeNoM, arXiv:2612.48147).
+     */
+    public static List<PolysemyFinding> detectPolysemyConflation(UnifiedGraph graph) {
+        if (graph == null) {
+            return List.of();
+        }
+        // Build undirected semantic adjacency between non-ignored entities
+        Map<String, Set<String>> neighbors = new LinkedHashMap<>();
+        Map<String, Map<String, Set<String>>> edgePredsBetween = new LinkedHashMap<>();
+        for (GraphRelation rel : graph.relations()) {
+            if (rel.strength() <= 0.0) continue;
+            String src = rel.sourceId();
+            String dst = rel.targetId();
+            if (src == null || dst == null || src.equals(dst)) continue;
+            GraphEntity srcE = graph.entity(src).orElse(null);
+            GraphEntity dstE = graph.entity(dst).orElse(null);
+            if (srcE == null || dstE == null) continue;
+            if (isIgnoredType(srcE.type()) || isIgnoredType(dstE.type())) continue;
+            neighbors.computeIfAbsent(src, k -> new LinkedHashSet<>()).add(dst);
+            neighbors.computeIfAbsent(dst, k -> new LinkedHashSet<>()).add(src);
+            String pred = safeTrim(rel.type());
+            edgePredsBetween.computeIfAbsent(src, k -> new LinkedHashMap<>())
+                    .computeIfAbsent(dst, k -> new LinkedHashSet<>()).add(pred);
+            edgePredsBetween.computeIfAbsent(dst, k -> new LinkedHashMap<>())
+                    .computeIfAbsent(src, k -> new LinkedHashSet<>()).add(pred);
+        }
+
+        List<PolysemyFinding> findings = new ArrayList<>();
+        List<GraphEntity> sorted = new ArrayList<>(graph.entities());
+        sorted.sort(Comparator.comparing(GraphEntity::id));
+
+        for (GraphEntity center : sorted) {
+            if (isIgnoredType(center.type())) continue;
+            Set<String> nbrSet = neighbors.get(center.id());
+            if (nbrSet == null || nbrSet.size() < 2) continue;
+
+            List<String> nbrList = new ArrayList<>(nbrSet);
+            int n = nbrList.size();
+            int[] parent = new int[n];
+            for (int i = 0; i < n; i++) parent[i] = i;
+
+            for (int i = 0; i < n; i++) {
+                GraphEntity ei = graph.entity(nbrList.get(i)).orElse(null);
+                if (ei == null) continue;
+                for (int j = i + 1; j < n; j++) {
+                    GraphEntity ej = graph.entity(nbrList.get(j)).orElse(null);
+                    if (ej == null) continue;
+                    boolean linked = false;
+                    // Same neighbor entity type
+                    if (!safeTrim(ei.type()).isEmpty()
+                            && safeTrim(ei.type()).equalsIgnoreCase(safeTrim(ej.type()))) {
+                        linked = true;
+                    }
+                    // Direct semantic edge between the two neighbors
+                    if (!linked && neighbors.getOrDefault(ei.id(), Set.of()).contains(ej.id())) {
+                        linked = true;
+                    }
+                    // Shared context attribute (communityId/domain/documentId/source)
+                    if (!linked && sharesContextAttribute(ei, ej)) {
+                        linked = true;
+                    }
+                    // Shared incident relation type with center (e.g. two targets of worksFor)
+                    if (!linked) {
+                        Set<String> pi = edgePredsBetween.getOrDefault(center.id(), Map.of())
+                                .getOrDefault(ei.id(), Set.of());
+                        Set<String> pj = edgePredsBetween.getOrDefault(center.id(), Map.of())
+                                .getOrDefault(ej.id(), Set.of());
+                        for (String p : pi) {
+                            if (!p.isEmpty() && pj.contains(p)) {
+                                linked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (linked) {
+                        ufUnion(parent, i, j);
+                    }
+                }
+            }
+
+            Map<Integer, List<GraphEntity>> components = new LinkedHashMap<>();
+            for (int i = 0; i < n; i++) {
+                GraphEntity e = graph.entity(nbrList.get(i)).orElse(null);
+                if (e != null) {
+                    components.computeIfAbsent(ufFind(parent, i), k -> new ArrayList<>()).add(e);
+                }
+            }
+            if (components.size() < 2) continue;
+
+            // Require at least two components with distinct type signatures so normal multi-slot
+            // entities (e.g., Person -> Company + City inside one connected context) only trigger
+            // when each cluster has >= 2 neighbors or explicit disjoint domain/context tags.
+            List<List<String>> clusterLabels = new ArrayList<>();
+            int substantiveClusters = 0;
+            for (List<GraphEntity> comp : components.values()) {
+                boolean hasContextTag = comp.stream().anyMatch(GraphRuleBookAuditor::hasContextAttribute);
+                if (comp.size() >= 2 || hasContextTag) {
+                    substantiveClusters++;
+                }
+                List<String> labels = new ArrayList<>();
+                for (GraphEntity member : comp) {
+                    labels.add(displayLabel(member) + ":" + safeTrim(member.type()));
+                }
+                clusterLabels.add(labels);
+            }
+            if (substantiveClusters < 2) continue;
+
+            String centerLabel = displayLabel(center);
+            String centerType = safeTrim(center.type());
+            List<String> clusterStrings = clusterLabels.stream()
+                    .map(c -> "[" + String.join(", ", c) + "]")
+                    .toList();
+            String explanation = String.format(Locale.ROOT,
+                    "Entity '%s' (%s) bridges %d disjoint neighbor-context clusters (%s) with zero cross-links; "
+                            + "consider DeNoM context-scoped node decoupling to prevent polysemy noise.",
+                    centerLabel, centerType, clusterLabels.size(), String.join(" vs ", clusterStrings));
+            findings.add(new PolysemyFinding(
+                    center.id(), centerLabel, centerType, clusterLabels.size(), clusterLabels, explanation));
+        }
+        return findings;
+    }
+
+    // ── Per-Relation & Protagonist-Bias Reliability Audit (arXiv:2612.48295, 2612.47326) ─
+
+    /**
+     * Profile per-relation extraction reliability, local-evidence grounding rate, and
+     * protagonist-hub dominance across {@code graph}, sorted with highest review priority
+     * (weakest / least-grounded relations) first.
+     */
+    public static List<RelationReliabilityMetric> auditRelationReliability(UnifiedGraph graph) {
+        if (graph == null) {
+            return List.of();
+        }
+        // Compute semantic node degrees to identify document/graph "protagonist" hubs
+        Map<String, Integer> degree = new LinkedHashMap<>();
+        List<GraphRelation> activeRels = new ArrayList<>();
+        for (GraphRelation rel : graph.relations()) {
+            if (rel.strength() <= 0.0) continue;
+            String relType = safeTrim(rel.type());
+            if (relType.isEmpty() || "MENTIONED_IN".equalsIgnoreCase(relType)) continue;
+            activeRels.add(rel);
+            if (rel.sourceId() != null) degree.merge(rel.sourceId(), 1, Integer::sum);
+            if (rel.targetId() != null) degree.merge(rel.targetId(), 1, Integer::sum);
+        }
+        if (activeRels.isEmpty()) {
+            return List.of();
+        }
+
+        // Top 10% highest-degree entities (when max degree >= 3) act as protagonists
+        Set<String> protagonists = new LinkedHashSet<>();
+        int maxDeg = degree.values().stream().mapToInt(Integer::intValue).max().orElse(0);
+        if (degree.size() >= 3 && maxDeg >= 3) {
+            int hubCount = Math.max(1, (int) Math.ceil(degree.size() * 0.10));
+            degree.entrySet().stream()
+                    .sorted(Map.Entry.<String, Integer>comparingByValue().reversed()
+                            .thenComparing(Map.Entry.comparingByKey()))
+                    .limit(hubCount)
+                    .forEach(e -> protagonists.add(e.getKey()));
+        }
+
+        Map<String, List<GraphRelation>> byRelType = new LinkedHashMap<>();
+        for (GraphRelation rel : activeRels) {
+            byRelType.computeIfAbsent(safeTrim(rel.type()), k -> new ArrayList<>()).add(rel);
+        }
+
+        List<RelationReliabilityMetric> metrics = new ArrayList<>();
+        for (Map.Entry<String, List<GraphRelation>> entry : byRelType.entrySet()) {
+            String relType = entry.getKey();
+            List<GraphRelation> edges = entry.getValue();
+            int count = edges.size();
+            double confSum = 0.0;
+            int localEvCount = 0;
+            int protagonistEdges = 0;
+            int supportingEdges = 0;
+
+            for (GraphRelation rel : edges) {
+                double conf = clamp01(rel.strength());
+                confSum += conf;
+                if (hasLocalEvidence(rel)) {
+                    localEvCount++;
+                }
+                boolean touchesProtagonist = protagonists.contains(rel.sourceId())
+                        || protagonists.contains(rel.targetId());
+                if (touchesProtagonist) {
+                    protagonistEdges++;
+                } else {
+                    supportingEdges++;
+                }
+            }
+
+            double meanConf = confSum / count;
+            double localEvRate = (double) localEvCount / count;
+            double protagonistShare = (double) protagonistEdges / count;
+            double supportingRate = (double) supportingEdges / count;
+
+            // Prioritize relations with low confidence, missing local-span provenance, and
+            // either heavy non-protagonist supporting-entity exposure or extreme protagonist bias.
+            double biasRisk = Math.abs(protagonistShare - 0.5) * 2.0; // 1.0 when 100% hub or 100% supporting
+            double priority = clamp01(
+                    0.45 * (1.0 - meanConf)
+                            + 0.35 * (1.0 - localEvRate)
+                            + 0.20 * Math.max(supportingRate, biasRisk * 0.5));
+
+            String recommendation;
+            if (localEvRate < 0.5 && meanConf < 0.70) {
+                recommendation = "High audit priority: low mean confidence and missing local span evidence; verify edges against source sentences.";
+            } else if (supportingEdges > 0 && localEvRate < 0.5) {
+                recommendation = "Supporting-entity edges lack local evidence provenance (protagonist-bias risk); re-verify non-hub triples.";
+            } else if (protagonistShare >= 0.85 && count >= 3) {
+                recommendation = "Heavily skewed toward hub/protagonist nodes; check for missed supporting-entity relations.";
+            } else if (meanConf < 0.70) {
+                recommendation = "Below-threshold mean confidence; prioritize for targeted predicate review.";
+            } else {
+                recommendation = "Well-grounded relation profile.";
+            }
+
+            metrics.add(new RelationReliabilityMetric(
+                    relType, count, meanConf, localEvRate, protagonistShare,
+                    supportingEdges, priority, recommendation));
+        }
+
+        metrics.sort(Comparator.comparingDouble(RelationReliabilityMetric::priorityReviewScore).reversed()
+                .thenComparing(RelationReliabilityMetric::relationType));
+        return metrics;
+    }
+
+    private static boolean sharesContextAttribute(GraphEntity a, GraphEntity b) {
+        if (a.attributes() == null || b.attributes() == null) return false;
+        for (String key : CONTEXT_ATTR_KEYS) {
+            Object va = a.attributes().get(key);
+            Object vb = b.attributes().get(key);
+            if (va != null && vb != null && !String.valueOf(va).isBlank()
+                    && String.valueOf(va).equalsIgnoreCase(String.valueOf(vb))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasContextAttribute(GraphEntity e) {
+        if (e.attributes() == null || e.attributes().isEmpty()) return false;
+        for (String key : CONTEXT_ATTR_KEYS) {
+            Object v = e.attributes().get(key);
+            if (v != null && !String.valueOf(v).isBlank()) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasLocalEvidence(GraphRelation rel) {
+        if (rel.attributes() == null || rel.attributes().isEmpty()) return false;
+        for (String key : LOCAL_EVIDENCE_ATTR_KEYS) {
+            Object v = rel.attributes().get(key);
+            if (v != null && !String.valueOf(v).isBlank()) return true;
+        }
+        return false;
+    }
+
+    private static int ufFind(int[] parent, int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    }
+
+    private static void ufUnion(int[] parent, int a, int b) {
+        int ra = ufFind(parent, a);
+        int rb = ufFind(parent, b);
+        if (ra != rb) parent[ra] = rb;
     }
 
     private static Map<String, List<GraphEntity>> groupAuditableEntities(UnifiedGraph graph) {

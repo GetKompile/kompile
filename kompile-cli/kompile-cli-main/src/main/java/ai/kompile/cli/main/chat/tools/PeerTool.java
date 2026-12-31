@@ -5,6 +5,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.sync.PeerService;
 import ai.kompile.cli.main.sync.SyncCatalog;
+import ai.kompile.cli.main.sync.SyncProtocol;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.file.Path;
@@ -40,7 +41,7 @@ public final class PeerTool implements CliTool {
     public static PeerTool clientOnly(CoordinationStateManager coordination) {
         return new PeerTool(coordination, null, PeerService::executeClientAction);
     }
-    private PeerTool(CoordinationStateManager coordination, Path kompileHomeOverride, PeerActionExecutor executor) {
+    PeerTool(CoordinationStateManager coordination, Path kompileHomeOverride, PeerActionExecutor executor) {
         this.coordination = coordination;
         this.kompileHomeOverride = kompileHomeOverride;
         this.executor = executor;
@@ -96,12 +97,13 @@ public final class PeerTool implements CliTool {
         props.putObject("offset").put("type", "integer").put("minimum", 0).put("maximum", 10_000_000);
         props.putObject("before").put("type", "integer").put("minimum", 0).put("maximum", 10_000_000);
         for (String field : Set.of("confirmed", "dryRun", "allowDelete", "allowJudge", "allowArtifacts",
-                "allowModels", "allowSearch", "allowLogs", "allowEvals", "allowHostControl", "withScreenshot",
+                "allowModels", "allowProviders", "allowSearch", "allowLogs", "allowEvals", "allowHostControl", "withScreenshot",
                 "broadcast", "includeLocal", "artifactsOnly", "localOnly",
-                "regex", "caseSensitive", "caseInsensitive", "includeNative", "forceNew", "expectReply"))
+                "regex", "caseSensitive", "caseInsensitive", "includeNative", "forceNew", "expectReply", "resumeIfIdle"))
             props.putObject(field).put("type", "boolean");
         props.putObject("allowedPeers").put("type", "array").putObject("items").put("type", "string");
         props.putObject("excludedPeers").put("type", "array").putObject("items").put("type", "string");
+        props.putObject("exposedProviders").put("type", "array").putObject("items").put("type", "string");
         props.putObject("direction").put("type", "string").putArray("enum").add("both").add("push").add("pull");
         props.putObject("conflict").put("type", "string").putArray("enum").add("abort").add("local").add("remote");
         var components = props.putObject("components").put("type", "array").putObject("items").put("type", "string").putArray("enum");
@@ -139,6 +141,9 @@ public final class PeerTool implements CliTool {
                     || value.asInt() > definition.path("maximum").asInt(Integer.MAX_VALUE))) return ToolResult.error("Out of range: " + name);
         }
         String action = params.path("action").asText();
+        if ("inbox".equals(action) && params.has("sessionId")) {
+            return ToolResult.error("inbox is bound to this local coordination session and does not accept sessionId");
+        }
         if ("inbox".equals(action) && params.path("limit").asInt(20) > 100) {
             return ToolResult.error("Out of range: limit");
         }
@@ -179,10 +184,19 @@ public final class PeerTool implements CliTool {
             }
             return ToolResult.success("Peer: " + action, result.toPrettyString());
         } catch (Exception e) {
-            // Never include request bodies, credential contents or remote backend exception details.
-            return ToolResult.error("Peer " + action + " failed: "
-                    + (e instanceof IllegalArgumentException || e instanceof UnsupportedOperationException
-                    ? e.getMessage() : "check pairing, listener configuration and selected families"));
+            // Never include request bodies, credential contents or local transport/TLS details;
+            // surface explicit server-authored PeerRejectedException errors so callers know why the peer refused.
+            String reason;
+            if (e instanceof IllegalArgumentException || e instanceof UnsupportedOperationException) {
+                reason = e.getMessage();
+            } else if (e instanceof SyncProtocol.PeerRejectedException rejected) {
+                reason = rejected.remoteError();
+            } else if (e.getCause() instanceof SyncProtocol.PeerRejectedException rejected) {
+                reason = rejected.remoteError();
+            } else {
+                reason = "check pairing, listener configuration and selected families";
+            }
+            return ToolResult.error("Peer " + action + " failed: " + reason);
         } finally {
             if (ownedCoordinator != null) {
                 ownedCoordinator.closeLocalResources();

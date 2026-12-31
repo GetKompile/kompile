@@ -82,4 +82,52 @@ class PeerKourierHandlerTest {
             assertTrue(handler.handle(delReq).path("deleted").asBoolean());
         }
     }
+
+    @Test
+    void sessionPromptResumesIdleSavedSessionByDefaultAndRespectsResumeIfIdleFalse(@TempDir Path tmp) throws Exception {
+        Path convDir = java.nio.file.Files.createDirectories(tmp.resolve("conversations"));
+        java.nio.file.Files.writeString(convDir.resolve("sess-idle-1.txt"),
+                "Started: 2026-12-31T07:00:00Z\nAgent: coder\nCWD: " + tmp + "\n[title] Idle Session\n\n");
+        java.util.concurrent.CountDownLatch ranLatch = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<String> seenSession = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> seenPrompt = new java.util.concurrent.atomic.AtomicReference<>();
+
+        try (KourierScheduleRunner runner = new KourierScheduleRunner(
+                tmp, null, null, null,
+                req -> {
+                    seenSession.set(req.sessionId());
+                    seenPrompt.set(req.prompt());
+                    ranLatch.countDown();
+                    return new KourierScheduleRunner.HeadlessTurnResult(true, 0, "Resumed OK", null);
+                })) {
+            PeerKourierHandler handler = new PeerKourierHandler(tmp, null, true, () -> runner);
+
+            // resumeIfIdle=false -> returns clear error
+            ObjectNode noResumeReq = SyncProtocol.request(10, PeerKourierHandler.OP_SESSION_PROMPT)
+                    .put("sessionId", "sess-idle-1")
+                    .put("prompt", "Implement bot bridge")
+                    .put("resumeIfIdle", false);
+            ObjectNode noResumeRes = handler.handle(noResumeReq);
+            assertFalse(noResumeRes.path("ok").asBoolean());
+            assertTrue(noResumeRes.path("error").asText().contains("no live interactive inbox listener"),
+                    noResumeRes.toPrettyString());
+
+            // Default (resumeIfIdle=true) -> resumes asynchronously via runner
+            ObjectNode resumeReq = SyncProtocol.request(11, PeerKourierHandler.OP_SESSION_PROMPT)
+                    .put("sessionId", "sess-idle-1")
+                    .put("prompt", "Implement bot bridge");
+            ObjectNode resumeRes = handler.handle(resumeReq);
+            assertTrue(resumeRes.path("ok").asBoolean(), resumeRes.toPrettyString());
+            assertTrue(resumeRes.path("delivered").asBoolean());
+            assertEquals("resumed_async", resumeRes.path("deliveryMode").asText());
+            assertTrue(ranLatch.await(5, java.util.concurrent.TimeUnit.SECONDS), "Expected async resume turn to run");
+            assertEquals("sess-idle-1", seenSession.get());
+            assertEquals("Implement bot bridge", seenPrompt.get());
+            String scheduleId = resumeRes.path("scheduleId").asText();
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+            while (runner.isRunning(scheduleId) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+        }
+    }
 }

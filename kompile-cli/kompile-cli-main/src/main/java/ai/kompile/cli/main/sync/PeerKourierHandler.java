@@ -14,9 +14,12 @@ import ai.kompile.cli.common.kourier.KourierAgentEventIndex;
 import ai.kompile.cli.common.kourier.KourierInboxStateStore;
 import ai.kompile.cli.common.kourier.KourierModels.AgentEvent;
 import ai.kompile.cli.common.kourier.KourierModels.KourierAlert;
+import ai.kompile.cli.common.kourier.KourierModels.ScheduleActionMode;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleItem;
+import ai.kompile.cli.common.kourier.KourierModels.ScheduleKind;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleRunRecord;
 import ai.kompile.cli.common.kourier.KourierModels.ScheduleStatus;
+import ai.kompile.cli.common.kourier.KourierModels.ScheduleType;
 import ai.kompile.cli.common.kourier.KourierModels.TriageState;
 import ai.kompile.cli.common.kourier.KourierScheduleRunner;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -221,23 +224,72 @@ public final class PeerKourierHandler {
         String sessionId = request.path("sessionId").asText("").trim();
         String prompt = request.path("prompt").asText("").trim();
         String source = request.path("source").asText("kourier").trim();
+        boolean resumeIfIdle = request.path("resumeIfIdle").asBoolean(true);
+        String requestedWorkDir = request.path("workingDirectory").asText("").trim();
         if (sessionId.isBlank() || prompt.isBlank()) {
             return SyncProtocol.error(id, "sessionId and prompt are required.");
         }
-        Path convDir = kompileHome.resolve("conversations");
-        if (!SessionChannelInbox.isLiveListener(convDir, sessionId)) {
-            return SyncProtocol.error(id, "Target session '" + sessionId + "' has no live interactive inbox listener.");
+        if (!SessionChannelInbox.isSafeSessionId(sessionId)) {
+            return SyncProtocol.error(id, "Invalid sessionId: " + sessionId);
         }
-        Path inboxDir = SessionChannelInbox.inboxDir(convDir, sessionId);
-        Files.createDirectories(inboxDir);
-        String reqId = "kourier-" + java.util.UUID.randomUUID().toString().substring(0, 8);
-        SessionChannelInbox.Request reqObj = new SessionChannelInbox.Request(
-                reqId, source.isBlank() ? "kourier" : source, prompt, java.time.Instant.now().toString());
-        Path tmp = Files.createTempFile(inboxDir, ".req-", ".tmp");
-        Path target = inboxDir.resolve("req-" + System.currentTimeMillis() + "-" + reqId + ".json");
-        Files.writeString(tmp, MAPPER.writeValueAsString(reqObj), StandardCharsets.UTF_8);
-        Files.move(tmp, target);
-        return SyncProtocol.ok(id).put("requestId", reqId).put("delivered", true);
+        Path convDir = kompileHome.resolve("conversations");
+        if (SessionChannelInbox.isLiveListener(convDir, sessionId)) {
+            Path inboxDir = SessionChannelInbox.inboxDir(convDir, sessionId);
+            Files.createDirectories(inboxDir);
+            String reqId = "kourier-" + java.util.UUID.randomUUID().toString().substring(0, 8);
+            SessionChannelInbox.Request reqObj = new SessionChannelInbox.Request(
+                    reqId, source.isBlank() ? "kourier" : source, prompt, java.time.Instant.now().toString());
+            Path tmp = Files.createTempFile(inboxDir, ".req-", ".tmp");
+            Path target = inboxDir.resolve("req-" + System.currentTimeMillis() + "-" + reqId + ".json");
+            Files.writeString(tmp, MAPPER.writeValueAsString(reqObj), StandardCharsets.UTF_8);
+            Files.move(tmp, target);
+            return SyncProtocol.ok(id)
+                    .put("requestId", reqId)
+                    .put("delivered", true)
+                    .put("deliveryMode", "live_inbox");
+        }
+        boolean transcriptExists = Files.isRegularFile(convDir.resolve(sessionId + ".txt"));
+        KourierScheduleRunner shared = scheduleRunnerSupplier != null ? scheduleRunnerSupplier.get() : null;
+        if (resumeIfIdle && shared != null && (transcriptExists || !requestedWorkDir.isBlank())) {
+            String effectiveWorkDir = requestedWorkDir.isBlank() ? null : requestedWorkDir;
+            String nowIso = java.time.Instant.now().toString();
+            String titleSource = source.isBlank() ? "kourier" : source;
+            String shortPrompt = prompt.replace('\n', ' ').trim();
+            if (shortPrompt.length() > 72) shortPrompt = shortPrompt.substring(0, 69) + "...";
+            ScheduleItem oneShot = new ScheduleItem(
+                    null,
+                    "Peer prompt (" + titleSource + "): " + shortPrompt,
+                    ScheduleKind.REMINDER,
+                    ScheduleType.ONCE,
+                    nowIso,
+                    null,
+                    java.time.ZoneId.systemDefault().getId(),
+                    ai.kompile.cli.common.kourier.KourierModels.LOCAL_PEER,
+                    effectiveWorkDir,
+                    sessionId,
+                    prompt,
+                    ScheduleActionMode.RUN_PROMPT,
+                    ScheduleStatus.ACTIVE,
+                    null, null, null, nowIso, 0, null, null, "kourier", null,
+                    null, null, null, null);
+            ScheduleItem saved = scheduleStore.upsert(oneShot);
+            Optional<ScheduleItem> ran = shared.runNow(saved.id(), true);
+            if (ran.isPresent()) {
+                return SyncProtocol.ok(id)
+                        .put("requestId", saved.id())
+                        .put("scheduleId", saved.id())
+                        .put("targetSessionId", sessionId)
+                        .put("delivered", true)
+                        .put("deliveryMode", "resumed_async");
+            }
+            return SyncProtocol.error(id, "Target session '" + sessionId + "' is already busy running a scheduled turn.");
+        }
+        if (!transcriptExists) {
+            return SyncProtocol.error(id, "Target session '" + sessionId
+                    + "' has no live interactive inbox listener and no saved transcript on this peer.");
+        }
+        return SyncProtocol.error(id, "Target session '" + sessionId
+                + "' has no live interactive inbox listener. Enable resumeIfIdle=true, use kourier create_reminder+run_now, or use task(peer=...) to spawn a subagent.");
     }
 
     private ArrayNode collectChannelInboxRequests() {

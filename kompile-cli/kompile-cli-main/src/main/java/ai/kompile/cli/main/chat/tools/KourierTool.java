@@ -132,7 +132,7 @@ public final class KourierTool implements CliTool {
         props.putObject("peer").put("type", "string")
                 .put("description", "Target host: 'local' (default), a paired peer name, or 'all' for read actions.");
         props.putObject("id").put("type", "string")
-                .put("description", "Schedule ID (required for update_schedule, pause, resume, delete, run_now).");
+                .put("description", "Schedule ID (required for update_schedule, pause, resume, delete, run_now; optional filter for list_runs).");
         props.putObject("title").put("type", "string")
                 .put("description", "Human-readable title shown in Calendar, Schedules, and Shared Inbox.");
         props.putObject("prompt").put("type", "string")
@@ -206,7 +206,7 @@ public final class KourierTool implements CliTool {
                 case "pause", "resume", "delete", "run_now" -> handleScheduleAction(home, peer, action, params);
                 case "list_runs" -> handleListRuns(home, peer, params);
                 case "list_events" -> handleListEvents(home, peer, params);
-                case "list_chats" -> handleListChats(home, params);
+                case "list_chats" -> handleListChats(home, peer, params);
                 case "snapshot" -> handleSnapshot(home, peer, params);
                 default -> errorNode("Unsupported action: " + action);
             };
@@ -463,21 +463,31 @@ public final class KourierTool implements CliTool {
 
     private ObjectNode handleListRuns(Path home, String peer, JsonNode params) throws IOException {
         int limit = Math.max(1, Math.min(params.path("limit").asInt(50), 200));
+        String scheduleIdFilter = blankToNull(params.path("id").asText(null));
+        int fetchLimit = scheduleIdFilter != null ? Math.max(limit, 200) : limit;
         ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("peer", peer);
+        if (scheduleIdFilter != null) {
+            out.put("scheduleId", scheduleIdFilter);
+        }
         ArrayNode arr = out.putArray("runs");
         if (KourierModels.LOCAL_PEER.equalsIgnoreCase(peer) || "all".equalsIgnoreCase(peer)) {
             KourierScheduleStore store = new KourierScheduleStore(home);
-            for (ScheduleRunRecord rec : store.listRuns(limit)) {
+            for (ScheduleRunRecord rec : store.listRuns(fetchLimit)) {
+                if (scheduleIdFilter != null && !scheduleIdFilter.equals(rec.scheduleId())) continue;
                 arr.add(MAPPER.valueToTree(rec));
+                if (arr.size() >= limit) break;
             }
         }
-        if (!KourierModels.LOCAL_PEER.equalsIgnoreCase(peer)) {
-            ObjectNode fed = PeerKourierClient.fetchFederatedSnapshots(home, peer, 0L, limit);
+        if (!KourierModels.LOCAL_PEER.equalsIgnoreCase(peer) && arr.size() < limit) {
+            ObjectNode fed = PeerKourierClient.fetchFederatedSnapshots(home, peer, 0L, fetchLimit);
             for (JsonNode p : fed.path("peers")) {
                 if (!p.path("reachable").asBoolean(false)) continue;
                 for (JsonNode r : p.path("runs")) {
+                    if (scheduleIdFilter != null && !scheduleIdFilter.equals(r.path("scheduleId").asText(""))) continue;
                     arr.add(r);
+                    if (arr.size() >= limit) break;
                 }
+                if (arr.size() >= limit) break;
             }
         }
         out.put("count", arr.size());
@@ -513,13 +523,38 @@ public final class KourierTool implements CliTool {
         return out;
     }
 
-    private ObjectNode handleListChats(Path home, JsonNode params) {
+    private ObjectNode handleListChats(Path home, String peer, JsonNode params) throws IOException {
         String query = blankToNull(params.path("query").asText(null));
         int limit = Math.max(1, Math.min(params.path("limit").asInt(60), 200));
         String qLower = query != null ? query.toLowerCase(Locale.ROOT) : null;
 
-        KourierAgentEventIndex idx = new KourierAgentEventIndex(home);
-        List<AgentEvent> events = idx.refreshAndList(KourierModels.LOCAL_PEER, 0L, 200);
+        List<AgentEvent> events = new ArrayList<>();
+        if (KourierModels.LOCAL_PEER.equalsIgnoreCase(peer) || "all".equalsIgnoreCase(peer)) {
+            KourierAgentEventIndex idx = new KourierAgentEventIndex(home);
+            events.addAll(idx.refreshAndList(KourierModels.LOCAL_PEER, 0L, 200));
+        }
+        if (!KourierModels.LOCAL_PEER.equalsIgnoreCase(peer)) {
+            ObjectNode fed = PeerKourierClient.fetchFederatedSnapshots(home, peer, 0L, 200);
+            for (JsonNode p : fed.path("peers")) {
+                if (!p.path("reachable").asBoolean(false)) continue;
+                String peerLabel = p.path("peer").asText(peer);
+                for (JsonNode evNode : p.path("events")) {
+                    try {
+                        JsonNode targetNode = evNode;
+                        String rawPeer = evNode.path("peer").asText("");
+                        if (evNode.isObject() && (rawPeer.isBlank() || KourierModels.LOCAL_PEER.equalsIgnoreCase(rawPeer))) {
+                            ObjectNode copy = ((ObjectNode) evNode).deepCopy();
+                            copy.put("peer", peerLabel);
+                            targetNode = copy;
+                        }
+                        events.add(MAPPER.treeToValue(targetNode, AgentEvent.class));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        events.sort(Comparator.comparingLong(AgentEvent::timestampMs).reversed());
+
         List<ChatPickerOption> chats = new ArrayList<>();
         for (AgentEvent ev : events) {
             if (ev.sessionId() == null || ev.sessionId().isBlank()) continue;
@@ -530,9 +565,10 @@ public final class KourierTool implements CliTool {
                         || containsLower(ev.sessionId(), qLower);
                 if (!match) continue;
             }
+            String effectivePeer = (ev.peer() == null || ev.peer().isBlank()) ? KourierModels.LOCAL_PEER : ev.peer();
             chats.add(new ChatPickerOption(
+                    effectivePeer,
                     ev.sessionId(),
-                    ev.peer(),
                     ev.source(),
                     ev.sourceDisplayName(),
                     ev.title(),
@@ -543,7 +579,7 @@ public final class KourierTool implements CliTool {
             ));
             if (chats.size() >= limit) break;
         }
-        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("count", chats.size());
+        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("peer", peer).put("count", chats.size());
         out.set("chats", MAPPER.valueToTree(chats));
         return out;
     }

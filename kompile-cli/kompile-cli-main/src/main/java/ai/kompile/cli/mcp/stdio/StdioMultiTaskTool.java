@@ -211,6 +211,8 @@ public class StdioMultiTaskTool {
                 "When peer-scheduling this subtask, restrict candidates to locally hosted models.");
         itemProps.putObject("peer").put("type", "string").put("description",
                 "Optional paired TLS peer name on which to execute THIS subtask remotely (streams output live and copies transcript locally).");
+        itemProps.putObject("project_dir").put("type", "string").put("description",
+                "Optional absolute project/working directory on the target peer when peer= is set for THIS subtask.");
 
         items.putArray("required").add("name").add("prompt");
 
@@ -268,6 +270,8 @@ public class StdioMultiTaskTool {
                 "Default local_only constraint for peer-scheduled subtasks.");
         props.putObject("peer").put("type", "string").put("description",
                 "Optional default paired TLS peer name on which to execute subtasks remotely (streams output live and copies transcripts locally).");
+        props.putObject("project_dir").put("type", "string").put("description",
+                "Optional default absolute project/working directory on the target peer when peer= is set.");
         schema.putArray("required").add("description").add("subtasks");
         return schema;
     }
@@ -389,10 +393,13 @@ public class StdioMultiTaskTool {
             List<String> preloadTools = SubagentToolPreload.fromArgument(st.containsKey("preload_tools")
                     ? st.get("preload_tools") : arguments.get("preload_tools"));
             String stPeer = stringArgument(st, arguments, "peer");
+            String stProjectDir = stringArgument(st, arguments, "project_dir");
+            if (stProjectDir == null) stProjectDir = stringArgument(st, arguments, "projectDir");
+            if (stProjectDir == null) stProjectDir = stringArgument(st, arguments, "working_directory");
             if (launch != null) {
                 plans.add(new SubtaskLaunch(List.of(launch.agent()), count, launch.role(), launch.model(),
                         launch.thinking(), null, null, (String) st.getOrDefault("credential", arguments.get("credential")),
-                        launch.participant(), stPeer,
+                        launch.participant(), stPeer, stProjectDir,
                         tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
             } else {
                 List<String> resolvedAgents = resolveAgentTypes(st);
@@ -422,7 +429,7 @@ public class StdioMultiTaskTool {
                         stModel, resolveThinking(st, defaultThinking),
                         stProvider,
                         (String) st.getOrDefault("authentication_method", arguments.get("authentication_method")),
-                        (String) st.getOrDefault("credential", arguments.get("credential")), null, stPeer,
+                        (String) st.getOrDefault("credential", arguments.get("credential")), null, stPeer, stProjectDir,
                         tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
             }
         }
@@ -502,7 +509,7 @@ public class StdioMultiTaskTool {
                     futures.add(new SubtaskFuture(instanceName, agentType, model, thinking, plan.provider(),
                         plan.participant(), totalPerSubtask, instanceIdx,
                         completions.submit(ModelUsageScope.bind(usageScope, TaskLineage.wrapNamed(instanceName, () -> runSubtask(fName, fPrompt, fAgent, plan.role(),
-                                model, thinking, plan.provider(), plan.authenticationMethod(), plan.credential(), plan.participant(), plan.peer(),
+                                model, thinking, plan.provider(), plan.authenticationMethod(), plan.credential(), plan.participant(), plan.peer(), plan.projectDir(),
                                 plan.tokenBudget(), plan.costBudgetUsd(), plan.contextCeilingTok(), plan.budgetComponents(), plan.freshSession(),
                                 plan.preloadTools(), context, stop)))), stop));
                 }
@@ -831,7 +838,7 @@ public class StdioMultiTaskTool {
 
     private SubtaskResult runSubtask(String name, String prompt, String requestedAgent, String roleName,
                                        String model, String thinking, String provider, String authenticationMethod,
-                                       String credential, String participant, String peer,
+                                       String credential, String participant, String peer, String remoteProjectDir,
                                        Long tokenBudget, Double costBudgetUsd, Long contextCeilingTok, String budgetComponents,
                                        boolean freshSession, List<String> preloadTools,
                                        ToolContext context, java.util.concurrent.atomic.AtomicBoolean stop) {
@@ -870,6 +877,7 @@ public class StdioMultiTaskTool {
                 req.put("agent", effectiveAgent == null || effectiveAgent.isBlank() ? "kompile" : effectiveAgent);
                 req.put("prompt", effectivePrompt);
                 req.put("description", "Subtask: " + name);
+                if (remoteProjectDir != null && !remoteProjectDir.isBlank()) req.put("projectDir", remoteProjectDir);
                 if (roleName != null && !roleName.isBlank()) req.put("role", roleName);
                 if (effectiveProvider != null && !effectiveProvider.isBlank()
                         && !"kompile-peer".equalsIgnoreCase(effectiveProvider)
@@ -1059,7 +1067,7 @@ public class StdioMultiTaskTool {
     /** What one subtask launches: each agent {@code count} times, on this role, model, and thinking. */
     private record SubtaskLaunch(List<String> agents, int count, String role, String model, String thinking,
                                  String provider, String authenticationMethod, String credential, String participant,
-                                 String peer,
+                                 String peer, String projectDir,
                                  Long tokenBudget, Double costBudgetUsd, Long contextCeilingTok, String budgetComponents,
                                  boolean freshSession, List<String> preloadTools) {}
 

@@ -131,4 +131,78 @@ class GraphRuleBookAuditorTest {
         assertEquals(3, report.rules().size());
         assertEquals(0, report.anomalies().size());
     }
+
+    @Test
+    void detectPolysemyConflationFlagsDisjointHomonymClusters() {
+        UnifiedGraph graph = new UnifiedGraph().graphId("polysemy-test");
+
+        // Conflated "Apple" node linking to 2 Fruit/Botany neighbors AND 2 Tech/Hardware neighbors
+        // with zero cross-links between the two semantic domains.
+        graph.addEntity(GraphEntity.builder("apple").type("Entity").label("Apple").build());
+        graph.addEntity(GraphEntity.builder("orchard").type("Farm").label("Yakima Orchard").build());
+        graph.addEntity(GraphEntity.builder("honeycrisp").type("Farm").label("Honeycrisp Orchard").build());
+        graph.addEntity(GraphEntity.builder("iphone").type("Hardware").label("iPhone").build());
+        graph.addEntity(GraphEntity.builder("macbook").type("Hardware").label("MacBook").build());
+
+        graph.addRelation(GraphRelation.builder("r1", "apple", "orchard").type("grownIn").weight(0.9).build());
+        graph.addRelation(GraphRelation.builder("r2", "apple", "honeycrisp").type("grownIn").weight(0.9).build());
+        graph.addRelation(GraphRelation.builder("r3", "apple", "iphone").type("manufactures").weight(0.95).build());
+        graph.addRelation(GraphRelation.builder("r4", "apple", "macbook").type("manufactures").weight(0.95).build());
+
+        List<GraphRuleBookAuditor.PolysemyFinding> findings = GraphRuleBookAuditor.detectPolysemyConflation(graph);
+        assertEquals(1, findings.size(), "Apple must be flagged as bridging 2 disjoint clusters");
+        GraphRuleBookAuditor.PolysemyFinding pf = findings.get(0);
+        assertEquals("apple", pf.entityId());
+        assertEquals(2, pf.clusterCount());
+        assertTrue(pf.explanation().contains("DeNoM"), pf.explanation());
+
+        GraphRuleBookAuditor.AuditReport report = GraphRuleBookAuditor.induceAndAudit(graph);
+        assertTrue(report.hasPolysemyFindings());
+        assertEquals(1, report.toJson(MAPPER).path("polysemyFindingCount").asInt());
+        assertTrue(report.formatMarkdown().contains("Polysemy / node-conflation audit"), report.formatMarkdown());
+    }
+
+    @Test
+    void auditRelationReliabilityRanksWeakUngroundedAndSupportingRelationsFirst() {
+        UnifiedGraph graph = new UnifiedGraph().graphId("reliability-test");
+        graph.addEntity(GraphEntity.builder("hub").type("System").label("ProtagonistModel").build());
+        graph.addEntity(GraphEntity.builder("b1").type("Benchmark").label("Bench1").build());
+        graph.addEntity(GraphEntity.builder("b2").type("Benchmark").label("Bench2").build());
+        graph.addEntity(GraphEntity.builder("b3").type("Benchmark").label("Bench3").build());
+        graph.addEntity(GraphEntity.builder("s1").type("Dataset").label("SubData1").build());
+        graph.addEntity(GraphEntity.builder("s2").type("Dataset").label("SubData2").build());
+
+        // Strong, span-grounded hub relation (IMPROVES_OVER)
+        graph.addRelation(GraphRelation.builder("r1", "hub", "b1").type("IMPROVES_OVER")
+                .weight(0.92).attributes(java.util.Map.of("evidence", "Table 1 shows +5%")).build());
+        graph.addRelation(GraphRelation.builder("r2", "hub", "b2").type("IMPROVES_OVER")
+                .weight(0.90).attributes(java.util.Map.of("span", "Section 4.1")).build());
+        graph.addRelation(GraphRelation.builder("r3", "hub", "b3").type("IMPROVES_OVER")
+                .weight(0.88).attributes(java.util.Map.of("sourceSentence", "Outperforms Bench3")).build());
+
+        // Weak, ungrounded supporting-entity relation (ADDRESSES_TASK)
+        graph.addRelation(GraphRelation.builder("r4", "s1", "s2").type("ADDRESSES_TASK")
+                .weight(0.45).build());
+        graph.addRelation(GraphRelation.builder("r5", "b1", "s1").type("ADDRESSES_TASK")
+                .weight(0.50).build());
+
+        List<GraphRuleBookAuditor.RelationReliabilityMetric> metrics =
+                GraphRuleBookAuditor.auditRelationReliability(graph);
+        assertEquals(2, metrics.size());
+        assertEquals("ADDRESSES_TASK", metrics.get(0).relationType(),
+                "Weak ungrounded supporting relation must be ranked #1 review priority");
+        assertEquals(0.0, metrics.get(0).localEvidenceRate(), 1e-6);
+        assertEquals(2, metrics.get(0).supportingEdgeCount());
+        assertTrue(metrics.get(0).priorityReviewScore() > metrics.get(1).priorityReviewScore());
+
+        assertEquals("IMPROVES_OVER", metrics.get(1).relationType());
+        assertEquals(1.0, metrics.get(1).localEvidenceRate(), 1e-6);
+        assertEquals(1.0, metrics.get(1).protagonistEdgeShare(), 1e-6);
+
+        GraphRuleBookAuditor.AuditReport report = GraphRuleBookAuditor.induceAndAudit(graph);
+        ObjectNode json = report.toJson(MAPPER);
+        assertEquals(2, json.path("relationProfileCount").asInt());
+        assertEquals("ADDRESSES_TASK", json.path("relationReliability").get(0).path("relationType").asText());
+        assertTrue(report.formatMarkdown().contains("Per-relation reliability audit"), report.formatMarkdown());
+    }
 }

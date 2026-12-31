@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.sync;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.gc.KnownProjects;
 import ai.kompile.cli.common.kourier.KourierScheduleRunner;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
@@ -218,7 +219,9 @@ public final class PeerService {
         String sessionId = required(args, "sessionId");
         String prompt = required(args, "prompt");
         String source = args.path("source").asText("kourier");
-        return PeerKourierClient.sendPeerSessionPrompt(home, peerName, sessionId, prompt, source);
+        boolean resumeIfIdle = args.path("resumeIfIdle").asBoolean(true);
+        String workingDirectory = optText(args, "workingDirectory");
+        return PeerKourierClient.sendPeerSessionPrompt(home, peerName, sessionId, prompt, source, resumeIfIdle, workingDirectory);
     }
 
     private ObjectNode peerEvals(JsonNode args) {
@@ -1531,54 +1534,134 @@ public final class PeerService {
                         }
                         case "agents": {
                             var result = SyncProtocol.ok(id); var agents = result.putArray("agents");
-                            for (var agent : coordination.queryAgents()) {
-                                var item = agents.addObject()
-                                        .put("sessionId", agent.getSessionId()).put("agentName", agent.getAgentName());
-                                if (agent.getTask() != null) item.put("task", trimBounded(agent.getTask(), 200));
-                                if (agent.getAgentType() != null) item.put("agentType", trimBounded(agent.getAgentType(), 40));
+                            String projectFilter = request.path("projectFilter").asText("").trim().toLowerCase(Locale.ROOT);
+                            String requestedDir = request.path("projectDir").asText("").trim();
+                            java.util.Set<String> seenSessionIds = new java.util.LinkedHashSet<>();
+                            if (coordination != null) {
+                                String primaryDir = coordination.getProjectRoot() != null
+                                        ? coordination.getProjectRoot().toAbsolutePath().normalize().toString() : "";
+                                if (matchesProjectFilter(primaryDir, requestedDir, projectFilter)) {
+                                    for (var agent : coordination.queryAgents()) {
+                                        if (seenSessionIds.add(agent.getSessionId())) {
+                                            appendAgentItem(agents, agent, primaryDir);
+                                        }
+                                    }
+                                }
+                            }
+                            for (Path projRoot : discoverAgentProjectRoots(mounts.scopeRoot(), projectDir, requestedDir)) {
+                                String dirStr = projRoot.toString();
+                                if (!matchesProjectFilter(dirStr, requestedDir, projectFilter)) continue;
+                                if (coordination != null && coordination.getProjectRoot() != null
+                                        && projRoot.equals(coordination.getProjectRoot().toAbsolutePath().normalize())) {
+                                    continue;
+                                }
+                                CoordinationStateManager projCoord = CoordinationStateManager.forCli(
+                                        projRoot, "peer-agents-query", SyncProtocol.mapper());
+                                try {
+                                    for (var agent : projCoord.queryAgents()) {
+                                        if (seenSessionIds.add(agent.getSessionId())) {
+                                            appendAgentItem(agents, agent, dirStr);
+                                        }
+                                    }
+                                } finally {
+                                    projCoord.closeLocalResources();
+                                }
                             }
                             return result;
                         }
                         case "send": {
                             String requested = required(request, "targetSessionId");
-                            String target;
+                            String requestedDir = request.path("projectDir").asText("").trim();
+                            CoordinationStateManager targetCoord = null;
+                            CoordinationStateManager ownedTargetCoord = null;
+                            String target = null;
                             try {
-                                target = coordination.resolveAgentSessionId(requested);
+                                if (coordination != null && requestedDir.isBlank()) {
+                                    String candidate = coordination.resolveAgentSessionId(requested);
+                                    if (coordination.queryAgents().stream().anyMatch(a -> candidate.equals(a.getSessionId()))) {
+                                        targetCoord = coordination;
+                                        target = candidate;
+                                    }
+                                }
+                                if (targetCoord == null) {
+                                    for (Path projRoot : discoverAgentProjectRoots(mounts.scopeRoot(), projectDir, requestedDir)) {
+                                        if (!requestedDir.isBlank()
+                                                && !projRoot.equals(Path.of(requestedDir).toAbsolutePath().normalize())) {
+                                            continue;
+                                        }
+                                        if (coordination != null && coordination.getProjectRoot() != null
+                                                && projRoot.equals(coordination.getProjectRoot().toAbsolutePath().normalize())) {
+                                            String candidate = coordination.resolveAgentSessionId(requested);
+                                            if (coordination.queryAgents().stream().anyMatch(a -> candidate.equals(a.getSessionId()))) {
+                                                targetCoord = coordination;
+                                                target = candidate;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        CoordinationStateManager projCoord = CoordinationStateManager.forCli(
+                                                projRoot, "peer-send-relay", SyncProtocol.mapper());
+                                        try {
+                                            String candidate = projCoord.resolveAgentSessionId(requested);
+                                            if (projCoord.queryAgents().stream().anyMatch(a -> candidate.equals(a.getSessionId()))) {
+                                                targetCoord = projCoord;
+                                                ownedTargetCoord = projCoord;
+                                                target = candidate;
+                                                break;
+                                            }
+                                            projCoord.closeLocalResources();
+                                        } catch (Exception e) {
+                                            projCoord.closeLocalResources();
+                                            throw e;
+                                        }
+                                    }
+                                }
                             } catch (IllegalArgumentException ambiguous) {
+                                if (ownedTargetCoord != null) ownedTargetCoord.closeLocalResources();
                                 throw new IOException(ambiguous.getMessage());
                             }
-                            if (coordination.queryAgents().stream().noneMatch(a -> target.equals(a.getSessionId())))
+                            if (targetCoord == null || target == null) {
+                                if (ownedTargetCoord != null) ownedTargetCoord.closeLocalResources();
                                 throw new IOException("Target is not active in this project.");
-                            String sender = required(request, "senderSessionId");
-                            if (!sender.matches("[A-Za-z0-9._-]{1,160}")) throw new IOException("Invalid sender.");
-                            // Name the sending host by this host's own record of it, so a reply can be
-                            // routed back over the authenticated link with a plain send_message.
-                            String fromPeer = senderPeerName(mounts.scopeRoot(), request);
-                            String replyAddress = fromPeer == null ? null : PeerAgentAddress.format(fromPeer, sender);
-                            String replyTo = request.path("replyTo").asText("").trim();
-                            boolean safeReplyTo = replyTo.matches("[A-Za-z0-9._-]{1,160}");
-                            var envelope = SyncProtocol.mapper().createObjectNode().put("untrustedPeerMessage", true)
-                                    .put("fromPeer", fromPeer == null ? "" : fromPeer)
-                                    .put("fromHost", trimBounded(request.path("senderHostname").asText(""), 128))
-                                    .put("senderSessionId", sender).put("message", bounded(request, "message", 60_000))
-                                    .put("replyTo", replyTo)
-                                    .put("replyWith", replyAddress != null
-                                            ? "edit_coordinator action=send_message target_session_id=" + replyAddress
-                                              + " reply_to=<this message id> message=<answer>"
-                                            : "The sending host is not paired back with this host; pair it "
-                                              + "(kompile peer add) before replying.");
-                            boolean expectReply = replyAddress != null && request.path("expectReply").asBoolean(false);
-                            var delivered = coordination.deliverFromPeer(
-                                    replyAddress != null ? replyAddress : "peer-unpaired", target, "peer",
-                                    envelope.toString(), safeReplyTo ? replyTo : null, expectReply);
-                            return SyncProtocol.ok(id).put("messageId", delivered.getMessageId())
-                                    .put("targetSessionId", delivered.getTargetSessionId())
-                                    .put("replyRoutable", replyAddress != null)
-                                    .put("expectReply", expectReply)
-                                    .put("delivery", "durable_mailbox")
-                                    .put("note", "Delivered to the agent's coordination mailbox: a running chat bridge "
-                                            + "hands it to the model, and its other tool calls are refused until it is "
-                                            + "read and acknowledged.");
+                            }
+                            try {
+                                String sender = required(request, "senderSessionId");
+                                if (!sender.matches("[A-Za-z0-9._-]{1,160}")) throw new IOException("Invalid sender.");
+                                // Name the sending host by this host's own record of it, so a reply can be
+                                // routed back over the authenticated link with a plain send_message.
+                                String fromPeer = senderPeerName(mounts.scopeRoot(), request);
+                                String replyAddress = fromPeer == null ? null : PeerAgentAddress.format(fromPeer, sender);
+                                String replyTo = request.path("replyTo").asText("").trim();
+                                boolean safeReplyTo = replyTo.matches("[A-Za-z0-9._-]{1,160}");
+                                var envelope = SyncProtocol.mapper().createObjectNode().put("untrustedPeerMessage", true)
+                                        .put("fromPeer", fromPeer == null ? "" : fromPeer)
+                                        .put("fromHost", trimBounded(request.path("senderHostname").asText(""), 128))
+                                        .put("senderSessionId", sender).put("message", bounded(request, "message", 60_000))
+                                        .put("replyTo", replyTo)
+                                        .put("replyWith", replyAddress != null
+                                                ? "edit_coordinator action=send_message target_session_id=" + replyAddress
+                                                  + " reply_to=<this message id> message=<answer>"
+                                                : "The sending host is not paired back with this host; pair it "
+                                                  + "(kompile peer add) before replying.");
+                                boolean expectReply = replyAddress != null && request.path("expectReply").asBoolean(false);
+                                var delivered = targetCoord.deliverFromPeer(
+                                        replyAddress != null ? replyAddress : "peer-unpaired", target, "peer",
+                                        envelope.toString(), safeReplyTo ? replyTo : null, expectReply);
+                                ObjectNode okResp = SyncProtocol.ok(id).put("messageId", delivered.getMessageId())
+                                        .put("targetSessionId", delivered.getTargetSessionId())
+                                        .put("replyRoutable", replyAddress != null)
+                                        .put("expectReply", expectReply)
+                                        .put("delivery", "durable_mailbox")
+                                        .put("note", "Delivered to the agent's coordination mailbox: a running chat bridge "
+                                                + "hands it to the model, and its other tool calls are refused until it is "
+                                                + "read and acknowledged.");
+                                if (targetCoord.getProjectRoot() != null) {
+                                    okResp.put("projectDir", targetCoord.getProjectRoot().toAbsolutePath().normalize().toString());
+                                }
+                                return okResp;
+                            } finally {
+                                if (ownedTargetCoord != null) ownedTargetCoord.closeLocalResources();
+                            }
                         }
                         case "judge":
                             if (!allowJudge) throw new IOException("Remote judge disabled.");
@@ -1602,6 +1685,7 @@ public final class PeerService {
                     if ((PeerArtifactHandler.isArtifactOp(op) || PeerSearchHandler.isSearchOp(op)
                             || PeerModelHandler.isModelOp(op) || PeerLogHandler.isLogOp(op)
                             || PeerChatHandler.isChatOp(op) || PeerEvalHandler.isEvalOp(op)
+                            || PeerKourierHandler.isKourierOp(op) || PeerHostControlHandler.isHostControlOp(op)
                             || OP_REGISTER_PEER.equals(op) || "send".equals(op))
                             && e.getMessage() != null && !e.getMessage().isBlank()) {
                         return SyncProtocol.error(id, e.getMessage());
@@ -1615,6 +1699,53 @@ public final class PeerService {
             }
         };
     }
+    private static void appendAgentItem(ArrayNode agents, ai.kompile.cli.main.coordination.AgentEntry agent, String projectDir) {
+        var item = agents.addObject()
+                .put("sessionId", agent.getSessionId()).put("agentName", agent.getAgentName());
+        if (agent.getTask() != null) item.put("task", trimBounded(agent.getTask(), 200));
+        if (agent.getAgentType() != null) item.put("agentType", trimBounded(agent.getAgentType(), 40));
+        if (projectDir != null && !projectDir.isBlank()) item.put("projectDir", projectDir);
+    }
+
+    private static boolean matchesProjectFilter(String dirStr, String requestedDir, String projectFilter) {
+        if (requestedDir != null && !requestedDir.isBlank()) {
+            if (dirStr == null || dirStr.isBlank()) return false;
+            Path normReq = Path.of(requestedDir).toAbsolutePath().normalize();
+            Path normDir = Path.of(dirStr).toAbsolutePath().normalize();
+            if (!normDir.equals(normReq)) return false;
+        }
+        if (projectFilter != null && !projectFilter.isBlank()) {
+            return dirStr != null && dirStr.toLowerCase(Locale.ROOT).contains(projectFilter);
+        }
+        return true;
+    }
+
+    /** Discovers project roots on this host that already have an active {@code .kompile/coordination/agents} store. */
+    private static List<Path> discoverAgentProjectRoots(Path kompileHome, Path primaryProjectDir, String requestedDir) {
+        java.util.LinkedHashMap<Path, Path> unique = new java.util.LinkedHashMap<>();
+        if (requestedDir != null && !requestedDir.isBlank()) {
+            try {
+                Path candidate = Path.of(requestedDir).toAbsolutePath().normalize();
+                if (Files.isDirectory(candidate.resolve(".kompile").resolve("coordination").resolve("agents"))) {
+                    unique.putIfAbsent(candidate, candidate);
+                }
+            } catch (Exception ignored) { }
+        }
+        if (primaryProjectDir != null) {
+            Path norm = primaryProjectDir.toAbsolutePath().normalize();
+            if (Files.isDirectory(norm.resolve(".kompile").resolve("coordination").resolve("agents"))) {
+                unique.putIfAbsent(norm, norm);
+            }
+        }
+        for (Path known : KnownProjects.roots(kompileHome, primaryProjectDir)) {
+            Path norm = known.toAbsolutePath().normalize();
+            if (Files.isDirectory(norm.resolve(".kompile").resolve("coordination").resolve("agents"))) {
+                unique.putIfAbsent(norm, norm);
+            }
+        }
+        return List.copyOf(unique.keySet());
+    }
+
     private static ObjectNode judge(JsonNode request, Path project) throws Exception {
         HarnessConfig config = HarnessConfig.load(SyncProtocol.mapper());
         if (!config.isJudgeGlobalEnabled()) throw new IOException("Judge globally disabled.");
@@ -1695,6 +1826,13 @@ public final class PeerService {
         if ("judge".equals(action)) confirm(args);
         var request = SyncProtocol.request(1, action);
         String replyTo = args.path("replyTo").asText("").trim();
+        if ("agents".equals(action) || "send".equals(action)) {
+            String reqDir = args.path("workingDirectory").asText("").trim();
+            if (reqDir.isEmpty()) reqDir = args.path("project").asText("").trim();
+            if (!reqDir.isEmpty()) request.put("projectDir", reqDir);
+            String pf = args.path("projectFilter").asText("").trim();
+            if (!pf.isEmpty()) request.put("projectFilter", pf);
+        }
         if ("send".equals(action)) {
             // In-process callers (edit_coordinator) sign as the mailbox replies must return to;
             // the MCP peer tool's schema does not expose this field.

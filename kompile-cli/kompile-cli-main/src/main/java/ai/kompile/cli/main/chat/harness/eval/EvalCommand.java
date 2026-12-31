@@ -69,10 +69,15 @@ import java.util.concurrent.Callable;
                 ToolStateEffectsEvalCommand.class,
                 CrawlCheckWebSafetyEvalCommand.class,
                 ExecSafeSanitizerEvalCommand.class,
+                RascToolCascadeEvalCommand.class,
+                CryptoArenaSilentFailureEvalCommand.class,
                 EvidenceRevisionAuditEvalCommand.class,
+                PolysemyGraphRagEvalCommand.class,
                 PersonaEvalCommand.class,
                 PersonaInvarianceAuditEvalCommand.class,
                 SocialSimIdentifiabilityEvalCommand.class,
+                UserSimClarificationAuditEvalCommand.class,
+                PersonaMemoryConsentAuditEvalCommand.class,
                 EvalTrackerCommand.CategoriesCommand.class,
                 EvalTrackerCommand.TrackerCommand.class,
                 EvalTrackerCommand.LeaderboardCommand.class,
@@ -85,7 +90,7 @@ public class EvalCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
-        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|execsafe-sanitizer-audit|evidence-revision-audit|persona|persona-invariance-audit|social-sim-identifiability|categories|tracker|leaderboard|peers-resources|schedule]");
+        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|execsafe-sanitizer-audit|rasc-tool-cascade|cryptoarena-silent-failures|evidence-revision-audit|polysemy-graphrag|persona|persona-invariance-audit|social-sim-identifiability|user-sim-clarification-audit|persona-memory-consent-audit|categories|tracker|leaderboard|peers-resources|schedule]");
         System.out.println();
         System.out.println("  run <suite.yaml>          Run an evaluation suite against an agent");
         System.out.println("  report                    Show results from past evaluation runs");
@@ -103,10 +108,15 @@ public class EvalCommand implements Callable<Integer> {
         System.out.println("  tool-state-effects [opt]  Run native Winnilab discrete-event side-effect audit & cost/loop circuit-breaker eval");
         System.out.println("  crawlcheck-web-safety [o] Run native Ed25519-verifiable CrawlCheck web/browser/MCP agent safety eval");
         System.out.println("  execsafe-sanitizer-audit  Run native ExecSafeBench path-compliance & Delete-to-Deceive sanitizer audit");
+        System.out.println("  rasc-tool-cascade [opts]  Run native RASC reversibility-gated tool cascade, pre-exec check & FH-Audit eval");
+        System.out.println("  cryptoarena-silent-failures Run native CryptoArena silent crypto-failure & SLMesh structured tool-call FP eval");
         System.out.println("  evidence-revision-audit   Run native EvidenceRevisionBench stateful synthesis & embedding flip-rate audit");
+        System.out.println("  polysemy-graphrag [opts]  Run native PolysemyQA/DeNoM GraphRAG entity-disambiguation & LGMem token-efficiency eval");
         System.out.println("  persona [opts]            Run native character persona evals (PersonaGym, Persona-Eval, PersonaCLR, Simulator, Safety)");
         System.out.println("  persona-invariance-audit  Run native CIFR counterfactual persona invariance, neutral-stance & brief-swap audit");
         System.out.println("  social-sim-identifiability Run native ClassNetBench random-twin, name/order bias, HabitusSim & role-equilibrium audit");
+        System.out.println("  user-sim-clarification-audit Run native Asking-or-Confirming menu-exit calibration & NormGenesis scope-transfer audit");
+        System.out.println("  persona-memory-consent-audit Run native Auth2State consent/TTL leak, SAVOR retention & DMN policy convergence audit");
         System.out.println("  categories [opts]         List eval categories and top-ranked models across local & paired peers");
         System.out.println("  tracker [opts]            Browse or record tracked eval results across local & paired peers");
         System.out.println("  leaderboard [opts]        Show per-category model leaderboard across peers");

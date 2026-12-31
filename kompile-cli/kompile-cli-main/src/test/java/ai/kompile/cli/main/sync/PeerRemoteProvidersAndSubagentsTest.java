@@ -253,9 +253,11 @@ class PeerRemoteProvidersAndSubagentsTest {
 
         AtomicReference<String> seenSubagentPrompt = new AtomicReference<>();
         AtomicReference<String> seenSubagentAgent = new AtomicReference<>();
+        AtomicReference<String> seenSubagentProjectDir = new AtomicReference<>();
         PeerModelHandler.SubagentExecutor stubSubagent = (req, deltaConsumer, statusConsumer) -> {
             seenSubagentPrompt.set(req.path("prompt").asText(""));
             seenSubagentAgent.set(req.path("agent").asText(""));
+            seenSubagentProjectDir.set(req.path("projectDir").asText(""));
             if (statusConsumer != null) statusConsumer.accept("Running remote task");
             if (deltaConsumer != null) {
                 deltaConsumer.accept("Step 1 done. ");
@@ -343,6 +345,7 @@ class PeerRemoteProvidersAndSubagentsTest {
                     "description", "Check remote subscription subagent",
                     "prompt", "Analyze architecture from macbook",
                     "peer", "macbook",
+                    "project_dir", "/remote/repo/elthoria-harness",
                     "agent", "kompile",
                     "provider", "anthropic",
                     "model", "claude-sonnet-4-6"));
@@ -350,6 +353,7 @@ class PeerRemoteProvidersAndSubagentsTest {
             assertEquals("Step 1 done. Final peer subagent output.", taskRes.getOutput());
             assertEquals("Analyze architecture from macbook", seenSubagentPrompt.get());
             assertEquals("kompile", seenSubagentAgent.get());
+            assertEquals("/remote/repo/elthoria-harness", seenSubagentProjectDir.get());
             assertEquals("peer-subagent", taskRes.getMetadata().get("mode"));
             assertEquals("macbook", taskRes.getMetadata().get("peer"));
             assertEquals("remote-sess-42", taskRes.getMetadata().get("remoteSessionId"));
@@ -368,16 +372,82 @@ class PeerRemoteProvidersAndSubagentsTest {
             ToolResult multiRes = multiTool.execute(Map.of(
                     "description", "Parallel peer batch",
                     "peer", "macbook",
+                    "project_dir", "/remote/repo/multi",
                     "subtasks", List.of(
                             Map.of("name", "sub-a", "prompt", "Audit A", "agent", "kompile"),
                             Map.of("name", "sub-b", "prompt", "Audit B", "agent", "kompile"))));
             assertFalse(multiRes.isError(), multiRes.getOutput());
             assertTrue(multiRes.getOutput().contains("2/2 subtasks completed successfully"), multiRes.getOutput());
+            assertEquals("/remote/repo/multi", seenSubagentProjectDir.get());
         } finally {
             PeerModelClient.clearDiscoveryCache();
             if (prevUserHome == null) System.clearProperty("user.home");
             else System.setProperty("user.home", prevUserHome);
         }
+    }
+
+    @Test
+    void peerAgentsAndSendDiscoverActiveAgentsAcrossWorkspaceProjects(@TempDir Path tmp) throws Exception {
+        Path serverHome = Files.createDirectories(tmp.resolve("server-home"));
+
+        // Register workspaceProject in serverHome/chat-workspace.json so KnownProjects discovers it
+        ChatWorkspaceStore ws = new ChatWorkspaceStore(serverHome.resolve("chat-workspace.json"));
+        ws.createProject(tmp, "elthoria-harness");
+        Path workspaceProject = tmp.resolve("elthoria-harness");
+        Files.createDirectories(workspaceProject.resolve(".kompile/coordination/agents"));
+
+        // Register a live agent in workspaceProject (NOT in serverHome!)
+        CoordinationStateManager projectCoord = CoordinationStateManager.forCli(
+                workspaceProject, "elthoria-live-1", MAPPER);
+        CoordinationStateManager listenerCoord = CoordinationStateManager.forCli(
+                serverHome, "listener-home", MAPPER);
+        try {
+            projectCoord.registerAgent("coder", "Implement wow bot bridge", "kompile", 0, ProcessHandle.current().pid());
+
+            SyncPaths mounts = SyncPaths.configured(serverHome, SyncScope.GLOBAL, tmp);
+            var handler = PeerService.handler(mounts, List.of("skills"), listenerCoord,
+                    false, false, false, false, false, List.of(),
+                    true, true, true, false, List.of("skills"),
+                    new ReentrantLock(), null, null, null, serverHome);
+
+            // 1. agents op on global listener discovers the agent in workspaceProject with projectDir
+            ObjectNode agentsResp = handler.apply(SyncProtocol.request(1, "agents"));
+            assertTrue(agentsResp.path("ok").asBoolean(), agentsResp.toPrettyString());
+            assertEquals(1, agentsResp.path("agents").size(), agentsResp.toPrettyString());
+            assertEquals("elthoria-live-1", agentsResp.path("agents").get(0).path("sessionId").asText());
+            assertEquals(workspaceProject.toRealPath().toString(),
+                    agentsResp.path("agents").get(0).path("projectDir").asText());
+
+            // 2. send op routes directly into workspaceProject's coordination mailbox
+            ObjectNode sendReq = SyncProtocol.request(2, "send")
+                    .put("targetSessionId", "elthoria-live-1")
+                    .put("senderSessionId", "bazzite-session-9")
+                    .put("senderHostname", "bazzite")
+                    .put("message", "Please add batch observe endpoint");
+            ObjectNode sendResp = handler.apply(sendReq);
+            assertTrue(sendResp.path("ok").asBoolean(), sendResp.toPrettyString());
+            assertEquals("elthoria-live-1", sendResp.path("targetSessionId").asText());
+            assertEquals(workspaceProject.toRealPath().toString(), sendResp.path("projectDir").asText());
+
+            var inbox = projectCoord.readMessages("elthoria-live-1", 10);
+            assertTrue(inbox.stream().anyMatch(m -> m.getMessage().contains("Please add batch observe endpoint")),
+                    "Expected delivered message in workspaceProject coordination mailbox");
+        } finally {
+            projectCoord.closeLocalResources();
+            listenerCoord.closeLocalResources();
+        }
+    }
+
+    @Test
+    void executePeerSubagentRejectsMissingProjectDir(@TempDir Path tmp) {
+        ObjectNode req = MAPPER.createObjectNode()
+                .put("agent", "kompile")
+                .put("prompt", "Check repo")
+                .put("projectDir", tmp.resolve("does-not-exist").toString());
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
+                PeerRemoteProviderSupport.executePeerSubagent(
+                        tmp, tmp, req, true, true, java.util.Set.of(), null, null));
+        assertTrue(ex.getMessage().contains("does not exist on peer"), ex.getMessage());
     }
 
     private static void registerPeer(Path clientHome, String name, String host, int port,

@@ -152,11 +152,22 @@ public final class PeerKourierClient {
     public static ObjectNode sendPeerSessionPrompt(
             Path kompileHome, String peerName, String sessionId, String prompt, String source)
             throws IOException {
+        return sendPeerSessionPrompt(kompileHome, peerName, sessionId, prompt, source, true, null);
+    }
+
+    public static ObjectNode sendPeerSessionPrompt(
+            Path kompileHome, String peerName, String sessionId, String prompt, String source,
+            boolean resumeIfIdle, String workingDirectory)
+            throws IOException {
         String safePeer = requirePeerName(peerName);
         ObjectNode req = SyncProtocol.request(1, PeerKourierHandler.OP_SESSION_PROMPT)
                 .put("sessionId", sessionId)
                 .put("prompt", prompt)
-                .put("source", source == null || source.isBlank() ? "kourier" : source);
+                .put("source", source == null || source.isBlank() ? "kourier" : source)
+                .put("resumeIfIdle", resumeIfIdle);
+        if (workingDirectory != null && !workingDirectory.isBlank()) {
+            req.put("workingDirectory", workingDirectory.trim());
+        }
         return sendRequest(kompileHome, safePeer, req);
     }
 

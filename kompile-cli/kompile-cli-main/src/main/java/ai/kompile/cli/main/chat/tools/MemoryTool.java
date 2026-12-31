@@ -250,6 +250,11 @@ public class MemoryTool implements CliTool {
         ObjectNode full = props.putObject("full");
         full.put("type", "boolean");
         full.put("description", "For recall: return full bodies (default false)");
+        ObjectNode associativeExpand = props.putObject("associative_expand");
+        associativeExpand.put("type", "boolean");
+        associativeExpand.put("description",
+                "For recall: enable SparseMem-style LLM-free associative + MemoryChangeLog temporal-neighbor expansion "
+                        + "to recover indirect evidence linked to top hits (default false, arXiv:2612.47959)");
         ObjectNode includePeers = props.putObject("include_peers");
         includePeers.put("type", "boolean");
         includePeers.put("description", "Also search paired TLS peers (default false)");
@@ -2495,6 +2500,13 @@ public class MemoryTool implements CliTool {
 
         List<Map<String, Object>> matches = rankedRecall(memDir, workDir, scope, mergeScopes,
                 query, typeFilter, maxResults);
+        boolean associativeExpand = params.path("associative_expand").asBoolean(false);
+        List<Map<String, Object>> expandedMatches = (associativeExpand && !matches.isEmpty())
+                ? MemorySearchIndex.expandAssociative(memDir, matches, typeFilter, Math.min(maxResults, 5))
+                : List.of();
+        for (Map<String, Object> exp : expandedMatches) {
+            exp.putIfAbsent("scope", scope);
+        }
         String temporalSupplement = "";
         if (!query.isEmpty() && ChronologicalMemoryTimeline.hasTemporalCue(query)) {
             int temporalCap = Math.min(bodyLimit * 2, 16_000);
@@ -2511,6 +2523,31 @@ public class MemoryTool implements CliTool {
         if (!matches.isEmpty()) {
             rendered.append(renderRecall(matches, bodyLimit));
         }
+        if (!expandedMatches.isEmpty()) {
+            if (rendered.length() > 0) rendered.append("\n");
+            rendered.append("## Associative & Local-Context Expansion (SparseMem)\n\n");
+            for (Map<String, Object> exp : expandedMatches) {
+                rendered.append("### ").append(exp.get("name"))
+                        .append(" (").append(exp.get("type")).append(", ")
+                        .append(exp.get("scope")).append('/').append(exp.get("file")).append(")")
+                        .append(" [via ").append(exp.get("expansionSource"))
+                        .append(" from ").append(exp.get("linkedFrom"));
+                @SuppressWarnings("unchecked")
+                List<String> units = (List<String>) exp.getOrDefault("sharedUnits", List.of());
+                if (!units.isEmpty()) {
+                    rendered.append("; shared units=").append(units);
+                }
+                rendered.append("]\n");
+                String desc = String.valueOf(exp.getOrDefault("description", ""));
+                if (!desc.isEmpty()) rendered.append(desc).append("\n\n");
+                String body = String.valueOf(exp.getOrDefault("body", ""));
+                if (body.length() > bodyLimit) {
+                    body = body.substring(0, bodyLimit) + "\n...[truncated; use memory action=read file="
+                            + exp.get("file") + " scope=" + exp.get("scope") + " for full content]";
+                }
+                rendered.append(body).append("\n\n");
+            }
+        }
         if (!temporalSupplement.isBlank()) {
             if (rendered.length() > 0) rendered.append("\n");
             rendered.append("## Chronological Timeline / Temporal Window\n\n")
@@ -2520,6 +2557,11 @@ public class MemoryTool implements CliTool {
         meta.put("scope", reportedScope);
         meta.put("matches", matches.size());
         meta.put("top_k", maxResults);
+        if (associativeExpand) {
+            meta.put("associativeExpandedCount", expandedMatches.size());
+            meta.put("associativeExpandedFiles", expandedMatches.stream()
+                    .map(m -> String.valueOf(m.get("file"))).toList());
+        }
         if (!temporalSupplement.isBlank()) {
             meta.put("temporalBoost", true);
         }
