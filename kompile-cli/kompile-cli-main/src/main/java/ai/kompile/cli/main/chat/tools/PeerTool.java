@@ -14,8 +14,14 @@ import java.util.Set;
 
 /** One typed MCP/chat surface for the same operations as kompile peer. */
 public final class PeerTool implements CliTool {
+    @FunctionalInterface
+    public interface PeerActionExecutor {
+        ObjectNode execute(PeerService service, JsonNode params) throws Exception;
+    }
+
     private final CoordinationStateManager coordination;
     private final Path kompileHomeOverride;
+    private final PeerActionExecutor executor;
     private static final Set<String> ACTIONS = Set.of("init", "listen", "stop", "add", "list", "remove", "status",
             "local_status", "discover", "reconnect", "artifacts", "models", "logs", "log", "chats", "chat_read", "chat_resume",
             "kourier_snapshot", "kourier_schedule_upsert", "kourier_schedule_action", "kourier_inbox_ack", "kourier_session_prompt",
@@ -26,10 +32,18 @@ public final class PeerTool implements CliTool {
     private static final Set<String> MUTATING_HOST_COMPUTER_SUB_ACTIONS = Set.of(
             "click", "double_click", "right_click", "move", "drag", "type", "key", "scroll", "batch");
 
-    public PeerTool(CoordinationStateManager coordination) { this(coordination, null); }
+    public PeerTool(CoordinationStateManager coordination) { this(coordination, null, PeerService::execute); }
     public PeerTool(CoordinationStateManager coordination, Path kompileHomeOverride) {
+        this(coordination, kompileHomeOverride, PeerService::execute);
+    }
+    /** Client-only instance for mobile AOT binaries that cannot host a desktop peer listener. */
+    public static PeerTool clientOnly(CoordinationStateManager coordination) {
+        return new PeerTool(coordination, null, PeerService::executeClientAction);
+    }
+    private PeerTool(CoordinationStateManager coordination, Path kompileHomeOverride, PeerActionExecutor executor) {
         this.coordination = coordination;
         this.kompileHomeOverride = kompileHomeOverride;
+        this.executor = executor;
     }
     @Override public String id() { return "peer"; }
     @Override public String permissionKey() { return "webfetch"; }
@@ -158,7 +172,7 @@ public final class PeerTool implements CliTool {
             }
             Path home = kompileHomeOverride != null ? kompileHomeOverride : KompileHome.homeDirectory().toPath();
             var service = new PeerService(home, context.getWorkingDirectory(), coordinator);
-            var result = service.execute(params);
+            var result = executor.execute(service, params);
             if (!result.path("ok").asBoolean(false)) return ToolResult.error(result.toPrettyString());
             if ("host_computer".equals(action)) {
                 return toHostComputerResult(result);
@@ -166,7 +180,9 @@ public final class PeerTool implements CliTool {
             return ToolResult.success("Peer: " + action, result.toPrettyString());
         } catch (Exception e) {
             // Never include request bodies, credential contents or remote backend exception details.
-            return ToolResult.error("Peer " + action + " failed: " + (e instanceof IllegalArgumentException ? e.getMessage() : "check pairing, listener configuration and selected families"));
+            return ToolResult.error("Peer " + action + " failed: "
+                    + (e instanceof IllegalArgumentException || e instanceof UnsupportedOperationException
+                    ? e.getMessage() : "check pairing, listener configuration and selected families"));
         } finally {
             if (ownedCoordinator != null) {
                 ownedCoordinator.closeLocalResources();

@@ -214,8 +214,8 @@ public final class MobileHarnessEngine implements AutoCloseable {
             // Chat config
             case "config.get" -> handleConfigGet();
             case "config.set" -> handleConfigSet(params);
-            // Peers (all PeerService actions)
-            case "peer.execute" -> peerService().execute(params);
+            // Peers (client-only PeerService actions; listener hosting stays out of mobile AOT)
+            case "peer.execute" -> peerService().executeClientAction(params);
             // Unified Sources (all SourcesTool / HarnessSourceService actions)
             case "sources.execute" -> handleSourcesExecute(params);
             // Blob stores
@@ -2371,7 +2371,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
     private List<CliTool> mobileChatTools() {
         List<CliTool> list = new ArrayList<>();
         list.add(new MemoryTool());
-        list.add(new PeerTool(coordination));
+        list.add(PeerTool.clientOnly(coordination));
         list.add(new SourcesTool());
         list.add(new WebFetchTool());
         list.add(new WebSearchTool());

@@ -55,6 +55,19 @@ public final class PeerService {
     }
     public ObjectNode execute(JsonNode args) throws Exception {
         String action = required(args, "action");
+        if ("listen".equals(action)) {
+            return listen(args);
+        }
+        return executeClientAction(args);
+    }
+
+    /**
+     * Executes all peer actions except {@code listen}. Keeping listener startup out of this entry
+     * point prevents mobile AOT native-image analysis from pulling server-only handlers (such as
+     * desktop subagent execution and its full CLI tool registry) into mobile binaries.
+     */
+    public ObjectNode executeClientAction(JsonNode args) throws Exception {
+        String action = required(args, "action");
         return switch (action) {
             case "init" -> {
                 confirm(args);
@@ -118,7 +131,8 @@ public final class PeerService {
                 }
                 yield remote(statusArgs);
             }
-            case "listen" -> listen(args);
+            case "listen" -> throw new UnsupportedOperationException(
+                    "Hosting a peer listener is not supported in client-only mode.");
             case "stop" -> stopListener(args);
             case "local_status" -> localStatus();
             case "discover" -> discover(args);
