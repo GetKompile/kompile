@@ -634,6 +634,64 @@ class ClaudeCodeAdapterTest {
         assertEquals("<project>ok</project>", assistant.toolUses().get(0).detail().preview());
     }
 
+    @Test
+    void discoversClaudeDesktopCodeUuidDescriptorMultiFolderAndNestedSandboxTranscript() throws Exception {
+        Path repoOne = Files.createDirectories(tempDir.resolve("repo-one"));
+        Path repoTwo = Files.createDirectories(tempDir.resolve("repo-two"));
+        Path worktree = Files.createDirectories(tempDir.resolve("worktrees/wt-1"));
+        Path cliProjects = Files.createDirectories(tempDir.resolve("projects"));
+
+        String uuidSession = "11111111-2222-3333-4444-555555555555";
+        Path codeSessions = Files.createDirectories(
+                tempDir.resolve("claude-desktop/claude-code-sessions/acct/org"));
+        Files.writeString(codeSessions.resolve(uuidSession + ".json"), """
+                {
+                  "sessionId": "%s",
+                  "title": "Desktop Code Worktree Fix",
+                  "originCwd": "%s",
+                  "worktreePath": "%s",
+                  "userSelectedFolders": ["%s", "%s"],
+                  "lastActivityAt": 1785000000000
+                }
+                """.formatted(
+                uuidSession,
+                repoOne.toString().replace("\\", "\\\\"),
+                worktree.toString().replace("\\", "\\\\"),
+                repoOne.toString().replace("\\", "\\\\"),
+                repoTwo.toString().replace("\\", "\\\\")), StandardCharsets.UTF_8);
+
+        Path nestedProjects = Files.createDirectories(
+                codeSessions.resolve(uuidSession).resolve(".claude").resolve("projects").resolve("-wt-1"));
+        Path nestedTranscript = nestedProjects.resolve(uuidSession + ".jsonl");
+        Files.writeString(nestedTranscript, """
+                {"type":"user","message":{"role":"user","content":"Check worktree build"},"sessionId":"%s"}
+                {"type":"assistant","message":{"role":"assistant","content":"Worktree build looks clean."},"sessionId":"%s"}
+                """.formatted(uuidSession, uuidSession), StandardCharsets.UTF_8);
+
+        ClaudeCodeAdapter adapter = new TestClaudeCodeAdapter(cliProjects) {
+            @Override
+            protected List<Path> desktopSessionRoots() {
+                return List.of(tempDir.resolve("claude-desktop/claude-code-sessions"));
+            }
+        };
+
+        List<ChatSessionSummary> repoOneMatches = adapter.list(repoOne);
+        assertEquals(1, repoOneMatches.size());
+        assertEquals(uuidSession, repoOneMatches.get(0).sessionId());
+
+        List<ChatSessionSummary> repoTwoMatches = adapter.list(repoTwo);
+        assertEquals(1, repoTwoMatches.size(), "Multi-folder Desktop session must match second userSelectedFolder too");
+        assertEquals(uuidSession, repoTwoMatches.get(0).sessionId());
+
+        assertEquals("Desktop Code Worktree Fix", adapter.resolveTitle(uuidSession));
+        assertEquals(Optional.of(nestedTranscript.toAbsolutePath().normalize()),
+                adapter.nativeTranscriptFile(uuidSession));
+        List<ChatTurn> turns = adapter.readTurns(uuidSession);
+        assertEquals(2, turns.size());
+        assertEquals("Check worktree build", turns.get(0).content());
+        assertEquals("Worktree build looks clean.", turns.get(1).content());
+    }
+
     private static class TestClaudeCodeAdapter extends ClaudeCodeAdapter {
         private final Path root;
 

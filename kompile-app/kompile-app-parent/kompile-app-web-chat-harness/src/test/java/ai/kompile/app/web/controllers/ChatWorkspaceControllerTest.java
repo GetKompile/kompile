@@ -1341,4 +1341,124 @@ class ChatWorkspaceControllerTest {
         assertEquals(8, updated.totalTurns());
         assertEquals("msg-7", updated.turns().get(1).content());
     }
+
+    @Test
+    void resumableListsProjectAndAllScopesAcrossKompileAndNativeWithFilters() throws Exception {
+        Path rootA = Files.createDirectories(temp.resolve("proj-a")).toRealPath();
+        Path rootB = Files.createDirectories(temp.resolve("proj-b")).toRealPath();
+        Path conversations = Files.createDirectories(temp.resolve("conversations"));
+        Path homeDir = Files.createDirectories(temp.resolve("home"));
+
+        Path recentKompile = conversations.resolve("cli-recent-a.txt");
+        Files.writeString(recentKompile, "CWD: " + rootA + "\n[title] Fix CUDA kernel\n> fix it\n\n< done\n");
+        Path oldKompile = conversations.resolve("cli-old-a.txt");
+        Files.writeString(oldKompile, "CWD: " + rootA + "\n[title] Ancient refactor\n> old\n\n< old reply\n");
+        Files.setLastModifiedTime(oldKompile,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 4L * 3600_000L));
+        Path otherProjectKompile = conversations.resolve("cli-other-b.txt");
+        Files.writeString(otherProjectKompile, "CWD: " + rootB + "\n[title] Other repo work\n> hi\n\n< ok\n");
+        Files.writeString(conversations.resolve("subagent-hidden.txt"),
+                "CWD: " + rootA + "\n> hidden subagent\n\n< hidden\n");
+
+        long now = System.currentTimeMillis();
+        Path vendorFileA = Files.writeString(temp.resolve("codex-a.jsonl"), "turn 1");
+        Files.writeString(temp.resolve("codex-b.jsonl"), "turn 1");
+        ChatSourceAdapter codexAdapter = new ChatSourceAdapter() {
+            @Override public String id() { return "codex"; }
+            @Override public String displayName() { return "Codex"; }
+            @Override public SourceInfo discover() { return SourceInfo.available("codex", "Codex", vendorFileA.getParent().toString(), 2); }
+            @Override public List<ChatSessionSummary> list() {
+                return List.of(
+                        new ChatSessionSummary("codex-a-1", "codex", "Optimize matmul", "codex", 4, now - 60_000L, rootA.toString(), "gpt-5.4", "openai", "high"),
+                        new ChatSessionSummary("codex-b-1", "codex", "Deploy service", "codex", 2, now - 120_000L, rootB.toString(), "gpt-5.4", "openai", null),
+                        new ChatSessionSummary("subagent-codex-1", "codex", "Child task", "codex", 1, now, rootA.toString()));
+            }
+            @Override public List<ChatTurn> readTurns(String sessionId) {
+                return List.of(new ChatTurn("user", "hello " + sessionId));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String sessionId) {
+                if ("codex-a-1".equals(sessionId)) return Optional.of(rootA);
+                if ("codex-b-1".equals(sessionId)) return Optional.of(rootB);
+                return Optional.empty();
+            }
+        };
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(homeDir.resolve("workspaces.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of(codexAdapter)),
+                homeDir);
+        var projectA = controller.addProject(new ChatWorkspaceController.ProjectRequest(rootA.toString()));
+
+        // Project scope includes Kompile + native sessions for proj-a only, excluding subagents & proj-b.
+        var projectRes = controller.resumable(projectA.id(), "project", "all", null, null, null, false);
+        assertEquals(3, projectRes.sessions().size());
+        assertTrue(projectRes.sessions().stream().noneMatch(s -> s.sessionId().startsWith("subagent-")));
+        assertTrue(projectRes.sessions().stream().anyMatch(s -> "cli-recent-a".equals(s.sessionId()) && "kompile".equals(s.source())));
+        assertTrue(projectRes.sessions().stream().anyMatch(s -> "codex-a-1".equals(s.sessionId()) && "codex".equals(s.source())));
+        assertEquals(List.of("kompile", "codex"), projectRes.sources().stream().map(ChatWorkspaceController.NativeSource::source).toList());
+
+        // All-projects scope surfaces unregistered proj-b sessions too.
+        var allRes = controller.resumable(projectA.id(), "all", "all", null, null, null, false);
+        assertEquals(5, allRes.sessions().size());
+        assertTrue(allRes.sessions().stream().anyMatch(s -> "cli-other-b".equals(s.sessionId()) && "proj-b".equals(s.projectName())));
+        assertTrue(allRes.sessions().stream().anyMatch(s -> "codex-b-1".equals(s.sessionId()) && "proj-b".equals(s.projectName())));
+
+        // Source + query + activeWithinMinutes filters compose cleanly.
+        var codexOnly = controller.resumable(projectA.id(), "all", "codex", "matmul", null, null, false);
+        assertEquals(1, codexOnly.sessions().size());
+        assertEquals("codex-a-1", codexOnly.sessions().get(0).sessionId());
+
+        var within30m = controller.resumable(projectA.id(), "project", "all", null, 30, null, false);
+        assertEquals(2, within30m.sessions().size());
+        assertTrue(within30m.sessions().stream().noneMatch(s -> "cli-old-a".equals(s.sessionId())));
+    }
+
+    @Test
+    void resumeOpensKompileNativeAndBatchSessionsAndRegistersUnregisteredProjects() throws Exception {
+        Path rootA = Files.createDirectories(temp.resolve("proj-a")).toRealPath();
+        Path rootB = Files.createDirectories(temp.resolve("proj-b")).toRealPath();
+        Path conversations = Files.createDirectories(temp.resolve("conversations"));
+        Path homeDir = Files.createDirectories(temp.resolve("home"));
+
+        Files.writeString(conversations.resolve("cli-session-b.txt"),
+                "CWD: " + rootB + "\n[title] Remote repo debugging\n> debug\n\n< fixed\n");
+        Path vendorFile = Files.writeString(temp.resolve("claude-a.jsonl"), "turn 1");
+        ChatSourceAdapter claudeAdapter = nativeReader("claude-code", vendorFile, rootA);
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(homeDir.resolve("workspaces.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of(claudeAdapter)),
+                homeDir);
+        var projectA = controller.addProject(new ChatWorkspaceController.ProjectRequest(rootA.toString()));
+
+        // Resuming a Kompile session from an unregistered project auto-registers it and returns the chat.
+        var singleKompile = controller.resume(new ChatWorkspaceController.ResumeRequest(
+                "kompile", "cli-session-b", null, null));
+        assertEquals(1, singleKompile.resumed().size());
+        assertTrue(singleKompile.errors().isEmpty());
+        assertEquals(rootB.toString(), singleKompile.resumed().get(0).project().workingDirectory());
+        assertEquals("cli-session-b", singleKompile.resumed().get(0).chat().id());
+        assertEquals("Remote repo debugging", singleKompile.resumed().get(0).chat().name());
+
+        // Batch resume mixes Kompile + native sessions and reports per-item errors without failing valid targets.
+        var batch = controller.resume(new ChatWorkspaceController.ResumeRequest(
+                null, null, null, null,
+                List.of(
+                        new ChatWorkspaceController.ResumeTarget("kompile", "cli-session-b", null, null),
+                        new ChatWorkspaceController.ResumeTarget("claude-code", "original-id", projectA.id(), rootA.toString()),
+                        new ChatWorkspaceController.ResumeTarget("kompile", "missing-id", projectA.id(), rootA.toString()))));
+        assertEquals(2, batch.resumed().size());
+        assertEquals(1, batch.errors().size());
+        assertEquals("missing-id", batch.errors().get(0).sessionId());
+        assertEquals("claude", batch.resumed().get(1).chat().framework());
+        assertEquals("claude-code", batch.resumed().get(1).chat().nativeSource());
+
+        // Reject invalid/unsafe targets.
+        assertThrows(ResponseStatusException.class, () -> controller.resume(new ChatWorkspaceController.ResumeRequest(null, null, null, null)));
+        assertThrows(ResponseStatusException.class, () -> controller.resume(new ChatWorkspaceController.ResumeRequest("kompile", "subagent-1", projectA.id(), null)));
+        assertThrows(ResponseStatusException.class, () -> controller.resume(new ChatWorkspaceController.ResumeRequest("kompile", "../escape", projectA.id(), null)));
+        assertThrows(ResponseStatusException.class, () -> controller.resume(new ChatWorkspaceController.ResumeRequest("unknown-src", "abc", projectA.id(), null)));
+    }
 }

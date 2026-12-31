@@ -261,6 +261,35 @@ public class ChatWorkspaceController {
                                      boolean reused, int turnsImported, String peer,
                                      String remoteSessionId, String source, String remoteWorkingDirectory) { }
 
+    public record ResumableChat(String sessionId, String source, String sourceDisplayName,
+                                String title, String agent, String model, String provider,
+                                String workingDirectory, String projectId, String projectName,
+                                int messageCount, long lastModifiedMillis,
+                                boolean active, String activeReason) { }
+
+    public record ResumableChatsResponse(List<ResumableChat> sessions, List<NativeSource> sources,
+                                         List<String> warnings, int totalMatching) { }
+
+    public record ResumeTarget(String source, String sessionId, String projectId, String workingDirectory) { }
+
+    public record ResumeRequest(String source, String sessionId, String projectId, String workingDirectory,
+                                List<ResumeTarget> sessions) {
+        public ResumeRequest(String source, String sessionId, String projectId, String workingDirectory) {
+            this(source, sessionId, projectId, workingDirectory, null);
+        }
+    }
+
+    public record ResumedChat(WorkspaceProject project, ChatWorkspaceStore.Chat chat,
+                              String source, String sessionId) { }
+
+    public record ResumeError(String source, String sessionId, String error) { }
+
+    public record ResumeResponse(List<ResumedChat> resumed, List<ResumeError> errors) { }
+
+    private static final int DEFAULT_RESUMABLE_LIMIT = 150;
+    private static final int MAX_RESUMABLE_LIMIT = 300;
+    private static final int MAX_BATCH_RESUME = 20;
+
     @Autowired public ChatWorkspaceController() { this(new ChatWorkspaceStore(), new KompileAdapter()); }
     ChatWorkspaceController(ChatWorkspaceStore store) { this(store, new KompileAdapter()); }
     ChatWorkspaceController(ChatWorkspaceStore store, KompileAdapter transcripts) {
@@ -1511,6 +1540,518 @@ public class ChatWorkspaceController {
         var project = store.read().projects().stream().filter(p -> p.id().equals(projectId)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Unknown project"));
         return store.resolveRegisteredDirectory(project.workingDirectory());
+    }
+
+    /**
+     * Lists resumable local conversations across Kompile and native third-party CLI harnesses
+     * for the in-browser Resume / Resume All flow under New Chat.
+     */
+    @GetMapping("/resumable")
+    public ResumableChatsResponse resumable(
+            @RequestParam(required = false) String projectId,
+            @RequestParam(defaultValue = "project") String scope,
+            @RequestParam(defaultValue = "all") String source,
+            @RequestParam(required = false) String query,
+            @RequestParam(required = false) Integer activeWithinMinutes,
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(defaultValue = "false") boolean refresh) {
+        requireWorkspace();
+        int effectiveLimit = normalizeResumableLimit(limit);
+        boolean allProjects = "all".equalsIgnoreCase(scope) || projectId == null || projectId.isBlank();
+        String sourceFilter = (source == null || source.isBlank() || "all".equalsIgnoreCase(source.trim()))
+                ? "all" : source.trim().toLowerCase(Locale.ROOT);
+        if (!"all".equals(sourceFilter) && !"kompile".equals(sourceFilter)
+                && !NATIVE_FRAMEWORKS.containsKey(sourceFilter)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported chat source: " + source);
+        }
+
+        List<NativeSource> availableSources = new ArrayList<>();
+        availableSources.add(new NativeSource("kompile", "Kompile"));
+        availableSources.addAll(nativeSources());
+
+        List<ChatWorkspaceStore.Project> storedProjects;
+        try {
+            storedProjects = store.read().projects();
+        } catch (IOException io) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Unable to read workspace projects", io);
+        }
+
+        Map<String, ChatWorkspaceStore.Project> projectsByRealPath = new HashMap<>();
+        List<Path> projectDirs = new ArrayList<>();
+        for (ChatWorkspaceStore.Project project : storedProjects) {
+            projectsByRealPath.put(project.workingDirectory(), project);
+            Path p = Path.of(project.workingDirectory());
+            if (Files.isDirectory(p)) {
+                try {
+                    Path real = p.toRealPath();
+                    projectsByRealPath.put(real.toString(), project);
+                    projectDirs.add(real);
+                } catch (IOException ignored) { }
+            }
+        }
+
+        ChatWorkspaceStore.Project scopedProject = null;
+        Path scopedDir = null;
+        if (!allProjects) {
+            scopedProject = storedProjects.stream().filter(p -> p.id().equals(projectId)).findFirst()
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown project"));
+            try {
+                scopedDir = store.resolveRegisteredDirectory(scopedProject.workingDirectory());
+            } catch (IOException | IllegalArgumentException unavailable) {
+                return new ResumableChatsResponse(List.of(), List.copyOf(availableSources),
+                        List.of("Project folder is unavailable on disk"), 0);
+            }
+        }
+
+        Set<String> liveCliIds = ChatTranscriptRetention.liveCliSessionIds(transcripts.conversationsDirectory());
+        Map<String, ChatTranscriptRetention.LiveRegistrySession> liveRegistry =
+                ChatTranscriptRetention.liveRegistrySessions(transcripts.conversationsDirectory());
+        Set<String> activeWebIds = harness != null ? harness.activeSessionIds() : Set.of();
+        Map<String, Integer> activeProcCounts = ChatTranscriptRetention.activeProcessSessionCounts(
+                kompileHome, allProjects ? projectDirs : List.of(scopedDir));
+
+        Set<String> respondingCliIds = new java.util.LinkedHashSet<>();
+        for (String id : liveCliIds) {
+            boolean responding = CliLiveEventLog.readSnapshot(transcripts.conversationsDirectory(), id, true)
+                    .map(CliLiveEventLog.LiveTurnSnapshot::inProgress).orElse(false);
+            if (responding) {
+                respondingCliIds.add(id);
+            }
+        }
+        Set<String> allActiveIds = new java.util.LinkedHashSet<>();
+        allActiveIds.addAll(respondingCliIds);
+        allActiveIds.addAll(activeWebIds);
+        allActiveIds.addAll(activeProcCounts.keySet());
+
+        List<ResumableChat> collected = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+
+        if ("all".equals(sourceFilter) || "kompile".equals(sourceFilter)) {
+            collectKompileResumable(collected, warnings, scopedDir, projectsByRealPath,
+                    liveCliIds, liveRegistry, respondingCliIds, activeWebIds, activeProcCounts, allActiveIds);
+        }
+
+        List<ChatSourceAdapter> nativeAdapters = sources.all().stream()
+                .filter(a -> NATIVE_FRAMEWORKS.containsKey(a.id()))
+                .filter(a -> "all".equals(sourceFilter) || a.id().equalsIgnoreCase(sourceFilter))
+                .toList();
+        if (!nativeAdapters.isEmpty()) {
+            collectNativeResumable(collected, warnings, nativeAdapters, allProjects ? null : projectId,
+                    scopedProject, projectsByRealPath, effectiveLimit, refresh,
+                    respondingCliIds, activeWebIds, activeProcCounts);
+        }
+
+        long now = System.currentTimeMillis();
+        long cutoffMillis = (activeWithinMinutes != null && activeWithinMinutes > 0)
+                ? now - (activeWithinMinutes.longValue() * 60_000L) : Long.MIN_VALUE;
+        String needle = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+
+        List<ResumableChat> filtered = collected.stream()
+                .filter(item -> cutoffMillis == Long.MIN_VALUE || item.active() || item.lastModifiedMillis() >= cutoffMillis)
+                .filter(item -> needle.isEmpty() || matchesResumableQuery(item, needle))
+                .sorted(Comparator
+                        .comparing(ResumableChat::active).reversed()
+                        .thenComparing(Comparator.comparingLong(ResumableChat::lastModifiedMillis).reversed())
+                        .thenComparing(item -> item.title() == null ? "" : item.title(), String.CASE_INSENSITIVE_ORDER))
+                .toList();
+
+        int totalMatching = filtered.size();
+        List<ResumableChat> bounded = totalMatching > effectiveLimit
+                ? filtered.subList(0, effectiveLimit) : filtered;
+        return new ResumableChatsResponse(List.copyOf(bounded), List.copyOf(availableSources),
+                List.copyOf(warnings), totalMatching);
+    }
+
+    /**
+     * Resumes one or more local conversations (Kompile or native vendor CLI) directly into the
+     * web harness workspace, registering their project directory if not already connected.
+     */
+    @PostMapping("/resume")
+    public ResumeResponse resume(@RequestBody ResumeRequest request) {
+        requireWorkspace();
+        List<ResumeTarget> targets = normalizeResumeTargets(request);
+        if (targets.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Select at least one chat to resume");
+        }
+        if (targets.size() > MAX_BATCH_RESUME) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Cannot resume more than " + MAX_BATCH_RESUME + " chats at once");
+        }
+
+        List<ResumedChat> resumed = new ArrayList<>();
+        List<ResumeError> errors = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+
+        for (ResumeTarget target : targets) {
+            String src = (target.source() == null || target.source().isBlank())
+                    ? "kompile" : target.source().trim().toLowerCase(Locale.ROOT);
+            String sid = target.sessionId() == null ? "" : target.sessionId().trim();
+            if (sid.isEmpty()) {
+                errors.add(new ResumeError(src, sid, "Select a chat session to resume"));
+                continue;
+            }
+            if (!seen.add(src + "\0" + sid)) {
+                continue;
+            }
+            try {
+                if ("kompile".equals(src)) {
+                    resumed.add(resumeKompileSession(target, sid));
+                } else if (NATIVE_FRAMEWORKS.containsKey(src)) {
+                    NativeSelection selected = openNative(new NativeRequest(
+                            src, sid, target.projectId(), target.workingDirectory()));
+                    WorkspaceProject wp = WorkspaceProject.of(selected.project(), selected.project().chats(), true);
+                    resumed.add(new ResumedChat(wp, selected.chat(), src, sid));
+                } else {
+                    errors.add(new ResumeError(src, sid, "Unsupported chat source: " + src));
+                }
+            } catch (ResponseStatusException rse) {
+                String msg = rse.getReason() != null ? rse.getReason() : "Unable to resume chat";
+                errors.add(new ResumeError(src, sid, msg));
+            } catch (IOException | IllegalArgumentException invalid) {
+                String msg = invalid.getMessage() != null && !invalid.getMessage().isBlank()
+                        ? invalid.getMessage() : "Unable to resume chat";
+                errors.add(new ResumeError(src, sid, msg));
+            }
+        }
+
+        if (resumed.isEmpty() && !errors.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, errors.get(0).error());
+        }
+        return new ResumeResponse(List.copyOf(resumed), List.copyOf(errors));
+    }
+
+    private static int normalizeResumableLimit(Integer limit) {
+        if (limit == null || limit <= 0) return DEFAULT_RESUMABLE_LIMIT;
+        return Math.min(limit, MAX_RESUMABLE_LIMIT);
+    }
+
+    private static List<ResumeTarget> normalizeResumeTargets(ResumeRequest request) {
+        if (request == null) return List.of();
+        if (request.sessions() != null && !request.sessions().isEmpty()) {
+            return request.sessions().stream().filter(Objects::nonNull).toList();
+        }
+        if (request.sessionId() != null && !request.sessionId().isBlank()) {
+            return List.of(new ResumeTarget(request.source(), request.sessionId(),
+                    request.projectId(), request.workingDirectory()));
+        }
+        return List.of();
+    }
+
+    private void collectKompileResumable(
+            List<ResumableChat> out,
+            List<String> warnings,
+            Path scopedDir,
+            Map<String, ChatWorkspaceStore.Project> projectsByRealPath,
+            Set<String> liveCliIds,
+            Map<String, ChatTranscriptRetention.LiveRegistrySession> liveRegistry,
+            Set<String> respondingCliIds,
+            Set<String> activeWebIds,
+            Map<String, Integer> activeProcCounts,
+            Set<String> allActiveIds) {
+        Map<String, ResumableChat> byId = new LinkedHashMap<>();
+        try {
+            List<ChatSessionSummary> sessions = transcripts.list();
+            for (ChatSessionSummary session : sessions) {
+                String sid = session.sessionId();
+                if (sid == null || sid.isBlank() || sid.startsWith("subagent-")) continue;
+                boolean isActive = allActiveIds.contains(sid);
+                boolean isLiveCli = liveCliIds.contains(sid);
+                if (session.messageCount() == 0 && !isActive && !isLiveCli) continue;
+
+                Path resolvedDir = resolveNormalizedDirectorySafe(session.workingDirectory());
+                if (scopedDir != null && (resolvedDir == null || !ChatAdapterSupport.pathsEqual(resolvedDir.toString(), scopedDir))) {
+                    continue;
+                }
+                String dirStr = resolvedDir != null ? resolvedDir.toString() : session.workingDirectory();
+                ChatWorkspaceStore.Project project = dirStr == null ? null : projectsByRealPath.get(dirStr);
+                ChatWorkspaceStore.Chat storedChat = project == null ? null
+                        : project.chats().stream().filter(c -> sid.equals(c.id())).findFirst().orElse(null);
+                // Native references are listed under their own vendor source to avoid duplicate rows.
+                if (storedChat != null && storedChat.nativeSource() != null) continue;
+
+                long lm = session.lastModifiedMillis();
+                if (isActive || isLiveCli) {
+                    long liveMtime = CliLiveEventLog.fingerprint(transcripts.conversationsDirectory(), sid)
+                            .map(ChatSourceAdapter.SessionFingerprint::lastModifiedMillis).orElse(0L);
+                    lm = Math.max(lm, liveMtime);
+                }
+                String reason = combineActiveReason(
+                        respondingCliIds.contains(sid) ? "CLI responding" : null,
+                        activeWebIds.contains(sid),
+                        activeProcCounts.getOrDefault(sid, 0));
+                String title = resolveFriendlyTitle(session.title(),
+                        storedChat != null ? storedChat.name() : null, sid);
+                String projectName = project != null ? project.name() : folderBaseName(dirStr);
+                String model = session.model() != null ? session.model()
+                        : (storedChat != null ? storedChat.model() : null);
+
+                byId.put(sid, new ResumableChat(
+                        sid, "kompile", "Kompile", title, session.agent(), model, session.provider(),
+                        dirStr, project == null ? null : project.id(), projectName,
+                        session.messageCount(), lm, isActive, reason));
+            }
+        } catch (IOException | RuntimeException failure) {
+            warnings.add("Kompile: " + (failure.getMessage() == null ? "Unable to list conversations" : failure.getMessage()));
+        }
+
+        // Also surface live CLI sessions registered before their first turn flushes to disk.
+        for (ChatTranscriptRetention.LiveRegistrySession reg : liveRegistry.values()) {
+            String sid = reg.sessionId();
+            if (sid == null || sid.isBlank() || sid.startsWith("subagent-") || byId.containsKey(sid)) continue;
+            Path resolvedDir = resolveNormalizedDirectorySafe(reg.projectDirectory());
+            if (scopedDir != null && (resolvedDir == null || !ChatAdapterSupport.pathsEqual(resolvedDir.toString(), scopedDir))) {
+                continue;
+            }
+            String dirStr = resolvedDir != null ? resolvedDir.toString() : reg.projectDirectory();
+            ChatWorkspaceStore.Project project = dirStr == null ? null : projectsByRealPath.get(dirStr);
+            String title = null;
+            try { title = transcripts.readTitle(sid); } catch (IOException ignored) { }
+            title = resolveFriendlyTitle(title, reg.title().isBlank() ? "Live CLI chat" : reg.title(), sid);
+            long liveMtime = CliLiveEventLog.fingerprint(transcripts.conversationsDirectory(), sid)
+                    .map(ChatSourceAdapter.SessionFingerprint::lastModifiedMillis)
+                    .orElse(System.currentTimeMillis());
+            boolean isActive = allActiveIds.contains(sid);
+            String reason = combineActiveReason(
+                    respondingCliIds.contains(sid) ? "CLI responding" : "Live CLI session",
+                    activeWebIds.contains(sid),
+                    activeProcCounts.getOrDefault(sid, 0));
+            byId.put(sid, new ResumableChat(
+                    sid, "kompile", "Kompile", title, null, null, null,
+                    dirStr, project == null ? null : project.id(),
+                    project != null ? project.name() : folderBaseName(dirStr),
+                    0, liveMtime, isActive || liveCliIds.contains(sid), reason));
+        }
+
+        out.addAll(byId.values());
+    }
+
+    private void collectNativeResumable(
+            List<ResumableChat> out,
+            List<String> warnings,
+            List<ChatSourceAdapter> nativeAdapters,
+            String scopedProjectId,
+            ChatWorkspaceStore.Project scopedProject,
+            Map<String, ChatWorkspaceStore.Project> projectsByRealPath,
+            int perSourceLimit,
+            boolean refresh,
+            Set<String> respondingCliIds,
+            Set<String> activeWebIds,
+            Map<String, Integer> activeProcCounts) {
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(nativeAdapters.size(), 6), r -> {
+            Thread t = new Thread(r, "kompile-resumable-native");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<CompletableFuture<NativeFolder>> futures = nativeAdapters.stream()
+                    .map(adapter -> CompletableFuture.supplyAsync(() -> {
+                        if (scopedProjectId != null) {
+                            return projectNativeFolder(scopedProjectId, adapter.id(), refresh, perSourceLimit);
+                        }
+                        return listAllNativeForResumable(adapter, perSourceLimit,
+                                respondingCliIds, activeWebIds, activeProcCounts);
+                    }, pool))
+                    .toList();
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(NATIVE_FOLDER_TIMEOUT_MS);
+            for (int i = 0; i < nativeAdapters.size(); i++) {
+                ChatSourceAdapter adapter = nativeAdapters.get(i);
+                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+                try {
+                    NativeFolder folder = futures.get(i).get(remainingMs, TimeUnit.MILLISECONDS);
+                    if (folder.error() != null && !folder.error().isBlank()) {
+                        warnings.add(adapter.displayName() + ": " + folder.error());
+                    }
+                    if (folder.chats() == null) continue;
+                    Map<String, String> reasons = folder.activeSessionReasons() == null
+                            ? Map.of() : folder.activeSessionReasons();
+                    for (ChatSessionSummary s : folder.chats()) {
+                        if (s.sessionId() == null || s.sessionId().isBlank() || s.sessionId().startsWith("subagent-")) {
+                            continue;
+                        }
+                        Path resolvedDir = resolveNormalizedDirectorySafe(s.workingDirectory());
+                        String dirStr = resolvedDir != null ? resolvedDir.toString()
+                                : (s.workingDirectory() != null && !s.workingDirectory().isBlank()
+                                ? s.workingDirectory()
+                                : (scopedProject != null ? scopedProject.workingDirectory() : null));
+                        ChatWorkspaceStore.Project project = dirStr == null ? scopedProject
+                                : projectsByRealPath.getOrDefault(dirStr, scopedProject);
+                        String activeReason = reasons.get(s.sessionId());
+                        String title = resolveFriendlyTitle(s.title(), null, s.sessionId());
+                        out.add(new ResumableChat(
+                                s.sessionId(),
+                                adapter.id(),
+                                adapter.displayName(),
+                                title,
+                                s.agent(),
+                                s.model(),
+                                s.provider(),
+                                dirStr,
+                                project == null ? null : project.id(),
+                                project != null ? project.name() : folderBaseName(dirStr),
+                                s.messageCount(),
+                                s.lastModifiedMillis(),
+                                activeReason != null,
+                                activeReason));
+                    }
+                } catch (Exception timedOut) {
+                    futures.get(i).cancel(true);
+                    warnings.add(adapter.displayName() + ": Timed out reading chats");
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private NativeFolder listAllNativeForResumable(
+            ChatSourceAdapter adapter,
+            int limit,
+            Set<String> respondingCliIds,
+            Set<String> activeWebIds,
+            Map<String, Integer> activeProcCounts) {
+        try {
+            List<ChatSessionSummary> sessions = adapter.list(limit).stream()
+                    .filter(s -> s.sessionId() != null && !s.sessionId().startsWith("subagent-"))
+                    .map(ChatWorkspaceController::truncateNativeSummaryTitle)
+                    .toList();
+            Map<String, String> activeReasons = new LinkedHashMap<>();
+            for (ChatSessionSummary s : sessions) {
+                String sid = s.sessionId();
+                String reason = combineActiveReason(
+                        respondingCliIds.contains(sid) ? "CLI responding" : null,
+                        activeWebIds.contains(sid),
+                        activeProcCounts.getOrDefault(sid, 0));
+                if (reason != null) {
+                    activeReasons.put(sid, reason);
+                }
+            }
+            return new NativeFolder(adapter.id(), adapter.displayName(), sessions, null,
+                    null, null, Map.copyOf(activeReasons));
+        } catch (IOException | RuntimeException unavailable) {
+            return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
+                    unavailable.getMessage() == null || unavailable.getMessage().isBlank()
+                            ? "Cannot read vendor chats" : unavailable.getMessage());
+        }
+    }
+
+    private ResumedChat resumeKompileSession(ResumeTarget target, String sessionId) throws IOException {
+        if (sessionId.startsWith("subagent-")) {
+            throw new IllegalArgumentException("Select a top-level chat session");
+        }
+        String safeId = ChatAdapterSupport.safeSessionId(sessionId)
+                .orElseThrow(() -> new IllegalArgumentException("Invalid chat session id"));
+        Map<String, ChatTranscriptRetention.LiveRegistrySession> liveRegistry =
+                ChatTranscriptRetention.liveRegistrySessions(transcripts.conversationsDirectory());
+
+        Path resolved = transcripts.resolveWorkingDirectory(safeId).orElse(null);
+        if (resolved == null) {
+            ChatTranscriptRetention.LiveRegistrySession live = liveRegistry.get(safeId);
+            if (live != null && live.projectDirectory() != null && !live.projectDirectory().isBlank()) {
+                resolved = Path.of(live.projectDirectory());
+            }
+        }
+        if (resolved == null) {
+            resolved = resolveNativeFallbackDirectory(new NativeRequest(
+                    "kompile", safeId, target.projectId(), target.workingDirectory()));
+        }
+        if (resolved == null || !Files.isDirectory(resolved)) {
+            throw new IllegalArgumentException("Conversation working directory is unavailable");
+        }
+        Path directory = resolved.toRealPath();
+        String canonicalId = transcripts.resolveSessionId(directory, safeId);
+        if (canonicalId.startsWith("subagent-")) {
+            throw new IllegalArgumentException("Select a top-level chat session");
+        }
+
+        boolean transcriptExists = Files.isRegularFile(
+                transcripts.conversationsDirectory().resolve(canonicalId + ".txt"));
+        ChatTranscriptRetention.LiveRegistrySession live = liveRegistry.get(canonicalId);
+        ChatWorkspaceStore.Project registered = store.register(directory);
+        ChatWorkspaceStore.Chat existing = registered.chats().stream()
+                .filter(c -> canonicalId.equals(c.id())).findFirst().orElse(null);
+        if (!transcriptExists && live == null && existing == null) {
+            throw new IllegalArgumentException("Unknown chat session");
+        }
+
+        String titleFromDisk = transcripts.readTitle(canonicalId);
+        String fallbackTitle = existing != null ? existing.name()
+                : (live != null && !live.title().isBlank() ? live.title() : null);
+        String resolvedTitle = resolveFriendlyTitle(titleFromDisk, fallbackTitle, canonicalId);
+        ChatWorkspaceStore.Chat chat = new ChatWorkspaceStore.Chat(
+                canonicalId,
+                resolvedTitle,
+                existing == null ? null : existing.framework(),
+                existing == null ? null : existing.model(),
+                null,
+                null,
+                existing == null ? null : existing.route());
+
+        List<ChatWorkspaceStore.Chat> mergedChats = new ArrayList<>();
+        boolean replaced = false;
+        for (ChatWorkspaceStore.Chat c : registered.chats()) {
+            if (canonicalId.equals(c.id())) {
+                mergedChats.add(chat);
+                replaced = true;
+            } else {
+                mergedChats.add(c);
+            }
+        }
+        if (!replaced) {
+            mergedChats.add(chat);
+        }
+        WorkspaceProject workspaceProject = WorkspaceProject.of(registered, List.copyOf(mergedChats), true);
+        return new ResumedChat(workspaceProject, chat, "kompile", canonicalId);
+    }
+
+    private static Path resolveNormalizedDirectorySafe(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) return null;
+        try {
+            String cleaned = ChatAdapterSupport.stripWindowsExtendedPrefix(rawPath.trim());
+            Path path = Path.of(cleaned);
+            if (Files.isDirectory(path)) {
+                return path.toRealPath();
+            }
+            return path.toAbsolutePath().normalize();
+        } catch (IOException | IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private static String folderBaseName(String workingDirectory) {
+        if (workingDirectory == null || workingDirectory.isBlank()) return null;
+        try {
+            Path p = Path.of(workingDirectory);
+            Path name = p.getFileName();
+            return name != null ? name.toString() : workingDirectory;
+        } catch (IllegalArgumentException ignored) {
+            return workingDirectory;
+        }
+    }
+
+    private static String resolveFriendlyTitle(String primary, String secondary, String sessionId) {
+        if (primary != null && !primary.isBlank() && !"(untitled)".equals(primary.trim())) {
+            return primary.trim();
+        }
+        if (secondary != null && !secondary.isBlank() && !"(untitled)".equals(secondary.trim())) {
+            return secondary.trim();
+        }
+        return sessionId;
+    }
+
+    private static boolean matchesResumableQuery(ResumableChat item, String needle) {
+        return containsIgnoreCase(item.title(), needle)
+                || containsIgnoreCase(item.sessionId(), needle)
+                || containsIgnoreCase(item.workingDirectory(), needle)
+                || containsIgnoreCase(item.projectName(), needle)
+                || containsIgnoreCase(item.source(), needle)
+                || containsIgnoreCase(item.sourceDisplayName(), needle)
+                || containsIgnoreCase(item.agent(), needle)
+                || containsIgnoreCase(item.model(), needle)
+                || containsIgnoreCase(item.provider(), needle);
+    }
+
+    private static boolean containsIgnoreCase(String value, String needle) {
+        return value != null && value.toLowerCase(Locale.ROOT).contains(needle);
     }
 
     @PutMapping("/projects/{projectId}/chats/{sessionId}/title")

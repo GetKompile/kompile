@@ -136,14 +136,19 @@ public class AgyAdapter implements ChatSourceAdapter {
             return roots;
         }
         roots.add(primary);
-        // When running with default ~/.gemini/antigravity-cli, also merge Desktop ~/.gemini/antigravity.
+        // When running with either default root (~/.gemini/antigravity-cli or ~/.gemini/antigravity),
+        // merge the sibling root transparently so CLI and Desktop conversations are both discovered.
         Path defaultCli = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity-cli")
                 .toAbsolutePath().normalize();
-        if (primary.equals(defaultCli)) {
-            Path desktop = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity")
-                    .toAbsolutePath().normalize();
-            if (Files.isDirectory(desktop) && !roots.contains(desktop)) {
-                roots.add(desktop);
+        Path defaultDesktop = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity")
+                .toAbsolutePath().normalize();
+        if (ChatAdapterSupport.pathsEqual(primary.toString(), defaultCli)) {
+            if (Files.isDirectory(defaultDesktop) && !roots.contains(defaultDesktop)) {
+                roots.add(defaultDesktop);
+            }
+        } else if (ChatAdapterSupport.pathsEqual(primary.toString(), defaultDesktop)) {
+            if (Files.isDirectory(defaultCli) && !roots.contains(defaultCli)) {
+                roots.add(defaultCli);
             }
         }
         return roots;
@@ -190,7 +195,8 @@ public class AgyAdapter implements ChatSourceAdapter {
         if (Files.isDirectory(root.resolve("brain").resolve(sessionId))) {
             return true;
         }
-        if (Files.isRegularFile(root.resolve("conversations").resolve(sessionId + ".pb"))) {
+        if (Files.isRegularFile(root.resolve("conversations").resolve(sessionId + ".pb"))
+                || Files.isRegularFile(root.resolve("conversations").resolve(sessionId + ".db"))) {
             return true;
         }
         Path db = root.resolve("conversation_summaries.db");
@@ -251,12 +257,25 @@ public class AgyAdapter implements ChatSourceAdapter {
         Path defaultDesktop = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity")
                 .toAbsolutePath().normalize();
         Path defaultGemini = ChatAdapterSupport.userHome().resolve(".gemini").toAbsolutePath().normalize();
-        if (!primary.equals(defaultCli) && !primary.equals(defaultDesktop) && !primary.equals(defaultGemini)) {
+        if (!ChatAdapterSupport.pathsEqual(primary.toString(), defaultCli)
+                && !ChatAdapterSupport.pathsEqual(primary.toString(), defaultDesktop)
+                && !ChatAdapterSupport.pathsEqual(primary.toString(), defaultGemini)) {
             return Optional.empty();
         }
-        Path candidate = ChatAdapterSupport.userConfigDir()
-                .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb");
-        return Files.isRegularFile(candidate) ? Optional.of(candidate) : Optional.empty();
+        List<Path> candidates = new ArrayList<>(3);
+        String explicitUserData = System.getenv("ANTIGRAVITY_USER_DATA_DIR");
+        if (explicitUserData != null && !explicitUserData.isBlank()) {
+            candidates.add(Path.of(explicitUserData).resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+        }
+        Path configDir = ChatAdapterSupport.userConfigDir();
+        candidates.add(configDir.resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+        candidates.add(configDir.resolve("Antigravity - Insiders").resolve("User").resolve("globalStorage").resolve("state.vscdb"));
+        for (Path candidate : candidates) {
+            if (Files.isRegularFile(candidate)) {
+                return Optional.of(candidate);
+            }
+        }
+        return Optional.empty();
     }
 
     @Override
@@ -318,7 +337,8 @@ public class AgyAdapter implements ChatSourceAdapter {
                 try (Stream<Path> files = Files.list(convDir)) {
                     files.filter(Files::isRegularFile).forEach(file -> {
                         String name = file.getFileName().toString();
-                        if (name.endsWith(".pb") && name.length() > 3) {
+                        String lower = name.toLowerCase(Locale.ROOT);
+                        if ((lower.endsWith(".pb") || lower.endsWith(".db")) && name.length() > 3) {
                             ids.add(name.substring(0, name.length() - 3));
                         }
                     });
@@ -327,6 +347,7 @@ public class AgyAdapter implements ChatSourceAdapter {
                 }
             }
         }
+        ids.addAll(readDesktopStateVscdbSummaries().keySet());
         return ids.size();
     }
 
@@ -366,6 +387,11 @@ public class AgyAdapter implements ChatSourceAdapter {
     @Override
     public List<ChatSessionSummary> list(Path workingDirectory, int limit) throws IOException {
         return listInternal(workingDirectory == null ? null : workingDirectory.toAbsolutePath().normalize(), limit);
+    }
+
+    @Override
+    public boolean isWorkingDirectoryScopeAuthoritative() {
+        return true;
     }
 
     private List<ChatSessionSummary> listInternal(Path workingDirectory, int limit) throws IOException {
@@ -1040,13 +1066,14 @@ public class AgyAdapter implements ChatSourceAdapter {
                         continue;
                     }
                     int steps = rs.getInt("step_count");
-                    if (steps <= 0) {
+                    boolean materializedOnDisk = hasMaterializedConversation(root, id);
+                    if (steps <= 0 && !materializedOnDisk) {
                         excludedIds.add(id);
                         continue;
                     }
                     if (hasLastUserInputStepIndex) {
                         int lastUserInputStepIndex = rs.getInt("last_user_input_step_index");
-                        if (!rs.wasNull() && lastUserInputStepIndex < 0 && steps <= 4) {
+                        if (!rs.wasNull() && lastUserInputStepIndex < 0 && steps <= 4 && !materializedOnDisk) {
                             excludedIds.add(id);
                             continue;
                         }
@@ -1094,7 +1121,7 @@ public class AgyAdapter implements ChatSourceAdapter {
                     if (updated <= 0L) {
                         updated = conversationModifiedFallback(root, id);
                     }
-                    out.add(new ChatSessionSummary(id, id(), title, id(), steps, updated, workspaceText));
+                    out.add(new ChatSessionSummary(id, id(), title, id(), steps > 0 ? steps : -1, updated, workspaceText));
                     if (limit >= 0 && out.size() >= limit) {
                         break;
                     }
@@ -1171,7 +1198,33 @@ public class AgyAdapter implements ChatSourceAdapter {
                 }
             }
         }
+        DesktopCatalogEntry desktop = readDesktopStateVscdbSummaries().get(trimmed);
+        if (desktop != null) {
+            String fromDesktop = cleanTitle(desktop.title());
+            if (fromDesktop != null) {
+                return fromDesktop;
+            }
+        }
         return sessionId;
+    }
+
+    private static boolean hasMaterializedConversation(Path root, String id) {
+        if (root == null || id == null || id.isBlank()) {
+            return false;
+        }
+        Path convDir = root.resolve("conversations");
+        for (String ext : List.of(".db", ".pb")) {
+            Path conv = convDir.resolve(id + ext);
+            try {
+                if (Files.isRegularFile(conv) && Files.size(conv) > 0L) {
+                    return true;
+                }
+            } catch (IOException ignored) {
+                // Best effort.
+            }
+        }
+        Path brainDir = root.resolve("brain").resolve(id);
+        return Files.isRegularFile(transcriptFile(brainDir));
     }
 
     private String resolveTitleFromDb(Path root, String sessionId) {
@@ -1241,7 +1294,13 @@ public class AgyAdapter implements ChatSourceAdapter {
     // ── Brain transcript helpers ─────────────────────────────────────────
 
     private static Path transcriptFile(Path brainSessionDir) {
-        return brainSessionDir.resolve(".system_generated").resolve("logs").resolve("transcript.jsonl");
+        Path logsDir = brainSessionDir.resolve(".system_generated").resolve("logs");
+        Path primary = logsDir.resolve("transcript.jsonl");
+        if (Files.isRegularFile(primary)) {
+            return primary;
+        }
+        Path full = logsDir.resolve("transcript_full.jsonl");
+        return Files.isRegularFile(full) ? full : primary;
     }
 
     private Path findTranscriptFile(String sessionId) {

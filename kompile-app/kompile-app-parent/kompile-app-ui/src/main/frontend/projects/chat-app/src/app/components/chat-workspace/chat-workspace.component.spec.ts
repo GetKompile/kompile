@@ -1149,4 +1149,46 @@ describe('Chat workspace', () => {
 
     fixture.destroy();
   });
+
+  it('opens the resume picker under New chat and opens single or multi-project resumed chats in tabs', () => {
+    const ws = fixture.componentInstance;
+    fixture.detectChanges();
+    const resumeBtn = fixture.nativeElement.querySelector('[data-testid="sidebar-resume-chat-btn"]') as HTMLButtonElement;
+    expect(resumeBtn).toBeTruthy();
+    resumeBtn.click();
+
+    expect(dialogs.open).toHaveBeenCalledWith(NewChatDialogComponent, jasmine.objectContaining({
+      data: jasmine.objectContaining({
+        workingDirectory: '/projects/one',
+        projectId: 'p1',
+        initialMode: 'resume'
+      })
+    }));
+
+    closed.next({
+      resumed: [
+        {
+          project: { id: 'p1', name: 'one', workingDirectory: '/projects/one', chats: [...projects[0].chats, { id: 'resumed-1', name: 'Resumed local chat' }], available: true },
+          chat: { id: 'resumed-1', name: 'Resumed local chat' },
+          source: 'kompile',
+          sessionId: 'resumed-1'
+        },
+        {
+          project: { id: 'p3', name: 'three', workingDirectory: '/projects/three', chats: [{ id: 'resumed-3', name: 'Resumed external repo', framework: 'codex', nativeSource: 'codex', nativeSessionId: 'cx-3' }], available: true },
+          chat: { id: 'resumed-3', name: 'Resumed external repo', framework: 'codex', nativeSource: 'codex', nativeSessionId: 'cx-3' },
+          source: 'codex',
+          sessionId: 'cx-3'
+        }
+      ]
+    });
+    closed.complete();
+    fixture.detectChanges();
+
+    expect(ws.projects.some(p => p.id === 'p3')).toBeTrue();
+    http.match(r => r.url.includes('/projects/p3/native-folders/'))
+      .forEach(req => req.flush({ source: 'codex', name: 'Codex', chats: [] }));
+    expect(ws.opened.map(o => o.chat.id)).toContain('resumed-1');
+    expect(ws.opened.map(o => o.chat.id)).toContain('resumed-3');
+    expect(ws.activeId).toBe('resumed-1');
+  });
 });

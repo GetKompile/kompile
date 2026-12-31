@@ -1374,12 +1374,19 @@ public class AgenticChatLoop {
         if (agySessionId == null || agySessionId.isBlank()) {
             return false;
         }
+        if (new ai.kompile.cli.common.chat.sources.adapters.AgyAdapter().resolveAppDataDir(agySessionId).isPresent()) {
+            return true;
+        }
         String home = System.getProperty("user.home");
         if (home == null || home.isBlank()) {
             return false;
         }
         return java.nio.file.Files.isRegularFile(
-                java.nio.file.Path.of(home, ".gemini", "antigravity-cli", "conversations", agySessionId + ".db"));
+                java.nio.file.Path.of(home, ".gemini", "antigravity-cli", "conversations", agySessionId + ".db"))
+                || java.nio.file.Files.isRegularFile(
+                java.nio.file.Path.of(home, ".gemini", "antigravity", "conversations", agySessionId + ".db"))
+                || java.nio.file.Files.isRegularFile(
+                java.nio.file.Path.of(home, ".gemini", "antigravity", "conversations", agySessionId + ".pb"));
     }
 
     private void restoreAgyContextUsageIfCurrent() {

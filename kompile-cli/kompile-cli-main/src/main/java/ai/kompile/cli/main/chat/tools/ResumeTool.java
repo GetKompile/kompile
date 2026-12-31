@@ -2703,6 +2703,15 @@ public class ResumeTool implements CliTool {
                     agentCommand.add("agy");
                     agentCommand.add("--conversation");
                     agentCommand.add(nativeSessionId);
+                    String appDataDir = new ai.kompile.cli.common.chat.sources.adapters.AgyAdapter()
+                            .resolveAppDataDir(nativeSessionId).orElse(null);
+                    if (appDataDir != null
+                            && !appDataDir.isBlank()
+                            && !ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDataDir)
+                            && ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport.isSafeRelativeAppDataDir(appDataDir)) {
+                        agentCommand.add(ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport.APP_DATA_DIR_FLAG);
+                        agentCommand.add(appDataDir);
+                    }
                 }
                 case "gemini" -> {
                     agentCommand.add("gemini");
@@ -3980,26 +3989,37 @@ public class ResumeTool implements CliTool {
         String homeDir = System.getProperty("user.home");
         Path projectsRoot;
         if ("claude-code".equals(source) || "claude".equals(source)) {
-            projectsRoot = Paths.get(homeDir, ".claude", "projects");
+            projectsRoot = ai.kompile.cli.common.chat.sources.adapters.ClaudeCodeAdapter
+                    .configDirectory(System.getenv(), Paths.get(homeDir))
+                    .resolve("projects");
         } else {
             return null;
         }
-        if (!Files.isDirectory(projectsRoot)) return null;
-
-        try (Stream<Path> projectDirs = Files.list(projectsRoot)) {
-            for (Path projectDir : projectDirs.filter(Files::isDirectory).toList()) {
-                try (Stream<Path> jsonlFiles = Files.list(projectDir)) {
-                    for (Path jsonlFile : jsonlFiles.filter(p -> p.toString().endsWith(".jsonl")).toList()) {
-                        // Check if the file name (without extension) matches the alias
-                        String fileName = jsonlFile.getFileName().toString().replace(".jsonl", "");
-
-                        // Scan lines for canonical sessionId, slug, and customTitle
-                        String[] result = scanJsonlForAlias(jsonlFile, alias, fileName);
-                        if (result != null) return result;
+        if (Files.isDirectory(projectsRoot)) {
+            try (Stream<Path> projectDirs = Files.list(projectsRoot)) {
+                for (Path projectDir : projectDirs.filter(Files::isDirectory).toList()) {
+                    try (Stream<Path> jsonlFiles = Files.list(projectDir)) {
+                        for (Path jsonlFile : jsonlFiles.filter(p -> p.toString().endsWith(".jsonl")).toList()) {
+                            String fileName = jsonlFile.getFileName().toString().replace(".jsonl", "");
+                            String[] result = scanJsonlForAlias(jsonlFile, alias, fileName);
+                            if (result != null) return result;
+                        }
+                    } catch (IOException ignored) {}
+                }
+            } catch (IOException ignored) {}
+        }
+        // Also check Claude Desktop sessions registered through ClaudeCodeAdapter.
+        Optional<ChatSourceAdapter> adapter = ChatSourceRegistry.getInstance().find("claude-code");
+        if (adapter.isPresent()) {
+            try {
+                for (ChatSessionSummary summary : adapter.get().list()) {
+                    if (summary == null || summary.sessionId() == null || summary.sessionId().isBlank()) continue;
+                    if (alias.equals(summary.title())) {
+                        return new String[]{summary.sessionId(), "alias", summary.title()};
                     }
-                } catch (IOException ignored) {}
-            }
-        } catch (IOException ignored) {}
+                }
+            } catch (IOException ignored) {}
+        }
         return null;
     }
 

@@ -14,7 +14,7 @@ import { UnifiedChatComponent } from '../unified-chat/unified-chat.component';
 import { ChatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
 import { Subscription } from 'rxjs';
 import { MatDialog } from '@angular/material/dialog';
-import { NewChatDialogComponent, NewChatDialogResult } from '../new-chat-dialog/new-chat-dialog.component';
+import { NewChatDialogComponent, NewChatDialogResult, ResumedChatEntry } from '../new-chat-dialog/new-chat-dialog.component';
 import { CliTerminalLaunchRequest, CliTerminalView } from '../cli-terminal-console/cli-terminal-console.component';
 import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuthDialogTab } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult } from '../workspace-folder-dialog/workspace-folder-dialog.component';
@@ -233,6 +233,12 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
           </div>
         </div>
         <div class="sidebar-connect-row">
+          <button mat-stroked-button type="button" class="connect-project-btn"
+            (click)="openResumeDialog()" [disabled]="saving || !!newChatProject"
+            data-testid="sidebar-resume-chat-btn"
+            title="Search and resume a previous Kompile or third-party CLI chat">
+            <mat-icon>history</mat-icon> Resume chat…
+          </button>
           <button mat-stroked-button type="button" class="connect-project-btn"
             (click)="openFolderDialog(false)" [disabled]="saving"
             data-testid="sidebar-connect-project-btn"
@@ -787,7 +793,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
     .primary-new-chat { flex:1; min-width:0; justify-content:flex-start; font-weight:600; }
     .sidebar-title-fallback { flex:1; font-weight:600; font-size:0.95rem; padding-left:4px; }
     .sidebar-top-actions { display:flex; align-items:center; gap:2px; flex-shrink:0; }
-    .sidebar-connect-row { margin-top:2px; }
+    .sidebar-connect-row { display:flex; flex-direction:column; gap:6px; margin-top:2px; padding:0 10px 6px; }
     .connect-project-btn { width:100%; justify-content:flex-start; gap:6px; font-size:12px; }
     .sidebar-icon-btn.mat-mdc-icon-button.mat-mdc-button-base,
     .collapse-sidebar-btn.mat-mdc-icon-button.mat-mdc-button-base,
@@ -2317,26 +2323,119 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       }, error: err => { this.saving = false; this.fail(err); }
     }));
   }
-  beginChat(project: WorkspaceProject): void {
+  beginChat(project: WorkspaceProject, initialMode: 'setup' | 'resume' | 'resume-all' = 'setup'): void {
     if (!this.enabled || this.saving || this.newChatProject) return;
-    if (this.opened.length >= ChatWorkspaceComponent.MAX_OPEN_PANES) {
+    if (initialMode === 'setup' && this.opened.length >= ChatWorkspaceComponent.MAX_OPEN_PANES) {
       this.error = `Close a chat tab before opening another (limit ${ChatWorkspaceComponent.MAX_OPEN_PANES}).`;
       return;
     }
     this.newChatProject = project.id; this.error = '';
     const dialog = this.dialogs.open(NewChatDialogComponent, {
       width: '880px', maxWidth: '96vw', maxHeight: '94vh', autoFocus: 'first-heading',
-      data: { url: `${this.url}/projects/${encodeURIComponent(project.id)}`, workingDirectory: project.workingDirectory, name: `Chat ${project.chats.length + 1}` }
+      data: {
+        url: `${this.url}/projects/${encodeURIComponent(project.id)}`,
+        workspaceUrl: this.url,
+        projectId: project.id,
+        workingDirectory: project.workingDirectory,
+        name: `Chat ${project.chats.length + 1}`,
+        ...(initialMode !== 'setup' ? { initialMode } : {})
+      }
     });
     this.subscriptions.add(dialog.afterClosed().subscribe((result?: NewChatDialogResult) => {
       this.newChatProject = '';
-      if (result?.chat) {
+      if (result?.resumed?.length) {
+        this.applyResumedChats(result.resumed);
+      } else if (result?.chat) {
         const chat: WorkspaceChat = result.chat;
         project.chats = [...project.chats, chat]; this.titleRevision++;
         this.open(project, chat);
       } else if (result?.refresh) this.refreshNativeFolders(project);
       this.cdr.markForCheck();
     }));
+  }
+  openResumeDialog(project?: WorkspaceProject): void {
+    if (!this.enabled || this.saving || this.newChatProject) return;
+    const targetProject = project || this.activeProject;
+    if (targetProject && targetProject.available !== false) {
+      this.beginChat(targetProject, 'resume');
+      return;
+    }
+    this.newChatProject = '__resume__';
+    this.error = '';
+    const dialog = this.dialogs.open(NewChatDialogComponent, {
+      width: '880px', maxWidth: '96vw', maxHeight: '94vh', autoFocus: 'first-heading',
+      data: {
+        url: '',
+        workspaceUrl: this.url,
+        workingDirectory: '',
+        name: 'New Chat',
+        initialMode: 'resume'
+      }
+    });
+    this.subscriptions.add(dialog.afterClosed().subscribe((result?: NewChatDialogResult) => {
+      this.newChatProject = '';
+      if (result?.resumed?.length) {
+        this.applyResumedChats(result.resumed);
+      }
+      this.cdr.markForCheck();
+    }));
+  }
+  private applyResumedChats(entries: ResumedChatEntry[]): void {
+    let addedProject = false;
+    const resolvedTargets: Array<{ project: WorkspaceProject; chat: WorkspaceChat }> = [];
+    for (const entry of entries) {
+      if (!entry?.project || !entry?.chat) continue;
+      let targetProject = this.projects.find(
+        p => p.id === entry.project.id || p.workingDirectory === entry.project.workingDirectory
+      );
+      const chat: WorkspaceChat = entry.chat;
+      if (targetProject) {
+        const idx = targetProject.chats.findIndex(c => c.id === chat.id);
+        if (idx >= 0) {
+          targetProject.chats = targetProject.chats.map((c, i) => (i === idx ? chat : c));
+        } else {
+          targetProject.chats = [...targetProject.chats, chat];
+        }
+      } else {
+        const chats = (entry.project.chats && entry.project.chats.some(c => c.id === chat.id))
+          ? [...entry.project.chats]
+          : [...(entry.project.chats || []), chat];
+        targetProject = {
+          id: entry.project.id,
+          name: entry.project.name,
+          workingDirectory: entry.project.workingDirectory,
+          chats,
+          available: entry.project.available ?? true
+        };
+        this.projects = [...this.projects, targetProject];
+        addedProject = true;
+      }
+      resolvedTargets.push({ project: targetProject, chat });
+    }
+    if (addedProject) {
+      this.syncNativeProjects();
+    }
+    this.titleRevision++;
+    let openedCount = 0;
+    let skippedCount = 0;
+    let firstOpened: { project: WorkspaceProject; chat: WorkspaceChat } | undefined;
+    for (const item of resolvedTargets) {
+      const alreadyOpen = this.opened.some(o => o.chat.id === item.chat.id);
+      if (alreadyOpen || this.opened.length < ChatWorkspaceComponent.MAX_OPEN_PANES) {
+        this.open(item.project, item.chat);
+        if (!firstOpened) firstOpened = item;
+        openedCount++;
+      } else {
+        skippedCount++;
+      }
+    }
+    if (resolvedTargets.length > 1 && firstOpened) {
+      this.activeId = firstOpened.chat.id;
+      this.saveOpen();
+    }
+    if (skippedCount > 0) {
+      this.error = `Resumed ${openedCount} of ${resolvedTargets.length} chats; close an open chat tab to open the rest (limit ${ChatWorkspaceComponent.MAX_OPEN_PANES}).`;
+    }
   }
   newChat(project: WorkspaceProject, framework?: string, model?: string): void {
     if (!this.enabled || this.saving) return;

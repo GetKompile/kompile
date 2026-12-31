@@ -16,9 +16,12 @@
 
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
+import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
+import ai.kompile.cli.common.chat.sources.adapters.AgyAdapter;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.render.AsciiRenderer;
@@ -326,8 +329,11 @@ public class ResumeCommand implements Callable<Integer> {
     }
 
     private static boolean workingDirectoryMatches(String recordedDirectory, Path expected) {
-        if (recordedDirectory == null || recordedDirectory.isBlank()) {
+        if (recordedDirectory == null || recordedDirectory.isBlank() || expected == null) {
             return false;
+        }
+        if (ChatAdapterSupport.pathsEqual(recordedDirectory, expected)) {
+            return true;
         }
         try {
             Path recorded = Path.of(recordedDirectory);
@@ -600,6 +606,24 @@ public class ResumeCommand implements Callable<Integer> {
                 }
             }
 
+            if (automaticTarget && !"kompile".equalsIgnoreCase(source)) {
+                String normalizedSource = NativeResumeCoordinator.normalizeAgent(source);
+                if (!normalizedSource.isBlank()) {
+                    agent = normalizedSource;
+                }
+            }
+
+            // Antigravity Desktop conversations (.pb/.db) may have workspace metadata in
+            // conversation_summaries.db / state.vscdb without a brain transcript.jsonl;
+            // native agy→agy resume launches `agy --conversation <id> [--app-data-dir antigravity]` directly.
+            if (("agy".equalsIgnoreCase(agent) || "antigravity".equalsIgnoreCase(agent))
+                    && "agy".equalsIgnoreCase(source)) {
+                String nativeId = (targetSessionId != null && !targetSessionId.isBlank())
+                        ? targetSessionId
+                        : sessionId;
+                return resumeNativeDirect("agy", nativeId, nativeId, workingDirectory);
+            }
+
             if (turns == null || turns.isEmpty()) {
                 System.err.println("No transcript found for session: " + sessionId);
                 return 1;
@@ -767,6 +791,17 @@ public class ResumeCommand implements Callable<Integer> {
         }
     }
 
+    static String buildAgyNativeResumeCommand(String launchToken) {
+        String appDataDir = new AgyAdapter().resolveAppDataDir(launchToken).orElse(null);
+        if (appDataDir != null
+                && !appDataDir.isBlank()
+                && !AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDataDir)
+                && AgyAppDataDirSupport.isSafeRelativeAppDataDir(appDataDir)) {
+            return "agy --conversation " + launchToken + " " + AgyAppDataDirSupport.APP_DATA_DIR_FLAG + " " + appDataDir;
+        }
+        return "agy --conversation " + launchToken;
+    }
+
     /**
      * Launch a verified native session without exporting it a second time.
      */
@@ -783,7 +818,7 @@ public class ResumeCommand implements Callable<Integer> {
             case "opencode" -> "opencode --session " + launchToken;
             case "gemini" -> "gemini --resume " + launchToken;
             case "pi" -> "pi --session " + launchToken;
-            case "agy" -> "agy --conversation " + launchToken;
+            case "agy" -> buildAgyNativeResumeCommand(launchToken);
             default -> throw new IllegalArgumentException("Unsupported native resume agent: " + agent);
         };
 

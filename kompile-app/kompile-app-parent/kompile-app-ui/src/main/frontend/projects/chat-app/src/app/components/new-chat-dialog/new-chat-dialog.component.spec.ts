@@ -80,9 +80,9 @@ describe('NewChatDialogComponent', () => {
     request.flush({...catalog(), defaults: {...catalog().defaults, vendor: 'new-vendor'}, fastModeSupported: false});
     expect(c.selection.apiKey).toBeUndefined(); expect(c.selection.fastMode).toBeFalse();
   });
-  it('exposes the real complete wizard inside the modal for terminal-only setup and all resume modes', () => {
+  it('exposes the real complete wizard inside the modal for terminal-only destination or CLI resume wizard fallback', () => {
     const c = fixture.componentInstance;
-    c.selection.mode = 'resume-all'; c.change('mode'); c.create(); fixture.detectChanges();
+    c.destination = 'terminal'; c.create(); fixture.detectChanges();
     expect(c.fullWizard).toBeTrue(); expect(fixture.nativeElement.textContent).toContain('Hugging Face');
     const terminal = fixture.debugElement.children; expect(terminal).toBeTruthy();
     http.expectNone('/workspace/projects/p1/chat-setup/create'); c.close(); expect(dialog.close).toHaveBeenCalledWith({refresh: true});
@@ -155,5 +155,117 @@ describe('NewChatDialogComponent', () => {
     const request = http.expectOne('/workspace/projects/p1/chat-setup/options');
     expect(request.request.body.refresh).toBeTrue();
     request.flush(catalog());
+  });
+  it('loads and resumes a previous conversation directly from the browser under New Chat', () => {
+    const c = fixture.componentInstance;
+    const now = Date.now();
+    c.openResumeTab();
+    const listReq = http.expectOne('/workspace/resumable?scope=project&projectId=p1');
+    listReq.flush({
+      sources: [{ source: 'kompile', name: 'Kompile' }, { source: 'codex', name: 'Codex' }],
+      warnings: [],
+      totalMatching: 2,
+      sessions: [
+        {
+          sessionId: 'cli-1', source: 'kompile', sourceDisplayName: 'Kompile',
+          title: 'Fix CUDA attention', model: 'claude-sonnet', workingDirectory: '/projects/one',
+          projectId: 'p1', projectName: 'one', messageCount: 6, lastModifiedMillis: now - 60_000, active: false
+        },
+        {
+          sessionId: 'codex-2', source: 'codex', sourceDisplayName: 'Codex',
+          title: 'Refactor router', model: 'gpt-5.4', workingDirectory: '/projects/one',
+          projectId: 'p1', projectName: 'one', messageCount: 4, lastModifiedMillis: now - 120_000, active: false
+        }
+      ]
+    });
+    fixture.detectChanges();
+    expect(c.terminalRequired).toBeFalse();
+    expect(c.filteredResumableChats.length).toBe(2);
+
+    // Client-side search filters immediately without hitting backend.
+    c.resumeQuery = 'router';
+    fixture.detectChanges();
+    expect(c.filteredResumableChats.map(s => s.sessionId)).toEqual(['codex-2']);
+
+    // Selecting and submitting posts to /workspace/resume and closes with {resumed}.
+    c.toggleResumeItem(c.filteredResumableChats[0]);
+    expect(c.canResume).toBeTrue();
+    c.create();
+    const resumeReq = http.expectOne('/workspace/resume');
+    expect(resumeReq.request.method).toBe('POST');
+    expect(resumeReq.request.body).toEqual({
+      sessions: [{ source: 'codex', sessionId: 'codex-2', projectId: 'p1', workingDirectory: '/projects/one' }]
+    });
+    const resumedEntry = {
+      project: { id: 'p1', name: 'one', workingDirectory: '/projects/one', chats: [], available: true },
+      chat: { id: 'ref-codex-2', name: 'Refactor router', framework: 'codex', nativeSource: 'codex', nativeSessionId: 'codex-2' },
+      source: 'codex',
+      sessionId: 'codex-2'
+    };
+    resumeReq.flush({ resumed: [resumedEntry], errors: [] });
+    expect(dialog.close).toHaveBeenCalledWith({ resumed: [resumedEntry] });
+  });
+  it('supports bulk resume-all with activity time window and multi-select in the browser', () => {
+    const c = fixture.componentInstance;
+    const now = Date.now();
+    c.selection.mode = 'resume-all';
+    c.change('mode');
+    const listReq = http.expectOne('/workspace/resumable?scope=project&projectId=p1');
+    listReq.flush({
+      sources: [{ source: 'kompile', name: 'Kompile' }],
+      warnings: [],
+      totalMatching: 2,
+      sessions: [
+        {
+          sessionId: 'recent-1', source: 'kompile', sourceDisplayName: 'Kompile',
+          title: 'Active debug', workingDirectory: '/projects/one',
+          projectId: 'p1', projectName: 'one', messageCount: 8, lastModifiedMillis: now - 5 * 60_000, active: false
+        },
+        {
+          sessionId: 'old-2', source: 'kompile', sourceDisplayName: 'Kompile',
+          title: 'Yesterday task', workingDirectory: '/projects/one',
+          projectId: 'p1', projectName: 'one', messageCount: 3, lastModifiedMillis: now - 6 * 3600_000, active: false
+        }
+      ]
+    });
+    fixture.detectChanges();
+    // Default 30-minute window for resume-all excludes the 6-hour-old session and auto-selects recent ones.
+    expect(c.resumeWindowMinutes).toBe(30);
+    expect(c.filteredResumableChats.map(s => s.sessionId)).toEqual(['recent-1']);
+    expect(c.selectedResumeTargets.map(s => s.sessionId)).toEqual(['recent-1']);
+
+    // Expanding to All projects re-queries /workspace/resumable?scope=all.
+    c.resumeScope = 'all';
+    c.onResumeScopeChange();
+    const allReq = http.expectOne('/workspace/resumable?scope=all&projectId=p1');
+    allReq.flush({
+      sources: [{ source: 'kompile', name: 'Kompile' }],
+      warnings: [],
+      totalMatching: 2,
+      sessions: [
+        {
+          sessionId: 'recent-1', source: 'kompile', sourceDisplayName: 'Kompile',
+          title: 'Active debug', workingDirectory: '/projects/one',
+          projectId: 'p1', projectName: 'one', messageCount: 8, lastModifiedMillis: now - 5 * 60_000, active: false
+        },
+        {
+          sessionId: 'recent-b', source: 'kompile', sourceDisplayName: 'Kompile',
+          title: 'Other repo fix', workingDirectory: '/projects/two',
+          projectId: null, projectName: 'two', messageCount: 4, lastModifiedMillis: now - 10 * 60_000, active: false
+        }
+      ]
+    });
+    expect(c.selectedResumeTargets.map(s => s.sessionId)).toEqual(['recent-1', 'recent-b']);
+    c.create();
+    const resumeReq = http.expectOne('/workspace/resume');
+    expect(resumeReq.request.body.sessions.length).toBe(2);
+    resumeReq.flush({
+      resumed: [
+        { project: { id: 'p1', name: 'one', workingDirectory: '/projects/one', chats: [], available: true }, chat: { id: 'recent-1', name: 'Active debug' } },
+        { project: { id: 'p2', name: 'two', workingDirectory: '/projects/two', chats: [], available: true }, chat: { id: 'recent-b', name: 'Other repo fix' } }
+      ],
+      errors: []
+    });
+    expect(dialog.close).toHaveBeenCalledWith(jasmine.objectContaining({ resumed: jasmine.any(Array) }));
   });
 });

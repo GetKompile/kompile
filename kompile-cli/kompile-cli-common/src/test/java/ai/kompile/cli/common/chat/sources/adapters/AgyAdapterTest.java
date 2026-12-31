@@ -406,4 +406,59 @@ class AgyAdapterTest {
         assertEquals(Optional.of("antigravity"), merged.resolveAppDataDir("desktop-session-1"));
         assertEquals(Optional.empty(), merged.resolveAppDataDir("nonexistent-session"));
     }
+
+    @Test
+    void desktopDbConversationWithZeroStepsInCatalogIsStillDiscoveredAndSupportsTranscriptFull() throws Exception {
+        Path desktopRoot = Files.createDirectories(tempDir.resolve("antigravity"));
+        Path workspace = Files.createDirectories(tempDir.resolve("repo-desktop")).toAbsolutePath().normalize();
+        String dbSessionId = "d109cc89-8669-44ca-aa1d-22512764aecb";
+
+        Path db = desktopRoot.resolve("conversation_summaries.db");
+        try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db);
+             Statement st = conn.createStatement()) {
+            st.execute("""
+                    CREATE TABLE conversation_summaries (
+                        conversation_id text PRIMARY KEY,
+                        title text NOT NULL DEFAULT "",
+                        preview text NOT NULL DEFAULT "",
+                        step_count integer NOT NULL DEFAULT 0,
+                        last_modified_time datetime NOT NULL,
+                        workspace_uris text NOT NULL,
+                        parent_conversation_id text NOT NULL DEFAULT "",
+                        nesting_depth integer NOT NULL DEFAULT 0,
+                        last_user_input_step_index integer NOT NULL DEFAULT -1
+                    )
+                    """);
+            st.execute("INSERT INTO conversation_summaries VALUES ('" + dbSessionId
+                    + "', '', '', 0, '0001-01-01 00:00:00+00:00', '[\"" + workspace.toUri() + "\"]', '', 0, -1)");
+        }
+        Path convDir = Files.createDirectories(desktopRoot.resolve("conversations"));
+        Files.write(convDir.resolve(dbSessionId + ".db"), new byte[]{1, 2, 3, 4});
+        Path logs = Files.createDirectories(
+                desktopRoot.resolve("brain").resolve(dbSessionId).resolve(".system_generated").resolve("logs"));
+        Files.writeString(logs.resolve("transcript_full.jsonl"),
+                "{\"type\":\"USER_INPUT\",\"content\":\"Desktop full transcript prompt\",\"created_at\":\"2026-12-31T10:09:00Z\"}\n"
+                        + "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Desktop reply\",\"created_at\":\"2026-12-31T10:09:05Z\"}\n",
+                StandardCharsets.UTF_8);
+
+        AgyAdapter desktopAdapter = new AgyAdapter() {
+            @Override
+            protected Path rootDir() {
+                return desktopRoot;
+            }
+        };
+
+        assertTrue(desktopAdapter.isWorkingDirectoryScopeAuthoritative());
+        assertEquals(Optional.of("antigravity"), desktopAdapter.resolveAppDataDir(dbSessionId));
+        List<ChatSessionSummary> matched = desktopAdapter.list(workspace);
+        assertEquals(1, matched.size(), "Materialized Desktop .db conversation must not be dropped when step_count=0");
+        assertEquals(dbSessionId, matched.get(0).sessionId());
+        assertEquals("Desktop full transcript prompt", matched.get(0).title());
+        assertTrue(matched.get(0).lastModifiedMillis() > 0L, "Fallback mtime from .db file must be used");
+
+        List<ChatTurn> turns = desktopAdapter.readTurns(dbSessionId);
+        assertEquals(2, turns.size());
+        assertEquals("Desktop full transcript prompt", turns.get(0).content());
+        assertEquals("Desktop reply", turns.get(1).content());
+    }
 }
