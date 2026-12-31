@@ -2316,11 +2316,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             logger.info("Auto-enabled continuous batching skipped for '{}': active speculative drafter {} "
                                             + "runs on single-stream native speculative loop (K={})",
                                     modelId, pipeline.getActiveSpeculativeDrafterName(), maxSpeculativeTokens);
+                        } else if (batchEngine == null && pipeline.supportsHybridContinuousBatching()) {
+                            batchEngine = pipeline.createHybridContinuousBatchEngine(batchConfig);
+                            logger.info("Using HybridStatefulStepBackend continuous batching for '{}' (maxStreams={}, maxContext={})",
+                                    modelId, maxStreams, batchContextLen);
                         } else if (batchEngine == null && explicitMaxStreams) {
                             batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
                         } else if (batchEngine == null) {
                             logger.info("Auto-enabled continuous batching (maxStreams={}) skipped for '{}': "
-                                            + "model has no native paged-decode graph — using fair single-stream serving",
+                                            + "model has no native paged-decode or hybrid stateful graph — using fair single-stream serving",
                                     maxStreams, modelId);
                         }
                         if (batchEngine != null) {

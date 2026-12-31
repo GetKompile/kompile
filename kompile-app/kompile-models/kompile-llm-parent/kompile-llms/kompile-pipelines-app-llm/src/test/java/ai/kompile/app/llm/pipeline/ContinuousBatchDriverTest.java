@@ -172,4 +172,106 @@ class ContinuousBatchDriverTest {
             assertTrue(prom.contains("kompile_llm_active_kv_bytes{model=\"test-model\"}"), prom);
         }
     }
+
+    @Test
+    void supportsSelfManagedHybridBackendWithoutPagedKvPools() throws Exception {
+        Tokenizer tokenizer = mock(Tokenizer.class);
+        when(tokenizer.getEosTokenId()).thenReturn(15);
+        when(tokenizer.decode(any(int[].class), anyBoolean())).thenAnswer(inv -> {
+            int[] ids = inv.getArgument(0);
+            StringBuilder sb = new StringBuilder();
+            for (int id : ids) {
+                sb.append('h').append(id).append(' ');
+            }
+            return sb.toString();
+        });
+
+        AtomicInteger releasedSlots = new AtomicInteger();
+        AtomicInteger backendClosed = new AtomicInteger();
+        long fakeManagedBytes = 128L * 1024L * 1024L;
+        ContinuousBatchEngine.BatchStepBackend hybridMock = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public boolean managesOwnKvState() {
+                return true;
+            }
+
+            @Override
+            public long getManagedStateMemoryBytes() {
+                return backendClosed.get() > 0 ? 0L : fakeManagedBytes;
+            }
+
+            @Override
+            public long estimateStateMemoryBytesPerSlot(int maxContextLength) {
+                return 32L * 1024L * 1024L;
+            }
+
+            @Override
+            public void onSlotReleased(int slotIdx) {
+                releasedSlots.incrementAndGet();
+            }
+
+            @Override
+            public void closeBackend() {
+                backendClosed.incrementAndGet();
+            }
+
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition,
+                                         PagedKVCache[] layerCaches) {
+                assertEquals(0, layerCaches.length);
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, VOCAB);
+                logits.putScalar((chunkTokenIds[chunkTokenIds.length - 1] + 1) % (VOCAB - 1), 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                assertEquals(0, layerCaches.length);
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, VOCAB);
+                for (int i = 0; i < activeSlots.length; i++) {
+                    logits.putScalar(new int[]{i, (inputTokenIds[i] + 1) % (VOCAB - 1)}, 10.0f);
+                }
+                return logits;
+            }
+        };
+
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(64)
+                .blockSize(8)
+                .prefillChunkSize(8)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .failClosedMemoryAdmission(true)
+                .build();
+        ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg,
+                hybridMock,
+                tokenizer,
+                GenerationPipeline.ModelMetadata.empty().withGeometry(64, 4, 2, 2, 8, VOCAB, 0L, 0),
+                4,
+                2,
+                8,
+                DataType.FLOAT,
+                Set.of(15));
+        assertEquals(0, engine.getLayerKvCacheCount());
+
+        try (ContinuousBatchDriver driver = new ContinuousBatchDriver(
+                engine, tokenizer, null, null, "test-hybrid-continuous-batch")) {
+            ContinuousBatchDriver.BatchSubmission s1 = driver.submitTokenIds(
+                    "hyb-1", new int[]{1, 2, 3}, 4, SamplingConfig.greedy(), null);
+            ContinuousBatchDriver.BatchSubmission s2 = driver.submitTokenIds(
+                    "hyb-2", new int[]{4, 5, 6}, 4, SamplingConfig.greedy(), null);
+
+            GenerationResult r1 = s1.future().get(10, TimeUnit.SECONDS);
+            GenerationResult r2 = s2.future().get(10, TimeUnit.SECONDS);
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, r1.getFinishReason());
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, r2.getFinishReason());
+            assertEquals(4, r1.getGeneratedTokenCount());
+            assertEquals(4, r2.getGeneratedTokenCount());
+            assertEquals(2, releasedSlots.get());
+            assertEquals(fakeManagedBytes, ((Number) driver.toStatsMap().get("activeKvMemoryBytes")).longValue());
+        }
+        assertEquals(1, backendClosed.get());
+    }
 }
