@@ -417,7 +417,8 @@ try {
                         }
                     }
                 }
-                ($baseObj | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $baseDistInfo -Encoding UTF8
+                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+                [System.IO.File]::WriteAllText($baseDistInfo, (($baseObj | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
                 $baseManifest = Join-Path $installDir "manifest.sha256"
                 if (Test-Path -LiteralPath $baseManifest -PathType Leaf) {
                     $newDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $baseDistInfo).Hash.ToLowerInvariant()
@@ -429,7 +430,7 @@ try {
                             $_
                         }
                     }
-                    Set-Content -LiteralPath $baseManifest -Value $updatedLines -Encoding UTF8
+                    [System.IO.File]::WriteAllText($baseManifest, (($updatedLines -join "`n") + "`n"), $utf8NoBom)
                 }
             }
             catch { }
@@ -446,7 +447,8 @@ try {
     }
 
     if (-not $isOverlay) {
-        Set-Content -LiteralPath (Join-Path $installDir ".version") -Value $resolvedVersion -NoNewline -Encoding UTF8
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $installDir ".version"), $resolvedVersion, $utf8NoBom)
         if ($ChannelExplicit) {
             $updateConfigDir = Join-Path (Join-Path $env:USERPROFILE ".kompile") "config"
             New-Item -ItemType Directory -Force -Path $updateConfigDir | Out-Null
@@ -464,7 +466,7 @@ try {
                 }
                 catch { }
             }
-            ($updateConfig | ConvertTo-Json) | Set-Content -LiteralPath $updateConfigPath -Encoding UTF8
+            [System.IO.File]::WriteAllText($updateConfigPath, (($updateConfig | ConvertTo-Json) + "`n"), $utf8NoBom)
         }
     }
 

@@ -86,8 +86,9 @@ class UpdateCommandTest {
         Files.createDirectories(tempDir.resolve("lib"));
         Files.writeString(tempDir.resolve("lib/kompile-chat-harness.jar"), "harness");
         Files.writeString(tempDir.resolve("lib/kompile-local-runtime.jar"), "runtime");
-        // Simulate an older Windows install.ps1 -Variant local-runtime overwriting .dist-info.json.
-        Files.writeString(tempDir.resolve(".dist-info.json"), """
+        // Simulate an older Windows install.ps1 -Variant local-runtime overwriting .dist-info.json
+        // (including a Windows PowerShell 5.1 UTF-8 BOM).
+        Files.writeString(tempDir.resolve(".dist-info.json"), "\uFEFF" + """
                 {
                   "version": "0.1.0-rc.3",
                   "variant": "local-runtime",

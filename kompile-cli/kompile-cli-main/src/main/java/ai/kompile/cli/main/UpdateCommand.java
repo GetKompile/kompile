@@ -848,7 +848,11 @@ public final class UpdateCommand implements Callable<Integer> {
             String currentPlatform,
             ObjectMapper objectMapper,
             String expectedOverlayVariant) throws IOException {
-        JsonNode json = objectMapper.readTree(metadata.toFile());
+        String rawMetadata = Files.readString(metadata, java.nio.charset.StandardCharsets.UTF_8);
+        if (!rawMetadata.isEmpty() && rawMetadata.charAt(0) == '\uFEFF') {
+            rawMetadata = rawMetadata.substring(1);
+        }
+        JsonNode json = objectMapper.readTree(rawMetadata);
         String version = requiredToken(json, "version");
         String variant = requiredToken(json, "variant");
         String installedPlatform = requiredToken(json, "platform");
