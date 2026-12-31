@@ -343,13 +343,16 @@ struct ChatView: View {
         let isSpeaking = harnessVm.speakingMessageId == speakId
         HStack(alignment: .bottom, spacing: 6) {
             if isUser { Spacer(minLength: 60) }
-            Text(msg.content)
+            FormattedChatMarkdownView(
+                text: msg.content,
+                font: .body,
+                foregroundColor: isUser ? Color.white : Color.primary
+            )
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(isUser ? Color.accentColor : Color(.secondarySystemBackground))
                 .foregroundStyle(isUser ? Color.white : Color.primary)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
-                .textSelection(.enabled)
             if !isUser && !msg.content.isEmpty {
                 Button {
                     harnessVm.toggleSpeakMessage(
@@ -399,8 +402,11 @@ struct ChatView: View {
                         .background(Color(.tertiarySystemBackground))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
-                Text(msg.content.isEmpty ? "…" : msg.content)
-                    .textSelection(.enabled)
+                FormattedChatMarkdownView(
+                    text: msg.content.isEmpty ? "…" : msg.content,
+                    font: .body,
+                    foregroundColor: isUser ? Color.white : Color.primary
+                )
                 if msg.inputTokens > 0 || msg.outputTokens > 0 {
                     Text("tokens: \(msg.inputTokens) in / \(msg.outputTokens) out")
                         .font(.caption2)

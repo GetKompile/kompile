@@ -690,10 +690,10 @@ private struct PeerChatTurnRow: View {
             }
 
             if !turn.content.isEmpty {
-                Text(turn.content)
-                    .font(.subheadline)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                FormattedChatMarkdownView(
+                    text: turn.content,
+                    font: .subheadline
+                )
             }
 
             if !turn.toolUses.isEmpty {

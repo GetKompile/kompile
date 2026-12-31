@@ -91,6 +91,7 @@ import ai.kompile.chat.local.android.harness.HarnessModelUi
 import ai.kompile.chat.local.android.harness.HarnessPeerChatSummaryUi
 import ai.kompile.chat.local.android.harness.HarnessPeerChatTranscriptUi
 import ai.kompile.chat.local.android.harness.HarnessPeerChatTurnUi
+import ai.kompile.chat.local.android.ui.components.FormattedChatMarkdown
 import ai.kompile.chat.local.android.harness.HarnessPeerComputerResultUi
 import ai.kompile.chat.local.android.phone.KompilePhoneAccessibilityService
 import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
@@ -1168,13 +1169,12 @@ private fun PeerChatTurnCard(turn: HarnessPeerChatTurnUi) {
             }
 
             if (turn.content.isNotBlank()) {
-                SelectionContainer {
-                    Text(
-                        text = turn.content,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = contentColor,
-                    )
-                }
+                FormattedChatMarkdown(
+                    text = turn.content,
+                    textColor = contentColor,
+                    isUserBubble = isUser,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             if (turn.toolUses.isNotEmpty()) {

@@ -113,6 +113,7 @@ import ai.kompile.chat.local.android.diagnostics.InferenceStageKind
 import ai.kompile.chat.local.android.diagnostics.SmokeDecodeTraceLog
 import ai.kompile.chat.local.android.harness.HarnessConfigUi
 import ai.kompile.chat.local.android.prefs.AppPreferences
+import ai.kompile.chat.local.android.ui.components.FormattedChatMarkdown
 import ai.kompile.chat.local.android.viewmodel.ChatViewModel
 import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
 import ai.kompile.chat.local.android.viewmodel.EngineNotice
@@ -2023,14 +2024,14 @@ private fun MessageRow(
                     .widthIn(max = 320.dp)
                     .then(if (isUser) Modifier.padding(start = 48.dp) else Modifier.padding(end = 4.dp))
             ) {
-                Text(
+                FormattedChatMarkdown(
                     text = msg.content,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (isUser)
+                    textColor = if (isUser)
                         MaterialTheme.colorScheme.onPrimaryContainer
                     else
                         MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    isUserBubble = isUser,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
             if (!isUser && onToggleSpeak != null) {
