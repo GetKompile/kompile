@@ -25,6 +25,7 @@ export interface DesktopConfig {
   keepInTray: boolean;
   globalShortcut: string;
   explicitUrl: string | null;
+  kompileHome: string | null;
 }
 
 export interface HarnessStatus {
@@ -45,19 +46,22 @@ export type LaunchCandidate =
       kind: 'native-chat';
       mode: HarnessMode;
       binary: string;
+      installRoot: string;
       cliBinary: string | null;
-    }
-  | {
-      kind: 'cli-web';
-      mode: HarnessMode;
-      cliBinary: string;
     }
   | {
       kind: 'jar';
       mode: HarnessMode;
       javaBinary: string;
       jarPath: string;
+      installRoot: string;
       cliBinary: string | null;
+    }
+  | {
+      kind: 'cli-web';
+      mode: HarnessMode;
+      cliBinary: string;
+      installRoot: string;
     };
 
 export function defaultDesktopConfig(): DesktopConfig {
@@ -67,7 +71,8 @@ export function defaultDesktopConfig(): DesktopConfig {
     allowLan: false,
     keepInTray: true,
     globalShortcut: 'CommandOrControl+Shift+K',
-    explicitUrl: null
+    explicitUrl: null,
+    kompileHome: null
   };
 }
 
@@ -90,6 +95,10 @@ export function platformName(): 'macos' | 'windows' | 'linux' | string {
   return process.platform;
 }
 
+export function defaultKompileHome(): string {
+  return path.join(os.homedir(), '.kompile');
+}
+
 export function resolveKompileHome(
   argv: string[],
   env: NodeJS.ProcessEnv = process.env
@@ -107,7 +116,37 @@ export function resolveKompileHome(
   if (env.KOMPILE_HOME && env.KOMPILE_HOME.trim()) {
     return path.resolve(env.KOMPILE_HOME.trim());
   }
-  return path.join(os.homedir(), '.kompile');
+  const fallback = defaultKompileHome();
+  try {
+    const cfgPath = path.join(fallback, 'desktop-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { kompileHome?: unknown };
+      if (typeof parsed.kompileHome === 'string' && parsed.kompileHome.trim()) {
+        const candidate = path.resolve(parsed.kompileHome.trim());
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+          return candidate;
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed saved config.
+  }
+  return fallback;
+}
+
+export function saveKompileHomeOverride(configDir: string, chosenHome: string): void {
+  fs.mkdirSync(configDir, { recursive: true });
+  const cfgPath = path.join(configDir, 'desktop-config.json');
+  let existing: Record<string, unknown> = {};
+  try {
+    if (fs.existsSync(cfgPath)) {
+      existing = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    }
+  } catch {
+    existing = {};
+  }
+  existing.kompileHome = path.resolve(chosenHome);
+  fs.writeFileSync(cfgPath, JSON.stringify(existing, null, 2));
 }
 
 export function loadDesktopConfig(
@@ -130,6 +169,9 @@ export function loadDesktopConfig(
       }
       if (typeof parsed.explicitUrl === 'string' && parsed.explicitUrl.trim()) {
         cfg.explicitUrl = normalizeBaseUrl(parsed.explicitUrl);
+      }
+      if (typeof parsed.kompileHome === 'string' && parsed.kompileHome.trim()) {
+        cfg.kompileHome = path.resolve(parsed.kompileHome.trim());
       }
     }
   } catch {
@@ -169,8 +211,11 @@ export function loadDesktopConfig(
   return cfg;
 }
 
-function exeNames(base: string, isWin = process.platform === 'win32'): string[] {
-  return isWin ? [`${base}.exe`, `${base}.cmd`, `${base}.bat`, base] : [base, `${base}.sh`];
+function exeNames(base: string): string[] {
+  if (process.platform === 'win32') {
+    return [`${base}.exe`, `${base}.cmd`, `${base}.bat`, base];
+  }
+  return [base, `${base}.sh`];
 }
 
 function isUsableExecutable(filePath: string): boolean {
@@ -204,14 +249,249 @@ function findOnPath(base: string, pathEnv: string | undefined): string | null {
   return null;
 }
 
+function javaExeName(): string {
+  return process.platform === 'win32' ? 'java.exe' : 'java';
+}
+
+function usableJavaInHome(jdkHome: string): string | null {
+  const candidate = path.join(jdkHome, 'bin', javaExeName());
+  return isUsableExecutable(candidate) ? candidate : null;
+}
+
+function scanJbangJava(root: string): string | null {
+  if (!fs.existsSync(root)) return null;
+  for (const rel of [
+    'currentjdk',
+    path.join('cache', 'jdks', '21'),
+    path.join('cache', 'jdks', '24'),
+    path.join('cache', 'jdks', '23'),
+    path.join('cache', 'jdks', '22'),
+    path.join('cache', 'jdks', '17')
+  ]) {
+    const java = usableJavaInHome(path.join(root, rel));
+    if (java) return java;
+  }
+  const jdksDir = path.join(root, 'cache', 'jdks');
+  try {
+    if (fs.existsSync(jdksDir)) {
+      const dirs = fs
+        .readdirSync(jdksDir)
+        .sort((a, b) => b.localeCompare(a));
+      for (const name of dirs) {
+        const java = usableJavaInHome(path.join(jdksDir, name));
+        if (java) return java;
+      }
+    }
+  } catch {
+    // Ignore unreadable dirs.
+  }
+  return null;
+}
+
+function jdkPreferenceScore(name: string): number {
+  const lower = name.toLowerCase();
+  if (lower.includes('21')) return 6;
+  if (lower.includes('24') || lower.includes('23') || lower.includes('22')) return 5;
+  if (lower.includes('17')) return 4;
+  if (lower.includes('current') || lower.includes('default')) return 3;
+  if (lower.includes('11') || lower.includes('8')) return 1;
+  return 2;
+}
+
+function scanJdkChildren(parent: string): string | null {
+  try {
+    if (!fs.existsSync(parent)) return null;
+    const entries = fs
+      .readdirSync(parent)
+      .filter((name) => {
+        try {
+          return fs.statSync(path.join(parent, name)).isDirectory();
+        } catch {
+          return false;
+        }
+      })
+      .sort((a, b) => {
+        const diff = jdkPreferenceScore(b) - jdkPreferenceScore(a);
+        return diff !== 0 ? diff : b.localeCompare(a);
+      });
+    for (const name of entries) {
+      const full = path.join(parent, name);
+      const direct = usableJavaInHome(full);
+      if (direct) return direct;
+      const macHome = usableJavaInHome(path.join(full, 'Contents', 'Home'));
+      if (macHome) return macHome;
+    }
+  } catch {
+    // Ignore unreadable dirs.
+  }
+  return null;
+}
+
+/**
+ * Resolves a usable Java executable across explicit env vars, Kompile-bundled JREs,
+ * JBang/SDKMAN user installs, standard OS JDK directories, and PATH so GUI launches
+ * (which lack shell profiles) reliably find Java.
+ */
+export function resolveJavaBinary(
+  installRoot: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+  allowSystemScan = true
+): string | null {
+  if (env.KOMPILE_JAVA && isUsableExecutable(env.KOMPILE_JAVA.trim())) {
+    return env.KOMPILE_JAVA.trim();
+  }
+  if (env.JAVA_HOME && env.JAVA_HOME.trim()) {
+    const java = usableJavaInHome(env.JAVA_HOME.trim());
+    if (java) return java;
+  }
+
+  if (installRoot) {
+    for (const sub of ['runtime', 'jre', 'jdk']) {
+      const java = usableJavaInHome(path.join(installRoot, sub));
+      if (java) return java;
+    }
+    const jbangInInstall = scanJbangJava(path.join(installRoot, 'runtime', 'jbang'));
+    if (jbangInInstall) return jbangInInstall;
+  }
+
+  if (!allowSystemScan) {
+    return findOnPath('java', env.PATH);
+  }
+
+  if (env.JBANG_DIR && env.JBANG_DIR.trim()) {
+    const java = scanJbangJava(env.JBANG_DIR.trim());
+    if (java) return java;
+  }
+  const home = os.homedir();
+  if (home) {
+    const userJbang = scanJbangJava(path.join(home, '.jbang'));
+    if (userJbang) return userJbang;
+
+    const sdkmanRoot =
+      env.SDKMAN_DIR && env.SDKMAN_DIR.trim() ? env.SDKMAN_DIR.trim() : path.join(home, '.sdkman');
+    const sdkmanJavaDir = path.join(sdkmanRoot, 'candidates', 'java');
+    const sdkCurrent = usableJavaInHome(path.join(sdkmanJavaDir, 'current'));
+    if (sdkCurrent) return sdkCurrent;
+    const sdkAny = scanJdkChildren(sdkmanJavaDir);
+    if (sdkAny) return sdkAny;
+  }
+
+  if (process.platform === 'darwin') {
+    for (const candidate of [
+      '/opt/homebrew/opt/openjdk@21',
+      '/opt/homebrew/opt/openjdk@17',
+      '/opt/homebrew/opt/openjdk',
+      '/usr/local/opt/openjdk@21',
+      '/usr/local/opt/openjdk@17',
+      '/usr/local/opt/openjdk'
+    ]) {
+      const java = usableJavaInHome(candidate);
+      if (java) return java;
+    }
+    const sysMac = scanJdkChildren('/Library/Java/JavaVirtualMachines');
+    if (sysMac) return sysMac;
+    if (home) {
+      const userMac = scanJdkChildren(path.join(home, 'Library', 'Java', 'JavaVirtualMachines'));
+      if (userMac) return userMac;
+    }
+  } else if (process.platform === 'linux') {
+    for (const parent of ['/usr/lib/jvm', '/opt/java', '/usr/java']) {
+      const java = scanJdkChildren(parent);
+      if (java) return java;
+    }
+  } else if (process.platform === 'win32') {
+    for (const key of ['ProgramFiles', 'ProgramFiles(x86)']) {
+      const base = env[key];
+      if (!base) continue;
+      for (const vendor of [
+        'Eclipse Adoptium',
+        'Microsoft',
+        'Java',
+        'Zulu',
+        'Amazon Corretto',
+        'BellSoft'
+      ]) {
+        const java = scanJdkChildren(path.join(base, vendor));
+        if (java) return java;
+      }
+    }
+    if (env.LOCALAPPDATA) {
+      const root = path.join(env.LOCALAPPDATA, 'Programs');
+      for (const vendor of ['Eclipse Adoptium', 'Java']) {
+        const java = scanJdkChildren(path.join(root, vendor));
+        if (java) return java;
+      }
+    }
+  }
+
+  const fromPath = findOnPath('java', env.PATH);
+  if (fromPath) {
+    if (process.platform === 'darwin' && fromPath === '/usr/bin/java') {
+      return null;
+    }
+    return fromPath;
+  }
+
+  return null;
+}
+
+function findComponentJar(root: string, componentId: string): string | null {
+  const compDir = path.join(root, 'components', componentId);
+  try {
+    if (!fs.existsSync(compDir)) return null;
+    const versions = fs
+      .readdirSync(compDir)
+      .filter((name) => {
+        try {
+          return fs.statSync(path.join(compDir, name)).isDirectory();
+        } catch {
+          return false;
+        }
+      })
+      .sort((a, b) => b.localeCompare(a));
+    for (const ver of versions) {
+      const verDir = path.join(compDir, ver);
+      const jars = fs
+        .readdirSync(verDir)
+        .filter((f) => f.startsWith(componentId) && f.endsWith('.jar'))
+        .sort((a, b) => b.localeCompare(a));
+      if (jars.length > 0) {
+        return path.join(verDir, jars[0]);
+      }
+    }
+  } catch {
+    // Ignore unreadable component dirs.
+  }
+  return null;
+}
+
+function inferInstallRootFromCli(cliPath: string): string | null {
+  try {
+    const resolved = fs.realpathSync(cliPath);
+    const binDir = path.dirname(resolved);
+    if (path.basename(binDir) !== 'bin') return null;
+    const root = path.dirname(binDir);
+    if (fs.existsSync(path.join(root, 'lib')) || fs.existsSync(path.join(root, 'components'))) {
+      return root;
+    }
+  } catch {
+    // Ignore broken symlinks.
+  }
+  return null;
+}
+
 export function resolveLaunchCandidates(
   source: HarnessSource,
   kompileHome: string,
   bundledHarnessDir: string | null,
   env: NodeJS.ProcessEnv = process.env
 ): LaunchCandidate[] {
-  const existing = discoverExistingCandidates(kompileHome, env);
-  const bundled = bundledHarnessDir ? discoverBundledCandidates(bundledHarnessDir, env) : [];
+  const allowSystemScan = env === process.env;
+  const existing = discoverExistingCandidates(kompileHome, env, allowSystemScan);
+  const bundled = bundledHarnessDir
+    ? discoverBundledCandidates(bundledHarnessDir, env, allowSystemScan)
+    : [];
+
   if (source === 'existing') return existing;
   if (source === 'bundled') return bundled;
   return [...existing, ...bundled];
@@ -219,43 +499,89 @@ export function resolveLaunchCandidates(
 
 function discoverExistingCandidates(
   kompileHome: string,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  allowSystemScan: boolean
 ): LaunchCandidate[] {
   const out: LaunchCandidate[] = [];
-  const binDir = path.join(kompileHome, 'bin');
-  const libDir = path.join(kompileHome, 'lib');
-  const pathEnv = env.PATH;
+  const installRoots: string[] = [kompileHome];
 
-  const explicitCli = env.KOMPILE_CLI_BINARY && isUsableExecutable(env.KOMPILE_CLI_BINARY)
-    ? env.KOMPILE_CLI_BINARY
-    : null;
-  const cliBinary = explicitCli ?? findInDir(binDir, 'kompile') ?? findOnPath('kompile', pathEnv);
-
-  for (const name of ['kompile-chat', 'kompile-chat-harness']) {
-    const binary = findInDir(binDir, name);
-    if (binary) {
-      out.push({ kind: 'native-chat', mode: 'existing', binary, cliBinary });
+  const addRoot = (candidate: string | undefined | null) => {
+    if (!candidate || !candidate.trim()) return;
+    const resolved = path.resolve(candidate.trim());
+    if (!installRoots.includes(resolved) && fs.existsSync(resolved)) {
+      installRoots.push(resolved);
     }
+  };
+
+  if (allowSystemScan) {
+    addRoot(env.KOMPILE_INSTALL_DIR);
+    addRoot(env.KOMPILE_DIST_HOME);
   }
 
-  const chatHarnessJar = path.join(libDir, 'kompile-chat-harness.jar');
-  const fullChatJar = path.join(libDir, 'kompile-chat.jar');
-  const hasJar = fs.existsSync(chatHarnessJar) || fs.existsSync(fullChatJar);
+  const explicitCli =
+    env.KOMPILE_CLI_BINARY && isUsableExecutable(env.KOMPILE_CLI_BINARY)
+      ? env.KOMPILE_CLI_BINARY
+      : null;
+  const pathCli = findOnPath('kompile', env.PATH);
+  if (explicitCli) addRoot(inferInstallRootFromCli(explicitCli));
+  if (pathCli) addRoot(inferInstallRootFromCli(pathCli));
 
-  if (cliBinary && (hasJar || out.length === 0)) {
-    out.push({ kind: 'cli-web', mode: 'existing', cliBinary });
-  }
+  const seenNative = new Set<string>();
+  const seenJars = new Set<string>();
+  const seenCli = new Set<string>();
 
-  if (hasJar) {
-    const javaBinary = findOnPath('java', pathEnv);
-    if (javaBinary) {
-      out.push({
-        kind: 'jar',
-        mode: 'existing',
-        javaBinary,
-        jarPath: fs.existsSync(chatHarnessJar) ? chatHarnessJar : fullChatJar,
-        cliBinary
-      });
+  for (const root of installRoots) {
+    const binDir = path.join(root, 'bin');
+    const libDir = path.join(root, 'lib');
+    const cliBinary = explicitCli ?? findInDir(binDir, 'kompile') ?? pathCli;
+
+    for (const name of ['kompile-chat-harness', 'kompile-chat']) {
+      const binary = findInDir(binDir, name);
+      if (binary && !seenNative.has(binary)) {
+        seenNative.add(binary);
+        out.push({ kind: 'native-chat', mode: 'existing', binary, installRoot: root, cliBinary });
+      }
+    }
+    for (const compId of ['kompile-app-chat-harness', 'kompile-app-chat']) {
+      const binary = findInDir(path.join(root, 'components', compId), compId);
+      if (binary && !seenNative.has(binary)) {
+        seenNative.add(binary);
+        out.push({ kind: 'native-chat', mode: 'existing', binary, installRoot: root, cliBinary });
+      }
+    }
+
+    const jarCandidates: string[] = [];
+    for (const jarName of ['kompile-chat-harness.jar', 'kompile-chat.jar']) {
+      const p = path.join(libDir, jarName);
+      if (fs.existsSync(p)) jarCandidates.push(p);
+    }
+    for (const compId of ['kompile-app-chat-harness', 'kompile-app-chat']) {
+      const p = findComponentJar(root, compId);
+      if (p) jarCandidates.push(p);
+    }
+
+    if (jarCandidates.length > 0) {
+      const javaBinary = resolveJavaBinary(root, env, allowSystemScan);
+      if (javaBinary) {
+        for (const jarPath of jarCandidates) {
+          if (!seenJars.has(jarPath)) {
+            seenJars.add(jarPath);
+            out.push({
+              kind: 'jar',
+              mode: 'existing',
+              javaBinary,
+              jarPath,
+              installRoot: root,
+              cliBinary
+            });
+          }
+        }
+      }
+    }
+
+    if (cliBinary && !seenCli.has(cliBinary)) {
+      seenCli.add(cliBinary);
+      out.push({ kind: 'cli-web', mode: 'existing', cliBinary, installRoot: root });
     }
   }
 
@@ -264,7 +590,8 @@ function discoverExistingCandidates(
 
 function discoverBundledCandidates(
   bundledDir: string,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  allowSystemScan: boolean
 ): LaunchCandidate[] {
   const out: LaunchCandidate[] = [];
   if (!fs.existsSync(bundledDir)) return out;
@@ -273,16 +600,18 @@ function discoverBundledCandidates(
     findInDir(bundledDir, 'kompile') ?? findInDir(path.join(bundledDir, 'bin'), 'kompile');
 
   for (const dir of [bundledDir, path.join(bundledDir, 'bin')]) {
-    for (const name of ['kompile-chat', 'kompile-chat-harness']) {
+    for (const name of ['kompile-chat-harness', 'kompile-chat']) {
       const binary = findInDir(dir, name);
       if (binary) {
-        out.push({ kind: 'native-chat', mode: 'bundled', binary, cliBinary: bundledCli });
+        out.push({
+          kind: 'native-chat',
+          mode: 'bundled',
+          binary,
+          installRoot: bundledDir,
+          cliBinary: bundledCli
+        });
       }
     }
-  }
-
-  if (bundledCli) {
-    out.push({ kind: 'cli-web', mode: 'bundled', cliBinary: bundledCli });
   }
 
   const jarCandidates = [
@@ -293,11 +622,26 @@ function discoverBundledCandidates(
   ];
   const jarPath = jarCandidates.find((p) => fs.existsSync(p));
   if (jarPath) {
-    const javaBinary =
-      findInDir(path.join(bundledDir, 'jre', 'bin'), 'java') ?? findOnPath('java', env.PATH);
+    const javaBinary = resolveJavaBinary(bundledDir, env, allowSystemScan);
     if (javaBinary) {
-      out.push({ kind: 'jar', mode: 'bundled', javaBinary, jarPath, cliBinary: bundledCli });
+      out.push({
+        kind: 'jar',
+        mode: 'bundled',
+        javaBinary,
+        jarPath,
+        installRoot: bundledDir,
+        cliBinary: bundledCli
+      });
     }
+  }
+
+  if (bundledCli) {
+    out.push({
+      kind: 'cli-web',
+      mode: 'bundled',
+      cliBinary: bundledCli,
+      installRoot: bundledDir
+    });
   }
 
   return out;
@@ -320,12 +664,20 @@ export function discoverRegisteredWebUrls(
         startedAt?: string;
       };
       const ty = (rec.type ?? '').trim().toLowerCase();
-      if (ty !== 'chat-harness' && ty !== 'chat' && ty !== 'kompile-app-chat-harness') continue;
-      const url = rec.url && rec.url.trim()
-        ? normalizeBaseUrl(rec.url)
-        : rec.port && rec.port > 0
-          ? `http://127.0.0.1:${rec.port}`
-          : null;
+      if (
+        ty !== 'chat-harness' &&
+        ty !== 'chat' &&
+        ty !== 'kompile-app-chat-harness' &&
+        ty !== 'kompile-app-chat'
+      ) {
+        continue;
+      }
+      const url =
+        rec.url && rec.url.trim()
+          ? normalizeBaseUrl(rec.url)
+          : rec.port && rec.port > 0
+            ? `http://127.0.0.1:${rec.port}`
+            : null;
       if (!url) continue;
       entries.push({
         startedAt: rec.startedAt ?? '',
@@ -337,29 +689,47 @@ export function discoverRegisteredWebUrls(
     }
   }
   entries.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
-  return entries.map(({ url, pid }) => ({ url, pid }));
+  const seen = new Set<string>();
+  const deduped: Array<{ url: string; pid: number | null }> = [];
+  for (const item of entries) {
+    if (!seen.has(item.url)) {
+      seen.add(item.url);
+      deduped.push({ url: item.url, pid: item.pid });
+    }
+  }
+  return deduped;
 }
 
 export function extractLocalUrlFromLog(logPath: string): string | null {
   try {
     const raw = fs.readFileSync(logPath, 'utf8');
-    const matches = raw.match(/http:\/\/(?:127\.0\.0\.1|localhost):[0-9]{2,5}/g);
-    if (!matches || matches.length === 0) return null;
-    return normalizeBaseUrl(matches[matches.length - 1]);
+    let last: string | null = null;
+    for (const line of raw.split(/\r?\n/)) {
+      const urlMatches = line.match(/http:\/\/(?:127\.0\.0\.1|localhost):[0-9]{2,5}/g);
+      if (urlMatches && urlMatches.length > 0) {
+        last = normalizeBaseUrl(urlMatches[urlMatches.length - 1]);
+      }
+      const tomcatMatch = line.match(/Tomcat started on port(?:\(s\):)?\s+([0-9]{2,5})\s+\(http\)/);
+      if (tomcatMatch) {
+        last = `http://127.0.0.1:${tomcatMatch[1]}`;
+      }
+    }
+    return last;
   } catch {
     return null;
   }
 }
 
-export function probeSetupStatus(baseUrl: string, timeoutMs = 750): Promise<boolean> {
+export function cliWebCommandArgs(workingDir?: string | null): string[] {
+  const args = ['chat', '--web', '--web-port', '0'];
+  if (workingDir && fs.existsSync(workingDir)) {
+    args.push('--working-dir', workingDir);
+  }
+  return args;
+}
+
+function probeSingleUrl(target: URL, timeoutMs: number): Promise<boolean> {
   return new Promise((resolve) => {
-    let target: URL;
-    try {
-      target = new URL('/api/setup/status', baseUrl);
-    } catch {
-      resolve(false);
-      return;
-    }
     const req = http.get(
       {
         hostname: target.hostname,
@@ -380,6 +750,36 @@ export function probeSetupStatus(baseUrl: string, timeoutMs = 750): Promise<bool
   });
 }
 
+export async function probeReachableBaseUrl(
+  baseUrl: string,
+  timeoutMs = 750
+): Promise<string | null> {
+  let target: URL;
+  try {
+    target = new URL('/api/setup/status', baseUrl);
+  } catch {
+    return null;
+  }
+
+  // Prefer IPv4 127.0.0.1 first when probing `localhost` so IPv4-only listeners do not stall on ::1.
+  if (target.hostname.toLowerCase() === 'localhost') {
+    const port = target.port || '80';
+    const ipv4Base = `http://127.0.0.1:${port}`;
+    if (await probeSingleUrl(new URL('/api/setup/status', ipv4Base), timeoutMs)) {
+      return ipv4Base;
+    }
+  }
+
+  if (await probeSingleUrl(target, timeoutMs)) {
+    return normalizeBaseUrl(baseUrl);
+  }
+  return null;
+}
+
+export async function probeSetupStatus(baseUrl: string, timeoutMs = 750): Promise<boolean> {
+  return (await probeReachableBaseUrl(baseUrl, timeoutMs)) !== null;
+}
+
 function candidateExecutable(c: LaunchCandidate): string {
   if (c.kind === 'native-chat') return c.binary;
   if (c.kind === 'cli-web') return c.cliBinary;
@@ -396,6 +796,35 @@ function readTail(logPath: string, maxLines = 10): string {
   } catch {
     return '';
   }
+}
+
+function buildChildPath(
+  installRoot: string,
+  kompileHome: string,
+  javaBinary: string | null,
+  basePath: string | undefined
+): string {
+  const entries: string[] = [];
+  const pushUnique = (dir: string) => {
+    if (dir && fs.existsSync(dir) && !entries.includes(dir)) {
+      entries.push(dir);
+    }
+  };
+  pushUnique(path.join(installRoot, 'bin'));
+  pushUnique(path.join(kompileHome, 'bin'));
+  if (javaBinary) {
+    pushUnique(path.dirname(javaBinary));
+  }
+  if (process.platform === 'darwin') {
+    pushUnique('/opt/homebrew/bin');
+    pushUnique('/usr/local/bin');
+  }
+  for (const dir of (basePath ?? '').split(path.delimiter)) {
+    if (dir && !entries.includes(dir)) {
+      entries.push(dir);
+    }
+  }
+  return entries.join(path.delimiter);
 }
 
 function delay(ms: number): Promise<void> {
@@ -421,11 +850,11 @@ export class ManagedHarness {
     startupTimeoutMs?: number;
   }): Promise<ManagedHarness> {
     const { shellVersion, kompileHome, bundledHarnessDir, config } = opts;
-    const timeoutMs = opts.startupTimeoutMs ?? 30_000;
+    const timeoutMs = opts.startupTimeoutMs ?? 60_000;
 
     if (config.explicitUrl) {
-      const ok = await probeSetupStatus(config.explicitUrl, 2000);
-      if (!ok) {
+      const reachable = await probeReachableBaseUrl(config.explicitUrl, 2000);
+      if (!reachable) {
         throw new Error(
           `Configured Kompile Web Harness at ${config.explicitUrl} did not answer GET /api/setup/status.`
         );
@@ -436,7 +865,7 @@ export class ManagedHarness {
           shellVersion,
           platform: platformName(),
           mode: 'attached',
-          url: normalizeBaseUrl(config.explicitUrl),
+          url: reachable,
           pid: null,
           kompileHome,
           executable: null,
@@ -450,14 +879,15 @@ export class ManagedHarness {
 
     if (config.attachIfRunning) {
       for (const inst of discoverRegisteredWebUrls(kompileHome)) {
-        if (await probeSetupStatus(inst.url, 750)) {
+        const reachable = await probeReachableBaseUrl(inst.url, 750);
+        if (reachable) {
           return new ManagedHarness(
             {
               shell: 'electron',
               shellVersion,
               platform: platformName(),
               mode: 'attached',
-              url: inst.url,
+              url: reachable,
               pid: inst.pid,
               kompileHome,
               executable: null,
@@ -479,7 +909,7 @@ export class ManagedHarness {
     if (candidates.length === 0) {
       throw new Error(
         `No Kompile Web Harness found (source=${config.harnessSource}, KOMPILE_HOME=${kompileHome}). ` +
-          `Install Kompile CLI ('kompile install chat-harness') or use a bundled desktop build.`
+          `Install Kompile CLI ('kompile install kompile-app-chat-harness') or choose your existing .kompile folder.`
       );
     }
 
@@ -498,7 +928,9 @@ export class ManagedHarness {
       }
     }
 
-    throw new Error(`Failed to start Kompile Web Harness:\n${errors.join('\n')}`);
+    throw new Error(
+      `Failed to start Kompile Web Harness (KOMPILE_HOME=${kompileHome}):\n${errors.join('\n')}`
+    );
   }
 
   private static async spawnCandidate(
@@ -509,9 +941,22 @@ export class ManagedHarness {
     timeoutMs: number
   ): Promise<ManagedHarness> {
     const logDir = path.join(kompileHome, 'logs');
+    const tmpDir = path.join(kompileHome, 'tmp');
     fs.mkdirSync(logDir, { recursive: true });
+    fs.mkdirSync(tmpDir, { recursive: true });
     const logPath = path.join(logDir, 'desktop-electron-harness.log');
     const fd = fs.openSync(logPath, 'w');
+
+    const preExisting = new Set(
+      discoverRegisteredWebUrls(kompileHome).map((i) => `${i.url}#${i.pid ?? 0}`)
+    );
+
+    const resolvedJava =
+      candidate.kind === 'jar'
+        ? candidate.javaBinary
+        : resolveJavaBinary(candidate.installRoot, process.env, true);
+    const homeDir = os.homedir();
+    const workDir = homeDir && fs.existsSync(homeDir) ? homeDir : kompileHome;
 
     const bindAddr = config.allowLan ? '0.0.0.0' : '127.0.0.1';
     let cmd: string;
@@ -519,18 +964,36 @@ export class ManagedHarness {
     if (candidate.kind === 'native-chat') {
       cmd = candidate.binary;
       args = [`--server.address=${bindAddr}`, '--server.port=0'];
-    } else if (candidate.kind === 'cli-web') {
-      cmd = candidate.cliBinary;
-      args = ['chat', '--web', '--web-port', '0'];
-      if (!config.allowLan) {
-        args.push('--web-host', '127.0.0.1');
-      }
-    } else {
+    } else if (candidate.kind === 'jar') {
       cmd = candidate.javaBinary;
-      args = ['-jar', candidate.jarPath, `--server.address=${bindAddr}`, '--server.port=0'];
+      const jvmArgs = [
+        `-Dkompile.dist.home=${candidate.installRoot}`,
+        `-Dkompile.install.dir=${candidate.installRoot}`,
+        `-Djava.io.tmpdir=${tmpDir}`
+      ];
+      if (path.basename(kompileHome) === '.kompile') {
+        const parent = path.dirname(kompileHome);
+        if (parent && fs.existsSync(parent) && path.resolve(parent) !== path.resolve(homeDir)) {
+          jvmArgs.push(`-Duser.home=${parent}`);
+        }
+      }
+      args = [...jvmArgs, '-jar', candidate.jarPath, `--server.address=${bindAddr}`, '--server.port=0'];
+    } else {
+      cmd = candidate.cliBinary;
+      args = cliWebCommandArgs(workDir);
     }
 
-    const env: NodeJS.ProcessEnv = { ...process.env, KOMPILE_HOME: kompileHome };
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      KOMPILE_HOME: kompileHome,
+      KOMPILE_DIST_HOME: candidate.installRoot,
+      KOMPILE_INSTALL_DIR: candidate.installRoot,
+      PATH: buildChildPath(candidate.installRoot, kompileHome, resolvedJava, process.env.PATH)
+    };
+    if (resolvedJava) {
+      if (!env.KOMPILE_JAVA) env.KOMPILE_JAVA = resolvedJava;
+      if (!env.JAVA_HOME) env.JAVA_HOME = path.dirname(path.dirname(resolvedJava));
+    }
     if (
       (candidate.kind === 'native-chat' || candidate.kind === 'jar') &&
       candidate.cliBinary &&
@@ -539,8 +1002,14 @@ export class ManagedHarness {
       env.KOMPILE_CLI_BINARY = candidate.cliBinary;
     }
 
+    // Node 20+ throws EINVAL when spawning .cmd/.bat directly on Windows without shell:true.
+    const needsWinShell =
+      process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
+
     const child = spawn(cmd, args, {
+      cwd: workDir,
       env,
+      shell: needsWinShell,
       stdio: ['ignore', fd, fd]
     });
     fs.closeSync(fd);
@@ -554,55 +1023,75 @@ export class ManagedHarness {
       exitCode = code ?? -1;
     });
 
+    const isCliLauncher = candidate.kind === 'cli-web';
     const deadline = Date.now() + timeoutMs;
+    let cliExitedOkAt: number | null = null;
+
     while (Date.now() < deadline) {
       if (spawnErr) {
         throw new Error(`spawn error: ${(spawnErr as Error).message}`);
       }
       for (const inst of discoverRegisteredWebUrls(kompileHome)) {
-        if (
-          (inst.pid === child.pid || candidate.kind === 'cli-web') &&
-          (await probeSetupStatus(inst.url, 500))
-        ) {
+        const isNew = !preExisting.has(`${inst.url}#${inst.pid ?? 0}`);
+        if (inst.pid === child.pid || isNew || isCliLauncher) {
+          const reachable = await probeReachableBaseUrl(inst.url, 500);
+          if (reachable) {
+            const ownership: Ownership = isCliLauncher ? 'external' : 'spawned';
+            return new ManagedHarness(
+              {
+                shell: 'electron',
+                shellVersion,
+                platform: platformName(),
+                mode: candidate.mode,
+                url: reachable,
+                pid: inst.pid ?? child.pid ?? null,
+                kompileHome,
+                executable: candidateExecutable(candidate),
+                attachIfRunning: config.attachIfRunning,
+                harnessSource: config.harnessSource
+              },
+              ownership,
+              ownership === 'spawned' ? child : null
+            );
+          }
+        }
+      }
+      const logUrl = extractLocalUrlFromLog(logPath);
+      if (logUrl) {
+        const reachable = await probeReachableBaseUrl(logUrl, 500);
+        if (reachable) {
+          const ownership: Ownership = isCliLauncher ? 'external' : 'spawned';
           return new ManagedHarness(
             {
               shell: 'electron',
               shellVersion,
               platform: platformName(),
               mode: candidate.mode,
-              url: inst.url,
-              pid: inst.pid ?? child.pid ?? null,
+              url: reachable,
+              pid: child.pid ?? null,
               kompileHome,
               executable: candidateExecutable(candidate),
               attachIfRunning: config.attachIfRunning,
               harnessSource: config.harnessSource
             },
-            'spawned',
-            child
+            ownership,
+            ownership === 'spawned' ? child : null
           );
         }
       }
-      const logUrl = extractLocalUrlFromLog(logPath);
-      if (logUrl && (await probeSetupStatus(logUrl, 500))) {
-        return new ManagedHarness(
-          {
-            shell: 'electron',
-            shellVersion,
-            platform: platformName(),
-            mode: candidate.mode,
-            url: logUrl,
-            pid: child.pid ?? null,
-            kompileHome,
-            executable: candidateExecutable(candidate),
-            attachIfRunning: config.attachIfRunning,
-            harnessSource: config.harnessSource
-          },
-          'spawned',
-          child
-        );
-      }
       if (exitCode !== null) {
-        throw new Error(`exited early with code ${exitCode}: ${readTail(logPath)}`);
+        if (isCliLauncher && exitCode === 0) {
+          cliExitedOkAt ??= Date.now();
+          if (Date.now() - cliExitedOkAt >= 2000) {
+            throw new Error(
+              `CLI launcher exited cleanly without a reachable URL (log: ${logPath}): ${readTail(logPath)}`
+            );
+          }
+        } else {
+          throw new Error(
+            `exited early with code ${exitCode} (log: ${logPath}): ${readTail(logPath)}`
+          );
+        }
       }
       await delay(250);
     }
@@ -613,7 +1102,7 @@ export class ManagedHarness {
       // Ignore already-exited child.
     }
     throw new Error(
-      `timed out after ${Math.round(timeoutMs / 1000)}s waiting for /api/setup/status (${readTail(logPath)})`
+      `timed out after ${Math.round(timeoutMs / 1000)}s waiting for /api/setup/status (log: ${logPath}): ${readTail(logPath)}`
     );
   }
 

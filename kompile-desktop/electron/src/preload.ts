@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld(
     notify: (options: { title: string; body: string; route?: string }) =>
       ipcRenderer.invoke('kompile:notify', options),
     getHarnessInfo: () => ipcRenderer.invoke('kompile:get-harness-info'),
-    restartHarness: () => ipcRenderer.invoke('kompile:restart-harness')
+    restartHarness: () => ipcRenderer.invoke('kompile:restart-harness'),
+    getBootState: () => ipcRenderer.invoke('kompile:get-boot-state'),
+    setKompileHome: (dir: string) => ipcRenderer.invoke('kompile:set-kompile-home', dir)
   })
 );

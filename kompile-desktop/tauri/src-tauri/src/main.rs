@@ -12,7 +12,7 @@
 
 mod bridge;
 
-use bridge::{DesktopState, PRELOAD_SCRIPT};
+use bridge::{BootState, DesktopState, PRELOAD_SCRIPT};
 use kompile_harness_supervisor::{resolve_kompile_home, DesktopConfig};
 use std::sync::Mutex;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -45,10 +45,17 @@ fn route_deep_link(app: &AppHandle, raw_url: &str) {
 fn bootstrap_harness_async(app: AppHandle) {
     std::thread::spawn(move || {
         let state = app.state::<DesktopState>();
+        let home_str = state.current_kompile_home().display().to_string();
+        state.set_boot_starting(
+            "Starting Kompile CLI Web Harness…",
+            "Tauri v2 Desktop Wrapper",
+        );
         if let Some(win) = app.get_webview_window("main") {
-            let _ = win.eval(
-                "window.__KOMPILE_SPLASH__?.setStatus('Starting Kompile CLI Web Harness…', 'Tauri v2 Desktop Wrapper');",
-            );
+            if let Ok(escaped_home) = serde_json::to_string(&home_str) {
+                let _ = win.eval(&format!(
+                    "window.__KOMPILE_SPLASH__?.setStatus('Starting Kompile CLI Web Harness…', 'Tauri v2 Desktop Wrapper', {escaped_home});"
+                ));
+            }
         }
         match state.start_or_restart() {
             Ok(status) => {
@@ -59,9 +66,14 @@ fn bootstrap_harness_async(app: AppHandle) {
                 }
             }
             Err(err) => {
+                state.set_boot_error(&err);
                 if let Some(win) = app.get_webview_window("main") {
-                    if let Ok(escaped) = serde_json::to_string(&err) {
-                        let _ = win.eval(&format!("window.__KOMPILE_SPLASH__?.setError({escaped});"));
+                    if let (Ok(escaped), Ok(escaped_home)) =
+                        (serde_json::to_string(&err), serde_json::to_string(&home_str))
+                    {
+                        let _ = win.eval(&format!(
+                            "window.__KOMPILE_SPLASH__?.setError({escaped}, {escaped_home});"
+                        ));
                     }
                 }
             }
@@ -105,6 +117,8 @@ fn main() {
             bridge::kompile_open_companion_window,
             bridge::kompile_notify,
             bridge::kompile_get_harness_info,
+            bridge::kompile_get_boot_state,
+            bridge::kompile_set_kompile_home,
             bridge::kompile_restart_harness,
         ])
         .setup(move |app| {
@@ -122,11 +136,20 @@ fn main() {
                         .filter(|dir| dir.is_dir())
                 });
 
+            let initial_boot = BootState {
+                phase: "starting".to_string(),
+                status: "Checking for a running Kompile Web Harness…".to_string(),
+                subtitle: "Tauri v2 Desktop Wrapper".to_string(),
+                error: None,
+                kompile_home: kompile_home.display().to_string(),
+            };
+
             app.manage(DesktopState {
-                kompile_home,
+                kompile_home: Mutex::new(kompile_home),
                 bundled_harness_dir,
-                config,
+                config: Mutex::new(config),
                 harness: Mutex::new(None),
+                boot_state: Mutex::new(initial_boot),
             });
 
             // Build main window with initialization_script so window.__KOMPILE_DESKTOP__ is injected

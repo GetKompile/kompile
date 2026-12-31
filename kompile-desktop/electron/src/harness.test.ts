@@ -15,11 +15,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
 import {
+  cliWebCommandArgs,
   discoverRegisteredWebUrls,
   extractLocalUrlFromLog,
   loadDesktopConfig,
   ManagedHarness,
-  resolveLaunchCandidates
+  resolveLaunchCandidates,
+  saveKompileHomeOverride
 } from './harness';
 
 function mkTempDir(): string {
@@ -71,6 +73,47 @@ test('bundled and existing modes strictly scope candidates', () => {
   assert.equal(existingOnly.length, 0);
 });
 
+test('standard install prefers direct JAR with runtime Java before cli-web fallback', () => {
+  const home = mkTempDir();
+  const javaName = process.platform === 'win32' ? 'java.exe' : 'java';
+  makeExec(path.join(home, 'bin', 'kompile'));
+  makeExec(path.join(home, 'runtime', 'bin', javaName));
+  fs.mkdirSync(path.join(home, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'lib', 'kompile-chat-harness.jar'), 'stub');
+
+  const candidates = resolveLaunchCandidates('existing', home, null, { PATH: '' });
+  assert.ok(candidates.length >= 2);
+  assert.equal(candidates[0].kind, 'jar');
+  assert.equal(candidates[0].mode, 'existing');
+  if (candidates[0].kind === 'jar') {
+    assert.ok(candidates[0].jarPath.endsWith('kompile-chat-harness.jar'));
+    assert.ok(candidates[0].cliBinary);
+  }
+  assert.equal(candidates[1].kind, 'cli-web');
+});
+
+test('discovers component JAR installed under components directory', () => {
+  const home = mkTempDir();
+  const javaName = process.platform === 'win32' ? 'java.exe' : 'java';
+  makeExec(path.join(home, 'runtime', 'bin', javaName));
+  const verDir = path.join(home, 'components', 'kompile-app-chat-harness', '0.1.0-rc.3');
+  fs.mkdirSync(verDir, { recursive: true });
+  fs.writeFileSync(path.join(verDir, 'kompile-app-chat-harness-0.1.0-rc.3.jar'), 'stub');
+
+  const candidates = resolveLaunchCandidates('existing', home, null, { PATH: '' });
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].kind, 'jar');
+});
+
+test('cliWebCommandArgs never passes unsupported --web-host flag', () => {
+  const dir = mkTempDir();
+  const args = cliWebCommandArgs(dir);
+  assert.ok(args.includes('chat'));
+  assert.ok(args.includes('--web'));
+  assert.ok(args.includes('--web-port'));
+  assert.ok(!args.some((a) => a.includes('--web-host')));
+});
+
 test('loadDesktopConfig merges file defaults with CLI flags', () => {
   const home = mkTempDir();
   fs.writeFileSync(
@@ -88,13 +131,22 @@ test('loadDesktopConfig merges file defaults with CLI flags', () => {
   assert.equal(cfg.explicitUrl, 'http://127.0.0.1:9090');
 });
 
-test('discoverRegisteredWebUrls sorts newest chat-harness instance first', () => {
+test('discoverRegisteredWebUrls sorts newest chat-harness instance first and deduplicates', () => {
   const home = mkTempDir();
   const instDir = path.join(home, 'instances');
   fs.mkdirSync(instDir, { recursive: true });
   fs.writeFileSync(
     path.join(instDir, 'chat-harness-8081-1.json'),
     JSON.stringify({ type: 'chat-harness', port: 8081, pid: 1, startedAt: '2026-12-30T01:00:00Z' })
+  );
+  fs.writeFileSync(
+    path.join(instDir, 'kompile-app-chat-8081-4.json'),
+    JSON.stringify({
+      type: 'kompile-app-chat',
+      port: 8081,
+      pid: 4,
+      startedAt: '2026-12-30T01:30:00Z'
+    })
   );
   fs.writeFileSync(
     path.join(instDir, 'chat-harness-9081-2.json'),
@@ -109,9 +161,10 @@ test('discoverRegisteredWebUrls sorts newest chat-harness instance first', () =>
   assert.equal(urls.length, 2);
   assert.equal(urls[0].url, 'http://127.0.0.1:9081');
   assert.equal(urls[1].url, 'http://127.0.0.1:8081');
+  assert.equal(urls[1].pid, 4);
 });
 
-test('ManagedHarness attaches to a live registered local server without spawning', async () => {
+test('ManagedHarness attaches to a live localhost registered IPv4 server without spawning', async () => {
   const server = http.createServer((req, res) => {
     if (req.url === '/api/setup/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -134,6 +187,7 @@ test('ManagedHarness attaches to a live registered local server without spawning
       type: 'chat-harness',
       port: addr.port,
       pid: 42,
+      url: `http://localhost:${addr.port}`,
       startedAt: '2026-12-30T04:00:00Z'
     })
   );
@@ -155,9 +209,24 @@ test('ManagedHarness attaches to a live registered local server without spawning
   }
 });
 
-test('extractLocalUrlFromLog returns latest loopback URL', () => {
+test('extractLocalUrlFromLog returns latest explicit URL or Spring Boot Tomcat port', () => {
   const dir = mkTempDir();
-  const log = path.join(dir, 'launch.log');
-  fs.writeFileSync(log, 'Booting...\nWeb Harness ready at http://127.0.0.1:41523/#/chat\n');
-  assert.equal(extractLocalUrlFromLog(log), 'http://127.0.0.1:41523');
+  const log1 = path.join(dir, 'launch1.log');
+  fs.writeFileSync(log1, 'Booting...\nWeb Harness ready at http://127.0.0.1:41523/#/chat\n');
+  assert.equal(extractLocalUrlFromLog(log1), 'http://127.0.0.1:41523');
+
+  const log2 = path.join(dir, 'launch2.log');
+  fs.writeFileSync(
+    log2,
+    "2026-12-31T13:24:19.207+09:00 INFO o.s.b.w.embedded.tomcat.TomcatWebServer : Tomcat started on port 34379 (http) with context path ''\n"
+  );
+  assert.equal(extractLocalUrlFromLog(log2), 'http://127.0.0.1:34379');
+});
+
+test('saveKompileHomeOverride persists custom .kompile path in desktop-config.json', () => {
+  const cfgDir = mkTempDir();
+  const custom = mkTempDir();
+  saveKompileHomeOverride(cfgDir, custom);
+  const loaded = loadDesktopConfig(cfgDir, [], {});
+  assert.equal(loaded.kompileHome, path.resolve(custom));
 });

@@ -30,7 +30,7 @@
       user-select: none;
     }
     .card {
-      width: min(460px, 92vw);
+      width: min(500px, 92vw);
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 14px;
@@ -68,6 +68,19 @@
       font-size: 12.5px;
       color: var(--muted);
     }
+    .home-pill {
+      display: none;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 6px;
+      padding: 6px 10px;
+      word-break: break-all;
+      user-select: text;
+    }
+    .home-pill.visible { display: block; }
     .status-row {
       display: flex;
       align-items: center;
@@ -106,7 +119,7 @@
       color: #ffb4ae;
       white-space: pre-wrap;
       word-break: break-word;
-      max-height: 150px;
+      max-height: 170px;
       overflow-y: auto;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
@@ -157,6 +170,8 @@
       </div>
     </div>
 
+    <div class="home-pill" id="home-pill"></div>
+
     <div class="status-row" id="status-row">
       <span class="spinner" id="spinner" aria-hidden="true"></span>
       <span id="status-text">Checking for a running Kompile Web Harness…</span>
@@ -165,41 +180,70 @@
     <section class="error-box" id="error-box" role="alert">
       <p class="error-text" id="error-text"></p>
       <p class="hint">
-        Install or update the Kompile CLI harness with
-        <code>curl -fsSL https://getkompile.github.io/kompile/install.sh | sh</code>
-        (or on Windows PowerShell: <code>irm https://getkompile.github.io/kompile/install.ps1 | iex</code>),
-        or start an existing instance with <code>kompile chat --web</code>.
+        Already have a <code>.kompile</code> directory elsewhere? Click <strong>Choose .kompile Folder</strong>.
+        Otherwise install or update the CLI harness with
+        <code>curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash</code>
+        (Windows PowerShell: <code>irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex</code>),
+        or start an instance with <code>kompile chat --web</code>.
       </p>
       <div class="actions">
         <button type="button" class="primary" id="retry-btn">Retry</button>
-        <button type="button" id="docs-btn">Install Guide</button>
+        <button type="button" id="pick-home-btn">Choose .kompile Folder</button>
+        <button type="button" id="docs-btn">Desktop Docs</button>
       </div>
     </section>
   </main>
 
   <script>
+    function setKompileHomeLabel(homePath) {
+      const pill = document.getElementById('home-pill');
+      if (!pill) return;
+      if (homePath && String(homePath).trim()) {
+        pill.textContent = 'KOMPILE_HOME: ' + homePath;
+        pill.classList.add('visible');
+      }
+    }
+
     window.__KOMPILE_SPLASH__ = {
-      setStatus(message, subtitle) {
+      setStatus(message, subtitle, kompileHome) {
         const statusEl = document.getElementById('status-text');
         const subEl = document.getElementById('shell-subtitle');
         const errBox = document.getElementById('error-box');
         const spinner = document.getElementById('spinner');
         if (statusEl && message) statusEl.textContent = message;
         if (subEl && subtitle) subEl.textContent = subtitle;
+        if (kompileHome) setKompileHomeLabel(kompileHome);
         if (errBox) errBox.classList.remove('visible');
         if (spinner) spinner.style.display = 'inline-block';
       },
-      setError(message) {
+      setError(message, kompileHome) {
         const statusEl = document.getElementById('status-text');
         const errBox = document.getElementById('error-box');
         const errText = document.getElementById('error-text');
         const spinner = document.getElementById('spinner');
         if (statusEl) statusEl.textContent = 'Could not connect to Kompile Harness';
+        if (kompileHome) setKompileHomeLabel(kompileHome);
         if (errText) errText.textContent = message || 'Unknown startup error.';
         if (errBox) errBox.classList.add('visible');
         if (spinner) spinner.style.display = 'none';
       }
     };
+
+    function syncBootState() {
+      const bridge = window.__KOMPILE_DESKTOP__;
+      if (!bridge || typeof bridge.getBootState !== 'function') return;
+      bridge.getBootState().then((state) => {
+        if (!state) return;
+        if (state.kompileHome) setKompileHomeLabel(state.kompileHome);
+        if (state.phase === 'error') {
+          window.__KOMPILE_SPLASH__.setError(state.error || 'Unknown startup error.', state.kompileHome);
+        } else if (state.phase === 'starting') {
+          window.__KOMPILE_SPLASH__.setStatus(state.status, state.subtitle, state.kompileHome);
+        }
+      }).catch(() => {});
+    }
+
+    syncBootState();
 
     document.getElementById('retry-btn')?.addEventListener('click', () => {
       window.__KOMPILE_SPLASH__.setStatus('Retrying Kompile Harness startup…');
@@ -208,8 +252,21 @@
       });
     });
 
+    document.getElementById('pick-home-btn')?.addEventListener('click', async () => {
+      const bridge = window.__KOMPILE_DESKTOP__;
+      if (!bridge?.pickDirectory || !bridge?.setKompileHome) return;
+      try {
+        const selected = await bridge.pickDirectory({ title: 'Select your existing .kompile folder' });
+        if (!selected) return;
+        window.__KOMPILE_SPLASH__.setStatus('Connecting to selected Kompile folder…', undefined, selected);
+        await bridge.setKompileHome(selected);
+      } catch (err) {
+        window.__KOMPILE_SPLASH__.setError(String(err));
+      }
+    });
+
     document.getElementById('docs-btn')?.addEventListener('click', () => {
-      const url = 'https://getkompile.github.io/kompile/getting-started/install';
+      const url = 'https://docs.getkompile.com/getting-started/desktop-apps';
       if (window.__KOMPILE_DESKTOP__?.openExternal) {
         window.__KOMPILE_DESKTOP__.openExternal(url);
       } else {

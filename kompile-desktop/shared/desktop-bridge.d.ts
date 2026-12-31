@@ -32,6 +32,14 @@ export interface DesktopHarnessInfo {
   harnessSource: 'auto' | 'existing' | 'bundled';
 }
 
+export interface DesktopBootState {
+  phase: 'starting' | 'ready' | 'error';
+  status: string;
+  subtitle: string;
+  error?: string | null;
+  kompileHome: string;
+}
+
 export interface DesktopPickDirectoryOptions {
   title?: string;
   defaultPath?: string;
@@ -64,6 +72,12 @@ export interface KompileDesktopBridge {
 
   /** Restarts a desktop-owned harness process (or reconnects if attached externally). */
   restartHarness(): Promise<DesktopHarnessInfo>;
+
+  /** Returns the current startup/splash state so splash.html never misses fast boot errors. */
+  getBootState?(): Promise<DesktopBootState>;
+
+  /** Points the desktop shell at an existing `.kompile` directory, persists it, and reconnects. */
+  setKompileHome?(dir: string): Promise<DesktopHarnessInfo>;
 }
 
 declare global {

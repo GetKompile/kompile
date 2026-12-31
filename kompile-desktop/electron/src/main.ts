@@ -24,11 +24,13 @@ import {
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  defaultKompileHome,
   DesktopConfig,
   HarnessStatus,
   loadDesktopConfig,
   ManagedHarness,
-  resolveKompileHome
+  resolveKompileHome,
+  saveKompileHomeOverride
 } from './harness';
 
 // Enable WebGPU reliably across Linux (Vulkan), macOS (Metal), and Windows (D3D12).
@@ -43,8 +45,24 @@ app.setName('Kompile');
 nativeTheme.themeSource = 'dark';
 
 const args = process.argv.slice(app.isPackaged ? 1 : 2);
-const kompileHome = resolveKompileHome(args);
-const config: DesktopConfig = loadDesktopConfig(kompileHome, args);
+let kompileHome = resolveKompileHome(args);
+let config: DesktopConfig = loadDesktopConfig(kompileHome, args);
+
+interface BootState {
+  phase: 'starting' | 'ready' | 'error';
+  status: string;
+  subtitle: string;
+  error: string | null;
+  kompileHome: string;
+}
+
+let bootState: BootState = {
+  phase: 'starting',
+  status: 'Checking for a running Kompile Web Harness…',
+  subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+  error: null,
+  kompileHome
+};
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -136,6 +154,23 @@ function createWindow(url: string, title = 'Kompile', isMain = false): BrowserWi
   return win;
 }
 
+function pushSplashState(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (bootState.phase === 'error') {
+    void mainWindow.webContents
+      .executeJavaScript(
+        `window.__KOMPILE_SPLASH__?.setError(${JSON.stringify(bootState.error || 'Unknown startup error.')}, ${JSON.stringify(bootState.kompileHome)});`
+      )
+      .catch(() => undefined);
+  } else if (bootState.phase === 'starting') {
+    void mainWindow.webContents
+      .executeJavaScript(
+        `window.__KOMPILE_SPLASH__?.setStatus(${JSON.stringify(bootState.status)}, ${JSON.stringify(bootState.subtitle)}, ${JSON.stringify(bootState.kompileHome)});`
+      )
+      .catch(() => undefined);
+  }
+}
+
 async function startOrRestartHarness(): Promise<HarnessStatus> {
   if (managedHarness) {
     await managedHarness.shutdown();
@@ -146,19 +181,27 @@ async function startOrRestartHarness(): Promise<HarnessStatus> {
     kompileHome,
     bundledHarnessDir: bundledHarnessDir(),
     config,
-    startupTimeoutMs: 30_000
+    startupTimeoutMs: 60_000
   });
+  bootState = {
+    phase: 'ready',
+    status: 'Connected',
+    subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+    error: null,
+    kompileHome
+  };
   return managedHarness.status;
 }
 
 async function bootstrapHarness(): Promise<void> {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    void mainWindow.webContents
-      .executeJavaScript(
-        `window.__KOMPILE_SPLASH__?.setStatus('Starting Kompile CLI Web Harness…', 'Thin Chromium Shell (WebGPU Enabled)');`
-      )
-      .catch(() => undefined);
-  }
+  bootState = {
+    phase: 'starting',
+    status: 'Starting Kompile CLI Web Harness…',
+    subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+    error: null,
+    kompileHome
+  };
+  pushSplashState();
   try {
     const status = await startOrRestartHarness();
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -166,11 +209,14 @@ async function bootstrapHarness(): Promise<void> {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      void mainWindow.webContents
-        .executeJavaScript(`window.__KOMPILE_SPLASH__?.setError(${JSON.stringify(msg)});`)
-        .catch(() => undefined);
-    }
+    bootState = {
+      phase: 'error',
+      status: 'Could not connect to Kompile Harness',
+      subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+      error: msg,
+      kompileHome
+    };
+    pushSplashState();
   }
 }
 
@@ -237,12 +283,75 @@ function registerIpcHandlers(): void {
     return managedHarness.status;
   });
 
-  ipcMain.handle('kompile:restart-harness', async () => {
-    const status = await startOrRestartHarness();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      await mainWindow.loadURL(status.url);
+  ipcMain.handle('kompile:get-boot-state', async () => bootState);
+
+  ipcMain.handle('kompile:set-kompile-home', async (_evt, dir: string) => {
+    const chosen = path.resolve((dir || '').trim());
+    if (!fs.existsSync(chosen) || !fs.statSync(chosen).isDirectory()) {
+      throw new Error(`Selected path is not a directory: ${chosen}`);
     }
-    return status;
+    kompileHome = chosen;
+    config = loadDesktopConfig(kompileHome, args);
+    try {
+      saveKompileHomeOverride(defaultKompileHome(), chosen);
+    } catch {
+      // Non-fatal if default home is not writable.
+    }
+    bootState = {
+      phase: 'starting',
+      status: 'Connecting to selected Kompile folder…',
+      subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+      error: null,
+      kompileHome
+    };
+    pushSplashState();
+    try {
+      const status = await startOrRestartHarness();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await mainWindow.loadURL(status.url);
+      }
+      return status;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      bootState = {
+        phase: 'error',
+        status: 'Could not connect to Kompile Harness',
+        subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+        error: msg,
+        kompileHome
+      };
+      pushSplashState();
+      throw err;
+    }
+  });
+
+  ipcMain.handle('kompile:restart-harness', async () => {
+    bootState = {
+      phase: 'starting',
+      status: 'Restarting Kompile CLI Web Harness…',
+      subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+      error: null,
+      kompileHome
+    };
+    pushSplashState();
+    try {
+      const status = await startOrRestartHarness();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await mainWindow.loadURL(status.url);
+      }
+      return status;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      bootState = {
+        phase: 'error',
+        status: 'Could not connect to Kompile Harness',
+        subtitle: 'Thin Chromium Shell (WebGPU Enabled)',
+        error: msg,
+        kompileHome
+      };
+      pushSplashState();
+      throw err;
+    }
   });
 }
 
@@ -296,6 +405,11 @@ if (!gotSingleInstanceLock) {
 
     const splashPath = resolveResourcePath('shared', 'splash.html');
     mainWindow = createWindow(splashPath, 'Kompile', true);
+    mainWindow.webContents.on('did-finish-load', () => {
+      if (bootState.phase !== 'ready') {
+        pushSplashState();
+      }
+    });
     mainWindow.on('close', (evt) => {
       if (!isQuitting && config.keepInTray) {
         evt.preventDefault();

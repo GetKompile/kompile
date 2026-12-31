@@ -44,6 +44,12 @@
       },
       restartHarness: function () {
         return invoke('kompile_restart_harness', {});
+      },
+      getBootState: function () {
+        return invoke('kompile_get_boot_state', {});
+      },
+      setKompileHome: function (dir) {
+        return invoke('kompile_set_kompile_home', { dir: String(dir || '') });
       }
     }),
     configurable: false,

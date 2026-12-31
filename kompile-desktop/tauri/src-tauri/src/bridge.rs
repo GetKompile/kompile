@@ -8,8 +8,10 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-use kompile_harness_supervisor::{DesktopConfig, HarnessStatus, ManagedHarness};
-use serde::Deserialize;
+use kompile_harness_supervisor::{
+    default_kompile_home, DesktopConfig, HarnessStatus, ManagedHarness,
+};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -23,15 +25,69 @@ pub const PRELOAD_SCRIPT: &str = include_str!("preload.js");
 pub const SHELL_VERSION: &str = env!("CARGO_PKG_VERSION");
 static COMPANION_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootState {
+    pub phase: String,
+    pub status: String,
+    pub subtitle: String,
+    pub error: Option<String>,
+    pub kompile_home: String,
+}
+
 pub struct DesktopState {
-    pub kompile_home: PathBuf,
+    pub kompile_home: Mutex<PathBuf>,
     pub bundled_harness_dir: Option<PathBuf>,
-    pub config: DesktopConfig,
+    pub config: Mutex<DesktopConfig>,
     pub harness: Mutex<Option<ManagedHarness>>,
+    pub boot_state: Mutex<BootState>,
 }
 
 impl DesktopState {
+    pub fn current_kompile_home(&self) -> PathBuf {
+        self.kompile_home
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_kompile_home())
+    }
+
+    pub fn set_boot_starting(&self, status: &str, subtitle: &str) {
+        let home_str = self.current_kompile_home().display().to_string();
+        if let Ok(mut b) = self.boot_state.lock() {
+            b.phase = "starting".to_string();
+            b.status = status.to_string();
+            b.subtitle = subtitle.to_string();
+            b.error = None;
+            b.kompile_home = home_str;
+        }
+    }
+
+    pub fn set_boot_ready(&self) {
+        let home_str = self.current_kompile_home().display().to_string();
+        if let Ok(mut b) = self.boot_state.lock() {
+            b.phase = "ready".to_string();
+            b.error = None;
+            b.kompile_home = home_str;
+        }
+    }
+
+    pub fn set_boot_error(&self, err: &str) {
+        let home_str = self.current_kompile_home().display().to_string();
+        if let Ok(mut b) = self.boot_state.lock() {
+            b.phase = "error".to_string();
+            b.error = Some(err.to_string());
+            b.kompile_home = home_str;
+        }
+    }
+
     pub fn start_or_restart(&self) -> Result<HarnessStatus, String> {
+        let kompile_home = self.current_kompile_home();
+        let config = self
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?
+            .clone();
+
         let mut guard = self
             .harness
             .lock()
@@ -42,13 +98,14 @@ impl DesktopState {
         let managed = ManagedHarness::start(
             "tauri",
             SHELL_VERSION,
-            self.kompile_home.clone(),
+            kompile_home,
             self.bundled_harness_dir.clone(),
-            self.config.clone(),
-            Duration::from_secs(30),
+            config,
+            Duration::from_secs(60),
         )?;
         let status = managed.status.clone();
         *guard = Some(managed);
+        self.set_boot_ready();
         Ok(status)
     }
 
@@ -92,7 +149,9 @@ pub async fn kompile_pick_directory(
         builder = builder.set_directory(PathBuf::from(default_path));
     }
     builder.pick_folder(move |picked| {
-        let resolved = picked.and_then(|fp| fp.into_path().ok()).map(|p| p.display().to_string());
+        let resolved = picked
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.display().to_string());
         let _ = tx.send(resolved);
     });
     rx.recv()
@@ -120,7 +179,6 @@ pub fn kompile_open_companion_window(
     let host = parsed.host_str().unwrap_or_default();
     let is_local = host == "127.0.0.1" || host == "localhost" || host == "::1";
     if !is_local {
-        // Non-local links open in the user's system browser rather than inside a privileged webview.
         return kompile_open_external(app, url);
     }
     let label = format!("companion-{}", COMPANION_SEQ.fetch_add(1, Ordering::Relaxed));
@@ -159,15 +217,70 @@ pub fn kompile_get_harness_info(state: State<'_, DesktopState>) -> Result<Harnes
 }
 
 #[tauri::command]
+pub fn kompile_get_boot_state(state: State<'_, DesktopState>) -> Result<BootState, String> {
+    let guard = state
+        .boot_state
+        .lock()
+        .map_err(|_| "boot state lock poisoned".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub async fn kompile_set_kompile_home(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    dir: String,
+) -> Result<HarnessStatus, String> {
+    let chosen = PathBuf::from(dir.trim());
+    if !chosen.is_dir() {
+        return Err(format!("Selected path is not a directory: {}", chosen.display()));
+    }
+    if let Ok(mut guard) = state.kompile_home.lock() {
+        *guard = chosen.clone();
+    }
+    let _ = DesktopConfig::save_kompile_home_override(&default_kompile_home(), &chosen);
+    state.set_boot_starting(
+        "Connecting to selected Kompile folder…",
+        "Tauri v2 Desktop Wrapper",
+    );
+    let result = state.start_or_restart();
+    match result {
+        Ok(status) => {
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(parsed) = url::Url::parse(&status.url) {
+                    let _ = main_win.navigate(parsed);
+                }
+            }
+            Ok(status)
+        }
+        Err(err) => {
+            state.set_boot_error(&err);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn kompile_restart_harness(
     app: AppHandle,
     state: State<'_, DesktopState>,
 ) -> Result<HarnessStatus, String> {
-    let status = state.start_or_restart()?;
-    if let Some(main_win) = app.get_webview_window("main") {
-        if let Ok(parsed) = url::Url::parse(&status.url) {
-            let _ = main_win.navigate(parsed);
+    state.set_boot_starting(
+        "Restarting Kompile CLI Web Harness…",
+        "Tauri v2 Desktop Wrapper",
+    );
+    match state.start_or_restart() {
+        Ok(status) => {
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(parsed) = url::Url::parse(&status.url) {
+                    let _ = main_win.navigate(parsed);
+                }
+            }
+            Ok(status)
+        }
+        Err(err) => {
+            state.set_boot_error(&err);
+            Err(err)
         }
     }
-    Ok(status)
 }
