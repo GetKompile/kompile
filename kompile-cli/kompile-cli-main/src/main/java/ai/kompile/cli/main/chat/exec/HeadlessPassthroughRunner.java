@@ -426,7 +426,10 @@ public final class HeadlessPassthroughRunner {
             String prompt = withMissedTurns(missed, command == null ? opts.prompt() : command.modelPrompt());
             SubprocessAgentRunner runner = runnerRef[0];
             if (runner == null) {
-                runner = factory.create(framework, cwd, config, opts.autoApproveTools());
+                // Headless passthrough has no interactive permission prompt channel (e.g. agy ACP
+                // auto-rejects session/request_permission when skipPermissions is false), so launch
+                // the native CLI non-interactively just like terminal passthrough and DirectLlmClient.
+                runner = factory.create(framework, cwd, config, true);
                 runner.setOutputConsumer(err::println);
                 runner.setExactResumeRequired(true);
                 runner.setLaunchOverrides(config.getModel(), config.getThinking());

@@ -235,7 +235,8 @@ class HeadlessPassthroughRunnerTest {
         var events = new ArrayList<HeadlessRunEvent>();
         var stubs = new ArrayList<Stub>();
         var runner = new HeadlessPassthroughRunner(directory.resolve("native"), (framework, cwd, config, skip) -> {
-            assertFalse(skip); Stub stub = new Stub(framework, cwd); stubs.add(stub); return stub;
+            assertTrue(skip, "headless passthrough has no interactive prompt channel and must enable skipPermissions");
+            Stub stub = new Stub(framework, cwd); stubs.add(stub); return stub;
         });
         assertEquals(0, runner.run(options(session, false, config("opencode"), events)).exitCode());
         assertEquals("native-id", runner.loadNativeId(session, directory, "opencode"));
@@ -811,5 +812,47 @@ class HeadlessPassthroughRunnerTest {
         assertEquals("recovered reply", turn2.text());
         assertEquals(3, prompts.size(), "subsequent turn must resume the recovered session directly");
         assertEquals("next turn", prompts.get(2));
+    }
+
+    @Test void agyWorkerEnablesSkipPermissionsEvenWhenAutoApproveOptionIsFalse() throws Exception {
+        var observedSkip = new ArrayList<Boolean>();
+        var runner = new HeadlessPassthroughRunner(directory.resolve("native"), (framework, cwd, cfg, skip) -> {
+            observedSkip.add(skip);
+            return new Stub(framework, cwd);
+        }, new ChatWorkspaceStore(directory.resolve("workspace.json")), routed -> null, (f, t, c) -> "agy-native-1");
+
+        String session = UUID.randomUUID().toString();
+        var inPipe = new java.io.PipedOutputStream();
+        var workerIn = new java.io.PipedInputStream(inPipe);
+        var outPipe = new java.io.PipedOutputStream();
+        var workerOut = new java.io.PipedInputStream(outPipe);
+        var errOut = new java.io.ByteArrayOutputStream();
+
+        HeadlessAgentRunner.Options baseOpts = new HeadlessAgentRunner.Options(
+                "", session, false, "agy", null, HeadlessAgentRunner.OutputMode.JSON,
+                directory, 10_000, null, null, null, null, config("agy"),
+                null, false, false, null, false);
+
+        var workerDone = java.util.concurrent.CompletableFuture.supplyAsync(() -> runner.runWorker(
+                baseOpts, workerIn,
+                new java.io.PrintStream(outPipe, true, java.nio.charset.StandardCharsets.UTF_8),
+                new java.io.PrintStream(errOut, true, java.nio.charset.StandardCharsets.UTF_8)));
+
+        var reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                workerOut, java.nio.charset.StandardCharsets.UTF_8));
+        assertNotNull(reader.readLine());
+
+        inPipe.write(("{\"version\":1,\"action\":\"turn\",\"rawInput\":\"run bash\",\"sessionId\":\"" + session + "\"}\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        for (String line; (line = reader.readLine()) != null; ) {
+            if (line.contains("\"type\":\"result\"")) break;
+        }
+        inPipe.write("{\"version\":1,\"action\":\"close\"}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        inPipe.close();
+        assertEquals(0, workerDone.get(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(List.of(true), observedSkip,
+                "agy passthrough worker must pass skipPermissions=true so ACP does not auto-reject mcp tools");
     }
 }
