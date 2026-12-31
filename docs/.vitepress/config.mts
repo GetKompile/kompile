@@ -209,6 +209,7 @@ export default defineConfig({
           { text: '← Home', link: '/' },
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Gradual Onboarding (Chat → Kourier → Graphs)', link: '/getting-started/gradual-onboarding' },
+          { text: 'Multiplayer (Shared Context & Peer Dispatch)', link: '/concepts/multiplayer' },
           { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
           { text: 'Small Model + Graph Decision Support', link: '/getting-started/small-model-local-reasoning' },
           { text: 'Hybrid Reasoning', link: '/concepts/hybrid-reasoning' },
@@ -316,6 +317,7 @@ export default defineConfig({
               { text: 'Subagents', link: '/concepts/subagents' },
               { text: 'Edit Coordinator & Message Bus', link: '/concepts/edit-coordinator-message-bus' },
               { text: 'Monitors & Reactive Wake-Ups', link: '/concepts/monitors' },
+              { text: 'Multiplayer (Shared Context & Peer Dispatch)', link: '/concepts/multiplayer' },
               { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
               { text: 'Integrations (Workspace, Obsidian & ERP)', link: '/concepts/integrations' },
               { text: 'Import, Resume & Vendor Switching', link: '/concepts/import-and-resume' }

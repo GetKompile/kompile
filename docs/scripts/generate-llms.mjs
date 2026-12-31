@@ -29,6 +29,7 @@ const curatedSections = [
     heading: 'Harness, Coding Workbench, Guardrails & Peers',
     pages: [
       { file: 'concepts/harness.md', url: '/concepts/harness', title: 'Harness Overview', summary: 'CLI, Web Harness (:8081), Enforcer, Judge, subagent budgets, and peer sync.' },
+      { file: 'concepts/multiplayer.md', url: '/concepts/multiplayer', title: 'Multiplayer (Shared Context, Peer Queries & Owner Task Dispatch)', summary: 'How paired Kompile peers share context without copying files (federated search/read, chat/log browsing), coordinate live via Kourier (:8085) and agent mailboxes, and dispatch tasks directly to owners/machines (task(peer=..., project_dir=...), PeerTaskScheduler, opt-in listener flags).' },
       { file: 'concepts/computer-use.md', url: '/concepts/computer-use', title: 'Computer Use (Desktop, Browser & Phone)', summary: 'Permission-gated desktop, browser, Android phone, and paired remote PC control with live Web viewing, standardized v1 replays, and built-in grounding & safety evals.' },
       { file: 'coding/README.md', url: '/coding/', title: 'Coding Tools (:8084)', summary: 'Dedicated PR/diff, staged-draft, Code Index, and Test Milestone review UI.' },
       { file: 'concepts/memory-layer-for-other-harnesses.md', url: '/concepts/memory-layer-for-other-harnesses', title: 'Peer-Synced Recall & Local Search', summary: 'Local hybrid recall synced across machines over pinned mTLS or S3/R2.' },

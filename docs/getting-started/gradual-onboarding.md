@@ -220,7 +220,7 @@ Pair two machines directly over LAN or Tailscale (pinned mutual TLS, zero centra
 
 Now every harness on your laptop can search remote memories and transcripts (`include_peers=true`), lease local models from your GPU box, and let **Kourier (`:8085`)** watch active/blocked sessions across all paired devices.
 
-*(Deep dive: **[Connecting Peers & Remote Storage Walkthrough](./peer-walkthroughs.md)** · **[Peers & Sources](../concepts/peers-and-sources.md)**)*
+*(Deep dive: **[Multiplayer Overview (Shared Context & Peer Task Dispatch)](../concepts/multiplayer.md)** · **[Connecting Peers & Remote Storage Walkthrough](./peer-walkthroughs.md)** · **[Peers & Sources](../concepts/peers-and-sources.md)**)*
 
 ---
 
