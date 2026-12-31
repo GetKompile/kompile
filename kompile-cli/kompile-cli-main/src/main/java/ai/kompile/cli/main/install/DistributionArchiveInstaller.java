@@ -1636,8 +1636,8 @@ public final class DistributionArchiveInstaller {
             Files.copy(savedMcpConfig, mcpConfig, StandardCopyOption.REPLACE_EXISTING);
         }
 
+        Path overlayDistInfo = installRoot.resolve("." + variant + "-dist-info.json");
         if (savedDistInfo != null) {
-            Path overlayDistInfo = installRoot.resolve("." + variant + "-dist-info.json");
             if (Files.isRegularFile(baseDistInfo)) {
                 Files.copy(baseDistInfo, overlayDistInfo, StandardCopyOption.REPLACE_EXISTING);
             }
@@ -1649,10 +1649,12 @@ public final class DistributionArchiveInstaller {
                 Files.copy(savedVariant, baseVariant, StandardCopyOption.REPLACE_EXISTING);
             }
             mergeOverlayMetadataIntoBase(baseDistInfo, overlayDistInfo, variant);
+        } else if (Files.isRegularFile(baseDistInfo)) {
+            Files.move(baseDistInfo, overlayDistInfo, StandardCopyOption.REPLACE_EXISTING);
         }
 
+        Path overlayManifest = installRoot.resolve("." + variant + "-manifest.sha256");
         if (savedManifest != null) {
-            Path overlayManifest = installRoot.resolve("." + variant + "-manifest.sha256");
             if (Files.isRegularFile(baseManifest)) {
                 Files.copy(baseManifest, overlayManifest, StandardCopyOption.REPLACE_EXISTING);
             }
@@ -1660,6 +1662,8 @@ public final class DistributionArchiveInstaller {
             if (Files.isRegularFile(baseDistInfo)) {
                 refreshManifestDigestForPath(baseManifest, ".dist-info.json", sha256File(baseDistInfo));
             }
+        } else if (Files.isRegularFile(baseManifest)) {
+            Files.move(baseManifest, overlayManifest, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

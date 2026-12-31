@@ -82,6 +82,38 @@ class UpdateCommandTest {
     }
 
     @Test
+    void recoversBaseCliHarnessWhenCompanionOverlayClobberedDistInfoJson(@TempDir Path tempDir) throws Exception {
+        Files.createDirectories(tempDir.resolve("lib"));
+        Files.writeString(tempDir.resolve("lib/kompile-chat-harness.jar"), "harness");
+        Files.writeString(tempDir.resolve("lib/kompile-local-runtime.jar"), "runtime");
+        // Simulate an older Windows install.ps1 -Variant local-runtime overwriting .dist-info.json.
+        Files.writeString(tempDir.resolve(".dist-info.json"), """
+                {
+                  "version": "0.1.0-rc.3",
+                  "variant": "local-runtime",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "cuda-12.9",
+                  "distributionClassifier": "local-runtime-windows-x86_64-cuda-12.9"
+                }
+                """);
+
+        UpdateCommand.InstalledDistribution base = UpdateCommand.readInstalledDistribution(
+                tempDir, "windows-x86_64", JsonUtils.standardMapper());
+        assertEquals("cli-harness", base.variant());
+        assertEquals("windows-x86_64", base.platform());
+        assertEquals("none", base.backendProfile());
+        assertEquals("cli-harness-windows-x86_64", base.distributionClassifier());
+        assertTrue(Files.isRegularFile(tempDir.resolve(".local-runtime-dist-info.json")),
+                "clobbered overlay metadata must be preserved as .local-runtime-dist-info.json");
+
+        List<UpdateCommand.InstalledDistribution> overlays = UpdateCommand.readInstalledOverlays(
+                tempDir, "windows-x86_64", JsonUtils.standardMapper());
+        assertEquals(1, overlays.size());
+        assertEquals("local-runtime", overlays.get(0).variant());
+        assertEquals("cuda-12.9", overlays.get(0).backendProfile());
+    }
+
+    @Test
     void readsAuthoritativeDistributionMetadata(@TempDir Path tempDir) throws Exception {
         writeMetadata(tempDir, "1.2.3", "cuda", "linux-x86_64",
                 "cuda-12.9", "cuda-linux-x86_64-cuda-12.9");

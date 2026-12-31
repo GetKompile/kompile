@@ -356,8 +356,26 @@ try {
     }
 
     # Copy payload files into installDir, preserving pre-existing state-owned files.
+    # For companion overlays, route .dist-info.json and manifest.sha256 to overlay-scoped files
+    # and never overwrite the base CLI's .dist-info.json, manifest.sha256, .version, or .variant.
     Get-ChildItem -LiteralPath $payloadRoot -Recurse -File | ForEach-Object {
         $rel = $_.FullName.Substring($payloadRoot.Length).TrimStart('\', '/')
+        $relNorm = $rel.Replace('\', '/')
+        if ($isOverlay) {
+            if ($relNorm -eq ".dist-info.json") {
+                $overlayInfoDest = Join-Path $installDir ".$resolvedVariant-dist-info.json"
+                Copy-Item -LiteralPath $_.FullName -Destination $overlayInfoDest -Force
+                return
+            }
+            if ($relNorm -eq "manifest.sha256") {
+                $overlayManifestDest = Join-Path $installDir ".$resolvedVariant-manifest.sha256"
+                Copy-Item -LiteralPath $_.FullName -Destination $overlayManifestDest -Force
+                return
+            }
+            if ($relNorm -eq ".version" -or $relNorm -eq ".variant") {
+                return
+            }
+        }
         $dest = Join-Path $installDir $rel
         if ((Test-IsStateOwned $rel) -and (Test-Path -LiteralPath $dest)) {
             return
@@ -367,6 +385,55 @@ try {
             New-Item -ItemType Directory -Force -Path $parent | Out-Null
         }
         Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+    }
+
+    if ($isOverlay) {
+        $baseDistInfo = Join-Path $installDir ".dist-info.json"
+        $overlayDistInfo = Join-Path $installDir ".$resolvedVariant-dist-info.json"
+        if ((Test-Path -LiteralPath $baseDistInfo -PathType Leaf) -and (Test-Path -LiteralPath $overlayDistInfo -PathType Leaf)) {
+            try {
+                $baseObj = Get-Content -LiteralPath $baseDistInfo -Raw | ConvertFrom-Json
+                $ovObj = Get-Content -LiteralPath $overlayDistInfo -Raw | ConvertFrom-Json
+                if ($resolvedVariant -eq "local-runtime" -and -not [string]::IsNullOrWhiteSpace($ovObj.backendProfile) -and $ovObj.backendProfile -ne "none") {
+                    if ($null -eq $baseObj.PSObject.Properties["localRuntimeBackendProfile"]) {
+                        $baseObj | Add-Member -NotePropertyName "localRuntimeBackendProfile" -NotePropertyValue $ovObj.backendProfile
+                    }
+                    else {
+                        $baseObj.localRuntimeBackendProfile = $ovObj.backendProfile
+                    }
+                }
+                if ($null -ne $ovObj.components) {
+                    if ($null -eq $baseObj.PSObject.Properties["components"] -or $null -eq $baseObj.components) {
+                        $baseObj | Add-Member -NotePropertyName "components" -NotePropertyValue ([pscustomobject]@{})
+                    }
+                    foreach ($prop in $ovObj.components.PSObject.Properties) {
+                        if ($null -ne $prop.Value -and $prop.Value.present -eq $true) {
+                            if ($null -eq $baseObj.components.PSObject.Properties[$prop.Name]) {
+                                $baseObj.components | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value
+                            }
+                            else {
+                                $baseObj.components.$($prop.Name) = $prop.Value
+                            }
+                        }
+                    }
+                }
+                ($baseObj | ConvertTo-Json -Depth 10) | Set-Content -LiteralPath $baseDistInfo -Encoding UTF8
+                $baseManifest = Join-Path $installDir "manifest.sha256"
+                if (Test-Path -LiteralPath $baseManifest -PathType Leaf) {
+                    $newDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $baseDistInfo).Hash.ToLowerInvariant()
+                    $updatedLines = Get-Content -LiteralPath $baseManifest | ForEach-Object {
+                        if ($_ -match '^([0-9a-fA-F]+)\s\s\.dist-info\.json$') {
+                            "$newDigest  .dist-info.json"
+                        }
+                        else {
+                            $_
+                        }
+                    }
+                    Set-Content -LiteralPath $baseManifest -Value $updatedLines -Encoding UTF8
+                }
+            }
+            catch { }
+        }
     }
 
     # Standard kompile home subdirectories

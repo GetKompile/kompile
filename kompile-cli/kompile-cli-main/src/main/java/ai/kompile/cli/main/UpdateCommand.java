@@ -861,6 +861,11 @@ public final class UpdateCommand implements Callable<Integer> {
                         + " declares unexpected variant: " + variant);
             }
         } else if (!SUPPORTED_VARIANTS.contains(variant)) {
+            InstalledDistribution recovered = recoverClobberedBaseDistribution(
+                    resolvedRoot, metadata, version, variant, currentPlatform);
+            if (recovered != null) {
+                return recovered;
+            }
             throw new IllegalArgumentException("unsupported installed variant: " + variant);
         }
         boolean platformNeutral = "any".equals(installedPlatform) || "noarch".equals(installedPlatform);
@@ -888,6 +893,61 @@ public final class UpdateCommand implements Callable<Integer> {
 
         return new InstalledDistribution(resolvedRoot, normalizeVersion(version), variant, installedPlatform,
                 backendProfile, classifier);
+    }
+
+    /**
+     * Self-heals installations where a companion overlay (e.g. {@code local-runtime} installed by an
+     * earlier Windows {@code install.ps1}) overwrote {@code .dist-info.json}. Preserves the overlay
+     * metadata under {@code .<overlay>-dist-info.json} so companion updates continue working, and
+     * infers the actual base distribution variant from the installed binaries/JARs.
+     */
+    private static InstalledDistribution recoverClobberedBaseDistribution(
+            Path resolvedRoot,
+            Path metadata,
+            String version,
+            String clobberingVariant,
+            String currentPlatform) {
+        if (!COMPANION_OVERLAY_VARIANT_SET.contains(clobberingVariant)) {
+            return null;
+        }
+        String inferredVariant = inferBaseVariantFromInstalledFiles(resolvedRoot);
+        if (inferredVariant == null) {
+            return null;
+        }
+        Path overlayDistInfo = resolvedRoot.resolve("." + clobberingVariant + "-dist-info.json");
+        if (!Files.isRegularFile(overlayDistInfo)) {
+            try {
+                Files.copy(metadata, overlayDistInfo, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException ignored) {
+                // Best effort preservation; base update still proceeds safely.
+            }
+        }
+        String normalizedVersion = normalizeVersion(version);
+        String classifier = inferredVariant + "-" + currentPlatform;
+        return new InstalledDistribution(
+                resolvedRoot, normalizedVersion, inferredVariant, currentPlatform, "none", classifier);
+    }
+
+    private static String inferBaseVariantFromInstalledFiles(Path root) {
+        if (Files.isRegularFile(root.resolve("lib").resolve("kompile-server.jar"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile-server"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile-server.exe"))) {
+            return "full";
+        }
+        if (Files.isRegularFile(root.resolve("lib").resolve("kompile-chat-harness.jar"))
+                || Files.isRegularFile(root.resolve("lib").resolve("kompile-cli-harness.jar"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile-chat-harness"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile-chat-harness.cmd"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile-chat-harness.exe"))) {
+            return "cli-harness";
+        }
+        if (Files.isRegularFile(root.resolve("lib").resolve("kompile-cli.jar"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile.cmd"))
+                || Files.isRegularFile(root.resolve("bin").resolve("kompile.exe"))) {
+            return "cli-only";
+        }
+        return null;
     }
 
     private static String requiredToken(JsonNode json, String field) {
