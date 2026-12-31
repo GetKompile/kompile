@@ -289,6 +289,16 @@ docker run --rm -it \
 
 For ready-to-run **Docker Compose** stacks covering **NVIDIA CUDA (`cuda-12.9` / `cuda-13.1`)**, **AMD ROCm/ZLUDA (`zluda-rocm-7.2.4` / `zluda-rocm-10.0.0`)**, **Vulkan GPUs**, **hardware-optimized presets (NVIDIA DGX Spark GB10, AMD Strix Halo `gfx1151`, RTX 5090/4090)**, **CPU `local-runtime`**, **multi-peer federated meshes (`compose.multi-peer.yml`)**, and **all Kompile sub-applications (`:8081` Web Chat, `:8082` Crawl Manager, `:8083` Contextual Intelligence, `:8084` Coding Tools, `:8090` Model Staging, optional `:8080` Admin)**, see **[Docker, GPU Compose & Mobile Phone Harnesses](./docker.md)** and [`deploy/docker-compose/`](https://github.com/GetKompile/kompile/tree/main/deploy/docker-compose).
 
+## Desktop Apps (macOS, Windows & Linux)
+
+If you prefer a native desktop window with a system tray icon, global shortcut (`Cmd/Ctrl+Shift+K`), native OS folder picker, and companion app windows — without duplicating any agent logic — Kompile publishes minimal wrappers around the Web Harness on **[GitHub Releases](https://github.com/GetKompile/kompile/releases)**:
+
+- **Tauri v2 (`tauri`, recommended default):** Uses the OS WebView (`WKWebView` / `WebView2` / `WebKitGTK`) — **2.3–3.9 MB** thin installers (`.dmg`, `.exe`, `.msi`, `.deb`, `.AppImage`) and lowest memory footprint.
+- **Thin Electron (`electron`, WebGPU parity):** Bundles Chromium with WebGPU + Linux Vulkan flags enabled out of the box for running the in-app **Browser WebGPU Runner** (`/models`) on Linux.
+- **Both `thin` (existing `~/.kompile`) and `bundled` (standalone with sidecar `cli-harness-any`)** flavors are published for every platform.
+
+See **[Desktop Apps (Tauri v2 & Thin Electron)](./desktop-apps.md)** for the full version comparison, direct downloads, SHA-256 verification, and `~/.kompile/desktop-config.json` options.
+
 ## Mobile Phone Harnesses (Android & iOS)
 
 Kompile also publishes native mobile harnesses on **[GitHub Releases](https://github.com/GetKompile/kompile/releases)**:

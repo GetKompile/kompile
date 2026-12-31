@@ -270,6 +270,7 @@ The Web Harness shares its slash-command catalog directly with terminal chat, dr
 
 ## Related guides
 
+- [Desktop Apps (Tauri v2 & Thin Electron)](../getting-started/desktop-apps.md) — Native macOS, Windows, and Linux desktop wrappers (thin & bundled) around the Web Harness
 - [The CLI Harness (TUI, Navigation & Configuration)](./cli-harness.md) — Terminal UI layout, menu navigation, `/ui` presets, and `kompile configure`
 - [Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md) — What lives in `~/.kompile/` and `<project>/.kompile/`, what syncs across peers, and which CLI/Web surfaces manage each folder
 - [Why Kompile Is Opinionated](./opinionated-harness.md) — The shared harness model behind both CLI and Web
