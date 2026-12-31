@@ -16,6 +16,7 @@ import ai.kompile.cli.main.models.LocalAudioSynthesisService;
 import ai.kompile.cli.main.models.LocalModelManagerService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.BufferedReader;
@@ -30,19 +31,20 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * Server-side mTLS peer handler exposing opt-in local model discovery, chat inference, and
- * Piper/Kokoro audio synthesis ({@code model_status}, {@code model_list}, {@code model_chat},
- * {@code model_audio}).
+ * Server-side mTLS peer handler exposing opt-in local model discovery, chat inference,
+ * Piper/Kokoro audio synthesis, remote/subscription provider proxy, and peer-hosted subagent
+ * execution ({@code model_status}, {@code model_list}, {@code model_chat}, {@code model_chat_stream},
+ * {@code model_subagent_run}, {@code model_audio}).
  *
- * <p>Disabled by default unless the peer listener is started with {@code --allow-models}.
- * Routes {@code model_chat} requests to an already-running persistent local model server,
- * a running {@code kompile-model-staging} service, or an on-demand {@link LocalServingRuntimePool}
- * lease — and {@code model_audio} to running Model Staging or local {@code local-runtime}
- * Piper/Kokoro pipeline serving — never opening an unauthenticated LAN HTTP port.</p>
+ * <p>Local models require {@code --allow-models}. Remote/subscription providers and peer-hosted
+ * subagent execution require {@code --allow-providers} (with optional {@code --exposed-providers}
+ * allowlist). Credentials never leave this peer.</p>
  */
 public final class PeerModelHandler {
 
@@ -50,6 +52,7 @@ public final class PeerModelHandler {
     public static final String OP_MODEL_LIST = "model_list";
     public static final String OP_MODEL_CHAT = "model_chat";
     public static final String OP_MODEL_CHAT_STREAM = "model_chat_stream";
+    public static final String OP_MODEL_SUBAGENT_RUN = "model_subagent_run";
     public static final String OP_MODEL_AUDIO = "model_audio";
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
@@ -77,6 +80,31 @@ public final class PeerModelHandler {
         AudioResult execute(String modelId, ObjectNode requestPayload) throws Exception;
     }
 
+    @FunctionalInterface
+    public interface ProviderCatalogSupplier {
+        PeerRemoteProviderSupport.DiscoveredCatalog discover(Path kompileHome, Path workDir, Set<String> exposedProviders);
+    }
+
+    @FunctionalInterface
+    public interface RemoteProviderChatExecutor {
+        ChatResult execute(
+                String remoteProvider,
+                String remoteAuthMethod,
+                String remoteModelId,
+                ObjectNode requestPayload,
+                boolean streaming,
+                Consumer<String> deltaConsumer,
+                Consumer<String> thinkingConsumer) throws Exception;
+    }
+
+    @FunctionalInterface
+    public interface SubagentExecutor {
+        PeerRemoteProviderSupport.SubagentRunResult execute(
+                JsonNode request,
+                Consumer<String> deltaConsumer,
+                Consumer<String> statusConsumer) throws Exception;
+    }
+
     public record ChatResult(int statusCode, String body, String via, boolean streamedLive) {
         public ChatResult(int statusCode, String body, String via) {
             this(statusCode, body, via, false);
@@ -96,23 +124,48 @@ public final class PeerModelHandler {
 
     private final Path kompileHome;
     private final Path installRoot;
+    private final Path workDir;
     private final boolean allowModels;
+    private final boolean allowProviders;
+    private final Set<String> exposedProviders;
     private final ChatExecutor chatExecutor;
     private final AudioExecutor audioExecutor;
+    private final ProviderCatalogSupplier providerCatalogSupplier;
+    private final RemoteProviderChatExecutor remoteProviderChatExecutor;
+    private final SubagentExecutor subagentExecutor;
 
     public PeerModelHandler(Path kompileHome, Path installRoot, boolean allowModels) {
-        this(kompileHome, installRoot, allowModels, null, null);
+        this(kompileHome, installRoot, allowModels, false, Set.of(), null, null, null, null, null, null);
     }
 
     public PeerModelHandler(Path kompileHome, Path installRoot, boolean allowModels, ChatExecutor chatExecutor) {
-        this(kompileHome, installRoot, allowModels, chatExecutor, null);
+        this(kompileHome, installRoot, allowModels, false, Set.of(), null, chatExecutor, null, null, null, null);
     }
 
     public PeerModelHandler(Path kompileHome, Path installRoot, boolean allowModels,
                             ChatExecutor chatExecutor, AudioExecutor audioExecutor) {
+        this(kompileHome, installRoot, allowModels, false, Set.of(), null, chatExecutor, audioExecutor, null, null, null);
+    }
+
+    public PeerModelHandler(Path kompileHome, Path installRoot, boolean allowModels,
+                            boolean allowProviders, Collection<String> exposedProviders, Path workDir,
+                            ChatExecutor chatExecutor, AudioExecutor audioExecutor) {
+        this(kompileHome, installRoot, allowModels, allowProviders, exposedProviders, workDir,
+                chatExecutor, audioExecutor, null, null, null);
+    }
+
+    public PeerModelHandler(Path kompileHome, Path installRoot, boolean allowModels,
+                            boolean allowProviders, Collection<String> exposedProviders, Path workDir,
+                            ChatExecutor chatExecutor, AudioExecutor audioExecutor,
+                            ProviderCatalogSupplier providerCatalogSupplier,
+                            RemoteProviderChatExecutor remoteProviderChatExecutor,
+                            SubagentExecutor subagentExecutor) {
         this.kompileHome = kompileHome;
         this.installRoot = installRoot;
+        this.workDir = workDir;
         this.allowModels = allowModels;
+        this.allowProviders = allowProviders;
+        this.exposedProviders = PeerRemoteProviderSupport.normalizeExposedProviders(exposedProviders);
         this.chatExecutor = chatExecutor != null ? chatExecutor : new ChatExecutor() {
             @Override
             public ChatResult execute(String modelId, ObjectNode requestPayload) throws Exception {
@@ -126,6 +179,21 @@ public final class PeerModelHandler {
             }
         };
         this.audioExecutor = audioExecutor != null ? audioExecutor : this::defaultExecuteAudio;
+        this.providerCatalogSupplier = providerCatalogSupplier != null
+                ? providerCatalogSupplier : PeerRemoteProviderSupport::discoverCatalog;
+        this.remoteProviderChatExecutor = remoteProviderChatExecutor != null
+                ? remoteProviderChatExecutor
+                : (remoteProvider, remoteAuth, remoteModel, payload, streaming, deltaConsumer, thinkingConsumer) ->
+                        PeerRemoteProviderSupport.executeRemoteProviderChat(
+                                this.kompileHome, this.workDir, remoteProvider, remoteAuth, remoteModel,
+                                payload, streaming, deltaConsumer, thinkingConsumer);
+        this.subagentExecutor = subagentExecutor != null
+                ? subagentExecutor
+                : (req, deltaConsumer, statusConsumer) ->
+                        PeerRemoteProviderSupport.executePeerSubagent(
+                                this.kompileHome, this.workDir, req,
+                                this.allowModels, this.allowProviders, this.exposedProviders,
+                                deltaConsumer, statusConsumer);
     }
 
     public static boolean isModelOp(String op) {
@@ -133,48 +201,106 @@ public final class PeerModelHandler {
                 || OP_MODEL_LIST.equals(op)
                 || OP_MODEL_CHAT.equals(op)
                 || OP_MODEL_CHAT_STREAM.equals(op)
+                || OP_MODEL_SUBAGENT_RUN.equals(op)
                 || OP_MODEL_AUDIO.equals(op);
     }
 
     public ObjectNode handle(JsonNode request) throws Exception {
         int id = request.path("id").asInt();
         String op = request.path("op").asText("");
-        if (!allowModels) {
-            throw new IOException("Remote local-model serving is disabled on this peer. "
-                    + "Restart the peer listener with --allow-models to share local models.");
+        if (!allowModels && !allowProviders) {
+            throw new IOException("Remote model and provider serving is disabled on this peer. "
+                    + "Restart the peer listener with --allow-models (local models) and/or "
+                    + "--allow-providers (remote subscription providers & subagents).");
         }
         return switch (op) {
             case OP_MODEL_STATUS -> handleStatus(id);
             case OP_MODEL_LIST -> handleList(id);
             case OP_MODEL_CHAT -> handleChat(id, request, false);
             case OP_MODEL_CHAT_STREAM -> handleChat(id, request, true);
-            case OP_MODEL_AUDIO -> handleAudio(id, request);
+            case OP_MODEL_SUBAGENT_RUN -> handleSubagentRun(id, request);
+            case OP_MODEL_AUDIO -> {
+                if (!allowModels) {
+                    throw new IOException("Remote local audio serving is disabled on this peer. "
+                            + "Restart the peer listener with --allow-models.");
+                }
+                yield handleAudio(id, request);
+            }
             default -> SyncProtocol.error(id, "Unsupported model peer op: " + op);
         };
     }
 
     private ObjectNode handleStatus(int id) throws IOException {
-        ObjectNode status = LocalModelManagerService.status(kompileHome, installRoot);
         ObjectNode out = SyncProtocol.ok(id);
-        out.setAll(status);
-        out.put("allowModels", true);
+        if (allowModels) {
+            ObjectNode status = LocalModelManagerService.status(kompileHome, installRoot);
+            out.setAll(status);
+        }
+        out.put("allowModels", allowModels);
+        out.put("allowProviders", allowProviders);
+        if (!exposedProviders.isEmpty()) {
+            out.set("exposedProviders", MAPPER.valueToTree(exposedProviders));
+        }
+        if (allowProviders) {
+            PeerRemoteProviderSupport.DiscoveredCatalog catalog =
+                    providerCatalogSupplier.discover(kompileHome, workDir, exposedProviders);
+            out.put("providerCount", catalog.providers().size());
+            out.put("providerModelCount", catalog.models().size());
+            out.put("subagentCount", catalog.subagents().size());
+            out.set("providers", catalog.providers());
+        }
         return out;
     }
 
     private ObjectNode handleList(int id) throws IOException {
-        ObjectNode list = LocalModelManagerService.list(kompileHome, installRoot);
         RemoteInstallProbe probe = RemoteInstallProbe.probeLocal(installRoot);
         ObjectNode out = SyncProtocol.ok(id);
-        out.put("allowModels", true);
+        out.put("allowModels", allowModels);
+        out.put("allowProviders", allowProviders);
+        if (!exposedProviders.isEmpty()) {
+            out.set("exposedProviders", MAPPER.valueToTree(exposedProviders));
+        }
         out.put("platform", probe.platform());
         out.put("backendProfile", probe.effectiveBackend());
-        out.put("count", list.path("count").asInt(0));
-        out.set("models", list.path("models"));
+        ArrayNode models = out.putArray("models");
+        if (allowModels) {
+            ObjectNode list = LocalModelManagerService.list(kompileHome, installRoot);
+            for (JsonNode m : list.path("models")) {
+                if (m.isObject()) {
+                    ObjectNode copy = ((ObjectNode) m).deepCopy();
+                    if (!copy.has("kind")) copy.put("kind", "local");
+                    if (!copy.has("remoteProvider")) copy.put("remoteProvider", "kompile-local");
+                    if (!copy.has("vendor")) copy.put("vendor", "kompile-local");
+                    if (!copy.has("authMethod")) copy.put("authMethod", "none");
+                    if (!copy.has("local")) copy.put("local", true);
+                    models.add(copy);
+                }
+            }
+        }
+        ArrayNode providersOut = out.putArray("providers");
+        ArrayNode subagentsOut = out.putArray("subagents");
+        if (allowProviders) {
+            PeerRemoteProviderSupport.DiscoveredCatalog catalog =
+                    providerCatalogSupplier.discover(kompileHome, workDir, exposedProviders);
+            for (JsonNode p : catalog.providers()) {
+                providersOut.add(p);
+            }
+            for (JsonNode m : catalog.models()) {
+                models.add(m);
+            }
+            for (JsonNode s : catalog.subagents()) {
+                subagentsOut.add(s);
+                models.add(s.deepCopy());
+            }
+        }
+        out.put("count", models.size());
         return out;
     }
 
     private ObjectNode handleChat(int id, JsonNode request, boolean streaming) throws Exception {
         String modelId = request.path("model").asText("").trim();
+        String explicitRemoteProvider = request.path("remoteProvider").asText("").trim();
+        String explicitAuthMethod = request.path("authMethod").asText("").trim();
         if (modelId.isEmpty()) {
             throw new IllegalArgumentException("model is required for model_chat.");
         }
@@ -183,24 +309,63 @@ public final class PeerModelHandler {
             throw new IllegalArgumentException("request JSON object is required for model_chat.");
         }
         ObjectNode payload = (ObjectNode) payloadNode.deepCopy();
+
+        // Determine whether this targets a remote/subscription provider or a local model.
+        String resolvedRemoteProvider = explicitRemoteProvider;
+        String resolvedAuthMethod = explicitAuthMethod;
+        String resolvedRemoteModel = modelId;
+        if (resolvedRemoteProvider.isEmpty()) {
+            PeerModelClient.PeerModelSpec parsed = PeerModelClient.parseSpec("peer://self", modelId);
+            if (parsed != null && parsed.kind() == PeerModelClient.Kind.PROVIDER) {
+                resolvedRemoteProvider = parsed.remoteProvider();
+                resolvedAuthMethod = parsed.remoteAuthMethod() == null ? "" : parsed.remoteAuthMethod();
+                resolvedRemoteModel = parsed.modelId();
+            }
+        }
+
+        if (!resolvedRemoteProvider.isEmpty()) {
+            if (!allowProviders) {
+                throw new IOException("Remote provider serving is disabled on this peer. "
+                        + "Restart the peer listener with --allow-providers to expose remote subscription providers.");
+            }
+            if (!PeerRemoteProviderSupport.isProviderExposed(resolvedRemoteProvider, exposedProviders)) {
+                throw new IOException("Provider '" + resolvedRemoteProvider
+                        + "' is not exposed by this peer's --exposed-providers allowlist.");
+            }
+            Consumer<String> deltaEmitter = streaming ? delta -> emitFrame(id, "delta", delta) : null;
+            Consumer<String> thinkingEmitter = streaming ? delta -> emitFrame(id, "thinking", delta) : null;
+            ChatResult result;
+            try {
+                result = remoteProviderChatExecutor.execute(
+                        resolvedRemoteProvider, resolvedAuthMethod, resolvedRemoteModel,
+                        payload, streaming, deltaEmitter, thinkingEmitter);
+            } catch (java.io.UncheckedIOException uio) {
+                throw uio.getCause();
+            }
+            ObjectNode out = SyncProtocol.ok(id);
+            out.put("model", modelId);
+            out.put("remoteProvider", resolvedRemoteProvider);
+            if (!resolvedAuthMethod.isEmpty()) out.put("authMethod", resolvedAuthMethod);
+            out.put("statusCode", result.statusCode());
+            out.put("body", result.body() == null ? "" : result.body());
+            if (result.streamedLive()) {
+                out.put("streamedLive", true);
+            }
+            if (result.via() != null && !result.via().isBlank()) {
+                out.put("via", result.via());
+            }
+            return out;
+        }
+
+        if (!allowModels) {
+            throw new IOException("Remote local-model serving is disabled on this peer. "
+                    + "Restart the peer listener with --allow-models to share local models.");
+        }
         URI running = LocalModelManagerService.resolveRunningEndpoint(kompileHome, modelId);
         normalizeGenerationControls(modelId, payload, running != null ? running.toString() : null);
         ChatResult result;
         if (streaming) {
-            Consumer<String> deltaEmitter = delta -> {
-                if (delta == null || delta.isEmpty()) {
-                    return;
-                }
-                ObjectNode frame = SyncProtocol.ok(id);
-                frame.put("stream", true);
-                frame.put("event", "delta");
-                frame.put("text", delta);
-                try {
-                    PeerServer.emitIntermediateFrame(frame);
-                } catch (IOException e) {
-                    throw new java.io.UncheckedIOException(e);
-                }
-            };
+            Consumer<String> deltaEmitter = delta -> emitFrame(id, "delta", delta);
             try {
                 result = chatExecutor.executeStreaming(modelId, payload, deltaEmitter);
             } catch (java.io.UncheckedIOException uio) {
@@ -220,6 +385,46 @@ public final class PeerModelHandler {
             out.put("via", result.via());
         }
         return out;
+    }
+
+    private ObjectNode handleSubagentRun(int id, JsonNode request) throws Exception {
+        boolean streaming = request.path("stream").asBoolean(true);
+        Consumer<String> deltaEmitter = streaming ? delta -> emitFrame(id, "delta", delta) : null;
+        Consumer<String> statusEmitter = streaming ? msg -> emitFrame(id, "status", msg) : null;
+        PeerRemoteProviderSupport.SubagentRunResult run;
+        try {
+            run = subagentExecutor.execute(request, deltaEmitter, statusEmitter);
+        } catch (java.io.UncheckedIOException uio) {
+            throw uio.getCause();
+        }
+        ObjectNode out = SyncProtocol.ok(id);
+        out.put("output", run.output() == null ? "" : run.output());
+        out.put("remoteSessionId", run.remoteSessionId() == null ? "" : run.remoteSessionId());
+        out.put("agent", run.agent() == null ? "kompile" : run.agent());
+        if (run.provider() != null && !run.provider().isBlank()) out.put("provider", run.provider());
+        if (run.model() != null && !run.model().isBlank()) out.put("model", run.model());
+        if (run.streamedLive()) out.put("streamedLive", true);
+        if (run.via() != null && !run.via().isBlank()) out.put("via", run.via());
+        if (run.transcriptTurns() != null) out.set("transcriptTurns", run.transcriptTurns());
+        if (run.transcriptJsonl() != null && !run.transcriptJsonl().isEmpty()) {
+            out.put("transcriptJsonl", run.transcriptJsonl());
+        }
+        return out;
+    }
+
+    private static void emitFrame(int id, String event, String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        ObjectNode frame = SyncProtocol.ok(id);
+        frame.put("stream", true);
+        frame.put("event", event);
+        frame.put("text", text);
+        try {
+            PeerServer.emitIntermediateFrame(frame);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     private ChatResult defaultExecuteChat(String modelId, ObjectNode requestPayload) throws Exception {

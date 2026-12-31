@@ -209,6 +209,8 @@ public class StdioMultiTaskTool {
                         + "Automatically routes this subtask to the best available peer and model via PeerTaskScheduler.");
         itemProps.putObject("local_only").put("type", "boolean").put("default", false).put("description",
                 "When peer-scheduling this subtask, restrict candidates to locally hosted models.");
+        itemProps.putObject("peer").put("type", "string").put("description",
+                "Optional paired TLS peer name on which to execute THIS subtask remotely (streams output live and copies transcript locally).");
 
         items.putArray("required").add("name").add("prompt");
 
@@ -264,6 +266,8 @@ public class StdioMultiTaskTool {
                 "Optional default eval category / task type for subtasks that do not specify their own; routes via PeerTaskScheduler across peers.");
         props.putObject("local_only").put("type", "boolean").put("default", false).put("description",
                 "Default local_only constraint for peer-scheduled subtasks.");
+        props.putObject("peer").put("type", "string").put("description",
+                "Optional default paired TLS peer name on which to execute subtasks remotely (streams output live and copies transcripts locally).");
         schema.putArray("required").add("description").add("subtasks");
         return schema;
     }
@@ -384,10 +388,11 @@ public class StdioMultiTaskTool {
                     ? st.get("fresh_session") : arguments.get("fresh_session"));
             List<String> preloadTools = SubagentToolPreload.fromArgument(st.containsKey("preload_tools")
                     ? st.get("preload_tools") : arguments.get("preload_tools"));
+            String stPeer = stringArgument(st, arguments, "peer");
             if (launch != null) {
                 plans.add(new SubtaskLaunch(List.of(launch.agent()), count, launch.role(), launch.model(),
                         launch.thinking(), null, null, (String) st.getOrDefault("credential", arguments.get("credential")),
-                        launch.participant(),
+                        launch.participant(), stPeer,
                         tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
             } else {
                 List<String> resolvedAgents = resolveAgentTypes(st);
@@ -399,7 +404,7 @@ public class StdioMultiTaskTool {
                         ? st.get("local_only") : arguments.get("local_only"));
                 boolean explicitVendorCli = (st.containsKey("agent") || st.containsKey("agents"))
                         && resolvedAgents.stream().noneMatch(KompileNativeTaskRunner::supports);
-                if (!explicitVendorCli) {
+                if (!explicitVendorCli && stPeer == null) {
                     String stText = st.getOrDefault("name", "") + " " + st.getOrDefault("prompt", "");
                     var scheduled = ai.kompile.cli.main.sync.PeerTaskRouteResolver.resolveForTask(
                             workDir, stTaskType, stModel, stProvider, stRole, stText, stLocalOnly, null, null);
@@ -417,7 +422,7 @@ public class StdioMultiTaskTool {
                         stModel, resolveThinking(st, defaultThinking),
                         stProvider,
                         (String) st.getOrDefault("authentication_method", arguments.get("authentication_method")),
-                        (String) st.getOrDefault("credential", arguments.get("credential")), null,
+                        (String) st.getOrDefault("credential", arguments.get("credential")), null, stPeer,
                         tokenBudget, costBudgetUsd, contextCeilingTok, budgetComponents, freshSession, preloadTools));
             }
         }
@@ -497,7 +502,7 @@ public class StdioMultiTaskTool {
                     futures.add(new SubtaskFuture(instanceName, agentType, model, thinking, plan.provider(),
                         plan.participant(), totalPerSubtask, instanceIdx,
                         completions.submit(ModelUsageScope.bind(usageScope, TaskLineage.wrapNamed(instanceName, () -> runSubtask(fName, fPrompt, fAgent, plan.role(),
-                                model, thinking, plan.provider(), plan.authenticationMethod(), plan.credential(), plan.participant(),
+                                model, thinking, plan.provider(), plan.authenticationMethod(), plan.credential(), plan.participant(), plan.peer(),
                                 plan.tokenBudget(), plan.costBudgetUsd(), plan.contextCeilingTok(), plan.budgetComponents(), plan.freshSession(),
                                 plan.preloadTools(), context, stop)))), stop));
                 }
@@ -826,7 +831,7 @@ public class StdioMultiTaskTool {
 
     private SubtaskResult runSubtask(String name, String prompt, String requestedAgent, String roleName,
                                        String model, String thinking, String provider, String authenticationMethod,
-                                       String credential, String participant,
+                                       String credential, String participant, String peer,
                                        Long tokenBudget, Double costBudgetUsd, Long contextCeilingTok, String budgetComponents,
                                        boolean freshSession, List<String> preloadTools,
                                        ToolContext context, java.util.concurrent.atomic.AtomicBoolean stop) {
@@ -836,6 +841,57 @@ public class StdioMultiTaskTool {
                 new DispatchGate.Dispatch(name, roleName, null, freshSession, prompt));
         if (!gate.allowed()) return SubtaskResult.failed(gate.denyMessage());
         String effectivePrompt = gate.promptGuidance() == null ? prompt : gate.promptGuidance() + "\n\n" + prompt;
+
+        // Remote peer subagent dispatch (explicit peer= or <peer>/subagent/<agent>)
+        String targetPeer = peer;
+        String effectiveAgent = requestedAgent;
+        String effectiveProvider = provider;
+        String effectiveModel = model;
+        String effectiveAuth = authenticationMethod;
+        if (targetPeer == null || targetPeer.isBlank()) {
+            var peerSpec = ("kompile-peer".equalsIgnoreCase(provider)
+                    || ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider))
+                    ? ai.kompile.cli.main.sync.PeerModelClient.parseProviderSpec(provider, null, model, authenticationMethod)
+                    : null;
+            if (peerSpec != null && peerSpec.kind() == ai.kompile.cli.main.sync.PeerModelClient.Kind.SUBAGENT) {
+                targetPeer = peerSpec.peerName();
+                if (peerSpec.subagentAgent() != null && !peerSpec.subagentAgent().isBlank()) {
+                    effectiveAgent = peerSpec.subagentAgent().toLowerCase(Locale.ROOT);
+                }
+                effectiveModel = (peerSpec.modelId() != null && !peerSpec.modelId().equals(peerSpec.subagentAgent()))
+                        ? peerSpec.modelId() : null;
+                effectiveProvider = null;
+                effectiveAuth = null;
+            }
+        }
+        if (targetPeer != null && !targetPeer.isBlank()) {
+            try {
+                var req = ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode();
+                req.put("agent", effectiveAgent == null || effectiveAgent.isBlank() ? "kompile" : effectiveAgent);
+                req.put("prompt", effectivePrompt);
+                req.put("description", "Subtask: " + name);
+                if (roleName != null && !roleName.isBlank()) req.put("role", roleName);
+                if (effectiveProvider != null && !effectiveProvider.isBlank()
+                        && !"kompile-peer".equalsIgnoreCase(effectiveProvider)
+                        && !ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(effectiveProvider)) {
+                    req.put("provider", effectiveProvider);
+                }
+                if (effectiveModel != null && !effectiveModel.isBlank()) req.put("model", effectiveModel);
+                if (effectiveAuth != null && !effectiveAuth.isBlank()) req.put("authentication_method", effectiveAuth);
+                if (thinking != null && !thinking.isBlank()) req.put("thinking", thinking);
+                if (credential != null && !credential.isBlank()) req.put("credential", credential);
+                if (tokenBudget != null) req.put("tokenBudget", tokenBudget);
+                if (costBudgetUsd != null) req.put("costBudgetUsd", costBudgetUsd);
+                if (contextCeilingTok != null) req.put("contextCeilingTok", contextCeilingTok);
+
+                Path home = ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+                var resp = ai.kompile.cli.main.sync.PeerModelClient.runPeerSubagentStreaming(
+                        home, workDir, targetPeer.trim(), req, java.time.Duration.ofMinutes(10), null, null);
+                return SubtaskResult.completed(resp.output());
+            } catch (Exception e) {
+                return SubtaskResult.failed("Peer '" + targetPeer + "' subtask '" + name + "' failed: " + e.getMessage());
+            }
+        }
         // A single-provider dispatch surfaces provider failures instead of silently cascading.
         List<String> agentsToTry = List.of(requestedAgent);
 
@@ -1003,6 +1059,7 @@ public class StdioMultiTaskTool {
     /** What one subtask launches: each agent {@code count} times, on this role, model, and thinking. */
     private record SubtaskLaunch(List<String> agents, int count, String role, String model, String thinking,
                                  String provider, String authenticationMethod, String credential, String participant,
+                                 String peer,
                                  Long tokenBudget, Double costBudgetUsd, Long contextCeilingTok, String budgetComponents,
                                  boolean freshSession, List<String> preloadTools) {}
 

@@ -356,7 +356,7 @@ internal fun ChatHistorySidebar(
                     )
                 }
 
-                if (peerChatsErrors.isNotEmpty()) {
+                if (peerChatsErrors.isNotEmpty() && filteredPeer.isEmpty()) {
                     item(key = "peer_errors") {
                         Text(
                             text = peerChatsErrors.joinToString("\n"),
@@ -394,9 +394,9 @@ internal fun ChatHistorySidebar(
                     item(key = "empty_peers") {
                         Text(
                             text = when {
-                                peerChatsLoading -> "Loading peer conversations…"
+                                peerChatsLoading -> "Connecting to paired peers…"
                                 searchQuery.isNotBlank() -> "No peer conversations match \"$searchQuery\"."
-                                else -> "No peer conversations loaded yet. Tap refresh to query peers."
+                                else -> "No conversations returned from connected peers yet. Tap refresh to retry."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -412,6 +412,16 @@ internal fun ChatHistorySidebar(
                             chat = chat,
                             onClick = { onSelectPeerChat(chat) },
                         )
+                    }
+                    if (peerChatsErrors.isNotEmpty()) {
+                        item(key = "peer_partial_errors") {
+                            Text(
+                                text = "Some peers offline: ${peerChatsErrors.joinToString(" · ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                            )
+                        }
                     }
                 }
             }

@@ -65,6 +65,10 @@ public record ProviderConnectivityPolicy(
     /** Resolve the defaults for one configured provider or native provider adapter. */
     public static ProviderConnectivityPolicy forProvider(String providerId) {
         String provider = providerId == null ? "" : providerId.trim().toLowerCase(Locale.ROOT);
+        if (provider.startsWith("peer:")) {
+            // Peer-hosted remote/subscription providers may wait on upstream cloud inference over mTLS.
+            return remote(20, 180, 3, 1_000);
+        }
         return switch (provider) {
             // ChatGPT's Responses path has a reliable event stream and benefits from one
             // extra recovery attempt for transient edge/proxy resets.

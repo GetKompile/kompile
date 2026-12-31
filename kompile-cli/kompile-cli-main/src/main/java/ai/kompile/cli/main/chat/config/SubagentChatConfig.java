@@ -27,7 +27,10 @@ public final class SubagentChatConfig {
             child.setChatMode("standard");
             child.setPassthroughManaged(false);
         }
-        String selected = present(provider) ? provider.trim().toLowerCase(Locale.ROOT) : child.getProvider();
+        String selected = present(provider)
+                ? (ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider)
+                        ? provider.trim() : provider.trim().toLowerCase(Locale.ROOT))
+                : child.getProvider();
         if (present(provider) && !provider.equalsIgnoreCase(parent.getProvider())
                 && !"custom".equalsIgnoreCase(selected)
                 && ChatProviderRegistry.find(selected) == null) {
@@ -46,7 +49,7 @@ public final class SubagentChatConfig {
         // requests auto-routing; a workflow's bound provider is always supplied explicitly.
         if (!present(provider) && present(model)
                 && !"custom".equalsIgnoreCase(selected)
-                && !child.isKompileLocalServing() && !child.isOpenCodeNative()) {
+                && !child.isKompileLocalServing() && !child.isKompilePeerServing() && !child.isOpenCodeNative()) {
             // Explicit custom/local catalogs own their model ids. A familiar family
             // spelling is not permission to send their prompts/credentials elsewhere.
             selected = ModelRouting.resolve(child.getModel(), selected).provider();

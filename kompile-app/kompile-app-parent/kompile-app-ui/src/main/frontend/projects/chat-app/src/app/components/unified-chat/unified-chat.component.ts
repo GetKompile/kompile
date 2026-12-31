@@ -4989,10 +4989,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         message.liveErrorLogLoading = false;
         const items = (res?.logs || []).filter(item =>
           item.scope === 'subprocess' || item.scope === 'runtime' || item.logId?.startsWith('subprocess:') || item.logId?.startsWith('runtime:'));
+        const logPriority = (item: { fileName?: string; logId?: string }): number => {
+          const name = (item.fileName || item.logId || '').toLowerCase();
+          if (name.includes('peer-listener')) return 0;
+          if (name.includes('kompile-chat-web') && name.endsWith('.err.log')) return 4;
+          if (name.includes('acp-server') || name.includes('mcp-stderr') || name.endsWith('.err.log')) return 3;
+          if (name.includes('model-serving') || name.includes('kompile-chat-web')) return 2;
+          return 1;
+        };
         const prioritized = [...items].sort((a, b) => {
-          const aServing = (a.fileName || a.logId || '').includes('model-serving') ? 1 : 0;
-          const bServing = (b.fileName || b.logId || '').includes('model-serving') ? 1 : 0;
-          if (aServing !== bServing) return bServing - aServing;
+          const aPri = logPriority(a);
+          const bPri = logPriority(b);
+          if (aPri !== bPri) return bPri - aPri;
           return (b.modifiedAt || '').localeCompare(a.modifiedAt || '');
         }).slice(0, 6);
         if (prioritized.length === 0) {

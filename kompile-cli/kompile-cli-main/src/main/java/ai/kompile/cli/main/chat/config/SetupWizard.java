@@ -392,7 +392,7 @@ public class SetupWizard {
     private static final List<String> STANDARD_RUNTIME_OPTIONS = List.of(
             "Kompile local model — start the packaged first-party serving subprocess (no full Kompile instance)",
             "Browser WebGPU — run a local model directly in your web browser (no backend serving process)",
-            "Kompile peer model — run a local model hosted on a paired TLS peer (no local GPU required)",
+            "Kompile peer model — run local models, remote subscription providers, or subagents hosted on a paired TLS peer",
             "External local endpoint — OpenAI-compatible (no Kompile instance)",
             "Direct model provider — cloud API (no Kompile instance)",
             "Kompile instance — connect to one or start the installed kompile-chat service"
@@ -2808,7 +2808,8 @@ public class SetupWizard {
     public static String promptBaseUrl(LineReader reader, String provider) {
         String defaultUrl = ChatConfig.getDefaultBaseUrl(provider);
 
-        if ("kompile-local".equals(provider) || "kompile-peer".equals(provider)) {
+        if ("kompile-local".equals(provider) || "kompile-peer".equals(provider)
+                || ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider)) {
             // Local serving binds a private loopback endpoint; peer serving tunnels over pinned mTLS.
             return null;
         }

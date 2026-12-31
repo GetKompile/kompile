@@ -188,7 +188,7 @@ final class KompileLocalChatProvider extends StaticChatProvider {
 
 final class KompilePeerChatProvider extends StaticChatProvider {
     KompilePeerChatProvider() {
-        super("kompile-peer", "Kompile peer model", null, null);
+        super("kompile-peer", "Kompile peer model / provider", null, null);
     }
 
     @Override
@@ -204,6 +204,49 @@ final class KompilePeerChatProvider extends StaticChatProvider {
     @Override
     public ModelDiscovery.Strategy modelDiscoveryStrategy() {
         return ProviderModelDiscoveryStrategies.kompilePeer();
+    }
+
+    @Override
+    public boolean modelDiscoveryRequiresBaseUrl() {
+        return false;
+    }
+}
+
+/**
+ * Dynamic provider descriptor representing a remote/subscription provider or subagent harness
+ * hosted on a paired mTLS peer (e.g. {@code peer:macbook/anthropic:oauth} or {@code peer:macbook/subagent}).
+ */
+final class PeerScopedChatProvider extends StaticChatProvider {
+    private final ai.kompile.cli.main.sync.PeerModelClient.PeerVendorRef ref;
+
+    PeerScopedChatProvider(ai.kompile.cli.main.sync.PeerModelClient.PeerVendorRef ref) {
+        super(ref.vendorId(), buildDisplayName(ref), null, null);
+        this.ref = ref;
+    }
+
+    private static String buildDisplayName(ai.kompile.cli.main.sync.PeerModelClient.PeerVendorRef ref) {
+        if (ref.subagent()) {
+            return "Subagents (peer: " + ref.peerName() + ")";
+        }
+        String baseLabel = ChatProviderRegistry.label(ref.remoteProvider());
+        String authSuffix = ref.remoteAuthMethod() != null && !ref.remoteAuthMethod().isBlank()
+                ? ref.remoteAuthMethod() + " · " : "";
+        return baseLabel + " (" + authSuffix + "peer: " + ref.peerName() + ")";
+    }
+
+    @Override
+    public boolean localOnly() {
+        return false;
+    }
+
+    @Override
+    public boolean supportsApiKey() {
+        return false;
+    }
+
+    @Override
+    public ModelDiscovery.Strategy modelDiscoveryStrategy() {
+        return ProviderModelDiscoveryStrategies.peerScoped(ref);
     }
 
     @Override

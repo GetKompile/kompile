@@ -229,6 +229,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   listenerAllowSearch = true;
   listenerAllowArtifacts = false;
   listenerAllowModels = false;
+  listenerAllowProviders = false;
+  listenerExposedProviders = '';
   listenerAllowDelete = false;
   listenerAllowJudge = false;
   listenerBroadcast = true;
@@ -1328,6 +1330,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     }
     this.listenerBusy = true;
     this.error = '';
+    const exposedProviders = this.listenerAllowProviders
+      ? this.listenerExposedProviders.split(',').map(s => s.trim()).filter(Boolean)
+      : [];
     this.api.startPeerListener({
       bind: this.listenerBind.trim() || '0.0.0.0',
       port,
@@ -1335,6 +1340,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       allowSearch: this.listenerAllowSearch,
       allowArtifacts: this.listenerAllowArtifacts,
       allowModels: this.listenerAllowModels,
+      allowProviders: this.listenerAllowProviders,
+      exposedProviders,
       allowDelete: this.listenerAllowDelete,
       allowJudge: this.listenerAllowJudge,
       autoInit: true,
@@ -2514,6 +2521,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       if (res.allowSearch != null) this.listenerAllowSearch = !!res.allowSearch;
       if (res.allowArtifacts != null) this.listenerAllowArtifacts = !!res.allowArtifacts;
       if (res.allowModels != null) this.listenerAllowModels = !!res.allowModels;
+      if (res.allowProviders != null) this.listenerAllowProviders = !!res.allowProviders;
+      if (Array.isArray(res.exposedProviders)) this.listenerExposedProviders = res.exposedProviders.join(', ');
       if (res.allowDelete != null) this.listenerAllowDelete = !!res.allowDelete;
       if (res.allowJudge != null) this.listenerAllowJudge = !!res.allowJudge;
       if (res.broadcast != null) this.listenerBroadcast = !!res.broadcast;

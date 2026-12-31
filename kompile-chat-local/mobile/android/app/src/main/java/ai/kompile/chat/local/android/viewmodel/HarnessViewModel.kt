@@ -417,7 +417,7 @@ class HarnessViewModel @JvmOverloads constructor(
     fun refreshAll() {
         viewModelScope.launch {
             refreshProvidersAndConfig()
-            refreshPeers()
+            ensurePeersAndChatsLoaded(forcePeerRefresh = true, quiet = true)
             refreshSourcesAndBlobs()
             refreshComponents()
             refreshSessions()
@@ -986,12 +986,40 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
-    fun loadPeerChats(peerName: String = "all", query: String = "", source: String = "", limit: Int = 50) {
+    /**
+     * Ensures local sessions, paired peers, and connected-peer chats are loaded so opening
+     * the Chats browser immediately renders everything reachable from paired peers by default.
+     */
+    fun ensurePeersAndChatsLoaded(forcePeerRefresh: Boolean = false, quiet: Boolean = false) {
+        viewModelScope.launch {
+            refreshSessions()
+            val currentPeers = if (forcePeerRefresh || _peers.value.isEmpty()) {
+                runCatching {
+                    HarnessJsonParser.parsePeers(gateway.callJson("peer.execute", json("action" to "list")))
+                }.onSuccess { parsed ->
+                    _peers.value = parsed
+                }.getOrDefault(_peers.value)
+            } else {
+                _peers.value
+            }
+            if (currentPeers.isNotEmpty() && !_peerChatsLoading.value && (_peerChats.value.isEmpty() || forcePeerRefresh)) {
+                loadPeerChats(peerName = "all", quiet = quiet)
+            }
+        }
+    }
+
+    fun loadPeerChats(
+        peerName: String = "all",
+        query: String = "",
+        source: String = "",
+        limit: Int = 50,
+        quiet: Boolean = false,
+    ) {
         val target = peerName.trim().ifBlank { "all" }
         _peerChatsFilterPeer.value = target
         viewModelScope.launch {
             _peerChatsLoading.value = true
-            _errorBanner.value = null
+            if (!quiet) _errorBanner.value = null
             runCatching {
                 val payload = json(
                     "action" to "chats",
@@ -1004,11 +1032,13 @@ class HarnessViewModel @JvmOverloads constructor(
                 val parsed = HarnessJsonParser.parsePeerChats(gateway.callJson("peer.execute", payload))
                 _peerChats.value = parsed.chats
                 _peerChatsErrors.value = parsed.peerErrors
-                val scopeLabel = if (target.equals("all", ignoreCase = true)) "all peers" else target
-                _statusBanner.value = "Loaded ${parsed.chats.size} chat${if (parsed.chats.size == 1) "" else "s"} from $scopeLabel"
+                if (!quiet) {
+                    val scopeLabel = if (target.equals("all", ignoreCase = true)) "all peers" else target
+                    _statusBanner.value = "Loaded ${parsed.chats.size} chat${if (parsed.chats.size == 1) "" else "s"} from $scopeLabel"
+                }
             }.onFailure { err ->
                 _peerChatsErrors.value = listOf(err.message ?: "Failed to load peer chats")
-                _errorBanner.value = err.message
+                if (!quiet) _errorBanner.value = err.message
             }
             _peerChatsLoading.value = false
         }

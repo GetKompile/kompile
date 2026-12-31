@@ -701,6 +701,58 @@ class AgyAcpSessionTest {
     }
 
     @Test
+    void sessionResumeReadErrorRetriesThenFallsBackToSessionLoadAndIgnoresReplayChunks() throws Exception {
+        assertFalse(AgyAcpSession.shouldRetryOrLoadSession(
+                "Session not found: abc belongs to another app (app data dir \"antigravity\")"));
+        assertTrue(AgyAcpSession.shouldRetryOrLoadSession(
+                "Failed to read session a12d71aa-9b77-4676-b906-cfa41ad6a034; retry, or load it with session/load"));
+
+        Path loadLog = dir.resolve("session-load.log");
+        Path fakeLoadAgy = dir.resolve("fake-agy-load.sh");
+        Files.writeString(fakeLoadAgy, """
+                #!/usr/bin/env bash
+                log="$FAKE_ACP_LOG"
+                while IFS= read -r line; do
+                  id=""; method=""; sid=""
+                  [[ $line =~ \\"id\\":([0-9]+) ]] && id="${BASH_REMATCH[1]}"
+                  [[ $line =~ \\"method\\":\\"([^\\"]+)\\" ]] && method="${BASH_REMATCH[1]}"
+                  [[ $line =~ \\"sessionId\\":\\"([^\\"]+)\\" ]] && sid="${BASH_REMATCH[1]}"
+                  echo "METHOD $method $sid" >> "$log"
+                  case "$method" in
+                    initialize)
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentInfo":{"name":"Fake ACP"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"load":{}}},"authMethods":[{"id":"oauth-personal"}]}}' ;;
+                    session/resume)
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32603,"message":"Failed to read session '"$sid"'; retry, or load it with session/load"}}' ;;
+                    session/load)
+                      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$sid"'","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OLD REPLAYED HISTORY"}}}}'
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{}}' ;;
+                    session/prompt)
+                      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$sid"'","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fresh answer"}}}}'
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}' ;;
+                  esac
+                done
+                """);
+        assertTrue(fakeLoadAgy.toFile().setExecutable(true));
+
+        AgyAcpSession.Launch customLaunch = new AgyAcpSession.Launch(
+                fakeLoadAgy.toString(), List.of("acp"), dir, env -> {
+                    env.put("FAKE_ACP_LOG", loadLog.toString());
+                    return List.of();
+                }, "load-fallback", true);
+        String target = "a12d71aa-9b77-4676-b906-cfa41ad6a034";
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            session.resumeRetryDelayMs = 10L;
+            assertEquals(target, session.open(customLaunch, target));
+            AgyAcpSession.TurnResult turn = session.prompt("continue", event -> { }, () -> false, 10_000);
+            assertEquals("Fresh answer", turn.text(), "replayed history during session/load must not leak into next turn");
+        }
+
+        List<String> lines = Files.readAllLines(loadLog);
+        assertEquals(2, lines.stream().filter(l -> l.equals("METHOD session/resume " + target)).count(), lines.toString());
+        assertEquals(1, lines.stream().filter(l -> l.equals("METHOD session/load " + target)).count(), lines.toString());
+    }
+
+    @Test
     void lateToolUpdatePropagatesNameAndStringifiedRawInputAndSettlesDeniedTools() throws Exception {
         try (AgyAcpSession session = new AgyAcpSession()) {
             assertEquals("S1", session.open(launch("a"), null));

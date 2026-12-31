@@ -130,13 +130,23 @@ public class HarnessSourcesController {
             boolean allowJudge,
             Boolean autoInit,
             Boolean broadcast,
-            Boolean allowModels) {
+            Boolean allowModels,
+            Boolean allowProviders,
+            List<String> exposedProviders) {
         public StartPeerListenerRequest(
                 String bind, Integer port, List<String> components, List<String> searchComponents,
                 Boolean allowSearch, boolean allowArtifacts, boolean allowDelete, boolean allowJudge,
                 Boolean autoInit, Boolean broadcast) {
             this(bind, port, components, searchComponents, allowSearch, allowArtifacts,
-                    allowDelete, allowJudge, autoInit, broadcast, Boolean.FALSE);
+                    allowDelete, allowJudge, autoInit, broadcast, Boolean.FALSE, Boolean.FALSE, List.of());
+        }
+
+        public StartPeerListenerRequest(
+                String bind, Integer port, List<String> components, List<String> searchComponents,
+                Boolean allowSearch, boolean allowArtifacts, boolean allowDelete, boolean allowJudge,
+                Boolean autoInit, Boolean broadcast, Boolean allowModels) {
+            this(bind, port, components, searchComponents, allowSearch, allowArtifacts,
+                    allowDelete, allowJudge, autoInit, broadcast, allowModels, Boolean.FALSE, List.of());
         }
     }
 
@@ -576,9 +586,12 @@ public class HarnessSourcesController {
         boolean autoInit = req == null || req.autoInit() == null || req.autoInit();
         boolean broadcast = req == null || req.broadcast() == null || req.broadcast();
         boolean allowModels = req != null && Boolean.TRUE.equals(req.allowModels());
+        boolean allowProviders = req != null && Boolean.TRUE.equals(req.allowProviders());
+        List<String> exposedProviders = req != null ? req.exposedProviders() : null;
         return invoke(() -> service.startPeerListener(
                 bind, port, comps, searchComps,
-                allowSearch, allowArtifacts, allowDelete, allowJudge, autoInit, broadcast, allowModels));
+                allowSearch, allowArtifacts, allowDelete, allowJudge, autoInit, broadcast,
+                allowModels, allowProviders, exposedProviders));
     }
 
     @GetMapping("/local-models/status")

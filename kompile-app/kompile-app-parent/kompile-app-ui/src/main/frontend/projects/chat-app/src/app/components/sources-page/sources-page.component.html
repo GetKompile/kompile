@@ -580,6 +580,7 @@
                 <span *ngIf="peerListener?.broadcast !== false" class="badge ok-badge">broadcasting</span>
                 <span *ngIf="peerListener?.allowSearch" class="badge ok-badge">search</span>
                 <span *ngIf="peerListener?.allowModels" class="badge ok-badge" data-testid="listener-models-badge">models</span>
+                <span *ngIf="peerListener?.allowProviders" class="badge ok-badge" data-testid="listener-providers-badge">providers &amp; subagents</span>
                 <span *ngIf="peerListener?.allowArtifacts" class="badge">artifacts</span>
                 <span *ngIf="peerListener?.allowDelete" class="badge warn-badge">delete</span>
                 <span *ngIf="peerListener?.allowJudge" class="badge">judge</span>
@@ -613,8 +614,15 @@
                 <mat-checkbox [(ngModel)]="listenerAllowSearch">Allow remote search/read</mat-checkbox>
                 <mat-checkbox [(ngModel)]="listenerAllowArtifacts">Allow runtime artifact sync</mat-checkbox>
                 <mat-checkbox [(ngModel)]="listenerAllowModels">Expose local models for peer chat</mat-checkbox>
+                <mat-checkbox [(ngModel)]="listenerAllowProviders" data-testid="listener-allow-providers-checkbox">Expose remote/subscription providers &amp; subagents (uses host quota)</mat-checkbox>
                 <mat-checkbox [(ngModel)]="listenerAllowDelete">Allow sync deletes</mat-checkbox>
                 <mat-checkbox [(ngModel)]="listenerAllowJudge">Allow advisory judge</mat-checkbox>
+              </div>
+              <div class="form-grid" *ngIf="listenerAllowProviders">
+                <mat-form-field appearance="outline">
+                  <mat-label>Exposed providers allowlist (optional CSV, blank = all configured)</mat-label>
+                  <input matInput [(ngModel)]="listenerExposedProviders" placeholder="anthropic, openai, gemini">
+                </mat-form-field>
               </div>
               <button mat-flat-button color="primary" type="button"
                       (click)="startPeerListener()" [disabled]="listenerBusy" data-testid="start-peer-listener-btn">
@@ -641,6 +649,7 @@
                   </span>
                   <span *ngIf="peerAllowsArtifactPush(p) === true" class="badge ok-badge">push-enabled</span>
                   <span *ngIf="p.remoteAllowModels" class="badge ok-badge" data-testid="peer-models-enabled-badge">models</span>
+                  <span *ngIf="p.remoteAllowProviders" class="badge ok-badge" data-testid="peer-providers-enabled-badge">providers</span>
                   <span *ngIf="isInvalidPeer(p)" class="badge warn-badge" data-testid="invalid-peer-badge">
                     {{ p.duplicateOf ? ('duplicate of ' + p.duplicateOf) : 'invalid · same Kompile home' }}
                   </span>
@@ -977,10 +986,10 @@
         <mat-card class="section-card">
           <div class="card-head">
             <div>
-              <h2>Peer-Hosted Models ({{ peerModels.length }})</h2>
+              <h2>Peer-Hosted Models, Providers &amp; Subagents ({{ peerModels.length }})</h2>
               <p class="muted">
-                Local models shared by paired TLS peers (enable <strong>Expose local models for peer chat</strong>
-                on a peer's listener). Select provider <code>kompile-peer</code> in New Chat to use them with zero local GPU.
+                Local models (<code>--allow-models</code>), remote/subscription providers, and peer subagents
+                (<code>--allow-providers</code>) shared by paired TLS peers. Select <code>kompile-peer</code> or a peer vendor in New Chat to run turns on the owning peer and stream them locally.
               </p>
             </div>
             <button mat-stroked-button type="button" (click)="refreshPeerModels()" [disabled]="peerModelsLoading">
@@ -991,8 +1000,8 @@
             <mat-spinner diameter="28"></mat-spinner>
           </div>
           <p *ngIf="!peerModelsLoading && peerModels.length === 0" class="muted small">
-            No paired peers are currently advertising models. Start a peer listener with <code>--allow-models</code>
-            on a host that has local models installed.
+            No paired peers are currently advertising models, providers, or subagents. Start a peer listener with
+            <code>--allow-models</code> and/or <code>--allow-providers</code> on a paired host.
           </p>
           <div *ngIf="!peerModelsLoading && peerModelErrors.length > 0" class="muted small" data-testid="peer-model-errors">
             <div *ngFor="let pe of peerModelErrors">
@@ -1005,7 +1014,9 @@
                 <div class="row-title">
                   <strong>{{ pm.qualifiedId }}</strong>
                   <span class="badge backend-badge">peer: {{ pm.peer }}</span>
-                  <span class="badge ok-badge" *ngIf="pm.serving">warm</span>
+                  <span class="badge" *ngIf="pm.kind === 'provider'">provider: {{ pm.remoteProvider }}<ng-container *ngIf="pm.authMethod"> ({{ pm.authMethod }})</ng-container></span>
+                  <span class="badge" *ngIf="pm.kind === 'subagent'">subagent: {{ pm.agent || pm.id }}</span>
+                  <span class="badge ok-badge" *ngIf="pm.serving && pm.kind !== 'provider' && pm.kind !== 'subagent'">warm</span>
                 </div>
                 <div class="muted small">
                   CLI: <code>kompile chat --provider kompile-peer --model {{ pm.qualifiedId }}</code>

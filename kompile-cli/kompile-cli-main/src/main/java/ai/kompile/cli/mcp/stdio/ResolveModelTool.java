@@ -205,9 +205,30 @@ public class ResolveModelTool implements CliTool {
             row.put("provider", providerId);
             row.put("routesTo", providerId); // catalog route, not model-family ownership
             ObjectNode task = row.putObject("taskArguments");
-            task.put("provider", providerId);
-            task.put("model", model.id());
-            if (catalog.authenticationMethod() != null) task.put("authentication_method", catalog.authenticationMethod());
+            if (ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(providerId)) {
+                var vref = ai.kompile.cli.main.sync.PeerModelClient.parsePeerVendorId(providerId);
+                if (vref != null && vref.subagent()) {
+                    task.put("peer", vref.peerName());
+                    task.put("agent", model.id());
+                } else {
+                    task.put("provider", providerId);
+                    task.put("model", model.id());
+                }
+            } else {
+                var peerSpec = "kompile-peer".equalsIgnoreCase(providerId)
+                        ? ai.kompile.cli.main.sync.PeerModelClient.parseSpec(null, model.id()) : null;
+                if (peerSpec != null && peerSpec.kind() == ai.kompile.cli.main.sync.PeerModelClient.Kind.SUBAGENT) {
+                    task.put("peer", peerSpec.peerName());
+                    task.put("agent", peerSpec.subagentAgent() != null ? peerSpec.subagentAgent() : "kompile");
+                } else {
+                    task.put("provider", providerId);
+                    task.put("model", model.id());
+                    if (catalog.authenticationMethod() != null
+                            && !"none".equalsIgnoreCase(catalog.authenticationMethod())) {
+                        task.put("authentication_method", catalog.authenticationMethod());
+                    }
+                }
+            }
         }
         ObjectNode result = mapper.createObjectNode();
         result.put("provider", providerId);

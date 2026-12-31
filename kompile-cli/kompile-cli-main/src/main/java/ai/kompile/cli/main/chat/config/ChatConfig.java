@@ -936,7 +936,9 @@ public class ChatConfig {
      * other provider implies its route by id, so it returns null.
      */
     public static String authenticationMethodAfterProviderSwitch(String provider) {
-        if ("kompile-local".equalsIgnoreCase(provider) || "kompile-peer".equalsIgnoreCase(provider)) {
+        if ("kompile-local".equalsIgnoreCase(provider)
+                || "kompile-peer".equalsIgnoreCase(provider)
+                || ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider)) {
             return "none";
         }
         if ("opencode".equalsIgnoreCase(provider)) {
@@ -1301,7 +1303,7 @@ public class ChatConfig {
         // First-party Kompile serving (local, browser WebGPU, or mTLS peer) never requires an API key.
         if ("kompile-local".equals(provider)
                 || "browser-webgpu".equals(provider)
-                || "kompile-peer".equals(provider)) {
+                || isKompilePeerServing()) {
             return true;
         }
         // Native OpenCode's API-key route still needs a resolvable key; its native route needs none.
@@ -1355,11 +1357,13 @@ public class ChatConfig {
     }
 
     /**
-     * Whether this config routes chat turns to a paired mTLS peer's local model runtime.
+     * Whether this config routes chat turns to a paired mTLS peer (local model, remote/subscription
+     * provider, or peer subagent).
      */
     @JsonIgnore
     public boolean isKompilePeerServing() {
-        return "kompile-peer".equals(provider);
+        return "kompile-peer".equals(provider)
+                || ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider);
     }
 
     // --- Static helpers ---

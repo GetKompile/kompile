@@ -11,7 +11,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.Memory
@@ -45,6 +48,10 @@ private data class HubDestination(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MoreHubScreen(
+    onOpenPeers: () -> Unit = {},
+    peerCount: Int = 0,
+    onOpenProviders: () -> Unit = {},
+    onOpenSources: () -> Unit = {},
     onOpenKourier: () -> Unit = {},
     kourierUnreadCount: Int = 0,
     onOpenInsights: () -> Unit,
@@ -55,8 +62,12 @@ fun MoreHubScreen(
     onOpenStorage: () -> Unit,
     onOpenLocalModels: () -> Unit,
 ) {
+    val peersTitle = if (peerCount > 0) "Peers & Models ($peerCount paired)" else "Peers & Models"
     val kourierTitle = if (kourierUnreadCount > 0) "Kourier ($kourierUnreadCount unread)" else "Kourier · Events & Reminders"
     val items = listOf(
+        HubDestination(peersTitle, "Pair desktop/workstation peers, sync state, browse peer models & remote screen", Icons.Default.Devices, onOpenPeers),
+        HubDestination("Providers & Auth", "Cloud LLM API keys, OAuth logins, peer models & active model routing", Icons.Default.Cloud, onOpenProviders),
+        HubDestination("Sources & Files", "Local and synced knowledge sources, blobs, skills & roles", Icons.Default.FolderCopy, onOpenSources),
         HubDestination(kourierTitle, "Real-time peer agent feed, native alerts inbox & recurring peer reminders", Icons.Default.NotificationsActive, onOpenKourier),
         HubDestination("Dashboard, Insights & Cost", "Cost breakdowns, /usage quotas, /dashboard topics & metrics", Icons.Default.Insights, onOpenInsights),
         HubDestination("Processes, Tasks & Logs", "Todos, progress reports, timeline, durable subagents, logs & peer host processes", Icons.Default.Build, onOpenProcesses),

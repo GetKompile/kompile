@@ -58,6 +58,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -321,6 +322,7 @@ fun ChatScreen(
     harnessVm: HarnessViewModel? = null,
     onOpenProviders: () -> Unit = onOpenSettings,
     onOpenPeers: () -> Unit = {},
+    drawerState: DrawerState = rememberDrawerState(initialValue = DrawerValue.Closed),
 ) {
     val harnessConfig by (harnessVm?.activeConfig ?: remember { kotlinx.coroutines.flow.MutableStateFlow(HarnessConfigUi()) }).collectAsState()
     val useHarnessRoute = harnessVm != null && !harnessConfig.isLocalRoute
@@ -343,7 +345,6 @@ fun ChatScreen(
     val harnessSessionState by (harnessVm?.sessionState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessSessionStateUi()) }).collectAsState()
     val harnessContextBudget by (harnessVm?.contextBudget ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessContextBudgetUi()) }).collectAsState()
     val harnessAttachments by (harnessVm?.pendingAttachments ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     var showSessionConfigDialog by remember { mutableStateOf(false) }
     var showSessionInsightsDialog by remember { mutableStateOf(false) }
 
@@ -515,13 +516,10 @@ fun ChatScreen(
         if (target > 0) listState.animateScrollToItem(target - 1)
     }
 
-    // Refresh local sessions and peer chats automatically whenever the chat sidebar opens.
+    // Connect and load local + connected-peer chats automatically whenever the chat sidebar opens.
     LaunchedEffect(drawerState.isOpen, harnessVm) {
         if (drawerState.isOpen && harnessVm != null) {
-            harnessVm.refreshSessions()
-            if (harnessPeers.isNotEmpty() && harnessPeerChats.isEmpty() && !harnessPeerChatsLoading) {
-                harnessVm.loadPeerChats("all")
-            }
+            harnessVm.ensurePeersAndChatsLoaded(forcePeerRefresh = harnessPeerChats.isEmpty())
         }
     }
 

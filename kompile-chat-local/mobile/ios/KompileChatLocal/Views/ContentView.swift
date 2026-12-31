@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Root view. Hosts the 5-tab Kompile Harness navigation (Chat, Providers, Sources, Peers, More).
-/// Initialises the GraphReasoningService and embedded KompileHarnessRuntime on appear.
+/// Root view. Mirrors the Kompile Web App's compact mobile bottom bar:
+/// Chat / Chats / Settings / More (with Peers, Providers, Sources, Kourier & tools in More).
 struct ContentView: View {
 
     @EnvironmentObject var appSettings: AppSettings
@@ -10,6 +10,7 @@ struct ContentView: View {
     @EnvironmentObject var harnessViewModel: HarnessViewModel
     @ObservedObject private var kourierNotifications = KourierNotificationService.shared
     @State private var showKourierFromNotification = false
+    @State private var showPeerChatFromBrowser = false
 
     var body: some View {
         TabView(selection: $harnessViewModel.selectedTab) {
@@ -19,30 +20,37 @@ struct ContentView: View {
                 }
                 .tag(0)
 
-            ProvidersView()
-                .tabItem {
-                    Label("Providers", systemImage: "key.fill")
+            ChatHistorySidebarView(
+                isPresented: .constant(true),
+                showCloseButton: false,
+                onSessionActivated: {
+                    harnessViewModel.selectedTab = 0
+                },
+                onOpenPeerChat: { chat in
+                    showPeerChatFromBrowser = true
+                    Task { await harnessViewModel.openPeerChat(chat) }
+                },
+                onOpenPeersTab: {
+                    harnessViewModel.showPeersSheet = true
                 }
-                .tag(1)
+            )
+            .tabItem {
+                Label("Chats", systemImage: "bubble.left.and.text.bubble.right.fill")
+            }
+            .tag(1)
 
-            SourcesView()
+            SettingsView()
                 .tabItem {
-                    Label("Sources", systemImage: "folder.fill")
+                    Label("Settings", systemImage: "gearshape.fill")
                 }
                 .tag(2)
-
-            PeersView()
-                .tabItem {
-                    Label("Peers", systemImage: "network")
-                }
-                .tag(3)
 
             MoreHubView()
                 .tabItem {
                     Label("More", systemImage: "ellipsis.circle.fill")
                 }
                 .badge(harnessViewModel.kourierSnapshot.unreadCount)
-                .tag(4)
+                .tag(3)
         }
         .onAppear {
             graphReasoningService.initialise()
@@ -65,6 +73,23 @@ struct ContentView: View {
                         source: link.source
                     )
                 }
+            }
+        }
+        .sheet(isPresented: $showPeerChatFromBrowser, onDismiss: {
+            harnessViewModel.closePeerChat()
+        }) {
+            PeerChatTranscriptSheet()
+                .environmentObject(harnessViewModel)
+        }
+        .sheet(isPresented: $harnessViewModel.showPeersSheet) {
+            NavigationStack {
+                PeersView()
+                    .environmentObject(harnessViewModel)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { harnessViewModel.showPeersSheet = false }
+                        }
+                    }
             }
         }
         .sheet(isPresented: $showKourierFromNotification) {

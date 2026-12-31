@@ -407,7 +407,9 @@ public final class HeadlessPassthroughRunner {
             // whichever framework it was opened in; any other framework's own recorded session applies.
             if (reference != null && reference.nativeSource() != null
                     && framework.equals(ChatWorkspaceStore.nativeFramework(reference.nativeSource()))) {
-                nativeId = reference.nativeSessionId();
+                var existingRecord = record(nativeSessions, opts.sessionId(), cwd, framework);
+                String existingId = existingRecord == null ? "" : existingRecord.path("nativeSessionId").asText();
+                nativeId = !existingId.isBlank() ? existingId : reference.nativeSessionId();
                 // The source session holds history only it has, so it is resumed rather than re-seeded;
                 // the turns other vendors ran since it last answered are handed to it with this prompt.
                 missed = missedTurns(opts.sessionId(), cwd, framework);
@@ -482,7 +484,7 @@ public final class HeadlessPassthroughRunner {
             PendingTool[] activeTool = {null};
             StringBuilder turnThinking = new StringBuilder();
             boolean[] thinkingBoundary = {false};
-            var result = runner.runHeadless(prompt, opts.timeoutMs(), event -> {
+            Consumer<PassthroughStreamParser.PassthroughEvent> passthroughConsumer = event -> {
                 if (event instanceof PassthroughStreamParser.SessionInit init) {
                     boundNativeId[0] = init.sessionId();
                     try { saveNativeId(opts.sessionId(), cwd, pinnedFramework, init.sessionId()); }
@@ -591,7 +593,24 @@ public final class HeadlessPassthroughRunner {
                     }
                     events.accept(HeadlessRunEvent.stats(opts.sessionId(), stats.toString()));
                 }
-            });
+            };
+            var result = runner.runHeadless(prompt, opts.timeoutMs(), passthroughConsumer);
+            if (result.exitCode() != 0 && answer.isEmpty() && toolCount[0] == 0
+                    && "agy".equals(framework) && nativeId != null
+                    && isUnreadableAgySessionError(result.error())) {
+                String sourceName = reference != null && reference.nativeSource() != null
+                        ? reference.nativeSource() : "agy";
+                List<ChatHistory.Turn> recovered = recoverUnreadableAgyHistory(
+                        opts.sessionId(), sourceName, nativeId, history, err);
+                if (!recovered.isEmpty()) {
+                    String rawUserPrompt = command == null ? opts.prompt() : command.modelPrompt();
+                    String seededPrompt = withRecoveredHistory(recovered, rawUserPrompt);
+                    startFreshNativeSession(nativeSessions, opts.sessionId(), cwd, framework);
+                    runner.resetNativeSession();
+                    boundNativeId[0] = null;
+                    result = runner.runHeadless(seededPrompt, opts.timeoutMs(), passthroughConsumer);
+                }
+            }
             String recordedThinking = turnThinking.toString().trim();
             if (!answer.isEmpty() || !recordedThinking.isEmpty()) {
                 history.logAgentResponse(framework, answer.toString(),
@@ -627,6 +646,77 @@ public final class HeadlessPassthroughRunner {
         } catch (RuntimeException renderFailure) {
             return null; // Display failure must not suppress the tool's lifecycle event.
         }
+    }
+
+    static boolean isUnreadableAgySessionError(String error) {
+        if (error == null || error.isBlank()) return false;
+        String lower = error.toLowerCase(Locale.ROOT);
+        return lower.contains("failed to read session")
+                || lower.contains("session/load")
+                || lower.contains("session not found");
+    }
+
+    /**
+     * When {@code agy acp} cannot resume or load an existing Antigravity session (for example after
+     * an unclean shutdown on Windows or a pruned/moved native DB), recover its readable history from
+     * Kompile's own transcript and/or {@link ChatSourceRegistry} ({@code AgyAdapter}) so the turn
+     * can continue in a fresh {@code agy} session without losing conversation context.
+     */
+    private List<ChatHistory.Turn> recoverUnreadableAgyHistory(String sessionId, String sourceName,
+                                                               String nativeId, ChatHistory history,
+                                                               PrintStream err) {
+        List<ChatHistory.Turn> recovered = new java.util.ArrayList<>();
+        try {
+            var adapter = sources.find(sourceName);
+            if (adapter.isPresent()) {
+                List<ChatTurn> nativeTurns = adapter.get().readTurns(nativeId);
+                if (nativeTurns != null && !nativeTurns.isEmpty()) {
+                    Path transcript = history.getTranscriptFile();
+                    boolean alreadyImported = transcript != null
+                            && KompileTranscriptFormat.carriesOver(transcript, sourceName, nativeId);
+                    if (!alreadyImported) {
+                        history.logSystem(KompileTranscriptFormat.carriedOverEvent(sourceName, nativeId));
+                    }
+                    for (ChatTurn turn : nativeTurns) {
+                        if (turn.content() == null || turn.content().isBlank()) continue;
+                        String role = "assistant".equalsIgnoreCase(turn.role()) ? "assistant" : "user";
+                        recovered.add(new ChatHistory.Turn(role, turn.content()));
+                        if (!alreadyImported) {
+                            if ("user".equals(role)) {
+                                history.logHistoricalUserMessage(turn.content(), turn.timestamp());
+                            } else {
+                                history.logHistoricalAssistantMessage(turn.content(), turn.timestamp());
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            err.println("Warning: could not read " + sourceName + " transcript for recovery: " + e.getMessage());
+        }
+        if (recovered.isEmpty()) {
+            try {
+                List<ChatHistory.Turn> stored = history.readTurns();
+                // Drop the current turn's user message that was just logged right before runHeadless.
+                int priorCount = stored.size() > 1 ? stored.size() - 1 : 0;
+                if (priorCount > 0) {
+                    recovered.addAll(stored.subList(0, priorCount));
+                }
+            } catch (IOException ignored) { }
+        }
+        return recovered;
+    }
+
+    static String withRecoveredHistory(List<ChatHistory.Turn> history, String prompt) {
+        if (history == null || history.isEmpty()) return prompt;
+        StringBuilder text = new StringBuilder(
+                "Antigravity could not resume the previous native session directly, so Kompile recovered "
+                        + "the prior conversation transcript for continuity:\n\n");
+        for (ChatHistory.Turn turn : history) {
+            text.append("assistant".equalsIgnoreCase(turn.role()) ? "Assistant" : "User").append(":\n")
+                    .append(turn.content()).append("\n\n");
+        }
+        return text.append("My message now:\n").append(prompt).toString();
     }
 
     /**

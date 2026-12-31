@@ -61,7 +61,7 @@ struct ChatView: View {
                                 .font(.caption)
                             Spacer()
                             Button("Pick Model") {
-                                harnessVm.selectedTab = 3
+                                harnessVm.showPeersSheet = true
                             }
                             .buttonStyle(.borderedProminent)
                             .font(.caption)
@@ -136,7 +136,7 @@ struct ChatView: View {
                         Task { await harnessVm.openPeerChat(chat) }
                     },
                     onOpenPeersTab: {
-                        harnessVm.selectedTab = 3
+                        harnessVm.showPeersSheet = true
                     }
                 )
                 .frame(maxWidth: 320)

@@ -62,9 +62,30 @@ public final class ModelRouteCatalog {
         ChatConfig current = configuration.get();
         Map<String, ChatProvider> providers = new LinkedHashMap<>();
         ChatProviderRegistry.all().forEach(p -> providers.put(p.id(), p));
-        for (String alias : List.of("kompile-local")) {
+        for (String alias : List.of("kompile-local", "kompile-peer")) {
             ChatProvider p = ChatProviderRegistry.find(alias);
             if (p != null) providers.putIfAbsent(p.id(), p);
+        }
+        // Surface exposed remote/subscription providers and subagents from paired peers as first-class vendors.
+        try {
+            var discovered = ai.kompile.cli.main.sync.PeerModelClient.discoverAllPeerModelsCached(
+                    ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize());
+            for (var pNode : discovered.path("providers")) {
+                String vendorId = pNode.path("peerVendorId").asText("").trim();
+                if (!vendorId.isEmpty()) {
+                    ChatProvider peerProv = ChatProviderRegistry.find(vendorId);
+                    if (peerProv != null) providers.putIfAbsent(peerProv.id(), peerProv);
+                }
+            }
+            for (var sNode : discovered.path("subagents")) {
+                String vendorId = sNode.path("peerVendorId").asText("").trim();
+                if (!vendorId.isEmpty()) {
+                    ChatProvider peerSub = ChatProviderRegistry.find(vendorId);
+                    if (peerSub != null) providers.putIfAbsent(peerSub.id(), peerSub);
+                }
+            }
+        } catch (Exception ignored) {
+            // Peer discovery is best-effort and must never fail local provider enumeration.
         }
         List<ProviderRoute> rows = new ArrayList<>();
         for (ChatProvider provider : providers.values()) {
@@ -92,7 +113,9 @@ public final class ModelRouteCatalog {
      * @throws DiscoveryException       when the route returned no usable catalog
      */
     public Models models(String provider, String authenticationMethod, String query) throws DiscoveryException {
-        String providerId = provider == null ? "" : provider.strip().toLowerCase(Locale.ROOT);
+        String trimmed = provider == null ? "" : provider.strip();
+        String providerId = ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(trimmed)
+                ? trimmed : trimmed.toLowerCase(Locale.ROOT);
         if (ChatConfig.isLegacyOpenAiSubscriptionProvider(providerId)) {
             providerId = "openai";
             if (authenticationMethod == null || authenticationMethod.isBlank()) authenticationMethod = "oauth";

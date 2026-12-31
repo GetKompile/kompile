@@ -302,6 +302,19 @@ public final class PeerTaskRouteResolver {
             crawlProvider = "kompile-local".equalsIgnoreCase(taskProvider)
                     ? "kompile-local" : "chat:" + taskProvider;
             crawlModel = rawModel;
+        } else if (!"local".equalsIgnoreCase(peer) && !rawProvider.isEmpty()) {
+            // Remote/subscription provider hosted on a paired mTLS peer: route through kompile-peer
+            // as "<peer>/<provider>/<model>" so execution runs on that peer with its credentials.
+            taskProvider = "kompile-peer";
+            if (rawModel.startsWith(peer + "/")) {
+                taskModel = rawModel;
+            } else if (rawModel.startsWith(rawProvider + "/") || rawModel.startsWith(rawProvider + ":")) {
+                taskModel = peer + "/" + rawModel;
+            } else {
+                taskModel = peer + "/" + rawProvider + "/" + rawModel;
+            }
+            crawlProvider = "chat:kompile-peer";
+            crawlModel = taskModel;
         } else {
             // Direct remote / cloud chat provider (anthropic, openai, gemini, zai, openrouter, ...)
             taskProvider = rawProvider;

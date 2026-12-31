@@ -8,6 +8,32 @@ struct MoreHubView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Peers, Providers & Sources") {
+                    NavigationLink {
+                        PeersView()
+                    } label: {
+                        HStack {
+                            Label("Peers & Models", systemImage: "network")
+                            Spacer()
+                            if !harnessVm.peers.isEmpty {
+                                Text("\(harnessVm.peers.count)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    NavigationLink {
+                        ProvidersView()
+                    } label: {
+                        Label("Providers & Auth", systemImage: "key.fill")
+                    }
+                    NavigationLink {
+                        SourcesView()
+                    } label: {
+                        Label("Sources & Files", systemImage: "folder.fill")
+                    }
+                }
+
                 Section("Kourier · Real-Time Alerts & Schedules") {
                     NavigationLink {
                         KourierView()

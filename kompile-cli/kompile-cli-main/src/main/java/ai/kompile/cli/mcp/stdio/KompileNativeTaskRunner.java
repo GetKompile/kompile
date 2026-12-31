@@ -63,6 +63,11 @@ class KompileNativeTaskRunner {
     private final TerminalRenderer renderer;
     /** E2: the live child's resumable session id, set when it starts; null before/after. */
     private volatile String lastChildSessionId;
+    private volatile java.util.function.Consumer<String> liveOutputConsumer;
+
+    void setLiveOutputConsumer(java.util.function.Consumer<String> consumer) {
+        this.liveOutputConsumer = consumer;
+    }
 
     KompileNativeTaskRunner(Path workDir, RoleManager roles, BackgroundProcessManager processes,
                             CoordinationStateManager coordinator, TerminalRenderer renderer) {
@@ -253,6 +258,10 @@ class KompileNativeTaskRunner {
         context.setOutputConsumer(text -> {
             if (log != null) processes.appendVirtualOutput(log.getId(), text);
             else System.err.println(text);
+            java.util.function.Consumer<String> live = liveOutputConsumer;
+            if (live != null && text != null && !text.isEmpty()) {
+                live.accept(text);
+            }
         });
         var childId = new java.util.concurrent.atomic.AtomicReference<String>();
         var transcriptPublisher = new ChildTranscriptPublisher(processes, coordinator, log, () -> {

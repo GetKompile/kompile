@@ -172,4 +172,171 @@ class ContinuousBatchDriverTest {
             assertTrue(prom.contains("kompile_llm_active_kv_bytes{model=\"test-model\"}"), prom);
         }
     }
+
+    @Test
+    void supportsSelfManagedHybridBackendWithoutPagedKvPools() throws Exception {
+        Tokenizer tokenizer = mock(Tokenizer.class);
+        when(tokenizer.getEosTokenId()).thenReturn(15);
+        when(tokenizer.decode(any(int[].class), anyBoolean())).thenAnswer(inv -> {
+            int[] ids = inv.getArgument(0);
+            StringBuilder sb = new StringBuilder();
+            for (int id : ids) {
+                sb.append('h').append(id).append(' ');
+            }
+            return sb.toString();
+        });
+
+        AtomicInteger releasedSlots = new AtomicInteger();
+        AtomicInteger backendClosed = new AtomicInteger();
+        long fakeManagedBytes = 128L * 1024L * 1024L;
+        ContinuousBatchEngine.BatchStepBackend hybridMock = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public boolean managesOwnKvState() {
+                return true;
+            }
+
+            @Override
+            public long getManagedStateMemoryBytes() {
+                return backendClosed.get() > 0 ? 0L : fakeManagedBytes;
+            }
+
+            @Override
+            public long estimateStateMemoryBytesPerSlot(int maxContextLength) {
+                return 32L * 1024L * 1024L;
+            }
+
+            @Override
+            public void onSlotReleased(int slotIdx) {
+                releasedSlots.incrementAndGet();
+            }
+
+            @Override
+            public void closeBackend() {
+                backendClosed.incrementAndGet();
+            }
+
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition,
+                                         PagedKVCache[] layerCaches) {
+                assertEquals(0, layerCaches.length);
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, VOCAB);
+                logits.putScalar((chunkTokenIds[chunkTokenIds.length - 1] + 1) % (VOCAB - 1), 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                assertEquals(0, layerCaches.length);
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, VOCAB);
+                for (int i = 0; i < activeSlots.length; i++) {
+                    logits.putScalar(new int[]{i, (inputTokenIds[i] + 1) % (VOCAB - 1)}, 10.0f);
+                }
+                return logits;
+            }
+        };
+
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(64)
+                .blockSize(8)
+                .prefillChunkSize(8)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .failClosedMemoryAdmission(true)
+                .build();
+        ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg,
+                hybridMock,
+                tokenizer,
+                GenerationPipeline.ModelMetadata.empty().withGeometry(64, 4, 2, 2, 8, VOCAB, 0L, 0),
+                4,
+                2,
+                8,
+                DataType.FLOAT,
+                Set.of(15));
+        assertEquals(0, engine.getLayerKvCacheCount());
+
+        try (ContinuousBatchDriver driver = new ContinuousBatchDriver(
+                engine, tokenizer, null, null, "test-hybrid-continuous-batch")) {
+            ContinuousBatchDriver.BatchSubmission s1 = driver.submitTokenIds(
+                    "hyb-1", new int[]{1, 2, 3}, 4, SamplingConfig.greedy(), null);
+            ContinuousBatchDriver.BatchSubmission s2 = driver.submitTokenIds(
+                    "hyb-2", new int[]{4, 5, 6}, 4, SamplingConfig.greedy(), null);
+
+            GenerationResult r1 = s1.future().get(10, TimeUnit.SECONDS);
+            GenerationResult r2 = s2.future().get(10, TimeUnit.SECONDS);
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, r1.getFinishReason());
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, r2.getFinishReason());
+            assertEquals(4, r1.getGeneratedTokenCount());
+            assertEquals(4, r2.getGeneratedTokenCount());
+            assertEquals(2, releasedSlots.get());
+            assertEquals(fakeManagedBytes, ((Number) driver.toStatsMap().get("activeKvMemoryBytes")).longValue());
+        }
+        assertEquals(1, backendClosed.get());
+    }
+
+    @Test
+    void submitPromptAppliesModelMetadataBosParity() throws Exception {
+        final int bosId = 2;
+        final int eosId = 15;
+        Tokenizer tokenizer = mock(Tokenizer.class);
+        when(tokenizer.getBosTokenId()).thenReturn(bosId);
+        when(tokenizer.getEosTokenId()).thenReturn(eosId);
+        when(tokenizer.encode("What is 2+2?", true)).thenReturn(
+                org.eclipse.deeplearning4j.llm.tokenizer.Encoding.builder().ids(new int[]{4, 5, 6}).build());
+        when(tokenizer.ensureLeadingBos(any(), org.mockito.ArgumentMatchers.anyInt(), anyBoolean())).thenCallRealMethod();
+        when(tokenizer.resolveAddBos(any())).thenCallRealMethod();
+        when(tokenizer.addsLeadingBos()).thenReturn(false);
+        when(tokenizer.decode(any(int[].class), anyBoolean())).thenReturn("4");
+
+        java.util.concurrent.atomic.AtomicReference<int[]> captured = new java.util.concurrent.atomic.AtomicReference<>();
+        ContinuousBatchEngine.BatchStepBackend backend = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public boolean managesOwnKvState() {
+                return true;
+            }
+
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+                captured.set(chunkTokenIds.clone());
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, VOCAB);
+                logits.putScalar(7, 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, VOCAB);
+                for (int i = 0; i < activeSlots.length; i++) {
+                    logits.putScalar(new int[]{i, eosId}, 10.0f);
+                }
+                return logits;
+            }
+        };
+
+        GenerationPipeline.ModelMetadata meta = GenerationPipeline.ModelMetadata.of(
+                        bosId, eosId, 0, Boolean.TRUE, null, Set.of(eosId), Set.of(bosId, eosId))
+                .withGeometry(64, 1, 1, 16, 1, 8, 0L, 2);
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(2)
+                .maxContextLength(64)
+                .blockSize(8)
+                .prefillChunkSize(16)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .build();
+        ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg, backend, tokenizer, meta, 1, 1, 8, DataType.FLOAT, Set.of(eosId));
+
+        try (ContinuousBatchDriver driver = new ContinuousBatchDriver(
+                engine, tokenizer, null, null, "test-bos-parity")) {
+            ContinuousBatchDriver.BatchSubmission sub = driver.submit(
+                    "bos-1", "What is 2+2?", 4, SamplingConfig.greedy(), null);
+            GenerationResult res = sub.future().get(10, TimeUnit.SECONDS);
+            assertEquals(GenerationResult.FinishReason.EOS, res.getFinishReason());
+            org.junit.jupiter.api.Assertions.assertArrayEquals(
+                    new int[]{bosId, 4, 5, 6}, captured.get(),
+                    "ContinuousBatchDriver.submitPrompt must prepend BOS when metadata declares addBosToken=true");
+        }
+    }
 }

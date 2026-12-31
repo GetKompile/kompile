@@ -166,6 +166,9 @@ public class StdioTaskTool {
                 "When using peer-scheduled task_type / model='auto', restrict candidates to locally hosted models on local or paired peers.");
         props.putObject("min_free_vram_mb").put("type", "integer").put("minimum", 0).put("description",
                 "When using peer-scheduled task_type / model='auto', minimum free GPU VRAM (MB) required on the selected peer.");
+        props.putObject("peer").put("type", "string").put("description",
+                "Optional paired TLS peer name on which to execute this subagent (e.g. 'macbook'). "
+                        + "Runs the subagent on that peer using its configured providers/subscriptions, streams output live over mTLS, and copies the transcript locally.");
         schema.putArray("required").add("description").add("prompt");
         return schema;
     }
@@ -198,6 +201,7 @@ public class StdioTaskTool {
         String credential = (String) arguments.get("credential");
         String roleName = (String) arguments.get("role"); // optional
         String taskType = arguments.get("task_type") instanceof String s ? s.trim() : null;
+        String targetPeer = arguments.get("peer") instanceof String s && !s.isBlank() ? s.trim() : null;
         boolean localOnly = Boolean.TRUE.equals(arguments.get("local_only"));
         Long minFreeVramMb = longArgument(arguments, "min_free_vram_mb");
         Long tokenBudget = longArgument(arguments, "token_budget");
@@ -266,6 +270,29 @@ public class StdioTaskTool {
         if (!isSupportedAgent(requestedAgent)) {
             return ToolResult.error("Agent '" + requestedAgent
                 + "' is not available. Available agents: " + String.join(", ", SUPPORTED_AGENTS) + ".");
+        }
+
+        // ── Direct peer-hosted subagent execution (explicit peer= or <peer>/subagent/<agent>) ──
+        if (targetPeer == null) {
+            var peerSpec = ("kompile-peer".equalsIgnoreCase(provider)
+                    || ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider))
+                    ? ai.kompile.cli.main.sync.PeerModelClient.parseProviderSpec(provider, null, model, authenticationMethod)
+                    : null;
+            if (peerSpec != null && peerSpec.kind() == ai.kompile.cli.main.sync.PeerModelClient.Kind.SUBAGENT) {
+                targetPeer = peerSpec.peerName();
+                if (peerSpec.subagentAgent() != null && !peerSpec.subagentAgent().isBlank()) {
+                    requestedAgent = peerSpec.subagentAgent().toLowerCase(Locale.ROOT);
+                }
+                model = (peerSpec.modelId() != null && !peerSpec.modelId().equals(peerSpec.subagentAgent()))
+                        ? peerSpec.modelId() : null;
+                provider = null;
+                authenticationMethod = null;
+            }
+        }
+        if (targetPeer != null) {
+            return executeOnRemotePeer(targetPeer, desc, prompt, requestedAgent, roleName,
+                    provider, model, authenticationMethod, thinking, credential,
+                    tokenBudget, costBudgetUsd, contextCeilingTok, context);
         }
         if (roleName != null && !roleName.isBlank() && roleManager != null
                 && roleManager.getRole(roleName) == null) {
@@ -381,6 +408,85 @@ public class StdioTaskTool {
             return ToolResult.error(displayName + " is rate limited. No provider fallback was attempted.");
         } catch (Exception e) {
             return ToolResult.error("Subagent execution failed: " + e.getMessage());
+        }
+    }
+
+    private ToolResult executeOnRemotePeer(
+            String peerName,
+            String desc,
+            String prompt,
+            String agent,
+            String roleName,
+            String provider,
+            String model,
+            String authenticationMethod,
+            String thinking,
+            String credential,
+            Long tokenBudget,
+            Double costBudgetUsd,
+            Long contextCeilingTok,
+            ToolContext context) {
+        try {
+            if (context != null && context.isAborted()) {
+                return ToolResult.error("Task cancelled");
+            }
+            var req = ai.kompile.cli.common.util.JsonUtils.standardMapper().createObjectNode();
+            req.put("agent", agent == null || agent.isBlank() ? "kompile" : agent);
+            req.put("prompt", prompt);
+            req.put("description", desc == null || desc.isBlank() ? "Peer subagent task" : desc);
+            if (roleName != null && !roleName.isBlank()) req.put("role", roleName);
+            if (provider != null && !provider.isBlank()
+                    && !"kompile-peer".equalsIgnoreCase(provider)
+                    && !ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(provider)) {
+                req.put("provider", provider);
+            }
+            if (model != null && !model.isBlank()) req.put("model", model);
+            if (authenticationMethod != null && !authenticationMethod.isBlank()) {
+                req.put("authentication_method", authenticationMethod);
+            }
+            if (thinking != null && !thinking.isBlank()) req.put("thinking", thinking);
+            if (credential != null && !credential.isBlank()) req.put("credential", credential);
+            if (tokenBudget != null) req.put("tokenBudget", tokenBudget);
+            if (costBudgetUsd != null) req.put("costBudgetUsd", costBudgetUsd);
+            if (contextCeilingTok != null) req.put("contextCeilingTok", contextCeilingTok);
+
+            Path home = ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+            System.err.println("\u001B[36m  ⇄ Remote peer subagent → peer=" + peerName
+                    + " agent=" + req.path("agent").asText()
+                    + (provider != null && !provider.isBlank() ? " provider=" + provider : "")
+                    + (model != null && !model.isBlank() ? " model=" + model : "") + "\u001B[0m");
+
+            var resp = ai.kompile.cli.main.sync.PeerModelClient.runPeerSubagentStreaming(
+                    home,
+                    workDir,
+                    peerName,
+                    req,
+                    java.time.Duration.ofMinutes(10),
+                    delta -> {
+                        if (context != null && context.getOutputConsumer() != null) {
+                            context.getOutputConsumer().accept(delta);
+                        } else {
+                            System.err.print(delta);
+                        }
+                    },
+                    status -> System.err.println("\u001B[2m  [peer:" + peerName + "] " + status + "\u001B[0m"));
+
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("agent", resp.agent());
+            metadata.put("peer", resp.peerName());
+            metadata.put("mode", "peer-subagent");
+            metadata.put("via", resp.via());
+            metadata.put("description", desc);
+            metadata.put("sessionId", resp.localSessionId());
+            metadata.put("remoteSessionId", resp.remoteSessionId());
+            metadata.put("turnsCopied", resp.turnsCopied());
+            metadata.put("streamedLive", resp.streamedLive());
+            metadata.put("provider", resp.provider());
+            metadata.put("model", resp.model());
+            if (roleName != null) metadata.put("role", roleName);
+            return ToolResult.success("task:peer:" + peerName + ":" + resp.agent(), resp.output(), metadata);
+        } catch (Exception e) {
+            return ToolResult.error("Peer subagent execution on '" + peerName + "' failed: " + e.getMessage());
         }
     }
 

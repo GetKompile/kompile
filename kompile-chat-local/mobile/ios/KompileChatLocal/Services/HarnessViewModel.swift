@@ -13,6 +13,7 @@ final class HarnessViewModel: ObservableObject {
 
     // MARK: - Core Status & Navigation
     @Published var selectedTab: Int = 0
+    @Published var showPeersSheet: Bool = false
     @Published var isHarnessAvailable: Bool = false
     @Published var statusBanner: String?
     @Published var errorBanner: String?
@@ -183,6 +184,22 @@ final class HarnessViewModel: ObservableObject {
             activeSessionId = first.id
         }
         contextBudget = await gateway.fetchContextBudget(sessionId: activeSessionId)
+        if !peers.isEmpty && peerChats.isEmpty && !peerChatsLoading {
+            await refreshPeerChats(peerName: "all")
+        }
+    }
+
+    func ensurePeersAndChatsLoaded(forcePeerRefresh: Bool = false) async {
+        sessions = await gateway.listSessions()
+        if forcePeerRefresh || peers.isEmpty {
+            peers = await gateway.fetchPeers()
+            if selectedPeerName.isEmpty, let first = peers.first {
+                selectedPeerName = first.name
+            }
+        }
+        if !peers.isEmpty && !peerChatsLoading && (peerChats.isEmpty || forcePeerRefresh) {
+            await refreshPeerChats(peerName: "all")
+        }
     }
 
     // MARK: - Providers & Auth
@@ -707,6 +724,7 @@ final class HarnessViewModel: ObservableObject {
             }
             statusBanner = "Switched chat to peer model \(qualifiedId)."
             errorBanner = nil
+            showPeersSheet = false
             selectedTab = 0
         case .failure(let err):
             errorBanner = err.localizedDescription
@@ -728,6 +746,7 @@ final class HarnessViewModel: ObservableObject {
                 ? "Reopened peer chat '\(resumed.title)' from \(resumed.peer)."
                 : "Imported \(resumed.turnsImported) turn(s) from \(resumed.peer) ('\(resumed.title)')."
             errorBanner = nil
+            showPeersSheet = false
             selectedTab = 0
         case .failure(let err):
             peerChatError = err.localizedDescription

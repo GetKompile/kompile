@@ -79,6 +79,13 @@ public final class ChatProviderRegistry {
         if ("kompile-peer".equals(normalized)) {
             return KOMPILE_PEER_ALIAS;
         }
+        if (normalized.startsWith("peer:")) {
+            ai.kompile.cli.main.sync.PeerModelClient.PeerVendorRef ref =
+                    ai.kompile.cli.main.sync.PeerModelClient.parsePeerVendorId(providerId.trim());
+            if (ref != null) {
+                return new PeerScopedChatProvider(ref);
+            }
+        }
         if ("browser-webgpu".equals(normalized)) {
             return BROWSER_WEBGPU_ALIAS;
         }

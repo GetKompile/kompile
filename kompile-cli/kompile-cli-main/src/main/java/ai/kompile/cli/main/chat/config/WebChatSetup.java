@@ -522,15 +522,50 @@ public final class WebChatSetup {
             case "kompile" -> List.of("kompile");
             case "kompile-local" -> List.of("kompile-local", "kompile-peer");
             case "browser-webgpu" -> List.of("browser-webgpu");
-            case "kompile-peer" -> List.of("kompile-peer");
+            case "kompile-peer" -> {
+                List<String> out = new ArrayList<>();
+                out.add("kompile-peer");
+                out.addAll(discoveredPeerVendors(true));
+                yield List.copyOf(out);
+            }
             case "external-local" -> java.util.stream.Stream.concat(ChatProviderRegistry.localProviders().stream().map(ChatProvider::id),
                     java.util.stream.Stream.of("custom")).distinct().toList();
-            case "direct" -> SetupWizard.directVendorOrder();
+            case "direct" -> {
+                List<String> out = new ArrayList<>(SetupWizard.directVendorOrder());
+                out.addAll(discoveredPeerVendors(false));
+                yield List.copyOf(out);
+            }
             default -> throw new IllegalArgumentException("Invalid runtime");
         };
     }
+    private static List<String> discoveredPeerVendors(boolean includeSubagents) {
+        List<String> ids = new ArrayList<>();
+        try {
+            var discovered = ai.kompile.cli.main.sync.PeerModelClient.discoverAllPeerModelsCached(
+                    ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize());
+            for (JsonNode p : discovered.path("providers")) {
+                String vendorId = p.path("peerVendorId").asText("").trim();
+                if (!vendorId.isEmpty() && !ids.contains(vendorId)) {
+                    ids.add(vendorId);
+                }
+            }
+            if (includeSubagents) {
+                for (JsonNode s : discovered.path("subagents")) {
+                    String vendorId = s.path("peerVendorId").asText("").trim();
+                    if (!vendorId.isEmpty() && !ids.contains(vendorId)) {
+                        ids.add(vendorId);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Peer discovery is best-effort for picker display.
+        }
+        return ids;
+    }
     private static List<SetupWizard.AuthMethod> methods(String vendor) {
-        return List.of("kompile", "kompile-local", "browser-webgpu", "kompile-peer").contains(vendor) || ChatProviderRegistry.localProviders().stream().anyMatch(p -> p.id().equals(vendor))
+        return List.of("kompile", "kompile-local", "browser-webgpu", "kompile-peer").contains(vendor)
+                || ai.kompile.cli.main.sync.PeerModelClient.isPeerScopedProvider(vendor)
+                || ChatProviderRegistry.localProviders().stream().anyMatch(p -> p.id().equals(vendor))
                 ? List.of(SetupWizard.AuthMethod.NONE) : SetupWizard.authMethodsForPicker(vendor);
     }
     private static SetupWizard.AuthMethod auth(String value, String vendor) {

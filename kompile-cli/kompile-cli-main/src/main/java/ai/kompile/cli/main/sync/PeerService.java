@@ -630,11 +630,13 @@ public final class PeerService {
                 delete = args.path("allowDelete").asBoolean(false),
                 allowArtifacts = args.path("allowArtifacts").asBoolean(false),
                 allowModels = args.path("allowModels").asBoolean(false),
+                allowProviders = args.path("allowProviders").asBoolean(false),
                 allowSearch = args.path("allowSearch").asBoolean(true),
                 allowLogs = args.path("allowLogs").asBoolean(true),
                 allowEvals = args.path("allowEvals").asBoolean(true),
                 allowHostControl = args.path("allowHostControl").asBoolean(false),
                 broadcast = args.path("broadcast").asBoolean(true);
+        List<String> exposedProviders = parseStringList(args.path("exposedProviders"));
         int discoveryPort = args.path("discoveryPort").asInt(PeerDiscovery.DEFAULT_UDP_PORT);
         List<String> searchableComponents = searchableComponents(args, components);
         mounts.validateComponents(searchableComponents);
@@ -672,6 +674,7 @@ public final class PeerService {
                         .put("allowEvals", allowEvals)
                         .put("allowArtifacts", allowArtifacts)
                         .put("allowModels", allowModels)
+                        .put("allowProviders", allowProviders)
                         .put("allowHostControl", allowHostControl)
                         .put("allowDelete", delete)
                         .put("allowJudge", judge)
@@ -691,7 +694,7 @@ public final class PeerService {
                         PeerTls.serverContext(identity.resolve("identity.p12"), identity.resolve("password")),
                         tokenSecret,
                         () -> handler(mounts, components, coordination, judge, delete, allowArtifacts,
-                                allowModels, allowSearch, allowLogs, allowEvals, allowHostControl, searchableComponents, writeLock, null, null, null, workDir),
+                                allowModels, allowProviders, exposedProviders, allowSearch, allowLogs, allowEvals, allowHostControl, searchableComponents, writeLock, null, null, null, workDir),
                         discoverySupplier,
                         () -> {
                             Runnable cleanup = onServerClosed.get();
@@ -712,6 +715,7 @@ public final class PeerService {
                         .put("allowSearch", allowSearch)
                         .put("allowArtifacts", allowArtifacts)
                         .put("allowModels", allowModels)
+                        .put("allowProviders", allowProviders)
                         .put("allowAutoPair", true);
                 attachBackendMetadata(resolveLocalInstallRoot(), beacon);
                 beacon.set("components", SyncProtocol.mapper().valueToTree(components));
@@ -741,6 +745,7 @@ public final class PeerService {
                     .put("allowDelete", delete)
                     .put("allowArtifacts", allowArtifacts)
                     .put("allowModels", allowModels)
+                    .put("allowProviders", allowProviders)
                     .put("allowHostControl", allowHostControl)
                     .put("allowSearch", allowSearch)
                     .put("allowChats", allowChats)
@@ -756,6 +761,9 @@ public final class PeerService {
             if (!logFile.isBlank()) meta.put("logFile", logFile);
             meta.set("components", SyncProtocol.mapper().valueToTree(components));
             meta.set("searchableComponents", SyncProtocol.mapper().valueToTree(searchableComponents));
+            if (!exposedProviders.isEmpty()) {
+                meta.set("exposedProviders", SyncProtocol.mapper().valueToTree(exposedProviders));
+            }
             CountDownLatch exitLatch = new CountDownLatch(1);
             SERVERS.put(home, server);
             LISTENER_META.put(home, meta);
@@ -792,6 +800,7 @@ public final class PeerService {
                     .put("project", workDir.toString()).put("allowJudge", judge)
                     .put("allowDelete", delete)
                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
+                    .put("allowProviders", allowProviders)
                     .put("allowHostControl", allowHostControl).put("allowSearch", allowSearch)
                     .put("allowChats", allowChats).put("allowLogs", allowLogs).put("allowEvals", allowEvals)
                     .put("broadcast", broadcast).put("discoveryPort", discoveryPort)
@@ -1194,6 +1203,10 @@ public final class PeerService {
         cfg.put("allowEvals", meta.path("allowEvals").asBoolean(true));
         cfg.put("allowArtifacts", meta.path("allowArtifacts").asBoolean(false));
         cfg.put("allowModels", meta.path("allowModels").asBoolean(false));
+        cfg.put("allowProviders", meta.path("allowProviders").asBoolean(false));
+        if (meta.has("exposedProviders") && meta.get("exposedProviders").isArray()) {
+            cfg.set("exposedProviders", meta.get("exposedProviders").deepCopy());
+        }
         cfg.put("allowHostControl", meta.path("allowHostControl").asBoolean(false));
         cfg.put("allowDelete", meta.path("allowDelete").asBoolean(false));
         cfg.put("allowJudge", meta.path("allowJudge").asBoolean(false));
@@ -1276,7 +1289,7 @@ public final class PeerService {
     private static void copyListenerFields(ObjectNode source, ObjectNode target) {
         for (String field : List.of("pid", "bind", "port", "fingerprint", "homeId", "identityDir", "project",
                 "components", "searchableComponents", "allowSearch", "allowLogs", "allowEvals", "allowArtifacts",
-                "allowModels", "allowHostControl", "allowDelete", "allowJudge", "broadcast", "discoveryPort", "startedAt", "logFile")) {
+                "allowModels", "allowProviders", "exposedProviders", "allowHostControl", "allowDelete", "allowJudge", "broadcast", "discoveryPort", "startedAt", "logFile")) {
             if (source.has(field)) {
                 target.set(field, source.get(field).deepCopy());
             }
@@ -1371,6 +1384,38 @@ public final class PeerService {
             PeerModelHandler.ChatExecutor modelExecutor,
             PeerModelHandler.AudioExecutor audioExecutor,
             Path fallbackProjectDir) {
+        return handler(mounts, components, coordination, allowJudge, allowDelete, allowArtifacts,
+                allowModels, false, List.of(), allowSearch, allowLogs, allowEvals, allowHostControl, searchableComponents,
+                writeLock, advisoryJudge, modelExecutor, audioExecutor, fallbackProjectDir);
+    }
+
+    static Function<JsonNode, ObjectNode> handler(SyncPaths mounts, List<String> components,
+            CoordinationStateManager coordination, boolean allowJudge, boolean allowDelete, boolean allowArtifacts,
+            boolean allowModels, boolean allowProviders, List<String> exposedProviders,
+            boolean allowSearch, boolean allowLogs, boolean allowEvals, boolean allowHostControl, List<String> searchableComponents,
+            ReentrantLock writeLock,
+            Function<JsonNode, ObjectNode> advisoryJudge,
+            PeerModelHandler.ChatExecutor modelExecutor,
+            PeerModelHandler.AudioExecutor audioExecutor,
+            Path fallbackProjectDir) {
+        return handler(mounts, components, coordination, allowJudge, allowDelete, allowArtifacts,
+                allowModels, allowProviders, exposedProviders, allowSearch, allowLogs, allowEvals, allowHostControl,
+                searchableComponents, writeLock, advisoryJudge, modelExecutor, audioExecutor,
+                null, null, null, fallbackProjectDir);
+    }
+
+    static Function<JsonNode, ObjectNode> handler(SyncPaths mounts, List<String> components,
+            CoordinationStateManager coordination, boolean allowJudge, boolean allowDelete, boolean allowArtifacts,
+            boolean allowModels, boolean allowProviders, List<String> exposedProviders,
+            boolean allowSearch, boolean allowLogs, boolean allowEvals, boolean allowHostControl, List<String> searchableComponents,
+            ReentrantLock writeLock,
+            Function<JsonNode, ObjectNode> advisoryJudge,
+            PeerModelHandler.ChatExecutor modelExecutor,
+            PeerModelHandler.AudioExecutor audioExecutor,
+            PeerModelHandler.ProviderCatalogSupplier providerCatalogSupplier,
+            PeerModelHandler.RemoteProviderChatExecutor remoteProviderChatExecutor,
+            PeerModelHandler.SubagentExecutor subagentExecutor,
+            Path fallbackProjectDir) {
         List<String> effectiveSearchable = searchableComponents == null ? components : List.copyOf(searchableComponents);
         ReentrantLock effectiveLock = writeLock != null ? writeLock : new ReentrantLock();
         Path projectDir = coordination != null ? coordination.getProjectRoot() : fallbackProjectDir;
@@ -1405,7 +1450,9 @@ public final class PeerService {
                     if (PeerModelHandler.isModelOp(op)) {
                         if (models == null) models = new PeerModelHandler(
                                 mounts.scopeRoot(), resolveInstallRootFor(mounts.scopeRoot()),
-                                allowModels, modelExecutor, audioExecutor);
+                                allowModels, allowProviders, exposedProviders, projectDir,
+                                modelExecutor, audioExecutor,
+                                providerCatalogSupplier, remoteProviderChatExecutor, subagentExecutor);
                         return models.handle(request);
                     }
                     if (PeerSearchHandler.isSearchOp(op)) {
@@ -1446,6 +1493,7 @@ public final class PeerService {
                             var result = SyncProtocol.ok(id).put("protocol", "kompile-peer").put("version", 1)
                                     .put("allowJudge", allowJudge).put("allowDelete", allowDelete)
                                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
+                                    .put("allowProviders", allowProviders)
                                     .put("allowSearch", allowSearch).put("allowChats", allowChats).put("allowLogs", allowLogs)
                                     .put("allowEvals", allowEvals)
                                     .put("allowHostControl", allowHostControl)
@@ -1611,6 +1659,22 @@ public final class PeerService {
             combined.addAll(SyncCatalog.validate(raw));
         }
         return List.copyOf(combined);
+    }
+    private static List<String> parseStringList(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) return List.of();
+        var out = new java.util.ArrayList<String>();
+        if (node.isArray()) {
+            node.forEach(n -> {
+                String v = n.asText("").trim();
+                if (!v.isEmpty()) out.add(v);
+            });
+        } else if (node.isTextual()) {
+            for (String token : node.asText("").split(",")) {
+                String v = token.trim();
+                if (!v.isEmpty()) out.add(v);
+            }
+        }
+        return List.copyOf(out);
     }
     private ObjectNode remote(JsonNode args) throws Exception {
         String action = required(args, "action");
@@ -1940,6 +2004,9 @@ public final class PeerService {
         if (remotePayload.has("allowModels")) {
             peerRecord.put("remoteAllowModels", remotePayload.path("allowModels").asBoolean(false));
         }
+        if (remotePayload.has("allowProviders")) {
+            peerRecord.put("remoteAllowProviders", remotePayload.path("allowProviders").asBoolean(false));
+        }
         if (remotePayload.has("allowChats")) {
             peerRecord.put("remoteAllowChats", remotePayload.path("allowChats").asBoolean(false));
         } else if (remotePayload.has("searchableComponents") && remotePayload.path("searchableComponents").isArray()) {
@@ -1980,6 +2047,9 @@ public final class PeerService {
         }
         if (peerRecord.has("remoteAllowModels")) {
             target.put("remoteAllowModels", peerRecord.path("remoteAllowModels").asBoolean(false));
+        }
+        if (peerRecord.has("remoteAllowProviders")) {
+            target.put("remoteAllowProviders", peerRecord.path("remoteAllowProviders").asBoolean(false));
         }
         if (peerRecord.has("remoteAllowChats")) {
             target.put("remoteAllowChats", peerRecord.path("remoteAllowChats").asBoolean(false));
@@ -2223,8 +2293,11 @@ public final class PeerService {
                 req.put("fingerprint", listenerFp);
                 req.put("token", token);
                 for (String cap : List.of("allowSearch", "allowChats", "allowLogs", "allowEvals", "allowArtifacts", "allowModels",
-                        "allowHostControl", "allowDelete", "allowJudge")) {
+                        "allowProviders", "allowHostControl", "allowDelete", "allowJudge")) {
                     if (meta.has(cap)) req.put(cap, meta.path(cap).asBoolean(false));
+                }
+                if (meta.has("exposedProviders") && meta.path("exposedProviders").isArray()) {
+                    req.set("exposedProviders", meta.path("exposedProviders").deepCopy());
                 }
                 if (meta.has("components") && meta.path("components").isArray()) {
                     req.set("components", meta.path("components").deepCopy());

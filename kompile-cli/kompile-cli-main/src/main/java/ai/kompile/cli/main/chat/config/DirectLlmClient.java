@@ -6350,23 +6350,91 @@ public class DirectLlmClient implements AutoCloseable {
                 LocalIncrementalStreamSink streamSink = new LocalIncrementalStreamSink(
                         this::printThinkingChunk, contentChunkSink, this::isCancelled);
                 boolean streamedLive = false;
+                AtomicBoolean peerDirectContent = new AtomicBoolean(false);
+                AtomicBoolean peerDirectThinking = new AtomicBoolean(false);
                 if (config.isKompilePeerServing()) {
-                    PeerModelClient.PeerModelSpec spec = PeerModelClient.parseSpec(
-                            config.getBaseUrl(), config.getModel());
+                    PeerModelClient.PeerModelSpec spec = PeerModelClient.parseProviderSpec(
+                            config.getProvider(), config.getBaseUrl(), config.getModel(),
+                            config.getAuthenticationMethod());
                     if (spec == null) {
                         throw new IllegalStateException(
-                                "Kompile peer route requires model '<peer>/<model>' or baseUrl 'peer://<peer>' with model set.");
+                                "Kompile peer route requires model '<peer>/<model>' (or '<peer>/<provider>/<model>'), "
+                                        + "provider 'peer:<peer>/<provider>', or baseUrl 'peer://<peer>' with model set.");
                     }
-                    PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chatStreaming(
-                            KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
-                            spec.peerName(),
-                            spec.modelId(),
-                            request,
-                            connectivityPolicy().requestTimeout(),
-                            streamSink::accept);
-                    statusCode = peerResponse.statusCode();
-                    responseBody = peerResponse.body();
-                    streamedLive = peerResponse.streamedLive();
+                    Path kompileHome = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+                    if (spec.kind() == PeerModelClient.Kind.SUBAGENT) {
+                        ObjectNode subReq = objectMapper.createObjectNode();
+                        subReq.put("agent", spec.subagentAgent() != null && !spec.subagentAgent().isBlank()
+                                ? spec.subagentAgent() : "kompile");
+                        String promptText = userMessage != null && !userMessage.isBlank()
+                                ? userMessage : "Continue the conversation.";
+                        if (systemPrompt != null && !systemPrompt.isBlank()) {
+                            promptText = systemPrompt + "\n\n" + promptText;
+                        }
+                        subReq.put("prompt", promptText);
+                        subReq.put("description", "Peer chat via " + spec.qualifiedId());
+                        if (spec.modelId() != null && !spec.modelId().isBlank()
+                                && !spec.modelId().equals(spec.subagentAgent())) {
+                            subReq.put("model", spec.modelId());
+                        }
+                        if (config.getThinking() != null && !config.getThinking().isBlank()) {
+                            subReq.put("thinking", config.getThinking().trim());
+                        }
+                        PeerModelClient.SubagentRunProxyResponse subResp = PeerModelClient.runPeerSubagentStreaming(
+                                kompileHome,
+                                workingDirectory,
+                                spec.peerName(),
+                                subReq,
+                                connectivityPolicy().requestTimeout(),
+                                chunk -> {
+                                    if (!isCancelled() && chunk != null && !chunk.isEmpty()) {
+                                        peerDirectContent.set(true);
+                                        contentChunkSink.accept(chunk);
+                                    }
+                                },
+                                null);
+                        ObjectNode synthBody = objectMapper.createObjectNode();
+                        synthBody.put("content", subResp.output() == null ? "" : subResp.output());
+                        synthBody.put("finishReason", "stop");
+                        statusCode = 200;
+                        responseBody = objectMapper.writeValueAsString(synthBody);
+                        streamedLive = subResp.streamedLive() || peerDirectContent.get();
+                    } else if (spec.kind() == PeerModelClient.Kind.PROVIDER) {
+                        PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chatStreaming(
+                                kompileHome,
+                                spec.peerName(),
+                                spec.modelId(),
+                                spec.remoteProvider(),
+                                spec.remoteAuthMethod(),
+                                request,
+                                connectivityPolicy().requestTimeout(),
+                                chunk -> {
+                                    if (!isCancelled() && chunk != null && !chunk.isEmpty()) {
+                                        peerDirectContent.set(true);
+                                        contentChunkSink.accept(chunk);
+                                    }
+                                },
+                                thought -> {
+                                    if (!isCancelled() && thought != null && !thought.isEmpty()) {
+                                        peerDirectThinking.set(true);
+                                        printThinkingChunk(thought);
+                                    }
+                                });
+                        statusCode = peerResponse.statusCode();
+                        responseBody = peerResponse.body();
+                        streamedLive = peerResponse.streamedLive();
+                    } else {
+                        PeerModelClient.ChatProxyResponse peerResponse = PeerModelClient.chatStreaming(
+                                kompileHome,
+                                spec.peerName(),
+                                spec.modelId(),
+                                request,
+                                connectivityPolicy().requestTimeout(),
+                                streamSink::accept);
+                        statusCode = peerResponse.statusCode();
+                        responseBody = peerResponse.body();
+                        streamedLive = peerResponse.streamedLive();
+                    }
                 } else {
                     KompileServingExchange exchange = sendKompileServing(request, streamSink::accept);
                     statusCode = exchange.statusCode();
@@ -6450,6 +6518,21 @@ public class DirectLlmClient implements AutoCloseable {
                 if (completionTokens > 0L) {
                     result.outputTokens += completionTokens;
                 }
+                long cacheRead = Math.max(0L, payload.path("cacheReadTokens").asLong(0L));
+                long cacheCreation = Math.max(0L, payload.path("cacheCreationTokens").asLong(0L));
+                long reasoningToks = Math.max(0L, payload.path("reasoningTokens").asLong(0L));
+                if (cacheRead > 0L) result.cacheReadTokens += cacheRead;
+                if (cacheCreation > 0L) result.cacheCreationTokens += cacheCreation;
+                if (reasoningToks > 0L) result.reasoningTokens += reasoningToks;
+                if (payload.hasNonNull("vendorCostUsd") && payload.path("vendorCostUsd").isNumber()) {
+                    double cost = payload.path("vendorCostUsd").asDouble(-1.0);
+                    if (cost >= 0.0) {
+                        result.vendorCostUsd = result.vendorCostUsd >= 0.0 ? result.vendorCostUsd + cost : cost;
+                    }
+                }
+                if (payload.hasNonNull("billingSource") && !payload.path("billingSource").asText("").isBlank()) {
+                    result.billingSource = payload.path("billingSource").asText();
+                }
 
                 String rawText = payload.path("rawText").asText("");
                 String reasoning = payload.path("reasoningContent").asText("");
@@ -6494,10 +6577,10 @@ public class DirectLlmClient implements AutoCloseable {
                     if (streamedLive) {
                         streamSink.flushTail();
                         if (!isCancelled()) {
-                            if (!reasoning.isEmpty() && !streamSink.emittedThinking()) {
+                            if (!reasoning.isEmpty() && !streamSink.emittedThinking() && !peerDirectThinking.get()) {
                                 printThinkingChunk(reasoning);
                             }
-                            if (!result.text.isEmpty() && !streamSink.emittedContent()) {
+                            if (!result.text.isEmpty() && !streamSink.emittedContent() && !peerDirectContent.get()) {
                                 printStreamingChunk(result.text);
                             }
                         } else {

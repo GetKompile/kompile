@@ -138,11 +138,86 @@ final class ProviderModelDiscoveryStrategies {
             if (models.isEmpty()) {
                 return ModelDiscovery.Result.failure(
                         ModelDiscovery.Status.SUCCESS_EMPTY,
-                        "No paired peers are currently exposing local models. "
-                                + "Start a peer listener with `kompile peer listen --allow-models --yes` on a host with local-runtime.",
+                        "No paired peers are currently exposing local models, remote providers, or subagents. "
+                                + "Start a peer listener with `kompile peer listen --allow-models --allow-providers --yes`.",
                         List.of("peer:kompile-peer"));
             }
             return ModelDiscovery.Result.success(models, List.of("peer:kompile-peer"));
+        };
+    }
+
+    static ModelDiscovery.Strategy peerScoped(PeerModelClient.PeerVendorRef ref) {
+        return context -> {
+            Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+            ObjectNode discovered;
+            try {
+                discovered = PeerModelClient.listPeerModels(home, ref.peerName());
+            } catch (Exception e) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.UNAVAILABLE,
+                        "Unable to reach peer '" + ref.peerName() + "': " + e.getMessage(),
+                        List.of(ref.vendorId()));
+            }
+            List<LiveModelDiscovery.Model> models = new ArrayList<>();
+            for (JsonNode m : discovered.path("models")) {
+                String kind = m.path("kind").asText("local");
+                if (ref.subagent()) {
+                    if (!"subagent".equalsIgnoreCase(kind)) continue;
+                    String agent = m.path("agent").asText(m.path("modelId").asText("")).trim();
+                    if (!agent.isEmpty()) {
+                        models.add(new LiveModelDiscovery.Model(
+                                agent, List.of(), Map.of(), "", false, "peer:subagent", 0, 0));
+                    }
+                    continue;
+                }
+                if (!"provider".equalsIgnoreCase(kind)) continue;
+                String remoteProv = m.path("remoteProvider").asText("").trim();
+                String remoteAuth = m.path("authMethod").asText("").trim();
+                if (!ref.remoteProvider().equalsIgnoreCase(remoteProv)) continue;
+                if (ref.remoteAuthMethod() != null && !ref.remoteAuthMethod().isBlank()
+                        && !remoteAuth.isEmpty() && !ref.remoteAuthMethod().equalsIgnoreCase(remoteAuth)) {
+                    continue;
+                }
+                String modelId = m.path("modelId").asText("").trim();
+                if (modelId.isEmpty()) {
+                    String rawId = m.path("id").asText("").trim();
+                    int slash = rawId.indexOf('/');
+                    modelId = slash >= 0 ? rawId.substring(slash + 1) : rawId;
+                }
+                if (modelId.isEmpty()) continue;
+                List<String> variants = new ArrayList<>();
+                if (m.path("thinkingVariants").isArray()) {
+                    for (JsonNode v : m.path("thinkingVariants")) {
+                        String val = v.asText("").trim();
+                        if (!val.isEmpty()) variants.add(val);
+                    }
+                }
+                java.util.Map<String, String> labels = new java.util.LinkedHashMap<>();
+                if (m.path("thinkingLabels").isObject()) {
+                    m.path("thinkingLabels").fields().forEachRemaining(e -> {
+                        if (e.getValue().isTextual()) labels.put(e.getKey(), e.getValue().asText());
+                    });
+                }
+                String defaultThinking = m.path("defaultThinking").asText("").trim();
+                int contextWindow = Math.max(0, m.path("contextWindow").asInt(0));
+                models.add(new LiveModelDiscovery.Model(
+                        modelId,
+                        variants,
+                        labels,
+                        defaultThinking,
+                        false,
+                        "peer:" + ref.peerName() + "/" + remoteProv,
+                        contextWindow,
+                        0));
+            }
+            if (models.isEmpty()) {
+                return ModelDiscovery.Result.failure(
+                        ModelDiscovery.Status.SUCCESS_EMPTY,
+                        "Peer '" + ref.peerName() + "' has no exposed models for " + ref.vendorId()
+                                + ". Ensure the peer listener is running with --allow-providers.",
+                        List.of(ref.vendorId()));
+            }
+            return ModelDiscovery.Result.success(models, List.of(ref.vendorId()));
         };
     }
 

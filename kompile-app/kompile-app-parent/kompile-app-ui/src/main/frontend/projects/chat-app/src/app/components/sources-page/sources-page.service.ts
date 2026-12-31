@@ -189,6 +189,7 @@ export interface PeerListEntry {
   remoteInstalledVariant?: string;
   remoteAllowArtifacts?: boolean;
   remoteAllowModels?: boolean;
+  remoteAllowProviders?: boolean;
   remoteInstalledArtifacts?: string[];
   remoteInstalledBackends?: string[];
   remoteInstalledPlugins?: string[];
@@ -335,6 +336,8 @@ export interface PeerListenerStatus {
   allowSearch?: boolean;
   allowArtifacts?: boolean;
   allowModels?: boolean;
+  allowProviders?: boolean;
+  exposedProviders?: string[];
   allowDelete?: boolean;
   allowJudge?: boolean;
   broadcast?: boolean;
@@ -365,6 +368,8 @@ export interface StartPeerListenerRequest {
   allowSearch?: boolean;
   allowArtifacts?: boolean;
   allowModels?: boolean;
+  allowProviders?: boolean;
+  exposedProviders?: string[];
   allowDelete?: boolean;
   allowJudge?: boolean;
   autoInit?: boolean;
@@ -676,6 +681,11 @@ export interface PeerModelEntry {
   peer: string;
   remoteModelId: string;
   qualifiedId: string;
+  kind?: 'local' | 'provider' | 'subagent' | string;
+  remoteProvider?: string;
+  vendor?: string;
+  authMethod?: string;
+  agent?: string;
   source?: string;
   serving?: boolean;
   sizeBytes?: number;

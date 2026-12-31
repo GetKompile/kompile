@@ -6,21 +6,24 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Devices
-import androidx.compose.material.icons.filled.FolderCopy
-import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -42,6 +45,7 @@ import ai.kompile.chat.local.android.ui.screens.StorageScreen
 import ai.kompile.chat.local.android.viewmodel.AppNavigationEvent
 import ai.kompile.chat.local.android.viewmodel.ChatViewModel
 import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
+import kotlinx.coroutines.launch
 
 private const val ROUTE_CHAT = "chat"
 private const val ROUTE_PROVIDERS = "providers"
@@ -57,22 +61,11 @@ private const val ROUTE_CHANNELS = "channels"
 private const val ROUTE_STORAGE = "storage"
 private const val ROUTE_SETTINGS = "settings"
 
-private data class TopDestination(
-    val route: String,
-    val label: String,
-    val icon: ImageVector,
-)
-
-private val TOP_DESTINATIONS = listOf(
-    TopDestination(ROUTE_CHAT, "Chat", Icons.AutoMirrored.Filled.Chat),
-    TopDestination(ROUTE_PROVIDERS, "Providers", Icons.Default.Cloud),
-    TopDestination(ROUTE_PEERS, "Peers", Icons.Default.Devices),
-    TopDestination(ROUTE_SOURCES, "Sources", Icons.Default.FolderCopy),
-    TopDestination(ROUTE_MORE, "More", Icons.Default.GridView),
-)
-
 private val MORE_SUBROUTES = setOf(
     ROUTE_MORE,
+    ROUTE_PEERS,
+    ROUTE_PROVIDERS,
+    ROUTE_SOURCES,
     ROUTE_KOURIER,
     ROUTE_INSIGHTS,
     ROUTE_PROCESSES,
@@ -80,7 +73,6 @@ private val MORE_SUBROUTES = setOf(
     ROUTE_INTEGRATIONS,
     ROUTE_CHANNELS,
     ROUTE_STORAGE,
-    ROUTE_SETTINGS,
 )
 
 @Composable
@@ -89,6 +81,8 @@ fun AppNavigation(
     harnessVm: HarnessViewModel? = null,
 ) {
     val navController = rememberNavController()
+    val scope = rememberCoroutineScope()
+    val chatDrawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val openChat = {
         if (!navController.popBackStack(ROUTE_CHAT, inclusive = false)) {
             navController.navigate(ROUTE_CHAT) { launchSingleTop = true }
@@ -109,7 +103,10 @@ fun AppNavigation(
         openChat()
         vm.navigationEvents.collect { event ->
             when (event) {
-                AppNavigationEvent.OpenChat -> openChat()
+                AppNavigationEvent.OpenChat -> {
+                    scope.launch { chatDrawerState.close() }
+                    openChat()
+                }
             }
         }
     }
@@ -117,6 +114,7 @@ fun AppNavigation(
     val pendingRoute = harnessVm?.pendingNavigationRoute?.collectAsState()?.value
     LaunchedEffect(pendingRoute) {
         if (!pendingRoute.isNullOrBlank()) {
+            scope.launch { chatDrawerState.close() }
             navigateTo(pendingRoute)
             harnessVm?.consumePendingNavigationRoute()
         }
@@ -125,25 +123,65 @@ fun AppNavigation(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: ROUTE_CHAT
     val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val isChatsSidebarOpen = chatDrawerState.isOpen || chatDrawerState.targetValue == DrawerValue.Open
+    val kourierUnread = harnessVm?.kourierSnapshot?.collectAsState()?.value?.unreadCount ?: 0
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
+            // Mirrors the Kompile Web App's compact mobile bottom bar:
+            // Chat / Chats / Settings / More
             if (harnessVm != null && !isImeVisible) {
                 NavigationBar {
-                    TOP_DESTINATIONS.forEach { dest ->
-                        val selected = if (dest.route == ROUTE_MORE) {
-                            currentRoute in MORE_SUBROUTES
-                        } else {
-                            currentRoute == dest.route
-                        }
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { navigateTo(dest.route) },
-                            icon = { Icon(dest.icon, contentDescription = dest.label) },
-                            label = { Text(dest.label, maxLines = 1) },
-                        )
-                    }
+                    NavigationBarItem(
+                        selected = currentRoute == ROUTE_CHAT && !isChatsSidebarOpen,
+                        onClick = {
+                            scope.launch { chatDrawerState.close() }
+                            openChat()
+                        },
+                        icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = "Active chat") },
+                        label = { Text("Chat", maxLines = 1) },
+                    )
+                    NavigationBarItem(
+                        selected = currentRoute == ROUTE_CHAT && isChatsSidebarOpen,
+                        onClick = {
+                            if (currentRoute == ROUTE_CHAT && isChatsSidebarOpen) {
+                                scope.launch { chatDrawerState.close() }
+                            } else {
+                                openChat()
+                                harnessVm.ensurePeersAndChatsLoaded()
+                                scope.launch { chatDrawerState.open() }
+                            }
+                        },
+                        icon = { Icon(Icons.Default.Forum, contentDescription = "Switch chats") },
+                        label = { Text("Chats", maxLines = 1) },
+                    )
+                    NavigationBarItem(
+                        selected = currentRoute == ROUTE_SETTINGS,
+                        onClick = {
+                            scope.launch { chatDrawerState.close() }
+                            navigateTo(ROUTE_SETTINGS)
+                        },
+                        icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                        label = { Text("Settings", maxLines = 1) },
+                    )
+                    NavigationBarItem(
+                        selected = currentRoute in MORE_SUBROUTES,
+                        onClick = {
+                            scope.launch { chatDrawerState.close() }
+                            navigateTo(ROUTE_MORE)
+                        },
+                        icon = {
+                            if (kourierUnread > 0) {
+                                BadgedBox(badge = { Badge { Text("$kourierUnread") } }) {
+                                    Icon(Icons.Default.MoreHoriz, contentDescription = "More views and options")
+                                }
+                            } else {
+                                Icon(Icons.Default.MoreHoriz, contentDescription = "More views and options")
+                            }
+                        },
+                        label = { Text("More", maxLines = 1) },
+                    )
                 }
             }
         }
@@ -162,13 +200,17 @@ fun AppNavigation(
                     harnessVm = harnessVm,
                     onOpenProviders = { navigateTo(ROUTE_PROVIDERS) },
                     onOpenPeers = { navigateTo(ROUTE_PEERS) },
+                    drawerState = chatDrawerState,
                 )
             }
             composable(ROUTE_PROVIDERS) {
                 if (harnessVm != null) {
                     ProvidersScreen(
                         harnessVm = harnessVm,
-                        onOpenChat = openChat,
+                        onOpenChat = {
+                            scope.launch { chatDrawerState.close() }
+                            openChat()
+                        },
                         onOpenLocalSettings = { navigateTo(ROUTE_SETTINGS) },
                     )
                 }
@@ -177,7 +219,10 @@ fun AppNavigation(
                 if (harnessVm != null) {
                     PeersScreen(
                         harnessVm = harnessVm,
-                        onUsePeerModels = openChat,
+                        onUsePeerModels = {
+                            scope.launch { chatDrawerState.close() }
+                            openChat()
+                        },
                         onOpenKourier = { navigateTo(ROUTE_KOURIER) },
                     )
                 }
@@ -188,8 +233,12 @@ fun AppNavigation(
                 }
             }
             composable(ROUTE_MORE) {
-                val kourierUnread = harnessVm?.kourierSnapshot?.collectAsState()?.value?.unreadCount ?: 0
+                val peerCount = harnessVm?.peers?.collectAsState()?.value?.size ?: 0
                 MoreHubScreen(
+                    onOpenPeers = { navigateTo(ROUTE_PEERS) },
+                    peerCount = peerCount,
+                    onOpenProviders = { navigateTo(ROUTE_PROVIDERS) },
+                    onOpenSources = { navigateTo(ROUTE_SOURCES) },
                     onOpenKourier = { navigateTo(ROUTE_KOURIER) },
                     kourierUnreadCount = kourierUnread,
                     onOpenInsights = { navigateTo(ROUTE_INSIGHTS) },

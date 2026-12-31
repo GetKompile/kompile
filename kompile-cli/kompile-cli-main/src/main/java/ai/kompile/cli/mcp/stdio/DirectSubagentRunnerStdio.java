@@ -109,6 +109,7 @@ public class DirectSubagentRunnerStdio {
 
     private final AtomicBoolean cancelSignal = new AtomicBoolean(false);
     private volatile SubprocessAgentRunner currentRunner;
+    private volatile java.util.function.Consumer<String> liveOutputConsumer;
     private Thread waitingThread;
     private final Object waitingThreadLock = new Object();
 
@@ -140,6 +141,11 @@ public class DirectSubagentRunnerStdio {
 
     public void setExtraEnvironment(Map<String, String> env) {
         this.extraEnvironment = env != null ? Map.copyOf(env) : Map.of();
+    }
+
+    /** Optional live streaming consumer receiving subagent output chunks as they arrive (e.g. peer streaming). */
+    public void setLiveOutputConsumer(java.util.function.Consumer<String> consumer) {
+        this.liveOutputConsumer = consumer;
     }
 
     public String getLastTaskId() {
@@ -436,8 +442,12 @@ public class DirectSubagentRunnerStdio {
     }
 
     KompileNativeTaskRunner createNativeRunner() {
-        return new KompileNativeTaskRunner(workDir, roleManager, processManager, coordinator,
+        KompileNativeTaskRunner nativeRunner = new KompileNativeTaskRunner(workDir, roleManager, processManager, coordinator,
                 new SilentTerminalRenderer());
+        if (liveOutputConsumer != null) {
+            nativeRunner.setLiveOutputConsumer(liveOutputConsumer);
+        }
+        return nativeRunner;
     }
 
     String executeManagedSubagent(String agentName, String effectivePrompt,
@@ -592,6 +602,10 @@ public class DirectSubagentRunnerStdio {
                 captured.append(line == null ? "" : line).append('\n');
             }
             if (log != null) processes.appendVirtualOutput(log.getId(), line);
+            java.util.function.Consumer<String> live = liveOutputConsumer;
+            if (live != null && line != null && !line.isEmpty()) {
+                live.accept(line + "\n");
+            }
         });
         runner.setInputProvider(prompt -> null);
 

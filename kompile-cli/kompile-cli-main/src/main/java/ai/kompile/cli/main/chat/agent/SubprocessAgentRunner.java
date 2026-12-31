@@ -776,6 +776,14 @@ public class SubprocessAgentRunner {
         this.resolvedAgyAppDataDir = null;
     }
 
+    /** Clear any pinned native session id so the next turn starts a fresh native session. */
+    public void resetNativeSession() {
+        this.firstMessageSent = false;
+        this.agentSessionId = null;
+        this.resolvedAgyAppDataDir = null;
+        this.agyAcp.forgetSession();
+    }
+
     /**
      * Update the skip-permissions flag at runtime.
      * Takes effect on the next subprocess launch (next message).

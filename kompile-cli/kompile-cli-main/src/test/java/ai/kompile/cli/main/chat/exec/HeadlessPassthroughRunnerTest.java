@@ -752,4 +752,64 @@ class HeadlessPassthroughRunnerTest {
         assertEquals(0, workerDone.get(5, java.util.concurrent.TimeUnit.SECONDS));
         assertEquals(1, cleaned.get(), "cleanup() must run once when the worker exits");
     }
+
+    @Test void unreadableAgySessionImportsThirdPartyTranscriptAndRecoversIntoFreshSession() throws Exception {
+        Path nativeSessions = directory.resolve("native");
+        var workspace = new ChatWorkspaceStore(directory.resolve("workspace.json"));
+        String brokenNativeId = "a12d71aa-9b77-4676-b906-cfa41ad6a034";
+        var chat = workspace.referenceNativeChat(directory, "agy", brokenNativeId, "agy", "Windows Desktop Chat");
+
+        ChatSourceRegistry customSources = ChatSourceRegistry.of(List.of(new ChatSourceAdapter() {
+            @Override public String id() { return "agy"; }
+            @Override public String displayName() { return "Antigravity"; }
+            @Override public SourceInfo discover() { throw new AssertionError("Recovery reads one session, never the store"); }
+            @Override public List<ChatSessionSummary> list() { throw new AssertionError("Recovery reads one session, never the store"); }
+            @Override public Optional<Path> resolveWorkingDirectory(String id) { return Optional.of(directory); }
+            @Override public List<ChatTurn> readTurns(String id) {
+                return brokenNativeId.equals(id)
+                        ? List.of(
+                                new ChatTurn("user", "original question"),
+                                new ChatTurn("assistant", "original answer"))
+                        : List.of();
+            }
+        }));
+
+        var prompts = new ArrayList<String>();
+        var runner = new HeadlessPassthroughRunner(nativeSessions, (framework, cwd, cfg, skip) ->
+                new SubprocessAgentRunner(framework, cwd.toString(), false, false, null, 0, null, null, null) {
+                    String currentNativeId;
+                    @Override public void injectMcpTools() { }
+                    @Override public void cleanup() { }
+                    @Override public void cancelHeadless() { }
+                    @Override public void restoreNativeSession(String id) { currentNativeId = id; }
+                    @Override public void resetNativeSession() { currentNativeId = null; }
+                    @Override public NativeResult runHeadless(String prompt, long timeout,
+                                                              Consumer<PassthroughStreamParser.PassthroughEvent> events) {
+                        prompts.add(prompt);
+                        if (brokenNativeId.equals(currentNativeId)) {
+                            return new NativeResult(1, "Failed to read session " + brokenNativeId
+                                    + "; retry, or load it with session/load", brokenNativeId);
+                        }
+                        events.accept(new PassthroughStreamParser.SessionInit("agy-fresh-2"));
+                        events.accept(new PassthroughStreamParser.TextChunk("recovered reply"));
+                        return new NativeResult(0, null, "agy-fresh-2");
+                    }
+                }, workspace, routed -> null, (f, t, c) -> "unused", customSources);
+
+        var events = new ArrayList<HeadlessRunEvent>();
+        var result = runner.run(options("keep going", chat.id(), true, config("agy"), events));
+        assertEquals(0, result.exitCode());
+        assertEquals("recovered reply", result.text());
+        assertEquals(2, prompts.size(), "must retry with recovered history after unreadable session");
+        assertTrue(prompts.get(1).contains("original question"), prompts.get(1));
+        assertTrue(prompts.get(1).contains("original answer"), prompts.get(1));
+        assertTrue(prompts.get(1).endsWith("keep going"), prompts.get(1));
+        assertEquals("agy-fresh-2", runner.loadNativeId(chat.id(), directory, "agy"));
+
+        var turn2 = runner.run(options("next turn", chat.id(), true, config("agy"), events));
+        assertEquals(0, turn2.exitCode());
+        assertEquals("recovered reply", turn2.text());
+        assertEquals(3, prompts.size(), "subsequent turn must resume the recovered session directly");
+        assertEquals("next turn", prompts.get(2));
+    }
 }

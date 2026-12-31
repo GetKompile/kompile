@@ -411,8 +411,11 @@ public final class AgyAcpSession implements AutoCloseable {
             try {
                 if (resumeSessionId != null && !resumeSessionId.isBlank()) {
                     if (!resumeSessionId.equals(sessionId)) {
-                        JsonNode result = signedIn(c, "session/resume",
-                                sessionParams(launch, c).put("sessionId", resumeSessionId));
+                        // Clear active sessionId before resuming/loading so any historical
+                        // session/update replay notifications from session/load are ignored.
+                        sessionId = null;
+                        sessionFresh = false;
+                        JsonNode result = resumeOrLoad(c, launch, resumeSessionId);
                         String resumed = result.path("sessionId").asText(resumeSessionId);
                         if (!resumeSessionId.equals(resumed)) {
                             throw new NotStartedException("agy resumed conversation " + resumed
@@ -777,6 +780,8 @@ public final class AgyAcpSession implements AutoCloseable {
 
     /** {@link #KOMPILE_TOOLS_SETTLE_MS} for this session; adjustable by tests. */
     volatile long kompileToolsSettleMs = KOMPILE_TOOLS_SETTLE_MS;
+    /** Brief pause before retrying a transient {@code session/resume} read error; adjustable by tests. */
+    volatile long resumeRetryDelayMs = 500L;
 
     /**
      * Hold a new server's first prompt until Kompile's MCP server has handed agy its tools, the
@@ -873,6 +878,10 @@ public final class AgyAcpSession implements AutoCloseable {
             JsonNode agent = init.path("agentCapabilities");
             c.mcpHttp = agent.path("mcpCapabilities").path("http").asBoolean(false);
             c.mcpSse = agent.path("mcpCapabilities").path("sse").asBoolean(false);
+            c.loadSession = agent.path("loadSession").asBoolean(false)
+                    || agent.path("load_session").asBoolean(false)
+                    || !agent.path("sessionCapabilities").path("load").isMissingNode()
+                    || !agent.path("session_capabilities").path("load").isMissingNode();
             c.promptImage = agent.path("promptCapabilities").path("image").asBoolean(false);
             c.embeddedContext = agent.path("promptCapabilities").path("embeddedContext").asBoolean(false);
             c.systemPromptAppend = agent.path("_meta").path("antigravity").path("systemPrompt")
@@ -907,6 +916,48 @@ public final class AgyAcpSession implements AutoCloseable {
             }
         }
         return c;
+    }
+
+    /**
+     * Resume {@code resumeSessionId} via {@code session/resume}. When agy returns a transient
+     * read error or explicitly directs the client to load the session (for example after
+     * Antigravity Desktop exits on Windows: {@code "Failed to read session <id>; retry, or load
+     * it with session/load"}), retries {@code session/resume} once after a brief backoff and
+     * falls back to {@code session/load} when advertised. Cross-app {@code --app-data-dir} errors
+     * are rethrown immediately for {@link AgyAppDataDirSupport}.
+     */
+    private JsonNode resumeOrLoad(Connection c, Launch launch, String resumeSessionId) throws IOException {
+        try {
+            return signedIn(c, "session/resume", sessionParams(launch, c).put("sessionId", resumeSessionId));
+        } catch (IOException firstError) {
+            if (!shouldRetryOrLoadSession(firstError.getMessage())) {
+                throw firstError;
+            }
+            long delayMs = resumeRetryDelayMs;
+            if (delayMs > 0L) {
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw firstError;
+                }
+            }
+            try {
+                return signedIn(c, "session/resume", sessionParams(launch, c).put("sessionId", resumeSessionId));
+            } catch (IOException retryError) {
+                if (!c.loadSession || !shouldRetryOrLoadSession(retryError.getMessage())) {
+                    throw retryError;
+                }
+                return signedIn(c, "session/load", sessionParams(launch, c).put("sessionId", resumeSessionId));
+            }
+        }
+    }
+
+    static boolean shouldRetryOrLoadSession(String errorMessage) {
+        if (errorMessage == null || errorMessage.isBlank()) return false;
+        if (AgyAppDataDirSupport.extractRequiredAppDataDir(errorMessage) != null) return false;
+        String lower = errorMessage.toLowerCase(Locale.ROOT);
+        return lower.contains("session/load") || lower.contains("failed to read session");
     }
 
     /**
@@ -1300,6 +1351,8 @@ public final class AgyAcpSession implements AutoCloseable {
         /** The MCP transports for remote servers that {@code initialize} advertised. */
         volatile boolean mcpHttp;
         volatile boolean mcpSse;
+        /** Whether {@code initialize} advertised {@code session/load} support. */
+        volatile boolean loadSession;
         /** The prompt blocks besides text that {@code initialize} advertised. */
         volatile boolean promptImage;
         volatile boolean embeddedContext;

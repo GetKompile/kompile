@@ -2316,11 +2316,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             logger.info("Auto-enabled continuous batching skipped for '{}': active speculative drafter {} "
                                             + "runs on single-stream native speculative loop (K={})",
                                     modelId, pipeline.getActiveSpeculativeDrafterName(), maxSpeculativeTokens);
+                        } else if (batchEngine == null && pipeline.supportsHybridContinuousBatching()) {
+                            batchEngine = pipeline.createHybridContinuousBatchEngine(batchConfig);
+                            logger.info("Using HybridStatefulStepBackend continuous batching for '{}' (maxStreams={}, maxContext={})",
+                                    modelId, maxStreams, batchContextLen);
                         } else if (batchEngine == null && explicitMaxStreams) {
                             batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
                         } else if (batchEngine == null) {
                             logger.info("Auto-enabled continuous batching (maxStreams={}) skipped for '{}': "
-                                            + "model has no native paged-decode graph — using fair single-stream serving",
+                                            + "model has no native paged-decode or hybrid stateful graph — using fair single-stream serving",
                                     maxStreams, modelId);
                         }
                         if (batchEngine != null) {
@@ -3476,13 +3480,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 BatchRequestOptions batchOptions,
                 Consumer<String> deltaCallback) throws Exception {
             requireOpen();
+            int[] promptIds = pipeline.encodePromptToIds(prompt);
+            int effectiveMaxNewTokens = enforceContextBudget(promptIds.length, contextWindow(), requestedMaxNewTokens);
             SamplingConfig baseSampling = pipeline.getSamplingConfig();
             SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
-                    ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                    ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                     : baseSampling;
             BatchRequestOptions effectiveOpts = mergeStopSequences(batchOptions, overrides);
-            ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
-                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
+            ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submitTokenIds(
+                    requestId, promptIds, effectiveMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
             GenerationResult result = submission.future().get();
             validateGenerationResult(result);
             this.lastMetrics = LastGenerationMetrics.from(result);
@@ -3501,16 +3507,17 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 BatchRequestOptions batchOptions,
                 Consumer<String> deltaCallback) throws Exception {
             requireOpen();
-            String prompt = tokenizer.applyChatTemplate(request, chatTemplate);
-            int effectiveMaxNewTokens = validateAndClampEncodedPrompt(prompt, requestedMaxNewTokens);
+            String rendered = tokenizer.applyChatTemplate(request, chatTemplate);
+            int[] promptIds = pipeline.encodeFormattedChatToIds(rendered);
+            int effectiveMaxNewTokens = enforceContextBudget(promptIds.length, contextWindow(), requestedMaxNewTokens);
             SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                     ? thinkingSampling : pipeline.getSamplingConfig();
             SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
                     ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                     : baseSampling;
             BatchRequestOptions effectiveOpts = mergeStopSequences(batchOptions, overrides);
-            ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
-                    requestId, prompt, effectiveMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
+            ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submitTokenIds(
+                    requestId, promptIds, effectiveMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
             GenerationResult result = submission.future().get();
             validateGenerationResult(result);
             this.lastMetrics = LastGenerationMetrics.from(result);

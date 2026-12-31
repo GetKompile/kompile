@@ -14,6 +14,8 @@ enum ChatSidebarScope: String, CaseIterable, Identifiable {
 struct ChatHistorySidebarView: View {
     @EnvironmentObject var harnessVm: HarnessViewModel
     @Binding var isPresented: Bool
+    var showCloseButton: Bool = true
+    var onSessionActivated: () -> Void = {}
     var onOpenPeerChat: (HarnessPeerChatSummary) -> Void
     var onOpenPeersTab: () -> Void
 
@@ -73,14 +75,16 @@ struct ChatHistorySidebarView: View {
                 .disabled(harnessVm.peerChatsLoading)
                 .accessibilityLabel("Refresh conversations")
 
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        isPresented = false
+                if showCloseButton {
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            isPresented = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
                     }
-                } label: {
-                    Image(systemName: "xmark")
+                    .accessibilityLabel("Close sidebar")
                 }
-                .accessibilityLabel("Close sidebar")
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -94,6 +98,7 @@ struct ChatHistorySidebarView: View {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                         isPresented = false
                     }
+                    onSessionActivated()
                 }
             } label: {
                 Label("New conversation", systemImage: "plus")
@@ -189,7 +194,7 @@ struct ChatHistorySidebarView: View {
                         )
                         .padding(.top, scope == .all ? 6 : 0)
 
-                        if !harnessVm.peerChatsErrors.isEmpty {
+                        if !harnessVm.peerChatsErrors.isEmpty && filteredPeerChats.isEmpty {
                             Text(harnessVm.peerChatsErrors.joined(separator: "\n"))
                                 .font(.caption2)
                                 .foregroundStyle(.red)
@@ -214,9 +219,9 @@ struct ChatHistorySidebarView: View {
                             .padding(.vertical, 6)
                         } else if filteredPeerChats.isEmpty {
                             Text(harnessVm.peerChatsLoading
-                                 ? "Loading peer conversations…"
+                                 ? "Connecting to paired peers…"
                                  : (searchQuery.isEmpty
-                                    ? "No peer conversations loaded yet. Tap refresh to query peers."
+                                    ? "No conversations returned from connected peers yet. Tap refresh to retry."
                                     : "No peer conversations match \"\(searchQuery)\"."))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -225,6 +230,13 @@ struct ChatHistorySidebarView: View {
                         } else {
                             ForEach(filteredPeerChats) { chat in
                                 peerChatRow(chat)
+                            }
+                            if !harnessVm.peerChatsErrors.isEmpty {
+                                Text("Some peers offline: \(harnessVm.peerChatsErrors.joined(separator: " · "))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.top, 2)
                             }
                         }
                     }
@@ -259,10 +271,7 @@ struct ChatHistorySidebarView: View {
         .background(Color(.systemBackground))
         .onAppear {
             Task {
-                await harnessVm.refreshSessions()
-                if !harnessVm.peers.isEmpty && harnessVm.peerChats.isEmpty && !harnessVm.peerChatsLoading {
-                    await harnessVm.refreshPeerChats(peerName: nil)
-                }
+                await harnessVm.ensurePeersAndChatsLoaded(forcePeerRefresh: harnessVm.peerChats.isEmpty)
             }
         }
     }
@@ -270,8 +279,10 @@ struct ChatHistorySidebarView: View {
     private func refreshAll() {
         Task {
             await harnessVm.refreshSessions()
-            if !harnessVm.peers.isEmpty {
-                let targetPeer = selectedPeer == "all" ? nil : selectedPeer
+            if harnessVm.peers.isEmpty {
+                await harnessVm.ensurePeersAndChatsLoaded(forcePeerRefresh: true)
+            } else {
+                let targetPeer = selectedPeer == "all" ? "all" : selectedPeer
                 await harnessVm.refreshPeerChats(peerName: targetPeer, query: searchQuery)
             }
         }
@@ -340,6 +351,7 @@ struct ChatHistorySidebarView: View {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                             isPresented = false
                         }
+                        onSessionActivated()
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {

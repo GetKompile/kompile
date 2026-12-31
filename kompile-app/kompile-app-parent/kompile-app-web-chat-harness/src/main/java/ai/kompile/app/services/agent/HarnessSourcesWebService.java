@@ -2694,6 +2694,16 @@ public class HarnessSourcesWebService {
                                         boolean allowArtifacts, boolean allowDelete,
                                         boolean allowJudge, boolean autoInit, boolean broadcast,
                                         boolean allowModels) throws IOException {
+        return startPeerListener(bind, port, components, searchComponents, allowSearch,
+                allowArtifacts, allowDelete, allowJudge, autoInit, broadcast, allowModels, false, List.of());
+    }
+
+    public ObjectNode startPeerListener(String bind, Integer port, List<String> components,
+                                        List<String> searchComponents, boolean allowSearch,
+                                        boolean allowArtifacts, boolean allowDelete,
+                                        boolean allowJudge, boolean autoInit, boolean broadcast,
+                                        boolean allowModels, boolean allowProviders,
+                                        List<String> exposedProviders) throws IOException {
         String validBind = validateBindHost(bind);
         int validPort = port == null ? 7337 : port;
         if (validPort < 1 || validPort > 65535) {
@@ -2734,6 +2744,16 @@ public class HarnessSourcesWebService {
         if (!broadcast) cliArgs.add("--no-broadcast");
         if (allowArtifacts) cliArgs.add("--allow-artifacts");
         if (allowModels) cliArgs.add("--allow-models");
+        if (allowProviders) cliArgs.add("--allow-providers");
+        List<String> cleanExposedProviders = exposedProviders == null ? List.of() : exposedProviders.stream()
+                .filter(s -> s != null && !s.isBlank())
+                .map(s -> s.trim().toLowerCase(Locale.ROOT))
+                .distinct()
+                .toList();
+        if (allowProviders && !cleanExposedProviders.isEmpty()) {
+            cliArgs.add("--exposed-providers");
+            cliArgs.add(String.join(",", cleanExposedProviders));
+        }
         if (allowDelete) cliArgs.add("--allow-delete");
         if (allowJudge) cliArgs.add("--allow-judge");
         cliArgs.add("--yes");
@@ -2747,7 +2767,8 @@ public class HarnessSourcesWebService {
         shuttingDown = false;
         saveManagedListenerConfig(home, buildManagedListenerConfig(
                 validBind, validPort, validComponents, validSearchOnly,
-                allowSearch, allowArtifacts, allowModels, allowDelete, allowJudge, broadcast, true));
+                allowSearch, allowArtifacts, allowModels, allowProviders, cleanExposedProviders,
+                allowDelete, allowJudge, broadcast, true));
 
         Process child = detachedLauncher.start(cliArgs, logFile);
         if (child != null) {
@@ -2879,8 +2900,11 @@ public class HarnessSourcesWebService {
         boolean allowJudge = cfg.path("allowJudge").asBoolean(false);
         boolean broadcast = cfg.path("broadcast").asBoolean(true);
         boolean allowModels = cfg.path("allowModels").asBoolean(false);
+        boolean allowProviders = cfg.path("allowProviders").asBoolean(false);
+        List<String> exposedProviders = readStringArray(cfg.path("exposedProviders"));
         startPeerListener(bind, port, components, searchComponents, allowSearch,
-                allowArtifacts, allowDelete, allowJudge, true, broadcast, allowModels);
+                allowArtifacts, allowDelete, allowJudge, true, broadcast, allowModels,
+                allowProviders, exposedProviders);
     }
 
     private void onManagedListenerExited(Process exitedChild) {
@@ -2998,6 +3022,7 @@ public class HarnessSourcesWebService {
     private static ObjectNode buildManagedListenerConfig(String bind, int port, List<String> components,
                                                          List<String> searchComponents, boolean allowSearch,
                                                          boolean allowArtifacts, boolean allowModels,
+                                                         boolean allowProviders, List<String> exposedProviders,
                                                          boolean allowDelete, boolean allowJudge,
                                                          boolean broadcast, boolean autoStart) {
         ObjectNode cfg = MAPPER.createObjectNode();
@@ -3009,6 +3034,10 @@ public class HarnessSourcesWebService {
         cfg.put("allowSearch", allowSearch);
         cfg.put("allowArtifacts", allowArtifacts);
         cfg.put("allowModels", allowModels);
+        cfg.put("allowProviders", allowProviders);
+        if (exposedProviders != null && !exposedProviders.isEmpty()) {
+            cfg.set("exposedProviders", MAPPER.valueToTree(exposedProviders));
+        }
         cfg.put("allowDelete", allowDelete);
         cfg.put("allowJudge", allowJudge);
         cfg.put("broadcast", broadcast);
