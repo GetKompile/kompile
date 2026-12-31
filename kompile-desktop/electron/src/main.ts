@@ -16,6 +16,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   shell,
   Tray
@@ -38,6 +39,8 @@ if (process.platform === 'linux') {
 
 const SHELL_VERSION = app.getVersion() || '0.1.0';
 process.env.KOMPILE_DESKTOP_VERSION = SHELL_VERSION;
+app.setName('Kompile');
+nativeTheme.themeSource = 'dark';
 
 const args = process.argv.slice(app.isPackaged ? 1 : 2);
 const kompileHome = resolveKompileHome(args);
@@ -105,6 +108,7 @@ function createWindow(url: string, title = 'Kompile', isMain = false): BrowserWi
     minWidth: 900,
     minHeight: 620,
     title,
+    autoHideMenuBar: true,
     backgroundColor: '#0d1117',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

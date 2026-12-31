@@ -320,7 +320,7 @@ export function discoverRegisteredWebUrls(
         startedAt?: string;
       };
       const ty = (rec.type ?? '').trim().toLowerCase();
-      if (ty !== 'chat-harness' && ty !== 'chat') continue;
+      if (ty !== 'chat-harness' && ty !== 'chat' && ty !== 'kompile-app-chat-harness') continue;
       const url = rec.url && rec.url.trim()
         ? normalizeBaseUrl(rec.url)
         : rec.port && rec.port > 0

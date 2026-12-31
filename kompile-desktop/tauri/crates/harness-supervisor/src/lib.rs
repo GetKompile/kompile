@@ -464,7 +464,7 @@ pub fn discover_registered_web_urls(kompile_home: &Path) -> Vec<(String, u32)> {
             continue;
         };
         let ty = rec.instance_type.trim().to_ascii_lowercase();
-        if ty != "chat-harness" && ty != "chat" {
+        if ty != "chat-harness" && ty != "chat" && ty != "kompile-app-chat-harness" {
             continue;
         }
         let url = rec
