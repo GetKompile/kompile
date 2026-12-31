@@ -267,6 +267,7 @@ jobs:
           for f in "${BUNDLE_DIR}"/msi/*.msi; do publish_one "$f" "msi"; break; done
           for f in "${BUNDLE_DIR}"/appimage/*.AppImage; do publish_one "$f" "AppImage"; break; done
           for f in "${BUNDLE_DIR}"/deb/*.deb; do publish_one "$f" "deb"; break; done
+          for f in "${BUNDLE_DIR}"/rpm/*.rpm; do publish_one "$f" "rpm"; break; done
 
           ls -la "${OUT_DIR}"
           COUNT="$(find "${OUT_DIR}" -maxdepth 1 -type f ! -name '*.sha256' | wc -l)"
@@ -309,6 +310,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Install Linux RPM build tooling
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
 
       - name: Download & stage bundled harness (mode=bundled)
         if: ${{ matrix.mode == 'bundled' }}
@@ -390,6 +397,7 @@ jobs:
 
           for f in "${REL_DIR}"/*.AppImage; do publish_one "$f" "AppImage"; break; done
           for f in "${REL_DIR}"/*.deb; do publish_one "$f" "deb"; break; done
+          for f in "${REL_DIR}"/*.rpm; do publish_one "$f" "rpm"; break; done
           for f in "${REL_DIR}"/*.dmg; do publish_one "$f" "dmg"; break; done
           for f in "${REL_DIR}"/*.exe; do publish_one "$f" "exe"; break; done
           for f in "${REL_DIR}"/*.zip; do publish_one "$f" "zip"; break; done

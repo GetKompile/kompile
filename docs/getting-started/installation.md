@@ -293,7 +293,7 @@ For ready-to-run **Docker Compose** stacks covering **NVIDIA CUDA (`cuda-12.9` /
 
 If you prefer a native desktop window with a system tray icon, global shortcut (`Cmd/Ctrl+Shift+K`), native OS folder picker, and companion app windows — without duplicating any agent logic — Kompile publishes minimal wrappers around the Web Harness on **[GitHub Releases](https://github.com/GetKompile/kompile/releases)**:
 
-- **Tauri v2 (`tauri`, recommended default):** Uses the OS WebView (`WKWebView` / `WebView2` / `WebKitGTK`) — **2.3–3.9 MB** thin installers (`.dmg`, `.exe`, `.msi`, `.deb`, `.AppImage`) and lowest memory footprint.
+- **Tauri v2 (`tauri`, recommended default):** Uses the OS WebView (`WKWebView` / `WebView2` / `WebKitGTK`) — **2.3–3.9 MB** thin installers (`.dmg`, `.exe`, `.msi`, `.deb`, `.rpm`, `.AppImage`) and lowest memory footprint.
 - **Thin Electron (`electron`, WebGPU parity):** Bundles Chromium with WebGPU + Linux Vulkan flags enabled out of the box for running the in-app **Browser WebGPU Runner** (`/models`) on Linux.
 - **Both `thin` (existing `~/.kompile`) and `bundled` (standalone with sidecar `cli-harness-any`)** flavors are published for every platform.
 

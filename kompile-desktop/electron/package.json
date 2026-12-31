@@ -1,6 +1,7 @@
 {
   "name": "kompile-desktop-electron",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "author": "Kompile Inc. <support@kompile.ai>",
   "homepage": "https://getkompile.com",
