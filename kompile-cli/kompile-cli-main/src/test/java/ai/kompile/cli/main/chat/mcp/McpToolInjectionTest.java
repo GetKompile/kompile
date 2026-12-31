@@ -1281,6 +1281,11 @@ class McpToolInjectionTest {
             assertTrue(kompile.path("tools").path("phone").path("eager").asBoolean(false), "phone: " + kompile);
             assertFalse(kompile.path("tools").has("progress"), "the rest stay lazy: " + kompile);
             assertFalse(Files.exists(home.resolve(".agy")), "Antigravity reads no ~/.agy/settings.json");
+            Path agySettings = home.resolve(".gemini").resolve("antigravity-cli").resolve("settings.json");
+            assertTrue(Files.isRegularFile(agySettings), "injectForAgy must ensure agy settings.json");
+            assertTrue(Files.readString(agySettings).contains(
+                    ai.kompile.cli.common.agent.acp.AgyToolPermissions.KOMPILE_MCP_ALLOW_RULE),
+                    Files.readString(agySettings));
 
             // Another session in another project writes the very same entry.
             Path otherWork = Files.createDirectories(tempDir.resolve("agy-other-work"));

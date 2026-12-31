@@ -849,6 +849,22 @@ public final class AgyAcpSession implements AutoCloseable {
         }
         AgyAccountPolicy.Login login = AgyAccountPolicy.launchLogin(builder.environment());
         Path geminiDir = AgyAccountPolicy.geminiDir(builder.environment());
+        boolean kompileToolsAttached = launch.awaitKompileTools()
+                || launch.mcpServers().stream().anyMatch(s -> AgyKompileServer.NAME.equals(s.name()));
+        if (kompileToolsAttached) {
+            // Ensure agy's settings.json allows mcp(kompile/*) so Kompile tools never pause on
+            // interactive confirmation prompts, and surface any conflicting deny/ask rule early.
+            String appDataDir = AgyAppDataDirSupport.currentAppDataDir(launch.arguments());
+            for (AgyToolPermissions.EnsureResult ensured : AgyToolPermissions.ensureForLaunch(geminiDir, appDataDir)) {
+                if (ensured.error() != null) {
+                    System.err.println("[agy] Warning: " + ensured.error());
+                }
+                for (String conflict : ensured.conflicts()) {
+                    System.err.println("[agy] Warning: " + conflict
+                            + " (overrides " + AgyToolPermissions.KOMPILE_MCP_ALLOW_RULE + ")");
+                }
+            }
+        }
         Process process;
         try {
             process = builder.start();
@@ -858,7 +874,7 @@ public final class AgyAcpSession implements AutoCloseable {
                     + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
         }
         Connection c = new Connection(process, launch.identity(), launch.skipPermissions(),
-                files == null ? List.of() : List.copyOf(files));
+                kompileToolsAttached, files == null ? List.of() : List.copyOf(files));
         c.login = login;
         c.geminiDir = geminiDir;
         c.toolsReady = toolsReady;
@@ -1304,7 +1320,19 @@ public final class AgyAcpSession implements AutoCloseable {
         String method = message.path("method").asText("");
         try {
             if ("session/request_permission".equals(method)) {
-                c.respond(id, permissionOutcome(message.path("params").path("options"), c.skipPermissions));
+                JsonNode params = message.path("params");
+                JsonNode toolCall = params.path("toolCall");
+                boolean allow = c.skipPermissions
+                        || (c.kompileToolsAttached && AgyToolPermissions.isKompileMcpTool(toolCall));
+                ObjectNode outcome = permissionOutcome(params.path("options"), allow);
+                if (!allow || "cancelled".equals(outcome.path("outcome").path("outcome").asText())) {
+                    String toolName = toolCall.path("name").asText(toolCall.path("title").asText("unknown"));
+                    c.appendDiagnostic("ACP session/request_permission for '" + toolName
+                            + "' -> " + outcome.path("outcome")
+                            + " (skipPermissions=" + c.skipPermissions
+                            + ", kompileToolsAttached=" + c.kompileToolsAttached + ")");
+                }
+                c.respond(id, outcome);
             } else {
                 c.respondError(id, -32601, "Kompile's ACP client does not serve " + method);
             }
@@ -1313,7 +1341,7 @@ public final class AgyAcpSession implements AutoCloseable {
         }
     }
 
-    /** Allow (always, then once) when permissions are skipped; otherwise reject. */
+    /** Allow (always, then once, then any allow-like option) when permitted; otherwise reject. */
     ObjectNode permissionOutcome(JsonNode options, boolean allow) {
         String[] preferred = allow
                 ? new String[]{"allow_always", "allow_once"}
@@ -1327,6 +1355,16 @@ public final class AgyAcpSession implements AutoCloseable {
                 }
             }
             if (chosen != null) break;
+        }
+        if (chosen == null && allow) {
+            for (JsonNode option : options) {
+                String kind = option.path("kind").asText("").toLowerCase(Locale.ROOT);
+                String optionId = option.path("optionId").asText("");
+                if (kind.startsWith("allow") || "allow".equalsIgnoreCase(optionId)) {
+                    chosen = optionId.isBlank() ? null : optionId;
+                    if (chosen != null) break;
+                }
+            }
         }
         ObjectNode result = mapper.createObjectNode();
         ObjectNode outcome = result.putObject("outcome");
@@ -1343,6 +1381,7 @@ public final class AgyAcpSession implements AutoCloseable {
         final Process process;
         final String identity;
         final boolean skipPermissions;
+        final boolean kompileToolsAttached;
         final List<Path> cleanup;
         final Writer stdin;
         final Map<Long, CompletableFuture<JsonNode>> pending = new ConcurrentHashMap<>();
@@ -1375,10 +1414,12 @@ public final class AgyAcpSession implements AutoCloseable {
         /** A prompt on this server already waited for {@link #toolsReady}. */
         volatile boolean toolsReadySeen;
 
-        Connection(Process process, String identity, boolean skipPermissions, List<Path> cleanup) {
+        Connection(Process process, String identity, boolean skipPermissions, boolean kompileToolsAttached,
+                   List<Path> cleanup) {
             this.process = process;
             this.identity = identity;
             this.skipPermissions = skipPermissions;
+            this.kompileToolsAttached = kompileToolsAttached;
             this.cleanup = cleanup;
             this.stdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
         }

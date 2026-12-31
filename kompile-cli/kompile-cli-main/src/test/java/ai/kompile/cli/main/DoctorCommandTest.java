@@ -330,6 +330,42 @@ class DoctorCommandTest {
         assertEquals("Agent CLIs", results.get(0).name());
     }
 
+    @Test
+    void checkAgyToolPermissions_reportsOkWhenAllowedAndWarnWhenBlocked(@TempDir Path tmp) throws IOException {
+        Path gemini = tmp.resolve(".gemini");
+        Files.createDirectories(gemini.resolve("antigravity-cli"));
+        Path guard = tmp.resolve("guard");
+        Path install = tmp.resolve("install");
+        DoctorCommand cmd = new DoctorCommand();
+
+        // Missing settings.json -> WARN with remediation.
+        List<DoctorCommand.CheckResult> missing = cmd.checkAgyToolPermissions(gemini, guard, install);
+        assertEquals(1, missing.size(), missing.toString());
+        assertEquals("Antigravity (agy) tools", missing.get(0).name());
+        assertEquals(DoctorCommand.Status.WARN, missing.get(0).status());
+        assertNotNull(missing.get(0).fix());
+
+        // Ensure allow rule -> OK.
+        ai.kompile.cli.common.agent.acp.AgyToolPermissions.ensureKompileMcpAllowed(gemini, null);
+        List<DoctorCommand.CheckResult> ok = cmd.checkAgyToolPermissions(gemini, guard, install);
+        assertEquals(1, ok.size(), ok.toString());
+        assertEquals(DoctorCommand.Status.OK, ok.get(0).status(), ok.get(0).detail());
+
+        // Conflicting deny rule -> WARN even if allow rule exists.
+        Files.writeString(gemini.resolve("antigravity-cli").resolve("settings.json"), """
+                {
+                  "permissions": {
+                    "allow": ["mcp(kompile/*)"],
+                    "deny": ["mcp(kompile/bash)"]
+                  }
+                }
+                """);
+        List<DoctorCommand.CheckResult> conflict = cmd.checkAgyToolPermissions(gemini, guard, install);
+        assertEquals(1, conflict.size(), conflict.toString());
+        assertEquals(DoctorCommand.Status.WARN, conflict.get(0).status());
+        assertTrue(conflict.get(0).detail().contains("mcp(kompile/bash)"), conflict.get(0).detail());
+    }
+
     // ── Project checks ────────────────────────────────────────────────────────
 
     @Test

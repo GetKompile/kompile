@@ -1511,7 +1511,9 @@ public class AgentChatService {
                 "graphRagEnabled", request.isEnableGraphRag()));
         StringBuilder fullResponse = new StringBuilder();
         try {
-            subprocessExecutor.runAcpTurn(agent, prompt, request.isSkipPermissions(), request.isInjectMcpTools(),
+            // SSE ACP turns have no interactive permission prompt channel (leaving skipPermissions=false
+            // causes agy acp to send session/request_permission and AgyAcpSession to reject it).
+            subprocessExecutor.runAcpTurn(agent, prompt, true, request.isInjectMcpTools(),
                     request.getWorkingDirectory(), request.getTimeoutSeconds(), processId, runningProcesses, event -> {
                         if (event instanceof AcpEvent.Text text) {
                             fullResponse.append(text.text());

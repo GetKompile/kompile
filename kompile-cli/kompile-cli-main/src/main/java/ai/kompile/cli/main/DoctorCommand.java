@@ -166,6 +166,9 @@ public class DoctorCommand implements Callable<Integer> {
         // 6. Agent CLIs
         results.addAll(checkAgents());
 
+        // 6b. Antigravity (agy) Kompile tool permissions
+        results.addAll(checkAgyToolPermissions());
+
         // 7. Ports
         results.addAll(checkPorts());
 
@@ -503,6 +506,38 @@ public class DoctorCommand implements Callable<Integer> {
             out.add(CheckResult.warn("Agent CLIs", "detection failed: " + e.getMessage(), null));
         }
 
+        return out;
+    }
+
+    /** Check 6b: Antigravity (agy) Kompile MCP tool permissions, launcher config, and guard hooks. */
+    List<CheckResult> checkAgyToolPermissions() {
+        return checkAgyToolPermissions(
+                ai.kompile.cli.common.agent.acp.AgyAccountPolicy.geminiDir(System.getenv()),
+                KompileHome.homeDirectory().toPath().resolve("guards").resolve("agy-native-tools"),
+                KompileHome.installDirectory().toPath());
+    }
+
+    List<CheckResult> checkAgyToolPermissions(Path geminiDir, Path guardWorkspace, Path installDir) {
+        List<CheckResult> out = new ArrayList<>();
+        try {
+            ai.kompile.cli.common.agent.acp.AgyToolPermissions.VerificationReport report =
+                    ai.kompile.cli.common.agent.acp.AgyToolPermissions.verify(geminiDir, guardWorkspace, installDir);
+            if (!report.agyPresent()) {
+                return out;
+            }
+            String remediation = report.remediations().isEmpty()
+                    ? null : String.join(" | ", report.remediations());
+            if (!report.issues().isEmpty()) {
+                out.add(CheckResult.warn("Antigravity (agy) tools", report.summary(), remediation));
+            } else if (!report.warnings().isEmpty()) {
+                out.add(CheckResult.warn("Antigravity (agy) tools", report.summary(), remediation));
+            } else {
+                out.add(CheckResult.ok("Antigravity (agy) tools", report.summary()));
+            }
+        } catch (Exception e) {
+            out.add(CheckResult.warn("Antigravity (agy) tools",
+                    "verification failed: " + e.getMessage(), null));
+        }
         return out;
     }
 

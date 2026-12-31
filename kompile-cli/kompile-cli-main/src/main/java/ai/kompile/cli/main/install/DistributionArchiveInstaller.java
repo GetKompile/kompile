@@ -273,6 +273,15 @@ public final class DistributionArchiveInstaller {
                 out.println("==> Installation complete (" + request.variant() + " " + request.version() + ")");
             }
 
+            if (request.faultAfterFiles() <= 0) {
+                verifyAndEnsureAgyToolPermissions(
+                        ai.kompile.cli.common.agent.acp.AgyAccountPolicy.geminiDir(System.getenv()),
+                        ai.kompile.cli.common.KompileHome.homeDirectory().toPath().resolve("guards").resolve("agy-native-tools"),
+                        installRoot,
+                        true,
+                        out);
+            }
+
             if (!handedOffToDeferredPromoter) {
                 // Clean up cached archive after successful install; keep .partial on failure so retries resume.
                 Files.deleteIfExists(archiveFile);
@@ -287,6 +296,25 @@ public final class DistributionArchiveInstaller {
                 }
             }
         }
+    }
+
+    static ai.kompile.cli.common.agent.acp.AgyToolPermissions.VerificationReport verifyAndEnsureAgyToolPermissions(
+            Path geminiDir, Path guardWorkspace, Path installRoot, boolean refreshGuardWorkspace, PrintWriter out) {
+        ai.kompile.cli.common.agent.acp.AgyToolPermissions.VerificationReport report =
+                ai.kompile.cli.common.agent.acp.AgyToolPermissions.ensureAndVerifyForInstallOrUpdate(
+                        geminiDir, guardWorkspace, installRoot, refreshGuardWorkspace);
+        if (!report.agyPresent() || out == null) {
+            return report;
+        }
+        if (report.ok()) {
+            out.println("==> Verified Antigravity (agy) Kompile tool permissions: " + report.summary());
+        } else {
+            out.println("==> Warning: Antigravity (agy) Kompile tool permissions need attention: " + report.summary());
+            for (String remediation : report.remediations()) {
+                out.println("    -> " + remediation);
+            }
+        }
+        return report;
     }
 
     /**

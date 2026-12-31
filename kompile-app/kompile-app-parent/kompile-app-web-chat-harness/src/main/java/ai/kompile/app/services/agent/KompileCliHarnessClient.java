@@ -2412,7 +2412,9 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         }
         command.add(request.isEnableRag() || request.isEnableGraphRag() ? "--rag" : "--no-rag");
         command.add(request.isEnableMemory() ? "--memory" : "--no-memory");
-        if (request.isSkipPermissions()) command.add("--dangerously-skip-permissions");
+        // Headless passthrough workers have no interactive permission prompt channel; pass the flag
+        // explicitly to match HeadlessPassthroughRunner's non-interactive ACP/CLI execution.
+        command.add("--dangerously-skip-permissions");
         if (timeoutSeconds > 0) {
             command.add("--timeout");
             command.add(Integer.toString(timeoutSeconds));

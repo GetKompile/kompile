@@ -489,6 +489,38 @@ class DistributionArchiveInstallerTest {
         }
     }
 
+    @Test
+    void verifyAndEnsureAgyToolPermissionsAddsAllowRuleAndSurfacesConflicts(@TempDir Path tempDir) throws Exception {
+        Path gemini = tempDir.resolve(".gemini");
+        Files.createDirectories(gemini.resolve("antigravity-cli"));
+        Path guard = tempDir.resolve("guard");
+        Path install = tempDir.resolve("install");
+
+        StringWriter okOut = new StringWriter();
+        var okReport = DistributionArchiveInstaller.verifyAndEnsureAgyToolPermissions(
+                gemini, guard, install, false, new PrintWriter(okOut, true));
+        assertTrue(okReport.ok(), okReport.toString());
+        assertTrue(okOut.toString().contains("Verified Antigravity (agy) Kompile tool permissions"), okOut.toString());
+        assertTrue(Files.readString(gemini.resolve("antigravity-cli").resolve("settings.json"))
+                .contains(ai.kompile.cli.common.agent.acp.AgyToolPermissions.KOMPILE_MCP_ALLOW_RULE));
+
+        Files.writeString(gemini.resolve("antigravity-cli").resolve("settings.json"), """
+                {
+                  "permissions": {
+                    "allow": ["mcp(kompile/*)"],
+                    "ask": ["mcp(kompile/bash)"]
+                  }
+                }
+                """);
+        StringWriter warnOut = new StringWriter();
+        var warnReport = DistributionArchiveInstaller.verifyAndEnsureAgyToolPermissions(
+                gemini, guard, install, false, new PrintWriter(warnOut, true));
+        assertFalse(warnReport.ok());
+        assertTrue(warnOut.toString().contains("Warning: Antigravity (agy) Kompile tool permissions need attention"),
+                warnOut.toString());
+        assertTrue(warnOut.toString().contains("mcp(kompile/bash)"), warnOut.toString());
+    }
+
     private static String sha256(byte[] data) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         return HexFormat.of().formatHex(digest.digest(data));

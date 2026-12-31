@@ -770,4 +770,74 @@ class AgyAcpSessionTest {
                     new AcpEvent.Text("done")), events.subList(0, 6));
         }
     }
+
+    @Test
+    void attachedKompileMcpToolIsApprovedAndSettingsAllowedEvenWhenSkipPermissionsIsFalse() throws Exception {
+        Path permLog = dir.resolve("perm-acp.log");
+        Path permFake = dir.resolve("fake-perm-agy");
+        Files.writeString(permFake, """
+                #!/usr/bin/env bash
+                set -euo pipefail
+                log="%s"
+                while IFS= read -r line; do
+                  [ -z "$line" ] && continue
+                  id=$(echo "$line" | sed -n 's/.*"id":\\([0-9]*\\).*/\\1/p')
+                  method=$(echo "$line" | sed -n 's/.*"method":"\\([^"]*\\)".*/\\1/p')
+                  if [ -z "$method" ]; then
+                    echo "ANSWER $line" >> "$log"
+                    continue
+                  fi
+                  case "$method" in
+                    initialize)
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}'
+                      ;;
+                    session/new)
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"S-perm"}}'
+                      ;;
+                    session/prompt)
+                      echo '{"jsonrpc":"2.0","id":"p-kompile","method":"session/request_permission","params":{"sessionId":"S-perm","toolCall":{"toolCallId":"t1","name":"mcp_kompile_bash"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
+                      echo '{"jsonrpc":"2.0","id":"p-native","method":"session/request_permission","params":{"sessionId":"S-perm","toolCall":{"toolCallId":"t2","name":"run_command"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
+                      echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'
+                      ;;
+                  esac
+                done
+                """.formatted(permLog.toString()));
+        permFake.toFile().setExecutable(true);
+
+        List<AgyAcpSession.McpServer> servers = List.of(
+                AgyAcpSession.McpServer.stdio("kompile", "/bin/kompile", List.of("mcp-stdio"), Map.of()));
+        AgyAcpSession.Launch custom = new AgyAcpSession.Launch(
+                permFake.toString(), List.of("acp"), dir, env -> {
+                    env.put("GEMINI_HOME", dir.toString());
+                    return List.of();
+                }, "perm-test", false, servers);
+
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            assertEquals("S-perm", session.open(custom, null));
+            session.prompt("run bash", event -> { }, () -> false, 10_000);
+        }
+
+        // Start ensured mcp(kompile/*) in GEMINI_HOME/antigravity-cli/settings.json.
+        Path settings = AgyToolPermissions.settingsFile(dir, null);
+        assertTrue(Files.isRegularFile(settings), "startProcess must create/update agy settings.json");
+        assertTrue(Files.readString(settings).contains(AgyToolPermissions.KOMPILE_MCP_ALLOW_RULE),
+                Files.readString(settings));
+
+        List<String> lines = Files.readAllLines(permLog);
+        assertTrue(lines.stream().anyMatch(l -> l.contains("\"id\":\"p-kompile\"") && l.contains("\"optionId\":\"allow\"")),
+                "attached mcp_kompile_bash must be approved even when skipPermissions=false: " + lines);
+        assertTrue(lines.stream().anyMatch(l -> l.contains("\"id\":\"p-native\"") && l.contains("\"optionId\":\"deny\"")),
+                "non-Kompile native tool must still be denied when skipPermissions=false: " + lines);
+    }
+
+    @Test
+    void permissionOutcomeFallsBackToAllowOptionIdWhenKindIsCustom() throws Exception {
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            var options = mapper.readTree("[{\"optionId\":\"allow\",\"kind\":\"custom_allow\"},{\"optionId\":\"deny\",\"kind\":\"reject_once\"}]");
+            var outcome = session.permissionOutcome(options, true);
+            assertEquals("selected", outcome.path("outcome").path("outcome").asText());
+            assertEquals("allow", outcome.path("outcome").path("optionId").asText());
+        }
+    }
 }

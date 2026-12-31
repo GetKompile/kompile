@@ -20,6 +20,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
+import ai.kompile.cli.common.agent.acp.AgyToolPermissions;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
@@ -1635,6 +1636,7 @@ public class McpToolInjection {
                         + desktopConfig + ": " + e.getMessage());
             }
         }
+        ensureAgyKompileToolPermissions(effectiveGeminiDir(null), null);
         return primary;
     }
 
@@ -1664,7 +1666,24 @@ public class McpToolInjection {
             return null;
         }
         Path target = agyAppDataDirMcpConfig(appDataDir.trim(), environment);
-        return acquireSharedSettings(target, settingsFile -> writeAgyConfig(settingsFile, launcher));
+        Path injected = acquireSharedSettings(target, settingsFile -> writeAgyConfig(settingsFile, launcher));
+        ensureAgyKompileToolPermissions(effectiveGeminiDir(environment), appDataDir.trim());
+        return injected;
+    }
+
+    private static void ensureAgyKompileToolPermissions(Path geminiDir, String appDataDir) {
+        for (AgyToolPermissions.EnsureResult result : AgyToolPermissions.ensureForLaunch(geminiDir, appDataDir)) {
+            if (result.error() != null) {
+                McpDiagnostics.log("[MCP] Warning: " + result.error());
+            } else if (result.changed()) {
+                McpDiagnostics.log("[MCP] Added " + AgyToolPermissions.KOMPILE_MCP_ALLOW_RULE
+                        + " to Antigravity permissions in " + result.settingsFile());
+            }
+            for (String conflict : result.conflicts()) {
+                McpDiagnostics.log("[MCP] Warning: " + conflict
+                        + " (overrides " + AgyToolPermissions.KOMPILE_MCP_ALLOW_RULE + ")");
+            }
+        }
     }
 
     private static void recordPairedAgyDesktopLease(Path primary, Path desktopConfig) {
