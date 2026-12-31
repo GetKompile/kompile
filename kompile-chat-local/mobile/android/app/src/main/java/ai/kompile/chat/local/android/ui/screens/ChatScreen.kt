@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -60,6 +61,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -334,19 +337,17 @@ fun ChatScreen(
     val harnessActiveSessionId by (harnessVm?.activeSessionId ?: remember { kotlinx.coroutines.flow.MutableStateFlow("default") }).collectAsState()
     val harnessPeers by (harnessVm?.peers ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     val harnessPeerChats by (harnessVm?.peerChats ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessPeerChatsTotal by (harnessVm?.peerChatsTotal ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0) }).collectAsState()
+    val harnessPeerChatsLimit by (harnessVm?.peerChatsLimit ?: remember { kotlinx.coroutines.flow.MutableStateFlow(100) }).collectAsState()
     val harnessPeerChatsLoading by (harnessVm?.peerChatsLoading ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
     val harnessPeerChatsErrors by (harnessVm?.peerChatsErrors ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
-    val harnessActivePeerChat by (harnessVm?.activePeerChat ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
-    val harnessPeerChatLoading by (harnessVm?.peerChatLoading ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
-    val harnessPeerChatResuming by (harnessVm?.peerChatResuming ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
-    val harnessPeerChatReplying by (harnessVm?.peerChatReplying ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
-    val harnessPeerChatError by (harnessVm?.peerChatError ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
     val harnessSlashCommands by (harnessVm?.slashCommands ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     val harnessSessionState by (harnessVm?.sessionState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessSessionStateUi()) }).collectAsState()
     val harnessContextBudget by (harnessVm?.contextBudget ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessContextBudgetUi()) }).collectAsState()
     val harnessAttachments by (harnessVm?.pendingAttachments ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     var showSessionConfigDialog by remember { mutableStateOf(false) }
     var showSessionInsightsDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     val localMessages by vm.messages.collectAsState()
     val localThinking  by vm.thinking.collectAsState()
@@ -537,6 +538,8 @@ fun ChatScreen(
                         activeSessionId = harnessActiveSessionId,
                         peers = harnessPeers,
                         peerChats = harnessPeerChats,
+                        peerChatsTotal = harnessPeerChatsTotal,
+                        canLoadMorePeerChats = harnessPeerChats.size < harnessPeerChatsTotal && harnessPeerChatsLimit < 200,
                         peerChatsLoading = harnessPeerChatsLoading,
                         peerChatsErrors = harnessPeerChatsErrors,
                         onNewChat = {
@@ -560,10 +563,24 @@ fun ChatScreen(
                             scope.launch { drawerState.close() }
                             harnessVm.openPeerChat(chat.peer, chat.sessionId, chat.source)
                         },
-                        onRefreshAll = { peerFilter ->
+                        onSearchPeerChats = { query ->
+                            if (harnessPeers.isNotEmpty()) {
+                                harnessVm.searchPeerChats(query = query)
+                            }
+                        },
+                        onLoadMorePeerChats = {
+                            if (harnessPeers.isNotEmpty()) {
+                                harnessVm.loadMorePeerChats()
+                            }
+                        },
+                        onRefreshAll = { peerFilter, query ->
                             harnessVm.refreshSessions()
                             if (harnessPeers.isNotEmpty()) {
-                                harnessVm.loadPeerChats(peerFilter.ifBlank { "all" })
+                                harnessVm.loadPeerChats(
+                                    peerName = peerFilter.ifBlank { "all" },
+                                    query = query,
+                                    quiet = true,
+                                )
                             }
                         },
                         onOpenPeersScreen = {
@@ -660,27 +677,6 @@ fun ChatScreen(
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = copyTranscript,
-                        enabled = messages.isNotEmpty() || streaming != null || !error.isNullOrBlank()
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy transcript")
-                    }
-                    IconButton(
-                        onClick = copyDebugTranscript,
-                        modifier = Modifier.testTag("copy_debug_log_button"),
-                    ) {
-                        Icon(
-                            Icons.Default.Build,
-                            contentDescription = "Copy debug log",
-                        )
-                    }
-                    IconButton(
-                        onClick = shareDebugTranscript,
-                        modifier = Modifier.testTag("share_debug_log_button")
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = "Share debug log")
-                    }
                     // Small local context windows make resetting the conversation a
                     // first-class action, not a hidden side effect of Settings changes.
                     IconButton(
@@ -691,8 +687,47 @@ fun ChatScreen(
                     ) {
                         Icon(Icons.Default.AddComment, contentDescription = "New chat")
                     }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                    if (harnessVm == null) {
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(Icons.Default.Settings, contentDescription = "Settings")
+                        }
+                    }
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Chat actions")
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Copy transcript") },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = "Copy transcript") },
+                                enabled = messages.isNotEmpty() || streaming != null || !error.isNullOrBlank(),
+                                onClick = {
+                                    showOverflowMenu = false
+                                    copyTranscript()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copy debug log") },
+                                leadingIcon = { Icon(Icons.Default.Build, contentDescription = "Copy debug log") },
+                                modifier = Modifier.testTag("copy_debug_log_button"),
+                                onClick = {
+                                    showOverflowMenu = false
+                                    copyDebugTranscript()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Share debug log") },
+                                leadingIcon = { Icon(Icons.Default.Share, contentDescription = "Share debug log") },
+                                modifier = Modifier.testTag("share_debug_log_button"),
+                                onClick = {
+                                    showOverflowMenu = false
+                                    shareDebugTranscript()
+                                },
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -998,28 +1033,6 @@ fun ChatScreen(
         SessionInsightsDialog(
             harnessVm = harnessVm,
             onDismiss = { showSessionInsightsDialog = false },
-        )
-    }
-
-    if (harnessVm != null && harnessActivePeerChat != null) {
-        val transcript = harnessActivePeerChat!!
-        PeerChatTranscriptDialog(
-            transcript = transcript,
-            loading = harnessPeerChatLoading,
-            resuming = harnessPeerChatResuming,
-            replying = harnessPeerChatReplying,
-            error = harnessPeerChatError,
-            onRefresh = { harnessVm.refreshActivePeerChat() },
-            onLoadOlder = { harnessVm.loadOlderPeerChatTurns() },
-            onContinueInChat = {
-                harnessVm.resumePeerChat(
-                    peerName = transcript.peer,
-                    sessionId = transcript.sessionId,
-                    source = transcript.source,
-                )
-            },
-            onSendReply = { text -> harnessVm.replyToActivePeerChat(text) },
-            onDismiss = { harnessVm.closePeerChat() },
         )
     }
 }

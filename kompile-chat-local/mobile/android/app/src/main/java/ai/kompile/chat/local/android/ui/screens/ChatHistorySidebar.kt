@@ -2,8 +2,10 @@ package ai.kompile.chat.local.android.ui.screens
 
 import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,25 +24,30 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,19 +56,25 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.kompile.chat.local.android.harness.HarnessPeerChatSummaryUi
 import ai.kompile.chat.local.android.harness.HarnessPeerUi
 import ai.kompile.chat.local.android.harness.HarnessSessionSummaryUi
+import kotlinx.coroutines.delay
 
 enum class ChatSidebarScope {
     ALL,
@@ -69,14 +82,36 @@ enum class ChatSidebarScope {
     PEERS,
 }
 
+data class ChatSidebarPage<T>(
+    val items: List<T>,
+    val page: Int,
+    val totalPages: Int,
+    val totalItems: Int,
+    val startIndex: Int,
+    val endIndex: Int,
+) {
+    val hasPrev: Boolean get() = page > 1
+    val hasNext: Boolean get() = page < totalPages
+}
+
+data class PeerChatGroup(
+    val peerName: String,
+    val address: String,
+    val chats: List<HarnessPeerChatSummaryUi>,
+    val error: String? = null,
+    val isConnected: Boolean = chats.isNotEmpty() && error == null,
+)
+
 /**
- * Pure-JVM search & filter helpers for the mobile chat browser sidebar.
+ * Pure-JVM search, peer-grouping & pagination helpers for the mobile chat browser sidebar.
  */
 object ChatSidebarFilter {
+    const val DEFAULT_PAGE_SIZE = 10
+
     fun filterLocalSessions(
         sessions: List<HarnessSessionSummaryUi>,
         query: String,
-        scope: ChatSidebarScope,
+        scope: ChatSidebarScope = ChatSidebarScope.ALL,
     ): List<HarnessSessionSummaryUi> {
         if (scope == ChatSidebarScope.PEERS) return emptyList()
         val q = query.trim().lowercase()
@@ -92,7 +127,7 @@ object ChatSidebarFilter {
     fun filterPeerChats(
         peerChats: List<HarnessPeerChatSummaryUi>,
         query: String,
-        scope: ChatSidebarScope,
+        scope: ChatSidebarScope = ChatSidebarScope.ALL,
         selectedPeer: String = "all",
     ): List<HarnessPeerChatSummaryUi> {
         if (scope == ChatSidebarScope.LOCAL) return emptyList()
@@ -112,12 +147,96 @@ object ChatSidebarFilter {
                 c.sessionId.lowercase().contains(q)
         }
     }
+
+    fun <T> paginate(
+        items: List<T>,
+        page: Int,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ): ChatSidebarPage<T> {
+        val safePageSize = pageSize.coerceAtLeast(1)
+        val totalItems = items.size
+        if (totalItems == 0) {
+            return ChatSidebarPage(
+                items = emptyList(),
+                page = 1,
+                totalPages = 1,
+                totalItems = 0,
+                startIndex = 0,
+                endIndex = 0,
+            )
+        }
+        val totalPages = ((totalItems - 1) / safePageSize) + 1
+        val safePage = page.coerceIn(1, totalPages)
+        val fromIndex = (safePage - 1) * safePageSize
+        val toIndex = (fromIndex + safePageSize).coerceAtMost(totalItems)
+        return ChatSidebarPage(
+            items = items.subList(fromIndex, toIndex),
+            page = safePage,
+            totalPages = totalPages,
+            totalItems = totalItems,
+            startIndex = fromIndex + 1,
+            endIndex = toIndex,
+        )
+    }
+
+    /**
+     * Groups filtered peer chats by paired peer so the sidebar can render each peer as a
+     * collapsible menu. Connected peers with chats sort first (most recently active first),
+     * followed by paired peers without chats or currently offline.
+     */
+    fun groupPeerChatsByPeer(
+        peers: List<HarnessPeerUi>,
+        peerChats: List<HarnessPeerChatSummaryUi>,
+        peerErrors: List<String>,
+        query: String,
+    ): List<PeerChatGroup> {
+        val filtered = filterPeerChats(peerChats, query, ChatSidebarScope.ALL, "all")
+        val chatsByPeer = LinkedHashMap<String, MutableList<HarnessPeerChatSummaryUi>>()
+        val addressByPeer = LinkedHashMap<String, String>()
+
+        peers.filter { !it.selfPeer }.forEach { peer ->
+            chatsByPeer.putIfAbsent(peer.name, mutableListOf())
+            addressByPeer[peer.name] = peer.address
+        }
+        filtered.forEach { chat ->
+            val key = chat.peer.ifBlank { "peer" }
+            val existingKey = chatsByPeer.keys.firstOrNull { it.equals(key, ignoreCase = true) } ?: key
+            chatsByPeer.getOrPut(existingKey) { mutableListOf() }.add(chat)
+        }
+
+        val q = query.trim().lowercase()
+        val groups = chatsByPeer.entries.mapNotNull { (peerName, chats) ->
+            val matchedError = peerErrors.firstOrNull { err ->
+                err.startsWith("$peerName:", ignoreCase = true) ||
+                    err.contains(peerName, ignoreCase = true)
+            }
+            // When actively searching, hide peers that have zero matches unless their peer name itself matches.
+            if (q.isNotEmpty() && chats.isEmpty() && !peerName.lowercase().contains(q)) {
+                return@mapNotNull null
+            }
+            val sortedChats = chats.sortedByDescending { it.lastModifiedMillis }
+            PeerChatGroup(
+                peerName = peerName,
+                address = addressByPeer[peerName].orEmpty(),
+                chats = sortedChats,
+                error = matchedError,
+                isConnected = sortedChats.isNotEmpty() || (matchedError == null && peerChats.any { it.peer.equals(peerName, ignoreCase = true) }),
+            )
+        }
+
+        return groups.sortedWith(
+            compareByDescending<PeerChatGroup> { it.chats.isNotEmpty() }
+                .thenByDescending { it.chats.firstOrNull()?.lastModifiedMillis ?: 0L }
+                .thenBy { it.error != null }
+                .thenBy { it.peerName.lowercase() }
+        )
+    }
 }
 
 /**
  * Slide-out Conversations sidebar mirroring the Kompile Web App's left chat browser:
- * quick New Chat, instant search, On Device / Peers scope & per-peer filters, inline session
- * rename/clear/delete, and direct browsing + resuming of federated peer chats.
+ * quick New Chat, live search across local & paired-peer sessions, collapsible On This Device
+ * and per-peer menus, inline session rename/clear/delete, and per-section pagination.
  */
 @Composable
 internal fun ChatHistorySidebar(
@@ -125,6 +244,8 @@ internal fun ChatHistorySidebar(
     activeSessionId: String,
     peers: List<HarnessPeerUi>,
     peerChats: List<HarnessPeerChatSummaryUi>,
+    peerChatsTotal: Int = peerChats.size,
+    canLoadMorePeerChats: Boolean = false,
     peerChatsLoading: Boolean,
     peerChatsErrors: List<String>,
     onNewChat: () -> Unit,
@@ -133,22 +254,62 @@ internal fun ChatHistorySidebar(
     onClearSessionContext: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
     onSelectPeerChat: (HarnessPeerChatSummaryUi) -> Unit,
-    onRefreshAll: (String) -> Unit,
+    onSearchPeerChats: (String) -> Unit = {},
+    onLoadMorePeerChats: () -> Unit = {},
+    onRefreshAll: (String, String) -> Unit,
     onOpenPeersScreen: () -> Unit,
     onClose: () -> Unit,
 ) {
     var searchQuery by remember { mutableStateOf("") }
-    var scope by remember { mutableStateOf(ChatSidebarScope.ALL) }
-    var selectedPeer by remember { mutableStateOf("all") }
+    var lastRemoteQuery by remember { mutableStateOf("") }
     var editingSessionId by remember { mutableStateOf<String?>(null) }
     var editingTitle by remember { mutableStateOf("") }
 
-    val filteredLocal = remember(sessions, searchQuery, scope) {
-        ChatSidebarFilter.filterLocalSessions(sessions, searchQuery, scope)
+    // Collapsible menu state + per-section page numbers
+    var localExpanded by remember { mutableStateOf(true) }
+    var localPage by remember { mutableStateOf(1) }
+    val peerExpandedState = remember { mutableStateMapOf<String, Boolean>() }
+    val peerPages = remember { mutableStateMapOf<String, Int>() }
+
+    // Debounced server-side peer chat search so searching reaches beyond the currently fetched page.
+    LaunchedEffect(searchQuery, peers.size) {
+        if (peers.isEmpty()) return@LaunchedEffect
+        val trimmed = searchQuery.trim()
+        if (trimmed == lastRemoteQuery) return@LaunchedEffect
+        delay(350L)
+        lastRemoteQuery = trimmed
+        onSearchPeerChats(trimmed)
     }
-    val filteredPeer = remember(peerChats, searchQuery, scope, selectedPeer) {
-        ChatSidebarFilter.filterPeerChats(peerChats, searchQuery, scope, selectedPeer)
+
+    // Reset pagination to page 1 when the search query changes.
+    LaunchedEffect(searchQuery) {
+        localPage = 1
+        peerPages.keys.toList().forEach { peerPages[it] = 1 }
     }
+
+    val filteredLocal = remember(sessions, searchQuery) {
+        ChatSidebarFilter.filterLocalSessions(sessions, searchQuery, ChatSidebarScope.ALL)
+    }
+    val localPaged = remember(filteredLocal, localPage) {
+        ChatSidebarFilter.paginate(filteredLocal, localPage, ChatSidebarFilter.DEFAULT_PAGE_SIZE)
+    }
+
+    val peerGroups = remember(peers, peerChats, peerChatsErrors, searchQuery) {
+        ChatSidebarFilter.groupPeerChatsByPeer(peers, peerChats, peerChatsErrors, searchQuery)
+    }
+
+    // Default expansion: auto-expand the most active connected peer once chats arrive so
+    // connected peer chats render immediately without drowning the drawer in offline peers.
+    LaunchedEffect(peerGroups) {
+        if (peerExpandedState.isEmpty()) {
+            val firstConnected = peerGroups.firstOrNull { it.chats.isNotEmpty() }
+            if (firstConnected != null) {
+                peerExpandedState[firstConnected.peerName] = true
+            }
+        }
+    }
+
+    val isSearching = searchQuery.trim().isNotEmpty()
 
     Column(
         modifier = Modifier
@@ -172,7 +333,7 @@ internal fun ChatHistorySidebar(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
-                    onClick = { onRefreshAll(selectedPeer) },
+                    onClick = { onRefreshAll("all", searchQuery.trim()) },
                     enabled = !peerChatsLoading,
                 ) {
                     if (peerChatsLoading) {
@@ -204,84 +365,51 @@ internal fun ChatHistorySidebar(
 
         Spacer(Modifier.height(10.dp))
 
-        // Search input
+        // Live local + server-backed search bar
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Search chats…", maxLines = 1) },
+            placeholder = { Text("Search chats & peers…", maxLines = 1) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
             trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { searchQuery = "" }) {
-                        Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (peerChatsLoading && isSearching) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp).padding(end = 4.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                searchQuery = ""
+                                lastRemoteQuery = ""
+                                onSearchPeerChats("")
+                            },
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(
+                onSearch = {
+                    val trimmed = searchQuery.trim()
+                    lastRemoteQuery = trimmed
+                    onSearchPeerChats(trimmed)
+                }
+            ),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
                 .heightIn(min = 50.dp),
         )
 
-        Spacer(Modifier.height(8.dp))
+        HorizontalDivider(modifier = Modifier.padding(top = 10.dp))
 
-        // Scope & Peer filter chips
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            item {
-                FilterChip(
-                    selected = scope == ChatSidebarScope.ALL && selectedPeer == "all",
-                    onClick = {
-                        scope = ChatSidebarScope.ALL
-                        selectedPeer = "all"
-                    },
-                    label = { Text("All") },
-                )
-            }
-            item {
-                FilterChip(
-                    selected = scope == ChatSidebarScope.LOCAL,
-                    onClick = {
-                        scope = ChatSidebarScope.LOCAL
-                        selectedPeer = "all"
-                    },
-                    label = { Text("On Device (${sessions.size})") },
-                )
-            }
-            item {
-                FilterChip(
-                    selected = scope == ChatSidebarScope.PEERS && selectedPeer == "all",
-                    onClick = {
-                        scope = ChatSidebarScope.PEERS
-                        selectedPeer = "all"
-                        if (peerChats.isEmpty() && peers.isNotEmpty() && !peerChatsLoading) {
-                            onRefreshAll("all")
-                        }
-                    },
-                    label = { Text("Peers (${peerChats.size})") },
-                )
-            }
-            items(peers, key = { it.name }) { peer ->
-                FilterChip(
-                    selected = scope != ChatSidebarScope.LOCAL && selectedPeer == peer.name,
-                    onClick = {
-                        scope = ChatSidebarScope.PEERS
-                        selectedPeer = peer.name
-                        if (peerChats.none { it.peer.equals(peer.name, ignoreCase = true) } && !peerChatsLoading) {
-                            onRefreshAll(peer.name)
-                        }
-                    },
-                    label = { Text(peer.name, maxLines = 1) },
-                )
-            }
-        }
-
-        HorizontalDivider(modifier = Modifier.padding(top = 8.dp))
-
-        // Scrollable conversations list
+        // Scrollable collapsible sections + paginated conversation lists
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -289,29 +417,34 @@ internal fun ChatHistorySidebar(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            // Local / on-device sessions
-            if (scope != ChatSidebarScope.PEERS) {
-                item(key = "hdr_local") {
-                    SidebarSectionHeader(
-                        title = "On this device",
-                        count = filteredLocal.size,
-                    )
-                }
-                if (filteredLocal.isEmpty()) {
+            // ── Collapsible "On This Device" menu ──
+            val showLocalExpanded = isSearching || localExpanded
+            item(key = "hdr_local") {
+                CollapsibleGroupHeader(
+                    title = "On this device",
+                    subtitle = null,
+                    countLabel = "${filteredLocal.size}",
+                    expanded = showLocalExpanded,
+                    statusConnected = true,
+                    onClick = { localExpanded = !localExpanded },
+                )
+            }
+            if (showLocalExpanded) {
+                if (localPaged.items.isEmpty()) {
                     item(key = "empty_local") {
                         Text(
-                            text = if (searchQuery.isBlank()) {
-                                "No saved conversations on this device yet."
+                            text = if (isSearching) {
+                                "No local conversations match \"${searchQuery.trim()}\"."
                             } else {
-                                "No local conversations match \"$searchQuery\"."
+                                "No saved conversations on this device yet."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
                 } else {
-                    items(filteredLocal, key = { "local:${it.id}" }) { session ->
+                    items(localPaged.items, key = { "local:${it.id}" }) { session ->
                         val isActive = session.id == activeSessionId
                         val isEditing = editingSessionId == session.id
                         SidebarLocalSessionRow(
@@ -343,84 +476,162 @@ internal fun ChatHistorySidebar(
                             },
                         )
                     }
+                    if (localPaged.totalPages > 1) {
+                        item(key = "pager_local") {
+                            SidebarPaginationBar(
+                                page = localPaged,
+                                showLoadMore = false,
+                                loadingMore = false,
+                                onPrev = { localPage = (localPaged.page - 1).coerceAtLeast(1) },
+                                onNext = { localPage = (localPaged.page + 1).coerceAtMost(localPaged.totalPages) },
+                                onLoadMore = {},
+                            )
+                        }
+                    }
                 }
             }
 
-            // Paired peer chats
-            if (scope != ChatSidebarScope.LOCAL) {
-                item(key = "hdr_peers") {
-                    Spacer(Modifier.height(if (scope == ChatSidebarScope.ALL) 6.dp else 0.dp))
-                    SidebarSectionHeader(
-                        title = if (selectedPeer == "all") "Paired peers" else "Peer · $selectedPeer",
-                        count = filteredPeer.size,
-                    )
-                }
+            // ── Paired Peers collapsible menus ──
+            item(key = "hdr_peers_divider") {
+                Spacer(Modifier.height(6.dp))
+                SidebarSectionHeader(
+                    title = "Paired peers",
+                    count = if (peerChatsTotal > peerChats.size) "${peerChats.size}/$peerChatsTotal" else "${peerChats.size}",
+                )
+            }
 
-                if (peerChatsErrors.isNotEmpty() && filteredPeer.isEmpty()) {
-                    item(key = "peer_errors") {
+            if (peers.isEmpty()) {
+                item(key = "no_peers") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Text(
-                            text = peerChatsErrors.joinToString("\n"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-
-                if (peers.isEmpty()) {
-                    item(key = "no_peers") {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 6.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "Pair a desktop or workstation peer to browse and continue its chats from here.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            OutlinedButton(
-                                onClick = onOpenPeersScreen,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            ) {
-                                Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Pair a Peer", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                } else if (filteredPeer.isEmpty()) {
-                    item(key = "empty_peers") {
-                        Text(
-                            text = when {
-                                peerChatsLoading -> "Connecting to paired peers…"
-                                searchQuery.isNotBlank() -> "No peer conversations match \"$searchQuery\"."
-                                else -> "No conversations returned from connected peers yet. Tap refresh to retry."
-                            },
+                            text = "Pair a desktop or workstation peer to browse and continue its chats from here.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                        )
+                        OutlinedButton(
+                            onClick = onOpenPeersScreen,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Pair a Peer", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            } else if (peerGroups.isEmpty() && isSearching) {
+                item(key = "empty_peer_search") {
+                    Text(
+                        text = if (peerChatsLoading) {
+                            "Searching paired peers for \"${searchQuery.trim()}\"…"
+                        } else {
+                            "No peer conversations match \"${searchQuery.trim()}\"."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            } else {
+                peerGroups.forEach { group ->
+                    val expanded = if (isSearching) {
+                        group.chats.isNotEmpty()
+                    } else {
+                        peerExpandedState[group.peerName] ?: false
+                    }
+                    val currentPage = peerPages[group.peerName] ?: 1
+                    val pagedChats = ChatSidebarFilter.paginate(
+                        items = group.chats,
+                        page = currentPage,
+                        pageSize = ChatSidebarFilter.DEFAULT_PAGE_SIZE,
+                    )
+                    val countBadge = when {
+                        group.chats.isNotEmpty() -> "${group.chats.size}"
+                        peerChatsLoading -> "…"
+                        group.error != null -> "offline"
+                        else -> "0"
+                    }
+
+                    item(key = "peer_hdr:${group.peerName}") {
+                        CollapsibleGroupHeader(
+                            title = group.peerName,
+                            subtitle = group.address.takeIf { it.isNotBlank() && !expanded },
+                            countLabel = countBadge,
+                            expanded = expanded,
+                            statusConnected = group.isConnected,
+                            onClick = {
+                                val next = !expanded
+                                peerExpandedState[group.peerName] = next
+                                if (next && group.chats.isEmpty() && !peerChatsLoading) {
+                                    onRefreshAll(group.peerName, searchQuery.trim())
+                                }
+                            },
                         )
                     }
-                } else {
-                    items(
-                        items = filteredPeer,
-                        key = { "peer:${it.peer}:${it.source}:${it.sessionId}" },
-                    ) { chat ->
-                        SidebarPeerChatRow(
-                            chat = chat,
-                            onClick = { onSelectPeerChat(chat) },
-                        )
-                    }
-                    if (peerChatsErrors.isNotEmpty()) {
-                        item(key = "peer_partial_errors") {
-                            Text(
-                                text = "Some peers offline: ${peerChatsErrors.joinToString(" · ")}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                            )
+
+                    if (expanded) {
+                        if (pagedChats.items.isEmpty()) {
+                            item(key = "peer_empty:${group.peerName}") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = when {
+                                            peerChatsLoading -> "Connecting to ${group.peerName}…"
+                                            group.error != null -> "Unreachable (${group.error.substringAfter(": ", group.error)})"
+                                            else -> "No chats returned from this peer."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (!peerChatsLoading) {
+                                        TextButton(
+                                            onClick = { onRefreshAll(group.peerName, searchQuery.trim()) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text("Retry", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            items(
+                                items = pagedChats.items,
+                                key = { "peer:${it.peer}:${it.source}:${it.sessionId}" },
+                            ) { chat ->
+                                SidebarPeerChatRow(
+                                    chat = chat,
+                                    onClick = { onSelectPeerChat(chat) },
+                                )
+                            }
+                            val showPager = pagedChats.totalPages > 1 || (canLoadMorePeerChats && !pagedChats.hasNext)
+                            if (showPager) {
+                                item(key = "peer_pager:${group.peerName}") {
+                                    SidebarPaginationBar(
+                                        page = pagedChats,
+                                        showLoadMore = canLoadMorePeerChats && !pagedChats.hasNext,
+                                        loadingMore = peerChatsLoading,
+                                        onPrev = {
+                                            peerPages[group.peerName] = (pagedChats.page - 1).coerceAtLeast(1)
+                                        },
+                                        onNext = {
+                                            peerPages[group.peerName] = (pagedChats.page + 1).coerceAtMost(pagedChats.totalPages)
+                                        },
+                                        onLoadMore = onLoadMorePeerChats,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -454,7 +665,7 @@ internal fun ChatHistorySidebar(
 }
 
 @Composable
-private fun SidebarSectionHeader(title: String, count: Int) {
+private fun SidebarSectionHeader(title: String, count: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -469,10 +680,144 @@ private fun SidebarSectionHeader(title: String, count: Int) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Text(
-            text = "$count",
+            text = count,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+@Composable
+private fun CollapsibleGroupHeader(
+    title: String,
+    subtitle: String?,
+    countLabel: String,
+    expanded: Boolean,
+    statusConnected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (expanded) 0.55f else 0.30f),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (statusConnected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
+                    ),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(
+                    text = countLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SidebarPaginationBar(
+    page: ChatSidebarPage<*>,
+    showLoadMore: Boolean,
+    loadingMore: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onLoadMore: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (page.totalPages > 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                TextButton(
+                    onClick = onPrev,
+                    enabled = page.hasPrev,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Icon(Icons.Default.ChevronLeft, contentDescription = "Previous page", modifier = Modifier.size(16.dp))
+                    Text("Prev", style = MaterialTheme.typography.labelSmall)
+                }
+                Text(
+                    text = "${page.startIndex}–${page.endIndex} of ${page.totalItems} · ${page.page}/${page.totalPages}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(
+                    onClick = onNext,
+                    enabled = page.hasNext,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text("Next", style = MaterialTheme.typography.labelSmall)
+                    Icon(Icons.Default.ChevronRight, contentDescription = "Next page", modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+        if (showLoadMore) {
+            OutlinedButton(
+                onClick = onLoadMore,
+                enabled = !loadingMore,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (loadingMore) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Loading more…", style = MaterialTheme.typography.labelSmall)
+                } else {
+                    Text("Load more from peer…", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
     }
 }
 
@@ -654,7 +999,6 @@ private fun SidebarPeerChatRow(
                 }
             }
             val meta = buildList {
-                if (chat.peer.isNotBlank()) add(chat.peer)
                 add(chat.sourceDisplayName.ifBlank { chat.source })
                 if (chat.projectName.isNotBlank()) add(chat.projectName)
             }.joinToString(" · ")

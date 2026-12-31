@@ -144,6 +144,15 @@ class HarnessViewModel @JvmOverloads constructor(
     private val _peerChats = MutableStateFlow<List<HarnessPeerChatSummaryUi>>(emptyList())
     val peerChats: StateFlow<List<HarnessPeerChatSummaryUi>> = _peerChats.asStateFlow()
 
+    private val _peerChatsTotal = MutableStateFlow(0)
+    val peerChatsTotal: StateFlow<Int> = _peerChatsTotal.asStateFlow()
+
+    private val _peerChatsLimit = MutableStateFlow(100)
+    val peerChatsLimit: StateFlow<Int> = _peerChatsLimit.asStateFlow()
+
+    private val _peerChatsQuery = MutableStateFlow("")
+    val peerChatsQuery: StateFlow<String> = _peerChatsQuery.asStateFlow()
+
     private val _peerChatsErrors = MutableStateFlow<List<String>>(emptyList())
     val peerChatsErrors: StateFlow<List<String>> = _peerChatsErrors.asStateFlow()
 
@@ -1012,11 +1021,15 @@ class HarnessViewModel @JvmOverloads constructor(
         peerName: String = "all",
         query: String = "",
         source: String = "",
-        limit: Int = 50,
+        limit: Int = _peerChatsLimit.value.coerceAtLeast(100),
         quiet: Boolean = false,
     ) {
         val target = peerName.trim().ifBlank { "all" }
+        val trimmedQuery = query.trim()
+        val safeLimit = limit.coerceIn(20, 200)
         _peerChatsFilterPeer.value = target
+        _peerChatsQuery.value = trimmedQuery
+        _peerChatsLimit.value = safeLimit
         viewModelScope.launch {
             _peerChatsLoading.value = true
             if (!quiet) _errorBanner.value = null
@@ -1024,13 +1037,14 @@ class HarnessViewModel @JvmOverloads constructor(
                 val payload = json(
                     "action" to "chats",
                     "peer" to target,
-                    "query" to query.trim().takeIf(String::isNotBlank),
+                    "query" to trimmedQuery.takeIf(String::isNotBlank),
                     "source" to source.trim().takeIf(String::isNotBlank),
                     "includeNative" to true,
-                    "limit" to limit,
+                    "limit" to safeLimit,
                 )
                 val parsed = HarnessJsonParser.parsePeerChats(gateway.callJson("peer.execute", payload))
                 _peerChats.value = parsed.chats
+                _peerChatsTotal.value = parsed.total.coerceAtLeast(parsed.chats.size)
                 _peerChatsErrors.value = parsed.peerErrors
                 if (!quiet) {
                     val scopeLabel = if (target.equals("all", ignoreCase = true)) "all peers" else target
@@ -1042,6 +1056,30 @@ class HarnessViewModel @JvmOverloads constructor(
             }
             _peerChatsLoading.value = false
         }
+    }
+
+    fun searchPeerChats(query: String, peerName: String = "all") {
+        val trimmed = query.trim()
+        if (trimmed == _peerChatsQuery.value && !_peerChats.value.isEmpty() && peerName.equals(_peerChatsFilterPeer.value, ignoreCase = true)) {
+            return
+        }
+        loadPeerChats(
+            peerName = peerName,
+            query = trimmed,
+            limit = if (trimmed.isNotEmpty()) 200 else _peerChatsLimit.value.coerceAtLeast(100),
+            quiet = true,
+        )
+    }
+
+    fun loadMorePeerChats(step: Int = 50) {
+        val nextLimit = (_peerChatsLimit.value + step).coerceAtMost(200)
+        if (nextLimit == _peerChatsLimit.value && _peerChats.value.size >= _peerChatsTotal.value) return
+        loadPeerChats(
+            peerName = _peerChatsFilterPeer.value,
+            query = _peerChatsQuery.value,
+            limit = nextLimit,
+            quiet = true,
+        )
     }
 
     fun openPeerChat(peerName: String, sessionId: String, source: String = "kompile", limit: Int = 100) {

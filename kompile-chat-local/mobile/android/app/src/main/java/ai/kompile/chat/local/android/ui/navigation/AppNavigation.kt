@@ -1,7 +1,9 @@
 package ai.kompile.chat.local.android.ui.navigation
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -22,7 +24,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.navigation.compose.NavHost
@@ -35,6 +40,7 @@ import ai.kompile.chat.local.android.ui.screens.InsightsScreen
 import ai.kompile.chat.local.android.ui.screens.IntegrationsScreen
 import ai.kompile.chat.local.android.ui.screens.KourierScreen
 import ai.kompile.chat.local.android.ui.screens.MoreHubScreen
+import ai.kompile.chat.local.android.ui.screens.PeerChatTranscriptDialog
 import ai.kompile.chat.local.android.ui.screens.PeersScreen
 import ai.kompile.chat.local.android.ui.screens.ProcessesAndLogsScreen
 import ai.kompile.chat.local.android.ui.screens.ProvidersScreen
@@ -125,7 +131,21 @@ fun AppNavigation(
     val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val isChatsSidebarOpen = chatDrawerState.isOpen || chatDrawerState.targetValue == DrawerValue.Open
     val kourierUnread = harnessVm?.kourierSnapshot?.collectAsState()?.value?.unreadCount ?: 0
+    val activePeerChat = harnessVm?.activePeerChat?.collectAsState()?.value
+    val peerChatLoading = harnessVm?.peerChatLoading?.collectAsState()?.value ?: false
+    val peerChatResuming = harnessVm?.peerChatResuming?.collectAsState()?.value ?: false
+    val peerChatReplying = harnessVm?.peerChatReplying?.collectAsState()?.value ?: false
+    val peerChatError = harnessVm?.peerChatError?.collectAsState()?.value
+    var pendingOpenChatsDrawer by remember { mutableStateOf(false) }
 
+    LaunchedEffect(currentRoute, pendingOpenChatsDrawer) {
+        if (currentRoute == ROUTE_CHAT && pendingOpenChatsDrawer) {
+            pendingOpenChatsDrawer = false
+            chatDrawerState.open()
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
@@ -136,6 +156,7 @@ fun AppNavigation(
                     NavigationBarItem(
                         selected = currentRoute == ROUTE_CHAT && !isChatsSidebarOpen,
                         onClick = {
+                            pendingOpenChatsDrawer = false
                             scope.launch { chatDrawerState.close() }
                             openChat()
                         },
@@ -143,14 +164,18 @@ fun AppNavigation(
                         label = { Text("Chat", maxLines = 1) },
                     )
                     NavigationBarItem(
-                        selected = currentRoute == ROUTE_CHAT && isChatsSidebarOpen,
+                        selected = currentRoute == ROUTE_CHAT && (isChatsSidebarOpen || pendingOpenChatsDrawer),
                         onClick = {
                             if (currentRoute == ROUTE_CHAT && isChatsSidebarOpen) {
+                                pendingOpenChatsDrawer = false
                                 scope.launch { chatDrawerState.close() }
-                            } else {
-                                openChat()
+                            } else if (currentRoute == ROUTE_CHAT) {
                                 harnessVm.ensurePeersAndChatsLoaded()
                                 scope.launch { chatDrawerState.open() }
+                            } else {
+                                harnessVm.ensurePeersAndChatsLoaded()
+                                pendingOpenChatsDrawer = true
+                                openChat()
                             }
                         },
                         icon = { Icon(Icons.Default.Forum, contentDescription = "Switch chats") },
@@ -159,6 +184,7 @@ fun AppNavigation(
                     NavigationBarItem(
                         selected = currentRoute == ROUTE_SETTINGS,
                         onClick = {
+                            pendingOpenChatsDrawer = false
                             scope.launch { chatDrawerState.close() }
                             navigateTo(ROUTE_SETTINGS)
                         },
@@ -168,6 +194,7 @@ fun AppNavigation(
                     NavigationBarItem(
                         selected = currentRoute in MORE_SUBROUTES,
                         onClick = {
+                            pendingOpenChatsDrawer = false
                             scope.launch { chatDrawerState.close() }
                             navigateTo(ROUTE_MORE)
                         },
@@ -301,5 +328,32 @@ fun AppNavigation(
                 )
             }
         }
+    }
+
+    if (harnessVm != null && activePeerChat != null) {
+        PeerChatTranscriptDialog(
+            transcript = activePeerChat,
+            loading = peerChatLoading,
+            resuming = peerChatResuming,
+            replying = peerChatReplying,
+            error = peerChatError,
+            onRefresh = { harnessVm.refreshActivePeerChat() },
+            onLoadOlder = { harnessVm.loadOlderPeerChatTurns() },
+            onContinueInChat = {
+                harnessVm.resumePeerChat(
+                    peerName = activePeerChat.peer,
+                    sessionId = activePeerChat.sessionId,
+                    source = activePeerChat.source,
+                    onResumed = {
+                        pendingOpenChatsDrawer = false
+                        scope.launch { chatDrawerState.close() }
+                        openChat()
+                    },
+                )
+            },
+            onSendReply = { text -> harnessVm.replyToActivePeerChat(text) },
+            onDismiss = { harnessVm.closePeerChat() },
+        )
+    }
     }
 }

@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import android.provider.Settings
 import android.text.format.DateUtils
 import android.util.Base64
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -821,28 +822,8 @@ fun PeersScreen(
         }
     }
 
-    val transcript = activePeerChat
-    if (transcript != null) {
-        PeerChatTranscriptDialog(
-            transcript = transcript,
-            loading = peerChatLoading,
-            resuming = peerChatResuming,
-            replying = peerChatReplying,
-            error = peerChatError,
-            onRefresh = { harnessVm.refreshActivePeerChat() },
-            onLoadOlder = { harnessVm.loadOlderPeerChatTurns() },
-            onContinueInChat = {
-                harnessVm.resumePeerChat(
-                    peerName = transcript.peer,
-                    sessionId = transcript.sessionId,
-                    source = transcript.source,
-                    onResumed = onUsePeerModels,
-                )
-            },
-            onSendReply = { prompt -> harnessVm.replyToActivePeerChat(prompt) },
-            onDismiss = { harnessVm.closePeerChat() },
-        )
-    }
+    // Full-screen PeerChatTranscriptDialog is hosted at the AppNavigation root so it inherits
+    // the Activity's native statusBars / navigationBars / IME insets cleanly on Android API 35+.
 
     val activeRemotePeer = remoteComputerPeer
     if (activeRemotePeer != null) {
@@ -950,12 +931,13 @@ internal fun PeerChatTranscriptDialog(
 ) {
     var replyText by remember(transcript.peer, transcript.sessionId) { mutableStateOf("") }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
+    BackHandler(onBack = onDismiss)
+
+    // Render inside the Activity window rather than a separate Dialog window so Android API 35+
+    // edge-to-edge WindowInsets (statusBars, navigationBars, ime) are always dispatched accurately.
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
     ) {
         Scaffold(
             modifier = Modifier.fillMaxSize(),

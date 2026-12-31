@@ -84,6 +84,9 @@ final class HarnessViewModel: ObservableObject {
     @Published var peerModelsScopeAll: Bool = true
     @Published var peerModelsLoading: Bool = false
     @Published var peerChats: [HarnessPeerChatSummary] = []
+    @Published var peerChatsTotal: Int = 0
+    @Published var peerChatsLimit: Int = 100
+    @Published var peerChatsQuery: String = ""
     @Published var peerChatsErrors: [String] = []
     @Published var peerChatsScopeAll: Bool = true
     @Published var peerChatsLoading: Bool = false
@@ -789,7 +792,7 @@ final class HarnessViewModel: ObservableObject {
         peerInbox = await inbox
     }
 
-    func refreshPeerChats(peerName: String? = nil, query: String = "", source: String = "", limit: Int = 50) async {
+    func refreshPeerChats(peerName: String? = nil, query: String = "", source: String = "", limit: Int? = nil) async {
         let target: String
         if let peerName, !peerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             target = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -798,11 +801,16 @@ final class HarnessViewModel: ObservableObject {
         } else {
             target = selectedPeerName
         }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeLimit = min(max(limit ?? max(peerChatsLimit, 100), 20), 200)
+        peerChatsQuery = trimmedQuery
+        peerChatsLimit = safeLimit
         peerChatsLoading = true
         errorBanner = nil
-        switch await gateway.fetchPeerChats(peerName: target, query: query, source: source, limit: limit) {
+        switch await gateway.fetchPeerChats(peerName: target, query: trimmedQuery, source: source, limit: safeLimit) {
         case .success(let response):
             peerChats = response.chats
+            peerChatsTotal = max(response.total, response.chats.count)
             peerChatsErrors = response.peerErrors
             let scopeLabel = target == "all" ? "all peers" : target
             statusBanner = "Loaded \(response.chats.count) chat(s) from \(scopeLabel)."
@@ -811,6 +819,22 @@ final class HarnessViewModel: ObservableObject {
             errorBanner = err.localizedDescription
         }
         peerChatsLoading = false
+    }
+
+    func searchPeerChats(query: String, peerName: String = "all") async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == peerChatsQuery && !peerChats.isEmpty { return }
+        await refreshPeerChats(
+            peerName: peerName,
+            query: trimmed,
+            limit: trimmed.isEmpty ? max(peerChatsLimit, 100) : 200
+        )
+    }
+
+    func loadMorePeerChats(step: Int = 50) async {
+        let nextLimit = min(peerChatsLimit + step, 200)
+        if nextLimit == peerChatsLimit && peerChats.count >= peerChatsTotal { return }
+        await refreshPeerChats(peerName: "all", query: peerChatsQuery, limit: nextLimit)
     }
 
     func openPeerChat(_ chat: HarnessPeerChatSummary, limit: Int = 100) async {
