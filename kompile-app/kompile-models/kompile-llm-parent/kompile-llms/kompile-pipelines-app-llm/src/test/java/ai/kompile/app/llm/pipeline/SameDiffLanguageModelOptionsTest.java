@@ -1,10 +1,13 @@
 package ai.kompile.app.llm.pipeline;
 
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.junit.jupiter.api.Test;
+import org.nd4j.ggml.format.GGMLMetadata;
 
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -153,5 +156,26 @@ class SameDiffLanguageModelOptionsTest {
                 "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", null));
         assertEquals(4, SameDiffLanguageModelImpl.defaultMaxSpeculativeTokens(
                 "DevQuasar-5/LGAI-EXAONE.EXAONE-3.5-32B-Instruct-GGUF", null));
+    }
+
+    @Test
+    void generationMetadataIncludesBothEosAndEotStopTokenIds() {
+        GGMLMetadata.TokenizerInfo info = GGMLMetadata.TokenizerInfo.builder()
+                .bosTokenId(2)
+                .eosTokenId(1)
+                .eotTokenId(106)
+                .padTokenId(0)
+                .build();
+        GenerationPipeline.ModelMetadata meta = SameDiffLanguageModelImpl.generationMetadata(info);
+        assertEquals(1, meta.getEosTokenId());
+        assertEquals(Set.of(1, 106), meta.getStopTokenIds());
+    }
+
+    @Test
+    void enforceContextBudgetClampsOversizedMaxNewTokensToRemainingContinuousBatchWindow() {
+        assertEquals(7811, SameDiffLanguageModelImpl.GenerationPipelineBackend.enforceContextBudget(
+                381, 8192, 8192));
+        assertEquals(128, SameDiffLanguageModelImpl.GenerationPipelineBackend.enforceContextBudget(
+                381, 8192, 128));
     }
 }

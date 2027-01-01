@@ -397,24 +397,36 @@ public class OpenAiCompatController {
                 return false;
             }
 
-            prepareSseResponse(httpResponse);
-            PrintWriter writer = httpResponse.getWriter();
             String id = completionId();
             String modelId = serving.modelId();
-            writeSseChunk(writer, buildChunkJson(id, modelId, Map.of("role", "assistant"), null));
+            AtomicBoolean streamStarted = new AtomicBoolean(false);
+            PrintWriter[] writerRef = new PrintWriter[1];
+            Runnable ensureStreamStarted = () -> {
+                if (streamStarted.compareAndSet(false, true)) {
+                    try {
+                        prepareSseResponse(httpResponse);
+                        writerRef[0] = httpResponse.getWriter();
+                        writeSseChunk(writerRef[0], buildChunkJson(id, modelId, Map.of("role", "assistant"), null));
+                    } catch (IOException e) {
+                        throw new IllegalStateException("Failed initializing OpenAI SSE stream", e);
+                    }
+                }
+            };
 
             AtomicBoolean anyDeltaSent = new AtomicBoolean(false);
             OpenAiThinkStreamRouter thinkRouter = new OpenAiThinkStreamRouter((field, text) -> {
                 if (text == null || text.isEmpty()) return;
+                ensureStreamStarted.run();
                 anyDeltaSent.set(true);
                 try {
-                    writeSseChunk(writer, buildChunkJson(id, modelId, Map.of(field, text), null));
+                    writeSseChunk(writerRef[0], buildChunkJson(id, modelId, Map.of(field, text), null));
                 } catch (IOException e) {
                     throw new IllegalStateException("Failed writing OpenAI SSE chunk", e);
                 }
             });
 
             JsonNode doneNode = null;
+            String streamErrorMessage = null;
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
                 String currentEvent = null;
@@ -423,7 +435,8 @@ public class OpenAiCompatController {
                 while ((line = reader.readLine()) != null) {
                     if (line.isEmpty()) {
                         if (dataBuf.length() > 0) {
-                            JsonNode eventNode = parseSsePayload(dataBuf.toString());
+                            String rawData = dataBuf.toString();
+                            JsonNode eventNode = parseSsePayload(rawData);
                             if ("delta".equals(currentEvent) && eventNode != null) {
                                 String deltaText = eventNode.path("text").asText("");
                                 if (!deltaText.isEmpty()) {
@@ -431,10 +444,15 @@ public class OpenAiCompatController {
                                 }
                             } else if ("done".equals(currentEvent) && eventNode != null) {
                                 doneNode = eventNode;
+                            } else if ("error".equals(currentEvent)) {
+                                streamErrorMessage = extractServingStreamError(eventNode, rawData);
                             }
                             dataBuf.setLength(0);
                         }
                         currentEvent = null;
+                        if (streamErrorMessage != null) {
+                            break;
+                        }
                     } else if (line.startsWith("event:")) {
                         currentEvent = line.substring(6).trim();
                     } else if (line.startsWith("data:")) {
@@ -442,14 +460,43 @@ public class OpenAiCompatController {
                         dataBuf.append(line.substring(5).trim());
                     }
                 }
-                if (dataBuf.length() > 0) {
-                    JsonNode eventNode = parseSsePayload(dataBuf.toString());
+                if (streamErrorMessage == null && dataBuf.length() > 0) {
+                    String rawData = dataBuf.toString();
+                    JsonNode eventNode = parseSsePayload(rawData);
                     if ("done".equals(currentEvent) && eventNode != null) {
                         doneNode = eventNode;
+                    } else if ("error".equals(currentEvent)) {
+                        streamErrorMessage = extractServingStreamError(eventNode, rawData);
                     }
                 }
             }
+            if (streamErrorMessage != null) {
+                if (!streamStarted.get()) {
+                    throw new IOException(streamErrorMessage);
+                }
+                writeSseChunk(writerRef[0], Map.of(
+                        "error", Map.of("message", streamErrorMessage, "type", "server_error")));
+                return true;
+            }
             thinkRouter.flush();
+
+            if (doneNode == null && !anyDeltaSent.get()) {
+                throw new IOException("Managed serving stream closed without completion event");
+            }
+            if (doneNode != null) {
+                String doneFinish = doneNode.path("finishReason").asText("completed");
+                if (doneFinish.toLowerCase(Locale.ROOT).startsWith("error")) {
+                    if (!streamStarted.get()) {
+                        throw new IOException(doneFinish);
+                    }
+                    writeSseChunk(writerRef[0], Map.of(
+                            "error", Map.of("message", doneFinish, "type", "server_error")));
+                    return true;
+                }
+            }
+
+            ensureStreamStarted.run();
+            PrintWriter writer = writerRef[0];
 
             String finishReason = "completed";
             int promptTokens = 0;
@@ -457,9 +504,6 @@ public class OpenAiCompatController {
             int totalTokens = 0;
             if (doneNode != null) {
                 finishReason = doneNode.path("finishReason").asText("completed");
-                if (finishReason.toLowerCase(Locale.ROOT).startsWith("error")) {
-                    throw new IOException(finishReason);
-                }
                 List<Map<String, Object>> toolCalls = serializeOpenAiToolCalls(
                         parseServingToolCalls(doneNode.path("toolCalls")));
                 if (!anyDeltaSent.get()) {
@@ -506,6 +550,23 @@ public class OpenAiCompatController {
         } finally {
             connection.disconnect();
         }
+    }
+
+    private static String extractServingStreamError(JsonNode eventNode, String rawData) {
+        if (eventNode != null) {
+            String err = eventNode.path("error").asText("");
+            if (!err.isBlank()) {
+                return err;
+            }
+            String msg = eventNode.path("message").asText("");
+            if (!msg.isBlank()) {
+                return msg;
+            }
+        }
+        if (rawData != null && !rawData.isBlank()) {
+            return rawData.trim();
+        }
+        return "Managed serving stream reported an error";
     }
 
     Map<String, Object> buildServingChatPayload(OpenAiChatCompletionRequest request, ServingStatus serving) {

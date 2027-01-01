@@ -126,7 +126,8 @@ public final class StagingRequestSecurityFilter extends OncePerRequestFilter {
         }
 
         if (isMutation(request.getMethod())
-                && !"1".equals(request.getHeader(REQUEST_HEADER))) {
+                && !"1".equals(request.getHeader(REQUEST_HEADER))
+                && !isNonBrowserOpenAiCompatMutation(request, origin)) {
             reject(response, HttpServletResponse.SC_FORBIDDEN,
                     "State-changing requests require the "
                             + REQUEST_HEADER + " header");
@@ -186,6 +187,37 @@ public final class StagingRequestSecurityFilter extends OncePerRequestFilter {
                 || "PUT".equalsIgnoreCase(method)
                 || "PATCH".equalsIgnoreCase(method)
                 || "DELETE".equalsIgnoreCase(method);
+    }
+
+    /**
+     * Standard OpenAI SDKs and CLI clients talking to {@code /v1/*} do not send the custom
+     * {@code X-Kompile-Staging-Request} header. Allow them only when the request is demonstrably
+     * non-browser (no {@code Origin} or {@code Sec-Fetch-Site} header) and carries a CORS
+     * non-simple header ({@code Content-Type: application/json} or {@code Authorization}), which
+     * HTML forms and simple cross-site browser requests cannot forge.
+     */
+    private static boolean isNonBrowserOpenAiCompatMutation(HttpServletRequest request, String origin) {
+        String path = requestPath(request);
+        if (!(path.equals("/v1") || path.startsWith("/v1/"))) {
+            return false;
+        }
+        if (origin != null || request.getHeader("Sec-Fetch-Site") != null) {
+            return false;
+        }
+        String auth = request.getHeader("Authorization");
+        if (auth != null && !auth.isBlank()) {
+            return true;
+        }
+        String contentType = request.getContentType();
+        if (contentType == null) {
+            return false;
+        }
+        String mediaType = contentType.toLowerCase(Locale.ROOT).trim();
+        int semi = mediaType.indexOf(';');
+        if (semi >= 0) {
+            mediaType = mediaType.substring(0, semi).trim();
+        }
+        return "application/json".equals(mediaType) || mediaType.endsWith("+json");
     }
 
     private static String requestOrigin(HttpServletRequest request) {

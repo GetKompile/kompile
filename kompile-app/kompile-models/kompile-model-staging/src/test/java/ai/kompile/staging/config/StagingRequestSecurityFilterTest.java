@@ -174,6 +174,45 @@ class StagingRequestSecurityFilterTest {
                 .andExpect(content().string("asset"));
     }
 
+    @Test
+    void allowsNonBrowserLoopbackOpenAiJsonMutationsWhilePreservingCsrfAndLanBoundaries() throws Exception {
+        MockMvc mvc = mvc(loopback());
+
+        // Standard OpenAI SDK / curl JSON POST on loopback /v1/* succeeds without custom staging header.
+        mvc.perform(post("/v1/chat/completions")
+                        .with(server("127.0.0.1", 8090))
+                        .contentType("application/json"))
+                .andExpect(status().isOk())
+                .andExpect(content().string("chat"));
+
+        // Simple-request Content-Type (CSRF-capable) is still blocked on /v1/*.
+        mvc.perform(post("/v1/chat/completions")
+                        .with(server("127.0.0.1", 8090))
+                        .contentType("text/plain"))
+                .andExpect(status().isForbidden());
+
+        // Browser requests carrying Origin still require X-Kompile-Staging-Request: 1.
+        mvc.perform(post("/v1/chat/completions")
+                        .with(server("localhost", 8090))
+                        .header("Origin", "http://localhost:8090")
+                        .contentType("application/json"))
+                .andExpect(status().isForbidden());
+
+        // /api/* mutations still require X-Kompile-Staging-Request: 1 even with application/json.
+        mvc.perform(post("/api/test")
+                        .with(server("localhost", 8090))
+                        .contentType("application/json"))
+                .andExpect(status().isForbidden());
+
+        // LAN mode still requires the pairing token on /v1/* mutations.
+        String token = "0123456789abcdef".repeat(2);
+        MockMvc lanMvc = mvc(lan(token));
+        lanMvc.perform(post("/v1/chat/completions")
+                        .with(server("192.168.1.20", 8090))
+                        .contentType("application/json"))
+                .andExpect(status().isUnauthorized());
+    }
+
     private static StagingSecurityProperties loopback() {
         StagingSecurityProperties properties =
                 new StagingSecurityProperties("127.0.0.1");
@@ -220,6 +259,11 @@ class StagingRequestSecurityFilterTest {
         @GetMapping("/v1/models")
         String models() {
             return "models";
+        }
+
+        @PostMapping("/v1/chat/completions")
+        String chat() {
+            return "chat";
         }
 
         @GetMapping("/assets/test")

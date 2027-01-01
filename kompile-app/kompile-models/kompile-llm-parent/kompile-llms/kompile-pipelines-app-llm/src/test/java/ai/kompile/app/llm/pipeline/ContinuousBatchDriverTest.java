@@ -17,10 +17,12 @@ package ai.kompile.app.llm.pipeline;
 
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -31,15 +33,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -283,13 +290,13 @@ class ContinuousBatchDriverTest {
         when(tokenizer.getBosTokenId()).thenReturn(bosId);
         when(tokenizer.getEosTokenId()).thenReturn(eosId);
         when(tokenizer.encode("What is 2+2?", true)).thenReturn(
-                org.eclipse.deeplearning4j.llm.tokenizer.Encoding.builder().ids(new int[]{4, 5, 6}).build());
-        when(tokenizer.ensureLeadingBos(any(), org.mockito.ArgumentMatchers.anyInt(), anyBoolean())).thenCallRealMethod();
+                Encoding.builder().ids(new int[]{4, 5, 6}).build());
+        when(tokenizer.ensureLeadingBos(any(), anyInt(), anyBoolean())).thenCallRealMethod();
         when(tokenizer.resolveAddBos(any())).thenCallRealMethod();
         when(tokenizer.addsLeadingBos()).thenReturn(false);
         when(tokenizer.decode(any(int[].class), anyBoolean())).thenReturn("4");
 
-        java.util.concurrent.atomic.AtomicReference<int[]> captured = new java.util.concurrent.atomic.AtomicReference<>();
+        AtomicReference<int[]> captured = new AtomicReference<>();
         ContinuousBatchEngine.BatchStepBackend backend = new ContinuousBatchEngine.BatchStepBackend() {
             @Override
             public boolean managesOwnKvState() {
@@ -334,9 +341,131 @@ class ContinuousBatchDriverTest {
                     "bos-1", "What is 2+2?", 4, SamplingConfig.greedy(), null);
             GenerationResult res = sub.future().get(10, TimeUnit.SECONDS);
             assertEquals(GenerationResult.FinishReason.EOS, res.getFinishReason());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(
+            assertArrayEquals(
                     new int[]{bosId, 4, 5, 6}, captured.get(),
                     "ContinuousBatchDriver.submitPrompt must prepend BOS when metadata declares addBosToken=true");
+        }
+    }
+
+    @Test
+    void tripsFatalCircuitBreakerOnPoisonedCudaContextWithoutSpinning() throws Exception {
+        final int eosId = 15;
+        Tokenizer tokenizer = mock(Tokenizer.class);
+        when(tokenizer.getEosTokenId()).thenReturn(eosId);
+        when(tokenizer.getGenerationStopTokenIds()).thenReturn(Set.of(eosId));
+
+        AtomicInteger prefillCalls = new AtomicInteger(0);
+        ContinuousBatchEngine.BatchStepBackend failingBackend = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+                prefillCalls.incrementAndGet();
+                throw new RuntimeException(
+                        "ND4J_STATUS_KERNEL_FAILURE: an illegal memory access was encountered (CUDA error 700)");
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                throw new AssertionError("Should not reach decode after prefill IMA");
+            }
+        };
+
+        GenerationPipeline.ModelMetadata meta = GenerationPipeline.ModelMetadata.of(
+                        1, eosId, 0, null, Set.of(eosId), Set.of(1, eosId))
+                .withGeometry(64, 1, 1, 16, 1, 8, 0L, 2);
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(2)
+                .maxContextLength(64)
+                .blockSize(8)
+                .prefillChunkSize(16)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .build();
+        ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg, failingBackend, tokenizer, meta, 1, 1, 8, DataType.FLOAT, Set.of(eosId));
+
+        try (ContinuousBatchDriver driver = new ContinuousBatchDriver(
+                engine, tokenizer, null, null, "test-fatal-cuda")) {
+            ContinuousBatchDriver.BatchSubmission sub = driver.submitTokenIds(
+                    "ima-1", new int[]{2, 3, 4}, 4, SamplingConfig.greedy(), null);
+            ExecutionException ex = assertThrows(
+                    ExecutionException.class, () -> sub.future().get(5, TimeUnit.SECONDS));
+            assertTrue(ex.getCause().getMessage().contains("illegal memory access"));
+
+            Thread.sleep(100L);
+            assertEquals(1, prefillCalls.get(),
+                    "Fatal CUDA IMA must trip the circuit breaker immediately without spinning");
+            assertTrue(driver.isFaulted());
+            assertFalse(engine.getScheduler().hasWork(),
+                    "Scheduler must be drained so runLoop never re-executes failed requests");
+            assertEquals(true, driver.toStatsMap().get("faulted"));
+            assertThrows(IllegalStateException.class, () -> driver.submitTokenIds(
+                    "ima-2", new int[]{2, 3}, 4, SamplingConfig.greedy(), null));
+        }
+    }
+
+    @Test
+    void stopsOnMultiEosAndPerRequestChatStopTokenIds() throws Exception {
+        final int eosId = 1;
+        final int eotId = 10;
+        final int chatStopId = 12;
+        Tokenizer tokenizer = mock(Tokenizer.class);
+        when(tokenizer.getEosTokenId()).thenReturn(eosId);
+        when(tokenizer.getGenerationStopTokenIds()).thenReturn(Set.of(eosId, eotId));
+        when(tokenizer.decode(any(int[].class), anyBoolean())).thenReturn("ok");
+
+        AtomicInteger decodeStep = new AtomicInteger(0);
+        ContinuousBatchEngine.BatchStepBackend backend = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public INDArray prefillChunk(int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, VOCAB);
+                logits.putScalar(5, 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(int[] activeSlots, int[] inputTokenIds, int[] positions,
+                                        int bucketBatchSize, PagedKVCache[] layerCaches) {
+                int step = decodeStep.getAndIncrement();
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, VOCAB);
+                int tokenToEmit = step == 0 ? eotId : chatStopId;
+                for (int i = 0; i < activeSlots.length; i++) {
+                    logits.putScalar(new int[]{i, tokenToEmit}, 10.0f);
+                }
+                return logits;
+            }
+        };
+
+        GenerationPipeline.ModelMetadata meta = GenerationPipeline.ModelMetadata.of(
+                        2, eosId, 0, null, Set.of(eosId), Set.of(eosId, eotId, chatStopId))
+                .withGeometry(64, 1, 1, 16, 1, 8, 0L, 2);
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(2)
+                .maxContextLength(64)
+                .blockSize(8)
+                .prefillChunkSize(16)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .build();
+        ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg, backend, tokenizer, meta, 1, 1, 8, DataType.FLOAT, Set.of(eosId));
+
+        try (ContinuousBatchDriver driver = new ContinuousBatchDriver(
+                engine, tokenizer, null, null, "test-multi-eos")) {
+            assertEquals(64, driver.maxContextLength());
+
+            ContinuousBatchDriver.BatchSubmission sub1 = driver.submitTokenIds(
+                    "eot-1", new int[]{3, 4}, 16, SamplingConfig.greedy(), null);
+            GenerationResult res1 = sub1.future().get(5, TimeUnit.SECONDS);
+            assertEquals(GenerationResult.FinishReason.EOS, res1.getFinishReason());
+            assertTrue(res1.getGeneratedTokenCount() <= 2,
+                    "Must stop on tokenizer generation stop token ID (e.g. Gemma-4 <turn|>) instead of maxTokens");
+
+            ContinuousBatchDriver.BatchSubmission sub2 = driver.submitTokenIds(
+                    "chat-stop-2", new int[]{3, 4}, 16, SamplingConfig.greedy(),
+                    BatchRequestOptions.builder().stopTokenIds(Set.of(chatStopId)).build(), null);
+            GenerationResult res2 = sub2.future().get(5, TimeUnit.SECONDS);
+            assertEquals(GenerationResult.FinishReason.EOS, res2.getFinishReason());
+            assertTrue(res2.getGeneratedTokenCount() <= 2,
+                    "Must stop on per-request chat stop token ID");
         }
     }
 }

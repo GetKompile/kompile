@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -200,6 +201,113 @@ class OpenAiCompatControllerTest {
                 assertTrue(body.contains("\"completion_tokens\":4"), body);
                 assertTrue(body.contains("data: [DONE]"), body);
                 assertTrue(streamRequestBody.get().contains("\"temperature\":0.4"), streamRequestBody.get());
+            } finally {
+                emptyLocal.shutdown();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void propagatesUpstreamSseErrorEventBeforeCommitWithoutFakeStopCompletion(@TempDir Path projectDir) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/status", exchange -> {
+            byte[] resp = "{\"loaded\":true,\"modelId\":\"gemma4-31b\",\"maxContextLength\":8192}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.createContext("/api/llm/chat/stream", exchange -> {
+            String sse = "event: error\ndata: {\"error\":\"Prompt + maxNewTokens (8573) exceeds maxContextLength (8192)\"}\n\n";
+            byte[] resp = sse.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try {
+            Path configDir = projectDir.resolve("config");
+            Files.createDirectories(configDir);
+            Files.writeString(configDir.resolve("service-endpoints.json"),
+                    "{\"servingUrl\":\"http://127.0.0.1:" + server.getAddress().getPort() + "\"}");
+            LlmExecutionService emptyLocal = new LlmExecutionService();
+            try {
+                OpenAiCompatController proxyController = new OpenAiCompatController(
+                        emptyLocal,
+                        new ChatTemplateService(),
+                        ServiceEndpointsConfigManager.forProjectDirectory(projectDir));
+
+                OpenAiChatCompletionRequest req = OpenAiChatCompletionRequest.builder()
+                        .stream(true)
+                        .messages(List.of(OpenAiMessage.builder().role("user").content("hello").build()))
+                        .maxTokens(8192)
+                        .build();
+                MockHttpServletResponse httpResponse = new MockHttpServletResponse();
+                proxyController.chatCompletions(req, httpResponse);
+
+                assertEquals(500, httpResponse.getStatus());
+                String body = httpResponse.getContentAsString();
+                assertTrue(body.contains("exceeds maxContextLength"), body);
+                assertFalse(body.contains("\"finish_reason\":\"stop\""), body);
+                assertFalse(body.contains("data: [DONE]"), body);
+            } finally {
+                emptyLocal.shutdown();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void emitsSseErrorFrameWhenUpstreamErrorsMidStreamWithoutFakeStopChunk(@TempDir Path projectDir) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/status", exchange -> {
+            byte[] resp = "{\"loaded\":true,\"modelId\":\"muse-30b\",\"maxContextLength\":8192}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.createContext("/api/llm/chat/stream", exchange -> {
+            String sse = "event: delta\ndata: {\"text\":\"Partial \"}\n\n"
+                    + "event: error\ndata: {\"error\":\"CUDA error 700\"}\n\n";
+            byte[] resp = sse.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try {
+            Path configDir = projectDir.resolve("config");
+            Files.createDirectories(configDir);
+            Files.writeString(configDir.resolve("service-endpoints.json"),
+                    "{\"servingUrl\":\"http://127.0.0.1:" + server.getAddress().getPort() + "\"}");
+            LlmExecutionService emptyLocal = new LlmExecutionService();
+            try {
+                OpenAiCompatController proxyController = new OpenAiCompatController(
+                        emptyLocal,
+                        new ChatTemplateService(),
+                        ServiceEndpointsConfigManager.forProjectDirectory(projectDir));
+
+                OpenAiChatCompletionRequest req = OpenAiChatCompletionRequest.builder()
+                        .stream(true)
+                        .messages(List.of(OpenAiMessage.builder().role("user").content("hello").build()))
+                        .maxTokens(64)
+                        .build();
+                MockHttpServletResponse httpResponse = new MockHttpServletResponse();
+                proxyController.chatCompletions(req, httpResponse);
+
+                String body = httpResponse.getContentAsString();
+                assertTrue(body.contains("\"content\":\"Partial \""), body);
+                assertTrue(body.contains("CUDA error 700"), body);
+                assertFalse(body.contains("\"finish_reason\":\"stop\""), body);
+                assertFalse(body.contains("data: [DONE]"), body);
             } finally {
                 emptyLocal.shutdown();
             }

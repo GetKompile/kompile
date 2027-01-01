@@ -1919,14 +1919,20 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return GenerationPipeline.ModelMetadata.empty();
         }
         int eosTokenId = tokenizerInfo.getEosTokenId();
-        Set<Integer> stopTokenIds = eosTokenId >= 0
-                ? Set.of(eosTokenId) : Set.of();
+        int eotTokenId = tokenizerInfo.getEotTokenId();
+        Set<Integer> stopTokenIds = new LinkedHashSet<>();
+        if (eosTokenId >= 0) {
+            stopTokenIds.add(eosTokenId);
+        }
+        if (eotTokenId >= 0) {
+            stopTokenIds.add(eotTokenId);
+        }
         return GenerationPipeline.ModelMetadata.of(
                 tokenizerInfo.getBosTokenId(),
                 eosTokenId,
                 tokenizerInfo.getPadTokenId(),
                 tokenizerInfo.getChatTemplate(),
-                stopTokenIds,
+                stopTokenIds.isEmpty() ? Set.of() : Set.copyOf(stopTokenIds),
                 Set.of());
     }
 
@@ -3332,10 +3338,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 return 0;
             }
             GenerationRuntimeBudget.RuntimeEnvelope env = pipeline.getRuntimeEnvelope();
-            if (env != null && env.effectiveInputCeiling() > 0) {
-                return env.effectiveInputCeiling();
+            int base = (env != null && env.effectiveInputCeiling() > 0)
+                    ? env.effectiveInputCeiling()
+                    : pipeline.getDeclaredContextLength();
+            if (continuousBatchDriver != null) {
+                int batchMax = continuousBatchDriver.maxContextLength();
+                if (batchMax > 0) {
+                    base = base > 0 ? Math.min(base, batchMax) : batchMax;
+                }
             }
-            return pipeline.getDeclaredContextLength();
+            return base;
         }
 
         @Override
@@ -3516,6 +3528,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     ? overrides.applyTo(baseSampling, effectiveMaxNewTokens)
                     : baseSampling;
             BatchRequestOptions effectiveOpts = mergeStopSequences(batchOptions, overrides);
+            Set<Integer> chatStopIds = tokenizer != null && chatTemplate != null && !chatTemplate.isBlank()
+                    ? tokenizer.getChatTemplateStopTokenIds(chatTemplate)
+                    : Set.of();
+            if (!chatStopIds.isEmpty()) {
+                Set<Integer> mergedStops = new LinkedHashSet<>(effectiveOpts.getStopTokenIds());
+                mergedStops.addAll(chatStopIds);
+                effectiveOpts = effectiveOpts.toBuilder()
+                        .stopTokenIds(Collections.unmodifiableSet(mergedStops))
+                        .build();
+            }
             ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submitTokenIds(
                     requestId, promptIds, effectiveMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
             GenerationResult result = submission.future().get();

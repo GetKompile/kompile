@@ -160,8 +160,8 @@ public class RunCommand implements Callable<Integer> {
         if (serveOnly) {
             System.out.println();
             System.out.println("Running as API server. Press Ctrl+C to stop.");
-            serverProcess.waitFor();
-            int exitCode = serverProcess.exitValue();
+            Process proc = serverProcess;
+            int exitCode = proc != null ? proc.waitFor() : 0;
             stopServer();
             return exitCode;
         }

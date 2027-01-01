@@ -45,6 +45,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -56,6 +57,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -148,7 +150,12 @@ public final class ContinuousBatchDriver implements AutoCloseable {
     private final Map<String, BatchSubmission> activeSubmissions = new ConcurrentHashMap<>();
     private final ReentrantLock wakeLock = new ReentrantLock();
     private final Condition wakeCondition = wakeLock.newCondition();
+    private static final int MAX_CONSECUTIVE_TICK_FAILURES = 16;
+    private static final long INITIAL_FAILURE_BACKOFF_MS = 10L;
+    private static final long MAX_FAILURE_BACKOFF_MS = 1_000L;
+
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicReference<Throwable> fatalFailure = new AtomicReference<>();
     private final AtomicInteger expectedEngineRequestId = new AtomicInteger(1);
     private final AtomicLong preDispatchCancelled = new AtomicLong(0L);
     private final long idleCoalesceNanos;
@@ -195,6 +202,18 @@ public final class ContinuousBatchDriver implements AutoCloseable {
 
     public int maxStreams() {
         return engine.getConfig().getMaxStreams();
+    }
+
+    public int maxContextLength() {
+        return engine.getConfig().getMaxContextLength();
+    }
+
+    public boolean isFaulted() {
+        return fatalFailure.get() != null;
+    }
+
+    public Throwable getFatalFailure() {
+        return fatalFailure.get();
     }
 
     public int activeSubmissionCount() {
@@ -329,6 +348,11 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         MultiLoraAdapterRegistry adapterRegistry = engine.getAdapterRegistry();
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("enabled", true);
+        map.put("faulted", isFaulted());
+        Throwable fatal = fatalFailure.get();
+        if (fatal != null) {
+            map.put("fatalError", rootCauseMessage(fatal));
+        }
         map.put("maxStreams", engine.getConfig().getMaxStreams());
         map.put("maxContextLength", engine.getConfig().getMaxContextLength());
         map.put("blockSize", engine.getConfig().getBlockSize());
@@ -674,9 +698,10 @@ public final class ContinuousBatchDriver implements AutoCloseable {
     }
 
     private void runLoop() {
-        while (!closed.get()) {
+        int consecutiveFailures = 0;
+        while (!closed.get() && fatalFailure.get() == null) {
             waitForWork();
-            if (closed.get()) {
+            if (closed.get() || fatalFailure.get() != null) {
                 break;
             }
             if (deviceBinder != null) {
@@ -688,19 +713,39 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             }
             boolean ranWork = false;
             try {
-                while (!closed.get()) {
+                while (!closed.get() && fatalFailure.get() == null) {
                     drainPendingSubmissions();
                     if (!engine.getScheduler().hasWork()) {
                         break;
                     }
                     ranWork = true;
                     engine.step();
+                    consecutiveFailures = 0;
                 }
             } catch (Throwable failure) {
-                logger.error("ContinuousBatchEngine tick failed", failure);
+                consecutiveFailures++;
+                boolean fatal = isFatalDeviceFailure(failure)
+                        || consecutiveFailures >= MAX_CONSECUTIVE_TICK_FAILURES;
+                if (fatal) {
+                    fatalFailure.compareAndSet(null, failure);
+                    logger.error(
+                            "ContinuousBatchEngine hit unrecoverable backend failure (consecutive={}); "
+                                    + "tripping circuit breaker and stopping batch loop",
+                            consecutiveFailures, failure);
+                } else {
+                    logger.error("ContinuousBatchEngine tick failed (consecutive={})",
+                            consecutiveFailures, failure);
+                }
                 failActiveSubmissions(failure);
+                if (fatal) {
+                    break;
+                }
+                long backoffMs = Math.min(
+                        MAX_FAILURE_BACKOFF_MS,
+                        INITIAL_FAILURE_BACKOFF_MS << Math.min(consecutiveFailures - 1, 8));
+                sleepBackoff(backoffMs);
             } finally {
-                if (ranWork && postDrainHook != null) {
+                if (ranWork && postDrainHook != null && fatalFailure.get() == null) {
                     try {
                         postDrainHook.run();
                     } catch (Exception ignored) {
@@ -824,15 +869,85 @@ public final class ContinuousBatchDriver implements AutoCloseable {
     }
 
     private void failActiveSubmissions(Throwable failure) {
+        try {
+            engine.abortAllPendingAndActive(failure);
+        } catch (Throwable ignored) {
+            // Best-effort scheduler/KV drain when backend is already faulted.
+        }
+        PendingSubmission pending;
+        while ((pending = pendingQueue.poll()) != null) {
+            activeSubmissions.remove(pending.handle.submissionId());
+            pending.handle.future().completeExceptionally(failure);
+        }
         for (Map.Entry<String, BatchSubmission> entry : activeSubmissions.entrySet()) {
             entry.getValue().future().completeExceptionally(failure);
         }
         activeSubmissions.clear();
     }
 
+    static boolean isFatalDeviceFailure(Throwable failure) {
+        Throwable cursor = failure;
+        int depth = 0;
+        while (cursor != null && depth < 16) {
+            String msg = cursor.getMessage();
+            if (msg != null && !msg.isBlank()) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("illegal memory access")
+                        || lower.contains("cuda context is unusable")
+                        || lower.contains("nd4j_status_kernel_failure")
+                        || lower.contains("device-side assert")
+                        || lower.contains("uncorrectable ecc")
+                        || lower.contains("unspecified launch failure")
+                        || lower.contains("cudaerrorillegaladdress")
+                        || lower.contains("cudaerrorlaunchfailure")
+                        || lower.contains("cudaerrorcontextisdestroyed")) {
+                    return true;
+                }
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
+    }
+
+    private static String rootCauseMessage(Throwable failure) {
+        Throwable cursor = failure;
+        int depth = 0;
+        while (cursor.getCause() != null && cursor.getCause() != cursor && depth < 16) {
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return cursor.getMessage() != null && !cursor.getMessage().isBlank()
+                ? cursor.getMessage()
+                : cursor.getClass().getSimpleName();
+    }
+
+    private void sleepBackoff(long backoffMs) {
+        if (backoffMs <= 0L || closed.get()) {
+            return;
+        }
+        wakeLock.lock();
+        try {
+            if (!closed.get()) {
+                wakeCondition.await(backoffMs, TimeUnit.MILLISECONDS);
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            wakeLock.unlock();
+        }
+    }
+
     private void requireOpen() {
         if (closed.get()) {
             throw new IllegalStateException("ContinuousBatchDriver is closed");
+        }
+        Throwable fatal = fatalFailure.get();
+        if (fatal != null) {
+            throw new IllegalStateException(
+                    "ContinuousBatchDriver is faulted after an unrecoverable backend error: "
+                            + rootCauseMessage(fatal),
+                    fatal);
         }
     }
 
