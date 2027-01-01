@@ -727,11 +727,24 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                   <details class="peer-tool-card" *ngFor="let tc of turn.toolUses">
                     <summary>
                       <span class="peer-tool-name">{{ formatToolName(tc.detail?.displayName || tc.toolName || tc.tool) }}</span>
+                      <span class="peer-tool-summary" *ngIf="peerToolSummary(tc) as summary">{{ summary }}</span>
                       <span class="peer-tool-status" [class.err]="tc.ok === false">{{ tc.ok === false ? 'failed' : (tc.status || 'done') }}</span>
                     </summary>
-                    <pre *ngIf="tc.input">{{ tc.input }}</pre>
-                    <pre *ngIf="tc.detail?.preview">{{ tc.detail?.preview }}</pre>
-                    <pre class="peer-tool-err" *ngIf="tc.detail?.error">{{ tc.detail?.error }}</pre>
+                    <div class="peer-tool-section" *ngIf="tc.input">
+                      <div class="peer-tool-section-label">Input</div>
+                      <pre>{{ tc.input }}</pre>
+                    </div>
+                    <div class="peer-tool-section" *ngIf="tc.detail?.preview">
+                      <div class="peer-tool-section-label">Output</div>
+                      <pre>{{ tc.detail?.preview }}</pre>
+                    </div>
+                    <div class="peer-tool-section" *ngIf="tc.detail?.error">
+                      <div class="peer-tool-section-label peer-tool-err">Error</div>
+                      <pre class="peer-tool-err">{{ tc.detail?.error }}</pre>
+                    </div>
+                    <p class="peer-tool-empty" *ngIf="!tc.input && !tc.detail?.preview && !tc.detail?.error">
+                      No tool arguments or output were recorded for this call.
+                    </p>
                   </details>
                 </div>
                 <pre class="peer-turn-content">{{ turn.content }}</pre>
@@ -1169,17 +1182,28 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       font-size:0.8rem; color: var(--text-secondary, #6c757d);
     }
     .peer-turn-thinking pre, .peer-tool-card pre {
-      margin:6px 0 0; white-space:pre-wrap; word-break:break-word; font-size:0.76rem; max-height:220px; overflow:auto;
+      margin:6px 0 0; white-space:pre-wrap; word-break:break-word; font-size:0.76rem; max-height:420px; overflow:auto;
     }
     .peer-turn-tools { display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }
     .peer-tool-card {
       border:1px solid var(--border-color, #e0e0e0); border-radius:6px; padding:4px 8px; font-size:0.78rem;
       background: var(--bg-subtle, rgba(0,0,0,0.02));
     }
-    .peer-tool-card summary { display:flex; align-items:center; gap:8px; cursor:pointer; }
-    .peer-tool-name { font-weight:500; }
-    .peer-tool-status { font-size:0.7rem; color:#059669; margin-left:auto; }
+    .peer-tool-card summary { display:flex; align-items:center; gap:8px; cursor:pointer; min-width:0; }
+    .peer-tool-name { font-weight:600; flex-shrink:0; }
+    .peer-tool-summary {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.72rem;
+      color: var(--text-secondary, #6c757d); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      flex:1 1 auto; min-width:0;
+    }
+    .peer-tool-status { font-size:0.7rem; color:#059669; margin-left:auto; flex-shrink:0; }
     .peer-tool-status.err, .peer-tool-err { color: var(--status-error-text, #c62828); }
+    .peer-tool-section { margin-top:6px; border-top:1px solid var(--border-color, rgba(0,0,0,0.08)); padding-top:5px; }
+    .peer-tool-section-label {
+      font-size:0.68rem; font-weight:600; text-transform:uppercase; letter-spacing:0.04em;
+      color: var(--text-tertiary, #868e96); margin-bottom:2px;
+    }
+    .peer-tool-empty { margin:6px 0 2px; font-size:0.74rem; color: var(--text-tertiary, #868e96); font-style:italic; }
     .peer-turn-content {
       margin:0; white-space:pre-wrap; word-break:break-word; font:inherit; line-height:1.5; font-size:0.9rem;
     }
@@ -3133,6 +3157,27 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   }
   formatToolName(name: string | null | undefined): string {
     return MarkdownRendererService.prettifyToolName(name || 'tool');
+  }
+
+  peerToolSummary(tc: PeerToolCallView | null | undefined): string {
+    const raw = (tc?.input || '').trim();
+    if (!raw) return '';
+    if (raw.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        for (const key of ['toolSummary', 'file_path', 'filePath', 'Path', 'path', 'command', 'cmd', 'pattern', 'query', 'url']) {
+          const val = parsed[key];
+          if (typeof val === 'string' && val.trim()) {
+            const oneLine = val.trim().replace(/\s+/g, ' ');
+            return oneLine.length > 90 ? oneLine.slice(0, 89) + '…' : oneLine;
+          }
+        }
+      } catch {
+        // Fall through to first-line summary for partial/truncated JSON.
+      }
+    }
+    const firstLine = raw.split(/\r?\n/).find(line => line.trim().length > 0)?.trim() || '';
+    return firstLine.length > 90 ? firstLine.slice(0, 89) + '…' : firstLine;
   }
 
   trackChat(_: number, item: OpenChat): string { return item.chat.id; }

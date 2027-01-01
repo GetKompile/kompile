@@ -764,12 +764,12 @@ public class AgyAdapter implements ChatSourceAdapter {
                     if (callId.isBlank()) {
                         callId = "agy-tool-" + assistantTools.size();
                     }
-                    String input = stringifyInput(
-                            node.has("arguments") ? node.path("arguments") : node.path("input"));
+                    String input = stringifyInput(extractToolInputNode(node));
                     String inlineResult = firstNonBlankText(
-                            node.path("result").asText(""),
-                            node.path("output").asText(""));
-                    String inlineError = node.path("error").asText("");
+                            stringifyOutput(node.path("result")),
+                            stringifyOutput(node.path("output")),
+                            stringifyOutput(node.path("content")));
+                    String inlineError = stringifyOutput(node.path("error"));
                     boolean done = !inlineResult.isBlank() || !inlineError.isBlank()
                             || "completed".equalsIgnoreCase(node.path("status").asText(""));
                     Boolean ok = done ? inlineError.isBlank() : null;
@@ -808,10 +808,10 @@ public class AgyAdapter implements ChatSourceAdapter {
                     if (idx != null && idx >= 0 && idx < assistantTools.size()) {
                         ToolCallView existing = assistantTools.get(idx);
                         String output = firstNonBlankText(
-                                node.path("output").asText(""),
-                                node.path("result").asText(""),
-                                node.path("content").asText(""));
-                        String error = node.path("error").asText("");
+                                stringifyOutput(node.path("output")),
+                                stringifyOutput(node.path("result")),
+                                stringifyOutput(node.path("content")));
+                        String error = stringifyOutput(node.path("error"));
                         boolean isError = node.path("is_error").asBoolean(false) || !error.isBlank();
                         ToolCallDetailView detail = new ToolCallDetailView(
                                 ChatSourceAdapter.prettifyToolName(existing.toolName()),
@@ -873,12 +873,23 @@ public class AgyAdapter implements ChatSourceAdapter {
                             if (callId.isBlank()) {
                                 callId = "agy-call-" + assistantTools.size();
                             }
-                            String input = stringifyInput(
-                                    tc.has("arguments") ? tc.path("arguments") : tc.path("input"));
+                            String input = stringifyInput(extractToolInputNode(tc));
+                            String inlineResult = firstNonBlankText(
+                                    stringifyOutput(tc.path("result")),
+                                    stringifyOutput(tc.path("output")),
+                                    stringifyOutput(tc.path("content")));
+                            String inlineError = stringifyOutput(tc.path("error"));
+                            boolean done = !inlineResult.isBlank() || !inlineError.isBlank()
+                                    || "completed".equalsIgnoreCase(tc.path("status").asText(""));
+                            Boolean ok = done ? inlineError.isBlank() : null;
                             ToolCallView view = new ToolCallView(
                                     callId, toolName, toolName, input,
-                                    "started", null, assistantText.length(),
-                                    new ToolCallDetailView(ChatSourceAdapter.prettifyToolName(toolName), null, null));
+                                    done ? "completed" : "started",
+                                    ok, assistantText.length(),
+                                    new ToolCallDetailView(
+                                            ChatSourceAdapter.prettifyToolName(toolName),
+                                            inlineResult.isBlank() ? null : truncatePreview(inlineResult),
+                                            inlineError.isBlank() ? null : truncatePreview(inlineError)));
                             toolIndexByCallId.put(callId, assistantTools.size());
                             assistantTools.add(view);
                         }
@@ -943,23 +954,42 @@ public class AgyAdapter implements ChatSourceAdapter {
         return "";
     }
 
-    private static String stringifyInput(JsonNode node) {
+    private static JsonNode extractToolInputNode(JsonNode node) {
         if (node == null || node.isMissingNode() || node.isNull()) {
-            return "";
+            return null;
         }
-        String raw = node.isTextual() ? node.asText("") : node.toString();
-        return truncatePreview(raw);
+        for (String key : List.of("args", "arguments", "input", "parameters")) {
+            JsonNode candidate = node.path(key);
+            if (!candidate.isMissingNode() && !candidate.isNull()) {
+                return candidate;
+            }
+        }
+        JsonNode fn = node.path("function");
+        if (fn.isObject()) {
+            for (String key : List.of("arguments", "args", "parameters")) {
+                JsonNode candidate = fn.path(key);
+                if (!candidate.isMissingNode() && !candidate.isNull()) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String stringifyInput(JsonNode node) {
+        return ChatSourceAdapter.formatToolPayload(node, ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS);
+    }
+
+    private static String stringifyOutput(JsonNode node) {
+        return ChatSourceAdapter.formatToolPayload(node, ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
     }
 
     private static String truncatePreview(String text) {
         if (text == null) {
             return null;
         }
-        String trimmed = text.trim();
-        if (trimmed.length() <= 400) {
-            return trimmed;
-        }
-        return trimmed.substring(0, 400) + "...";
+        String formatted = ChatSourceAdapter.truncateToolText(text, ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
+        return formatted.isEmpty() ? null : formatted;
     }
 
     @Override

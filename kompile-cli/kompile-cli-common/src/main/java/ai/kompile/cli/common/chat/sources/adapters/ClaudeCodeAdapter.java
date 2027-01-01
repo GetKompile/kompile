@@ -792,7 +792,7 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                             } else if ("tool_use".equals(type)) {
                                 String callId = block.path("id").asText("");
                                 String name = block.path("name").asText("tool");
-                                String input = summarizeJsonNode(block.path("input"), 220);
+                                String input = ChatSourceAdapter.formatToolPayload(block.path("input"), ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS);
                                 String key = callId.isBlank() ? ("claude-tool-" + (++anonSeq)) : callId;
                                 assistantTools.put(key, ToolCallView.started(key, name, input, assistantText.length()));
                                 addedAnything = true;
@@ -837,7 +837,7 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                                 hadToolResult = true;
                                 String callId = block.path("tool_use_id").asText("");
                                 boolean isError = block.path("is_error").asBoolean(false);
-                                String resultText = summarizeJsonNode(block.path("content"), 360);
+                                String resultText = ChatSourceAdapter.formatToolPayload(block.path("content"), ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
                                 ToolCallView existing = assistantTools.get(callId);
                                 if (existing != null) {
                                     assistantTools.put(callId, ToolCallView.completed(
@@ -846,7 +846,7 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                                             existing.input(),
                                             !isError,
                                             existing.textOffset() == null ? 0 : existing.textOffset(),
-                                            isError ? null : resultText,
+                                            isError ? null : (resultText.isBlank() ? null : resultText),
                                             isError ? (resultText.isBlank() ? "Tool error" : resultText) : null));
                                 }
                             } else if ("text".equals(type)) {

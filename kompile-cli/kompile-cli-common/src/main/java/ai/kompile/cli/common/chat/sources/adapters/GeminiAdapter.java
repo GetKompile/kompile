@@ -300,18 +300,20 @@ public class GeminiAdapter implements ChatSourceAdapter {
                     if (callId.isBlank()) {
                         callId = "gemini-tool-" + (++anonSeq);
                     }
-                    String args = tc.has("args") ? summarizeGeminiNode(tc.path("args"), 220) : "";
+                    String args = tc.has("args")
+                            ? ChatSourceAdapter.formatToolPayload(tc.path("args"), ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS)
+                            : "";
                     String status = tc.path("status").asText("").toLowerCase(Locale.ROOT);
                     String displayResult = tc.path("resultDisplay").asText("");
                     if (displayResult.isBlank() && tc.has("result")) {
-                        displayResult = summarizeGeminiNode(tc.path("result"), 360);
+                        displayResult = ChatSourceAdapter.formatToolPayload(tc.path("result"), ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
                     }
                     boolean running = "running".equals(status) || "pending".equals(status) || "in_progress".equals(status);
                     boolean error = "error".equals(status) || "failed".equals(status);
                     if (running) {
                         assistantTools.add(ToolCallView.started(callId, name, args, assistantText.length()));
                     } else {
-                        String trimmedResult = truncateGemini(displayResult, 360);
+                        String trimmedResult = ChatSourceAdapter.truncateToolText(displayResult, ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
                         assistantTools.add(ToolCallView.completed(
                                 callId, name, args, !error, assistantText.length(),
                                 error ? null : (trimmedResult.isBlank() ? null : trimmedResult),

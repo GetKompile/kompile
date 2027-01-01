@@ -152,6 +152,73 @@ public interface ChatSourceAdapter {
         return Character.toUpperCase(name.charAt(0)) + name.substring(1);
     }
 
+    /** Generous character bounds for rich tool-call inspection (preserves diffs/edits while staying well below mTLS frame limits). */
+    int MAX_RICH_TOOL_INPUT_CHARS = 8_000;
+    int MAX_RICH_TOOL_OUTPUT_CHARS = 12_000;
+
+    /** Truncates multi-line tool text while preserving newlines and indentation. */
+    static String truncateToolText(String text, int maxChars) {
+        if (text == null) {
+            return "";
+        }
+        String normalized = text.replace("\r\n", "\n").replace('\r', '\n').trim();
+        if (normalized.isEmpty()) {
+            return "";
+        }
+        if (maxChars <= 0 || normalized.length() <= maxChars) {
+            return normalized;
+        }
+        return normalized.substring(0, maxChars).stripTrailing() + "\n… [truncated]";
+    }
+
+    /** Formats a JSON tool input/output node cleanly for UI inspection without collapsing newlines. */
+    static String formatToolPayload(com.fasterxml.jackson.databind.JsonNode node, int maxChars) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return "";
+        }
+        String raw;
+        if (node.isTextual()) {
+            raw = node.asText("");
+            String trimmed = raw.trim();
+            if ((trimmed.startsWith("{") && trimmed.endsWith("}"))
+                    || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+                try {
+                    com.fasterxml.jackson.databind.JsonNode parsed = ChatAdapterSupport.MAPPER.readTree(trimmed);
+                    raw = ChatAdapterSupport.MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(parsed);
+                } catch (Exception ignored) {
+                    // Keep raw text when not valid JSON.
+                }
+            }
+        } else if (node.isArray()) {
+            StringBuilder sb = new StringBuilder();
+            boolean extractedText = false;
+            for (com.fasterxml.jackson.databind.JsonNode item : node) {
+                String t = item.isTextual() ? item.asText("") : item.path("text").asText("");
+                if (!t.isBlank()) {
+                    if (!sb.isEmpty()) sb.append('\n');
+                    sb.append(t);
+                    extractedText = true;
+                }
+            }
+            if (extractedText) {
+                raw = sb.toString();
+            } else {
+                try {
+                    raw = ChatAdapterSupport.MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(node);
+                } catch (Exception ignored) {
+                    raw = node.toString();
+                }
+            }
+        } else {
+            try {
+                raw = ChatAdapterSupport.MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(node);
+            } catch (Exception ignored) {
+                raw = node.toString();
+            }
+        }
+        return truncateToolText(raw, maxChars);
+    }
+
     /** Structured detail payload matching frontend ToolCallDetail for expandable tool cards. */
     record ToolCallDetailView(String displayName, String preview, String error) { }
 

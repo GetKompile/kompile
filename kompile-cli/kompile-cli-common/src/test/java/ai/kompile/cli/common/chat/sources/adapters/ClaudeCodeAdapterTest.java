@@ -31,6 +31,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -43,12 +44,12 @@ class ClaudeCodeAdapterTest {
     @Test
     void honorsClaudeConfigDirectoryWithoutChangingTheDefault() {
         Path home = tempDir.resolve("home");
-        assertEquals(home.resolve(".claude"), ClaudeCodeAdapter.configDirectory(java.util.Map.of(), home));
+        assertEquals(home.resolve(".claude"), ClaudeCodeAdapter.configDirectory(Map.of(), home));
         assertEquals(home.resolve(".claude"),
-                ClaudeCodeAdapter.configDirectory(java.util.Map.of("CLAUDE_CONFIG_DIR", " "), home));
+                ClaudeCodeAdapter.configDirectory(Map.of("CLAUDE_CONFIG_DIR", " "), home));
         Path custom = tempDir.resolve("claude-account");
         assertEquals(custom, ClaudeCodeAdapter.configDirectory(
-                java.util.Map.of("CLAUDE_CONFIG_DIR", custom.toString()), home));
+                Map.of("CLAUDE_CONFIG_DIR", custom.toString()), home));
     }
 
     @Test
@@ -632,6 +633,29 @@ class ClaudeCodeAdapterTest {
         assertEquals("completed", assistant.toolUses().get(0).status());
         assertEquals(Boolean.TRUE, assistant.toolUses().get(0).ok());
         assertEquals("<project>ok</project>", assistant.toolUses().get(0).detail().preview());
+    }
+
+    @Test
+    void readRichTurnsPreservesFullMultilineEditInputAndOutputBeyondLegacy400CharCap() throws Exception {
+        Path projects = Files.createDirectories(tempDir.resolve("projects-full-edit"));
+        Path project = Files.createDirectories(projects.resolve("-work-edit"));
+        String sessionId = "aaaaaaaa-1111-2222-3333-444444444444";
+        String longDiff = "line1\n" + "a".repeat(600) + "\ntail_sentinel_text";
+        String escaped = longDiff.replace("\n", "\\n");
+        Files.writeString(project.resolve(sessionId + ".jsonl"), """
+                {"type":"user","message":{"role":"user","content":"Update file"},"cwd":"/work/edit","sessionId":"%s"}
+                {"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu-edit","name":"Edit","input":{"file_path":"src/Main.java","old_string":"old","new_string":"%s"}}]},"sessionId":"%s"}
+                {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-edit","content":"%s","is_error":false}]},"sessionId":"%s"}
+                {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]},"sessionId":"%s"}
+                """.formatted(sessionId, escaped, sessionId, escaped, sessionId, sessionId), StandardCharsets.UTF_8);
+
+        ClaudeCodeAdapter adapter = new TestClaudeCodeAdapter(projects);
+        List<RichTurn> turns = adapter.readRichTurns(sessionId);
+        assertEquals(2, turns.size());
+        var edit = turns.get(1).toolUses().get(0);
+        assertTrue(edit.input().contains("tail_sentinel_text"), "edit input should not be truncated at 220 chars");
+        assertTrue(edit.detail().preview().contains("tail_sentinel_text"), "edit output should not be truncated at 360 chars");
+        assertTrue(edit.detail().preview().contains("\n"), "multiline tool output should preserve newlines");
     }
 
     @Test

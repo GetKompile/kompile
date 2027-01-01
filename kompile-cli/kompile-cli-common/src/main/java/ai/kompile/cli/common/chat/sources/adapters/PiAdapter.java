@@ -250,11 +250,11 @@ public class PiAdapter implements ChatSourceAdapter {
                             String resultText = extractPiContent(message);
                             boolean isError = message.path("isError").asBoolean(false);
                             String preview = resultText == null ? null
-                                    : (resultText.length() > 360 ? resultText.substring(0, 360) + "…" : resultText);
+                                    : ChatSourceAdapter.truncateToolText(resultText, ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
                             assistantTools.put(callId, ToolCallView.completed(
                                     prev.callId(), prev.tool(), prev.input(), !isError,
                                     prev.textOffset() == null ? 0 : prev.textOffset(),
-                                    isError ? null : preview,
+                                    isError ? null : (preview == null || preview.isBlank() ? null : preview),
                                     isError ? (preview == null || preview.isBlank() ? "Tool error" : preview) : null));
                         }
                         continue;
@@ -302,9 +302,7 @@ public class PiAdapter implements ChatSourceAdapter {
                                     String name = block.path("name").asText("tool");
                                     String key = callId.isBlank() ? ("pi-tool-" + (++anonSeq)) : callId;
                                     JsonNode argsNode = block.has("arguments") ? block.path("arguments") : block.path("input");
-                                    String input = argsNode.isMissingNode() || argsNode.isNull()
-                                            ? "" : (argsNode.isTextual() ? argsNode.asText("") : argsNode.toString());
-                                    if (input.length() > 220) input = input.substring(0, 220) + "…";
+                                    String input = ChatSourceAdapter.formatToolPayload(argsNode, ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS);
                                     assistantTools.put(key, ToolCallView.started(key, name, input, assistantText.length()));
                                     added = true;
                                 }

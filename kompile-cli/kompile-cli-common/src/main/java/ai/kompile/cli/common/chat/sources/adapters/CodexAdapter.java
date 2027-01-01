@@ -981,20 +981,22 @@ public class CodexAdapter implements ChatSourceAdapter {
                         || "custom_tool_call".equalsIgnoreCase(payloadType)) {
                     String callId = payload.path("call_id").asText(payload.path("id").asText(""));
                     String name = payload.path("name").asText("tool");
-                    String rawArgs = payload.has("arguments")
-                            ? payload.path("arguments").asText(payload.path("arguments").toString())
-                            : payload.path("input").asText(payload.path("input").toString());
+                    JsonNode rawArgsNode = payload.has("arguments")
+                            ? payload.path("arguments")
+                            : payload.path("input");
                     String key = callId.isBlank() ? ("codex-tool-" + (++anonSeq)) : callId;
                     assistantTools.put(key, ToolCallView.started(
-                            key, name, summarizeCodexText(rawArgs, 220), assistantText.length()));
+                            key, name,
+                            ChatSourceAdapter.formatToolPayload(rawArgsNode, ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS),
+                            assistantText.length()));
                     hasAssistant = true;
                     continue;
                 }
                 if ("function_call_output".equalsIgnoreCase(payloadType)
                         || "custom_tool_call_output".equalsIgnoreCase(payloadType)) {
                     String callId = payload.path("call_id").asText("");
-                    String output = summarizeCodexText(
-                            payload.path("output").asText(payload.path("output").toString()), 360);
+                    String output = ChatSourceAdapter.formatToolPayload(
+                            payload.path("output"), ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
                     ToolCallView prev = assistantTools.get(callId);
                     if (prev != null) {
                         boolean err = output.toLowerCase(Locale.ROOT).startsWith("error:");
@@ -1004,7 +1006,7 @@ public class CodexAdapter implements ChatSourceAdapter {
                                 prev.input(),
                                 !err,
                                 prev.textOffset() == null ? 0 : prev.textOffset(),
-                                err ? null : output,
+                                err ? null : (output.isBlank() ? null : output),
                                 err ? output : null));
                     }
                     continue;

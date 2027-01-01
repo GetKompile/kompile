@@ -853,6 +853,10 @@ describe('Chat workspace', () => {
     expect(browser).not.toBeNull();
     expect(browser.textContent).toContain('Kernel latency dropped by 35%.');
     expect(browser.textContent).toContain('Analyzed warp occupancy');
+    const toolSummaryEl = browser.querySelector('.peer-tool-summary') as HTMLElement;
+    expect(toolSummaryEl?.textContent?.trim()).toBe('gemm.cu');
+    expect(browser.textContent).toContain('Input');
+    expect(browser.textContent).toContain('Output');
     expect(extra.componentInstance.peerResumeProjectId).toBe('p2');
 
     // Load earlier turns prepends them to the read-only transcript.

@@ -24,8 +24,13 @@ import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
+import ai.kompile.cli.common.chat.sources.ProductDisplayTurn;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
+import ai.kompile.cli.common.metrics.ToolInvocationDetails;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.lang.ref.SoftReference;
 import java.nio.charset.StandardCharsets;
@@ -33,9 +38,13 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,7 +62,9 @@ public class KompileAdapter implements ChatSourceAdapter {
 
     private record CachedTurns(long mtimeMillis, long sizeBytes, SoftReference<List<ChatTurn>> turnsRef) { }
 
-    private record CachedRichTurns(long mtimeMillis, long sizeBytes, SoftReference<List<RichTurn>> turnsRef) { }
+    private record CachedRichTurns(long mtimeMillis, long sizeBytes,
+                                   long toolJournalMtimeMillis, long toolJournalSizeBytes,
+                                   SoftReference<List<RichTurn>> turnsRef) { }
 
     private final Path conversationsDirectory;
     private final ConcurrentHashMap<Path, CachedSummary> summaryCache = new ConcurrentHashMap<>();
@@ -175,7 +186,7 @@ public class KompileAdapter implements ChatSourceAdapter {
         String safe = ChatAdapterSupport.safeSessionId(sessionId)
                 .orElseThrow(() -> new IOException("Invalid session id: " + sessionId));
         Path file = conversationsDir().resolve(safe + ".txt");
-        List<RichTurn> displayPersisted = readCachedPersistedRichTurns(file);
+        List<RichTurn> displayPersisted = readCachedPersistedRichTurns(file, safe);
         List<RichTurn> turns = new ArrayList<>(displayPersisted);
         boolean liveOwner = ChatTranscriptRetention.isLiveCliSession(conversationsDirectory, sessionId);
         Optional<CliLiveEventLog.LiveTurnSnapshot> snapOpt =
@@ -207,18 +218,19 @@ public class KompileAdapter implements ChatSourceAdapter {
             String thinking = (last.thinking() != null && !last.thinking().isBlank())
                     ? last.thinking()
                     : liveAssistant.thinking();
+            List<ToolCallView> mergedTools = mergeToolUses(last.toolUses(), liveAssistant.toolUses());
             turns.set(turns.size() - 1, new RichTurn(
                     last.role(),
                     last.content(),
                     thinking,
-                    liveAssistant.toolUses(),
+                    mergedTools,
                     last.timestamp(),
                     false));
         }
         return turns;
     }
 
-    private List<RichTurn> readCachedPersistedRichTurns(Path file) throws IOException {
+    private List<RichTurn> readCachedPersistedRichTurns(Path file, String sessionId) throws IOException {
         if (!Files.isRegularFile(file)) {
             synchronized (turnsCacheLock) {
                 richTurnsCache.remove(file);
@@ -228,9 +240,25 @@ public class KompileAdapter implements ChatSourceAdapter {
         BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
         long mtime = attrs.lastModifiedTime().toMillis();
         long size = attrs.size();
+        Path journal = conversationsDir().resolve("tool-calls").resolve(sessionId + ".jsonl");
+        long journalMtime = 0L;
+        long journalSize = 0L;
+        if (Files.isRegularFile(journal)) {
+            try {
+                BasicFileAttributes jAttrs = Files.readAttributes(journal, BasicFileAttributes.class);
+                journalMtime = jAttrs.lastModifiedTime().toMillis();
+                journalSize = jAttrs.size();
+            } catch (IOException ignored) {
+                // Keep 0 if journal disappeared mid-stat.
+            }
+        }
         synchronized (turnsCacheLock) {
             CachedRichTurns cached = richTurnsCache.get(file);
-            if (cached != null && cached.mtimeMillis() == mtime && cached.sizeBytes() == size) {
+            if (cached != null
+                    && cached.mtimeMillis() == mtime
+                    && cached.sizeBytes() == size
+                    && cached.toolJournalMtimeMillis() == journalMtime
+                    && cached.toolJournalSizeBytes() == journalSize) {
                 List<RichTurn> turns = cached.turnsRef().get();
                 if (turns != null) {
                     return turns;
@@ -240,10 +268,171 @@ public class KompileAdapter implements ChatSourceAdapter {
         List<RichTurn> parsed = KompileTranscriptFormat.readRichTurns(file).stream()
                 .map(KompileAdapter::toDisplayRichTurn)
                 .toList();
+        List<RichTurn> hydrated = hydratePersistedToolCalls(journal, sessionId, parsed);
         synchronized (turnsCacheLock) {
-            richTurnsCache.put(file, new CachedRichTurns(mtime, size, new SoftReference<>(parsed)));
+            richTurnsCache.put(file, new CachedRichTurns(
+                    mtime, size, journalMtime, journalSize, new SoftReference<>(hydrated)));
         }
-        return parsed;
+        return hydrated;
+    }
+
+    private List<RichTurn> hydratePersistedToolCalls(Path journal, String sessionId, List<RichTurn> turns) {
+        if (turns.isEmpty() || journal == null || !Files.isRegularFile(journal)) {
+            return turns;
+        }
+        List<Integer> assistantIndices = new ArrayList<>();
+        for (int i = 0; i < turns.size(); i++) {
+            if ("assistant".equalsIgnoreCase(turns.get(i).role())) {
+                assistantIndices.add(i);
+            }
+        }
+        if (assistantIndices.isEmpty()) {
+            return turns;
+        }
+
+        record RecordedCall(ToolCallView view, Instant timestamp) { }
+        List<RecordedCall> calls = new ArrayList<>();
+        Path toolCallsDir = journal.getParent();
+        ToolInvocationDetails details = toolCallsDir != null ? new ToolInvocationDetails(toolCallsDir) : null;
+
+        try (BufferedReader reader = Files.newBufferedReader(journal, StandardCharsets.UTF_8)) {
+            String line;
+            int seq = 0;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                    String recSession = node.path("sessionId").asText("");
+                    if (!recSession.isBlank() && !sessionId.equals(recSession)) continue;
+                    String toolName = node.path("toolName").asText(node.path("tool").asText(""));
+                    if (toolName.isBlank()) continue;
+
+                    String callId = node.path("invocationId").asText(node.path("id").asText(""));
+                    if (callId.isBlank()) callId = "kompile-tool-" + (++seq);
+                    boolean isError = node.path("isError").asBoolean(node.path("error").asBoolean(false));
+                    Instant ts = parseIsoInstant(node.path("timestamp").asText(null));
+
+                    String input = ChatSourceAdapter.formatToolPayload(
+                            node.path("toolInput"), ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS);
+                    if (input.isBlank()) {
+                        input = ChatSourceAdapter.formatToolPayload(
+                                node.path("toolInputSummary"), ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS);
+                    }
+                    String output = ChatSourceAdapter.formatToolPayload(
+                            node.has("output") ? node.path("output") : node.path("result"),
+                            ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
+                    String errorMsg = ChatSourceAdapter.formatToolPayload(
+                            node.path("errorMessage"), ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
+
+                    // Hydrate full arguments & output from invocation detail bundle when recorded.
+                    if (details != null && ToolInvocationDetails.safeId(sessionId) && ToolInvocationDetails.safeId(callId)) {
+                        try {
+                            ObjectNode detailDoc = details.read(sessionId, callId);
+                            if (detailDoc != null) {
+                                String detailedArgs = detailDoc.path("arguments").path("text").asText("");
+                                if (!detailedArgs.isBlank()) {
+                                    input = ChatSourceAdapter.formatToolPayload(
+                                            ChatAdapterSupport.MAPPER.getNodeFactory().textNode(detailedArgs),
+                                            ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS);
+                                }
+                                String detailedOut = detailDoc.path("output").path("text").asText("");
+                                if (detailedOut.isBlank()) {
+                                    detailedOut = detailDoc.path("rawOutput").path("text").asText("");
+                                }
+                                if (!detailedOut.isBlank()) {
+                                    output = ChatSourceAdapter.truncateToolText(
+                                            detailedOut, ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
+                                }
+                            }
+                        } catch (Exception ignored) {
+                            // Fall back to journal fields if detail bundle is absent or unreadable.
+                        }
+                    }
+
+                    ToolCallView view = ToolCallView.completed(
+                            callId,
+                            toolName,
+                            input,
+                            !isError,
+                            0,
+                            isError ? null : (output.isBlank() ? null : output),
+                            isError ? (!errorMsg.isBlank() ? errorMsg : (!output.isBlank() ? output : "Tool error")) : null);
+                    calls.add(new RecordedCall(view, ts));
+                } catch (Exception ignored) {
+                    // Ignore partial trailing JSONL lines.
+                }
+            }
+        } catch (IOException ignored) {
+            return turns;
+        }
+
+        if (calls.isEmpty()) {
+            return turns;
+        }
+
+        Map<Integer, List<ToolCallView>> byTurn = new LinkedHashMap<>();
+        int lastAssistantIdx = assistantIndices.get(assistantIndices.size() - 1);
+        for (RecordedCall call : calls) {
+            int targetIdx = lastAssistantIdx;
+            if (call.timestamp() != null) {
+                for (int idx : assistantIndices) {
+                    Instant turnTs = turns.get(idx).timestamp();
+                    if (turnTs != null && !turnTs.isBefore(call.timestamp())) {
+                        targetIdx = idx;
+                        break;
+                    }
+                }
+            }
+            byTurn.computeIfAbsent(targetIdx, k -> new ArrayList<>()).add(call.view());
+        }
+
+        List<RichTurn> enriched = new ArrayList<>(turns.size());
+        for (int i = 0; i < turns.size(); i++) {
+            RichTurn t = turns.get(i);
+            List<ToolCallView> extra = byTurn.get(i);
+            if (extra == null || extra.isEmpty()) {
+                enriched.add(t);
+            } else {
+                enriched.add(new RichTurn(
+                        t.role(), t.content(), t.thinking(),
+                        mergeToolUses(t.toolUses(), extra),
+                        t.timestamp(), t.streaming()));
+            }
+        }
+        return List.copyOf(enriched);
+    }
+
+    private static List<ToolCallView> mergeToolUses(List<ToolCallView> existing, List<ToolCallView> incoming) {
+        if (existing == null || existing.isEmpty()) {
+            return incoming == null ? List.of() : List.copyOf(incoming);
+        }
+        if (incoming == null || incoming.isEmpty()) {
+            return List.copyOf(existing);
+        }
+        Map<String, ToolCallView> merged = new LinkedHashMap<>();
+        int idx = 0;
+        for (ToolCallView tc : existing) {
+            if (tc == null) continue;
+            String key = (tc.callId() != null && !tc.callId().isBlank()) ? tc.callId() : ("existing-" + (++idx));
+            merged.put(key, tc);
+        }
+        for (ToolCallView tc : incoming) {
+            if (tc == null) continue;
+            String key = (tc.callId() != null && !tc.callId().isBlank()) ? tc.callId() : ("incoming-" + (++idx));
+            merged.put(key, tc);
+        }
+        return List.copyOf(merged.values());
+    }
+
+    private static Instant parseIsoInstant(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Instant.parse(raw.trim());
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static RichTurn toDisplayRichTurn(RichTurn turn) {
@@ -391,12 +580,12 @@ public class KompileAdapter implements ChatSourceAdapter {
     /** Compatibility only: never use this to allocate a new transcript. */
     public static String legacyBrowserSessionId(Path directory, String browserSessionId) {
         try {
-            var digest = java.security.MessageDigest.getInstance("SHA-256");
-            digest.update(directory.toAbsolutePath().normalize().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var digest = MessageDigest.getInstance("SHA-256");
+            digest.update(directory.toAbsolutePath().normalize().toString().getBytes(StandardCharsets.UTF_8));
             digest.update((byte) 0);
-            digest.update(browserSessionId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            return "web-" + java.util.HexFormat.of().formatHex(digest.digest(), 0, 20);
-        } catch (java.security.NoSuchAlgorithmException impossible) {
+            digest.update(browserSessionId.getBytes(StandardCharsets.UTF_8));
+            return "web-" + HexFormat.of().formatHex(digest.digest(), 0, 20);
+        } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 is unavailable", impossible);
         }
     }
@@ -432,7 +621,7 @@ public class KompileAdapter implements ChatSourceAdapter {
     }
 
     /** Display-only projection; legacy readTurns/model restoration deliberately excludes this data. */
-    public List<ai.kompile.cli.common.chat.sources.ProductDisplayTurn> readProductDisplayTurns(String sessionId) throws IOException {
+    public List<ProductDisplayTurn> readProductDisplayTurns(String sessionId) throws IOException {
         String safe = ChatAdapterSupport.safeSessionId(sessionId)
                 .orElseThrow(() -> new IOException("Invalid session id: " + sessionId));
         return KompileTranscriptFormat.readProductDisplayTurns(conversationsDir().resolve(safe + ".txt"), safe);

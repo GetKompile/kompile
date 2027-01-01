@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -388,6 +389,30 @@ class AgyAdapterTest {
     }
 
     @Test
+    void readRichTurnsExtractsArgsFromPlannerResponseToolCallsAndPreservesLongEdits() throws Exception {
+        String id = "rich-agy-conv-args";
+        Path logs = Files.createDirectories(tempDir.resolve("brain").resolve(id).resolve(".system_generated").resolve("logs"));
+        String longReplacement = "line1\n" + "x".repeat(500) + "\nfinal_marker_line";
+        String escapedReplacement = longReplacement.replace("\n", "\\n");
+        Files.writeString(logs.resolve("transcript_full.jsonl"), """
+                {"type":"USER_INPUT","content":"Edit App.java","created_at":"2026-08-01T10:00:00Z"}
+                {"type":"PLANNER_RESPONSE","content":"Updating file","tool_calls":[{"id":"c-edit-1","name":"edit_file","args":{"Path":"src/App.java","Target":"old","Replacement":"%s"}}],"created_at":"2026-08-01T10:00:01Z"}
+                {"type":"TOOL_RESULT","call_id":"c-edit-1","output":{"status":"ok","diff":"-old\\n+%s"},"is_error":false,"created_at":"2026-08-01T10:00:02Z"}
+                """.formatted(escapedReplacement, escapedReplacement), StandardCharsets.UTF_8);
+
+        List<RichTurn> turns = adapter().readRichTurns(id);
+        assertEquals(2, turns.size());
+        RichTurn assistant = turns.get(1);
+        assertEquals(1, assistant.toolUses().size());
+        var edit = assistant.toolUses().get(0);
+        assertEquals("edit_file", edit.toolName());
+        assertTrue(edit.input().contains("src/App.java"), "args field must populate tool input: " + edit.input());
+        assertTrue(edit.input().contains("final_marker_line"), "full >400 char edit payload must not be truncated early");
+        assertEquals("completed", edit.status());
+        assertTrue(edit.detail().preview().contains("final_marker_line"), "structured object output must be preserved");
+    }
+
+    @Test
     void resolveAppDataDirDistinguishesCliAndDesktopRoots() throws Exception {
         Path cliRoot = Files.createDirectories(tempDir.resolve("antigravity-cli"));
         Path desktopRoot = Files.createDirectories(tempDir.resolve("antigravity"));
@@ -471,7 +496,7 @@ class AgyAdapterTest {
         Files.writeString(older,
                 "{\"type\":\"USER_INPUT\",\"content\":\"Old prompt\",\"created_at\":\"2027-01-01T00:00:00Z\"}\n",
                 StandardCharsets.UTF_8);
-        Files.setLastModifiedTime(older, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 60_000L));
+        Files.setLastModifiedTime(older, FileTime.fromMillis(System.currentTimeMillis() - 60_000L));
 
         Path full = logs.resolve("transcript_full.jsonl");
         Files.writeString(full,

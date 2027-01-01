@@ -879,14 +879,13 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
         if (inputNode.isMissingNode() || inputNode.isNull()) {
             inputNode = node.path("input");
         }
-        String rawInput = jsonValue(inputNode);
-        String input = rawInput == null ? "" : truncateToolPreview(rawInput);
+        String input = ChatSourceAdapter.formatToolPayload(inputNode, ChatSourceAdapter.MAX_RICH_TOOL_INPUT_CHARS);
         String rawStatus = state.path("status").asText("");
         String result = firstNonBlank(
-                jsonValue(state.path("output")),
+                ChatSourceAdapter.formatToolPayload(state.path("output"), ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS),
                 contentArrayText(state.path("content")),
-                jsonValue(state.path("result")));
-        String error = jsonValue(state.path("error"));
+                ChatSourceAdapter.formatToolPayload(state.path("result"), ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS));
+        String error = ChatSourceAdapter.formatToolPayload(state.path("error"), ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS);
         boolean isRunning = "pending".equalsIgnoreCase(rawStatus)
                 || "running".equalsIgnoreCase(rawStatus);
         boolean isError = !error.isBlank() || "error".equalsIgnoreCase(rawStatus);
@@ -894,8 +893,8 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
         Boolean ok = isRunning ? null : !isError;
         ToolCallDetailView detail = new ToolCallDetailView(
                 ChatSourceAdapter.prettifyToolName(name),
-                (!isError && !result.isBlank()) ? truncateToolPreview(result) : null,
-                isError ? truncateToolPreview(error.isBlank() ? rawStatus : error) : null);
+                (!isError && !result.isBlank()) ? ChatSourceAdapter.truncateToolText(result, ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS) : null,
+                isError ? ChatSourceAdapter.truncateToolText(error.isBlank() ? rawStatus : error, ChatSourceAdapter.MAX_RICH_TOOL_OUTPUT_CHARS) : null);
         return new ToolCallView(callId, name, name, input, status, ok, textOffset, detail);
     }
 
