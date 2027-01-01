@@ -120,7 +120,7 @@ public final class PeerConnection implements SyncTransport {
                 lastError = e;
                 boolean retryable = (attempt + 1 < maxAttempts) && isRetryableConnectFailure(e);
                 if (!retryable) {
-                    throw new IOException("Peer connection/authentication failed (check address, certificate fingerprint and token).", e);
+                    throw describeConnectFailure(e);
                 }
                 long delayMs = Math.min(retryBackoffMs << attempt, 2_000L);
                 try {
@@ -131,7 +131,36 @@ public final class PeerConnection implements SyncTransport {
                 }
             }
         }
-        throw new IOException("Peer connection/authentication failed (check address, certificate fingerprint and token).", lastError);
+        throw describeConnectFailure(lastError);
+    }
+
+    private IOException describeConnectFailure(Exception cause) {
+        String endpoint = address.getHost() + ":" + address.getPort();
+        for (Throwable cur = cause; cur != null; cur = cur.getCause()) {
+            if (cur instanceof PeerAuthRejectedException) {
+                return new IOException("Peer authentication rejected by " + endpoint + " (check pairing token).", cause);
+            }
+            if (cur instanceof SSLPeerUnverifiedException
+                    || cur instanceof SSLHandshakeException
+                    || cur instanceof CertificateException) {
+                return new IOException("Peer TLS verification failed for " + endpoint + " (check certificate fingerprint).", cause);
+            }
+            if (cur instanceof UnknownHostException) {
+                return new IOException("Peer host '" + address.getHost() + "' could not be resolved (check address or Tailscale DNS).", cause);
+            }
+            if (cur instanceof SocketTimeoutException) {
+                return new IOException("Peer connection timed out reaching " + endpoint + " (check address, firewall, or Tailscale).", cause);
+            }
+            if (cur instanceof ConnectException) {
+                String detail = cur.getMessage();
+                String reason = (detail == null || detail.isBlank()) ? "connection refused" : detail;
+                return new IOException("Peer unreachable at " + endpoint + " (" + reason + " — check that the peer listener is running).", cause);
+            }
+        }
+        String fallbackDetail = (cause != null && cause.getMessage() != null && !cause.getMessage().isBlank())
+                ? cause.getMessage()
+                : (cause != null ? cause.getClass().getSimpleName() : "unknown error");
+        return new IOException("Peer connection failed for " + endpoint + " (" + fallbackDetail + " — check address, certificate fingerprint, and token).", cause);
     }
     private static boolean isRetryableConnectFailure(Throwable e) {
         if (e == null) return false;

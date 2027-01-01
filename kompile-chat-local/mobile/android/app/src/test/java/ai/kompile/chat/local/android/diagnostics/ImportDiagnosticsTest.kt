@@ -29,6 +29,25 @@ class ImportDiagnosticsTest {
     }
 
     @Test
+    fun preservesBenignDiagnosticSlashPhrasesWhileRedactingRepoReferences() {
+        val message =
+            "Peer connection/authentication failed (check address, certificate fingerprint and token) " +
+                "for tls/ssl host/port on org/private-repo"
+        val sanitized = ImportDiagnosticPolicy.sanitize(message)
+        val details = ImportDiagnosticPolicy.sanitizeDetails(message)
+
+        assertTrue(sanitized.contains("Peer connection/authentication failed"))
+        assertTrue(sanitized.contains("tls/ssl"))
+        assertTrue(sanitized.contains("host/port"))
+        assertFalse(sanitized.contains("org/private-repo"))
+        assertTrue(sanitized.contains("[source]"))
+
+        assertTrue(details.contains("Peer connection/authentication failed"))
+        assertFalse(details.contains("org/private-repo"))
+        assertTrue(details.contains("[source]"))
+    }
+
+    @Test
     fun prependIsNewestFirstAndStrictlyBounded() {
         var entries = emptyList<ImportDiagnostic>()
         repeat(ImportDiagnosticPolicy.MAX_ENTRIES + 7) { index ->

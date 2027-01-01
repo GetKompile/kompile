@@ -46,6 +46,23 @@ object ImportDiagnosticPolicy {
     private val sourceReference = Regex(
         """(?i)(?<![A-Za-z0-9._-])(?:[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}|(?:[A-Za-z]:\\|/)[^\s<>()]+)"""
     )
+    private val benignDiagnosticSlashPhrases = setOf(
+        "connection/authentication",
+        "read/write",
+        "start/stop",
+        "host/port",
+        "enable/disable",
+        "local/remote",
+        "client/server",
+        "input/output",
+        "true/false",
+        "yes/no",
+        "on/off",
+        "and/or",
+        "http/https",
+        "tls/ssl",
+        "ssl/tls"
+    )
     private val retainedNativeCrashArtifact = Regex(
         """\bno_backup/native-crash-dumps/tombstone-[0-9]{1,20}-[0-9]{1,10}-[a-f0-9]{16}(?:-truncated)?\.pb\b"""
     )
@@ -55,6 +72,15 @@ object ImportDiagnosticPolicy {
     private val horizontalWhitespace = Regex("""[\t ]+""")
     private val encoder = Base64.getUrlEncoder().withoutPadding()
     private val decoder = Base64.getUrlDecoder()
+
+    private fun redactSourceReferences(value: String): String =
+        sourceReference.replace(value) { match ->
+            if (match.value.lowercase(Locale.ROOT) in benignDiagnosticSlashPhrases) {
+                match.value
+            } else {
+                "[source]"
+            }
+        }
 
     fun create(
         timestampEpochMillis: Long,
@@ -82,11 +108,12 @@ object ImportDiagnosticPolicy {
             .take(MAX_ENTRIES)
 
     fun sanitize(value: String): String {
-        var result = value
-            .replace(uri, "[url]")
-            .replace(credentialAssignment, "[credential]")
-            .replace(wellKnownToken, "[credential]")
-            .replace(sourceReference, "[source]")
+        var result = redactSourceReferences(
+            value
+                .replace(uri, "[url]")
+                .replace(credentialAssignment, "[credential]")
+                .replace(wellKnownToken, "[credential]")
+        )
             .replace(controls, " ")
             .replace(whitespace, " ")
             .trim()
@@ -103,13 +130,14 @@ object ImportDiagnosticPolicy {
             retainedArtifacts += match.value
             "KOMPILE_NATIVE_CRASH_ARTIFACT_${index}_REFERENCE"
         }
-        var result = protectedValue
-            .replace("\r\n", "\n")
-            .replace('\r', '\n')
-            .replace(uri, "[url]")
-            .replace(credentialAssignment, "[credential]")
-            .replace(wellKnownToken, "[credential]")
-            .replace(sourceReference, "[source]")
+        var result = redactSourceReferences(
+            protectedValue
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+                .replace(uri, "[url]")
+                .replace(credentialAssignment, "[credential]")
+                .replace(wellKnownToken, "[credential]")
+        )
             .replace(detailControls, " ")
             .lineSequence()
             .joinToString("\n") { line ->

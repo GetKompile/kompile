@@ -61,7 +61,9 @@ class PeerReconnectTest {
             assertTrue(server1.isClosed());
 
             // Calling while server is down must fail and clean up dead socket state.
-            assertThrows(IOException.class, () -> conn.request(SyncProtocol.request(2, "status")));
+            IOException downError = assertThrows(IOException.class, () -> conn.request(SyncProtocol.request(2, "status")));
+            assertTrue(downError.getMessage().contains("Peer unreachable"),
+                    "Expected unreachable diagnostic when listener is down, got: " + downError.getMessage());
             assertFalse(conn.isConnected(), "Dead socket must be cleared after failure");
 
             // Restart peer server on the same port.
@@ -115,7 +117,9 @@ class PeerReconnectTest {
             try (PeerConnection badAuth = new PeerConnection("tls://127.0.0.1:" + server.port(), fp, wrongToken)
                     .withTimeouts(2_000, 2_000)
                     .withConnectRetries(5, 500L)) {
-                assertThrows(IOException.class, () -> badAuth.request(SyncProtocol.request(1, "status")));
+                IOException authErr = assertThrows(IOException.class, () -> badAuth.request(SyncProtocol.request(1, "status")));
+                assertTrue(authErr.getMessage().contains("Peer authentication rejected"),
+                        "Expected auth rejection diagnostic, got: " + authErr.getMessage());
             }
             long authMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
             assertTrue(authMs < 1_500L, "Auth rejection must fail fast without retrying backoff (took " + authMs + "ms)");
@@ -124,7 +128,9 @@ class PeerReconnectTest {
             try (PeerConnection badPin = new PeerConnection("tls://127.0.0.1:" + server.port(), wrongFp, token)
                     .withTimeouts(2_000, 2_000)
                     .withConnectRetries(5, 500L)) {
-                assertThrows(IOException.class, () -> badPin.request(SyncProtocol.request(1, "status")));
+                IOException pinErr = assertThrows(IOException.class, () -> badPin.request(SyncProtocol.request(1, "status")));
+                assertTrue(pinErr.getMessage().contains("Peer TLS verification failed"),
+                        "Expected TLS verification diagnostic, got: " + pinErr.getMessage());
             }
             long pinMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1);
             assertTrue(pinMs < 1_500L, "TLS pin mismatch must fail fast without retrying backoff (took " + pinMs + "ms)");
