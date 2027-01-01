@@ -1191,7 +1191,9 @@ public class BackgroundProcessManager implements AutoCloseable {
     public ProcessEntry launchMonitored(String command, String description, Path workDir,
                                         String monitorMessage, String captureOrigin,
                                         long declaredRamMb) throws IOException {
-        return launch(new String[]{"bash", "-c", command}, command, description, workDir,
+        String[] shellArgs = ai.kompile.cli.main.chat.render.ProcessManager.shellCommand(command)
+                .toArray(new String[0]);
+        return launch(shellArgs, command, description, workDir,
                 true, monitorMessage, captureOrigin, declaredRamMb);
     }
 
@@ -1247,6 +1249,8 @@ public class BackgroundProcessManager implements AutoCloseable {
             ProcessBuilder pb = new ProcessBuilder(args);
             pb.directory(workDir != null ? workDir.toFile() : new File("."));
             pb.redirectErrorStream(true);
+            pb.redirectInput(ProcessBuilder.Redirect.from(
+                    ai.kompile.cli.main.chat.render.ProcessManager.nullInputDevice()));
 
             // Inherit the same baseline environment used by managed agent subprocesses.
             Map<String, String> env = pb.environment();
@@ -1280,6 +1284,7 @@ public class BackgroundProcessManager implements AutoCloseable {
                     sessionId, sessionId + ":" + id, captureOrigin, null);
             try {
                 process = pb.start();
+                try { process.getOutputStream().close(); } catch (IOException ignored) { }
             } catch (IOException | RuntimeException e) {
                 if (capture != null) capture.finish(-1, false, false, outputFile);
                 // Nothing will write the reserved log: free its name.

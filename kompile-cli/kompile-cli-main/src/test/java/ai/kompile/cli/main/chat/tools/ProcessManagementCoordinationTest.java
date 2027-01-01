@@ -101,10 +101,12 @@ class ProcessManagementCoordinationTest {
             permissions.setAutoApproveAll(true);
             ToolContext context = new ToolContext("tool-transcript", AgentConfig.builder("coder").build(),
                     permissions, tempDir, new ToolRegistry(mapper));
+            Path holdScript = tempDir.resolve("hold.sh");
+            java.nio.file.Files.writeString(holdScript, "sleep 60\n");
             ObjectNode launch = mapper.createObjectNode();
             launch.put("action", "launch");
-            // A builtin blocking read runs long without tripping the mandate's sleep ban.
-            launch.put("command", "read -t 60");
+            // Plain shell wrapper: stays alive with /dev/null stdin and satisfies the tool mandate.
+            launch.put("command", "bash hold.sh");
             launch.put("description", "long build");
             launch.put("monitor_message", "check the build log");
             ToolResult launched = tool.execute(launch, context);

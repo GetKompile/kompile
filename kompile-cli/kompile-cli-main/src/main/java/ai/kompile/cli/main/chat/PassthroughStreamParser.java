@@ -59,7 +59,13 @@ public class PassthroughStreamParser {
     public record TextChunk(String text) implements PassthroughEvent {}
     /** Model reasoning/thinking content — not displayed as response text but signals active generation. */
     public record ThinkingChunk(String text) implements PassthroughEvent {}
-    public record ToolUse(String name, String input) implements PassthroughEvent {}
+    public record ToolUse(String callId, String name, String input) implements PassthroughEvent {
+        public ToolUse(String name, String input) {
+            this("", name, input);
+        }
+    }
+    /** Updated tool name or arguments emitted mid-flight for an open tool call (e.g. ACP tool_call_update). */
+    public record ToolUpdate(String callId, String name, String input) implements PassthroughEvent {}
     public record TurnComplete(long durationMs, double costUsd, int numTurns,
                                long inputTokens, long outputTokens,
                                long cacheReadTokens, long cacheCreationTokens) implements PassthroughEvent {
@@ -69,11 +75,18 @@ public class PassthroughStreamParser {
     }
     public record TokenUsage(long inputTokens, long outputTokens,
                               long cacheReadTokens, long cacheCreationTokens) implements PassthroughEvent {}
-    public record ToolOutput(String output) implements PassthroughEvent {}
-    public record ToolComplete(String name, String output, int exitCode, boolean error) implements PassthroughEvent {
+    public record ToolOutput(String callId, String name, String output) implements PassthroughEvent {
+        public ToolOutput(String output) {
+            this("", "", output);
+        }
+    }
+    public record ToolComplete(String callId, String name, String output, int exitCode, boolean error) implements PassthroughEvent {
+        public ToolComplete(String name, String output, int exitCode, boolean error) {
+            this("", name, output, exitCode, error);
+        }
         /** Backward-compatible constructor — error defaults to exitCode != 0. */
         public ToolComplete(String name, String output, int exitCode) {
-            this(name, output, exitCode, exitCode != 0);
+            this("", name, output, exitCode, exitCode != 0);
         }
     }
     public record SessionInit(String sessionId) implements PassthroughEvent {}

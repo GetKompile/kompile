@@ -538,7 +538,7 @@ class BackgroundProcessManagerTest {
         }
 
         @Test
-        void processToolForcesMonitorsAndAllowsConcurrentLaunches() throws Exception {
+        void processToolForcesMonitorsAndAllowsConcurrentLaunches(@TempDir Path tempDir) throws Exception {
             ProcessManagementTool tool = new ProcessManagementTool(manager);
             ObjectMapper mapper = new ObjectMapper();
             assertTrue(tool.parameterSchema().path("properties").path("monitor")
@@ -547,18 +547,19 @@ class BackgroundProcessManagerTest {
             permissions.setAutoApproveAll(true);
             ToolContext context = new ToolContext(
                     "concurrent-process-test", null, permissions,
-                    Path.of(System.getProperty("user.dir")), null);
+                    tempDir, null);
 
+            Path holdScript = tempDir.resolve("hold.sh");
+            Files.writeString(holdScript, "sleep 60\n");
             ObjectNode firstLaunch = mapper.createObjectNode();
             firstLaunch.put("action", "launch");
-            // Builtin blocking read: killable long-runner that is neither
-            // sleep-family nor a file reader, so the harness mandate passes.
-            firstLaunch.put("command", "read -t 60");
+            // Plain shell wrapper: stays alive with /dev/null stdin and satisfies the tool mandate.
+            firstLaunch.put("command", "bash hold.sh");
             firstLaunch.put("description", "first concurrent process");
             firstLaunch.put("monitor", false);
             ObjectNode secondLaunch = mapper.createObjectNode();
             secondLaunch.put("action", "launch");
-            secondLaunch.put("command", "read -t 60");
+            secondLaunch.put("command", "bash hold.sh");
             secondLaunch.put("description", "second concurrent process");
 
             ToolResult first = tool.execute(firstLaunch, context);
@@ -576,8 +577,14 @@ class BackgroundProcessManagerTest {
                     "an explicit monitor=false must be ignored at the host boundary");
             assertEquals(Boolean.FALSE, second.getMetadata().get("monitorForced"),
                     "an omitted monitor flag should use the host default");
-            assertTrue(manager.get(firstId).isRunning());
-            assertTrue(manager.get(secondId).isRunning());
+            assertTrue(manager.get(firstId).isRunning(),
+                    () -> "first state=" + manager.get(firstId).getState()
+                            + " exit=" + manager.get(firstId).getExitCode()
+                            + " out=" + manager.readOutput(firstId, 50));
+            assertTrue(manager.get(secondId).isRunning(),
+                    () -> "second state=" + manager.get(secondId).getState()
+                            + " exit=" + manager.get(secondId).getExitCode()
+                            + " out=" + manager.readOutput(secondId, 50));
             assertNotNull(manager.getMonitor(firstId));
             assertNotNull(manager.getMonitor(secondId));
             assertEquals(2, manager.listRunning().size());

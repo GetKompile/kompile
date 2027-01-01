@@ -60,7 +60,7 @@ class SubprocessAgentRunnerAgyAcpTest {
             assertEquals(0, first.exitCode(), first.error());
             assertEquals("S1", first.nativeSessionId());
             assertEquals(new PassthroughStreamParser.SessionInit("S1"), events.get(0));
-            assertTrue(events.contains(new PassthroughStreamParser.ToolUse("read_file", "{\"Path\":\"a.txt\"}")));
+            assertTrue(events.contains(new PassthroughStreamParser.ToolUse("t1", "read_file", "{\"Path\":\"a.txt\"}")));
             assertTrue(events.contains(new PassthroughStreamParser.TextChunk("world")));
             assertTrue(events.get(events.size() - 1) instanceof PassthroughStreamParser.TurnComplete);
 
@@ -106,9 +106,13 @@ class SubprocessAgentRunnerAgyAcpTest {
         assertEquals(new PassthroughStreamParser.TextChunk("a"), AgyAcpEvents.toPassthrough(new AcpEvent.Text("a")));
         assertEquals(new PassthroughStreamParser.ThinkingChunk("t"),
                 AgyAcpEvents.toPassthrough(new AcpEvent.Thought("t")));
-        assertEquals(new PassthroughStreamParser.ToolUse("read", "{}"),
+        assertEquals(new PassthroughStreamParser.ToolUse("1", "read", "{}"),
                 AgyAcpEvents.toPassthrough(new AcpEvent.ToolStarted("1", "read", "{}")));
-        assertEquals(new PassthroughStreamParser.ToolComplete("read", "out", 1, true),
+        assertEquals(new PassthroughStreamParser.ToolUpdate("1", "read_file", "{\"Path\":\"a.txt\"}"),
+                AgyAcpEvents.toPassthrough(new AcpEvent.ToolUpdated("1", "read_file", "{\"Path\":\"a.txt\"}")));
+        assertEquals(new PassthroughStreamParser.ToolOutput("1", "read_file", "partial"),
+                AgyAcpEvents.toPassthrough(new AcpEvent.ToolOutput("1", "read_file", "partial")));
+        assertEquals(new PassthroughStreamParser.ToolComplete("1", "read", "out", 1, true),
                 AgyAcpEvents.toPassthrough(new AcpEvent.ToolFinished("1", "read", "out", true)));
         PassthroughStreamParser.TurnComplete done = (PassthroughStreamParser.TurnComplete)
                 AgyAcpEvents.toPassthrough(new AcpEvent.TurnUsage(7, 10, 5, 3, 1, 2));

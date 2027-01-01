@@ -15,6 +15,7 @@ import ai.kompile.cli.main.chat.config.ModelCatalogSelection;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.config.SetupWizard;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
+import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.NativeResumeCoordinator;
 import ai.kompile.cli.common.ChatWorkspaceStore;
 import ai.kompile.cli.common.KompileHome;
@@ -35,6 +36,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -43,9 +47,13 @@ import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -159,6 +167,9 @@ public final class HeadlessPassthroughRunner {
             }
             WorkerFrame closeSentinel = new WorkerFrame("", "", "", 0L, false, null, true);
             BlockingQueue<WorkerFrame> queue = new LinkedBlockingQueue<>();
+            BlockingQueue<String> followUpInputs = new LinkedBlockingQueue<>();
+            AtomicReference<Consumer<HeadlessRunEvent>> activeEventsRef = new AtomicReference<>();
+            AtomicReference<String> activeSessionRef = new AtomicReference<>(baseOpts.sessionId());
 
             stdinReader = new Thread(() -> {
                 try (BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
@@ -184,6 +195,32 @@ public final class HeadlessPassthroughRunner {
                             if (active != null) active.cancelHeadless();
                             queue.offer(closeSentinel);
                             return;
+                        }
+                        if ("input".equalsIgnoreCase(action) || "command".equalsIgnoreCase(action)) {
+                            String text = frame.path("text").asText("");
+                            if (!text.isBlank()) {
+                                Consumer<HeadlessRunEvent> liveSink = activeEventsRef.get();
+                                String sid = activeSessionRef.get();
+                                if (liveSink != null) {
+                                    followUpInputs.offer(text);
+                                    emitControlReply(liveSink, sid, frame, true,
+                                            "Queued for the next turn", null);
+                                } else {
+                                    queue.offer(new WorkerFrame(text, "", sid,
+                                            baseOpts.timeoutMs(), false, null, false));
+                                }
+                            }
+                            continue;
+                        }
+                        if ("process_list".equalsIgnoreCase(action)
+                                || "process_output".equalsIgnoreCase(action)
+                                || "process_kill".equalsIgnoreCase(action)) {
+                            Consumer<HeadlessRunEvent> liveSink = activeEventsRef.get();
+                            String sid = activeSessionRef.get();
+                            if (liveSink != null) {
+                                handlePassthroughProcessControl(liveSink, sid, cwd, frame);
+                            }
+                            continue;
                         }
                         if ("turn".equalsIgnoreCase(action) || (action.isEmpty() && frame.has("rawInput"))) {
                             String rawInput = frame.path("rawInput").asText("");
@@ -277,7 +314,8 @@ public final class HeadlessPassthroughRunner {
                         webInput,
                         baseOpts.sessionStateStore());
 
-                executeTurn(turnOpts, cwd, config, framework, runnerRef, boundNativeId, true, out, err);
+                executeTurn(turnOpts, cwd, config, framework, runnerRef, boundNativeId, true,
+                        followUpInputs, activeEventsRef, activeSessionRef, out, err);
                 runner = runnerRef[0];
                 hasRanTurn = true;
                 if (!req.configQuery) {
@@ -339,7 +377,8 @@ public final class HeadlessPassthroughRunner {
                 if (active != null) active.cancelHeadless();
             }, "native-headless-shutdown");
             Runtime.getRuntime().addShutdownHook(shutdown);
-            return executeTurn(opts, cwd, config, framework, runnerRef, new String[]{null}, false, out, err);
+            return executeTurn(opts, cwd, config, framework, runnerRef, new String[]{null}, false,
+                    null, null, null, out, err);
         } catch (Exception e) {
             int exit = e instanceof NativeFailure nativeFailure ? nativeFailure.exit : 1;
             AtomicLong sequence = new AtomicLong();
@@ -367,6 +406,9 @@ public final class HeadlessPassthroughRunner {
     private HeadlessAgentRunner.Result executeTurn(HeadlessAgentRunner.Options opts, Path cwd, ChatConfig config,
                                                    String framework, SubprocessAgentRunner[] runnerRef,
                                                    String[] boundNativeId, boolean persistentWorker,
+                                                   BlockingQueue<String> followUpInputs,
+                                                   AtomicReference<Consumer<HeadlessRunEvent>> activeEventsRef,
+                                                   AtomicReference<String> activeSessionRef,
                                                    PrintStream out, PrintStream err) {
         AtomicLong sequence = new AtomicLong();
         Consumer<HeadlessRunEvent> events = event -> {
@@ -381,11 +423,13 @@ public final class HeadlessPassthroughRunner {
         };
         ChatHistory history = null;
         ChatTitleGenerator titleGeneration = null;
+        ScheduledExecutorService activityHeartbeat = null;
         StringBuilder answer = new StringBuilder();
         try {
             WebCommandResolver.Resolution command = resolveCommand(opts, config, cwd, modelDiscovery, nativeSessions);
             events.accept(HeadlessRunEvent.started(opts.sessionId(), config.getModel(), cwd.toString(),
-                    Map.of("mode", "passthrough", "framework", framework, "web_controls", "unsupported",
+                    Map.of("mode", "passthrough", "framework", framework,
+                            "web_controls", persistentWorker ? "supported" : "unsupported",
                             "cancellation", persistentWorker ? "cooperative" : "process-tree-kill")));
             if (command != null && command.isCommandOutcome()) {
                 events.accept(HeadlessRunEvent.commandOutcome(opts.sessionId(), command));
@@ -433,7 +477,9 @@ public final class HeadlessPassthroughRunner {
                 runner.setOutputConsumer(err::println);
                 runner.setExactResumeRequired(true);
                 runner.setLaunchOverrides(config.getModel(), config.getThinking());
-                runner.setExtraEnvironment(Map.of("KOMPILE_TOOL_SESSION_ID", opts.sessionId()));
+                runner.setExtraEnvironment(Map.of(
+                        "KOMPILE_TOOL_SESSION_ID", opts.sessionId(),
+                        "KOMPILE_TRANSCRIPT_UUID", opts.sessionId()));
                 runner.injectMcpTools();
                 runnerRef[0] = runner;
             }
@@ -481,17 +527,38 @@ public final class HeadlessPassthroughRunner {
             if (history.getTranscriptFile() != null) usage.enableUsageJournal(TokenUsageJournal.pathFor(
                     history.getTranscriptFile().getParent(), opts.sessionId()), opts.workingDirectory());
             long[] toolCount = {0};
-            record PendingTool(String id, String name, String input, StringBuilder output, long startedAt,
-                               ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usage) { }
+            final class PendingTool {
+                final String id;
+                final String nativeCallId;
+                String name;
+                String input;
+                final StringBuilder output = new StringBuilder();
+                final long startedAt;
+                final ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usage;
+
+                PendingTool(String id, String nativeCallId, String name, String input, long startedAt,
+                            ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usage) {
+                    this.id = id;
+                    this.nativeCallId = nativeCallId == null ? "" : nativeCallId;
+                    this.name = name == null || name.isBlank() ? "tool" : name;
+                    this.input = input == null ? "" : input;
+                    this.startedAt = startedAt;
+                    this.usage = usage;
+                }
+            }
+            Map<String, PendingTool> pendingByCallId = new HashMap<>();
             Map<String, ArrayDeque<PendingTool>> pendingTools = new HashMap<>();
             PendingTool[] activeTool = {null};
             StringBuilder turnThinking = new StringBuilder();
             boolean[] thinkingBoundary = {false};
+            String frameworkLabel = frameworkDisplayName(pinnedFramework);
             Consumer<PassthroughStreamParser.PassthroughEvent> passthroughConsumer = event -> {
                 if (event instanceof PassthroughStreamParser.SessionInit init) {
                     boundNativeId[0] = init.sessionId();
                     try { saveNativeId(opts.sessionId(), cwd, pinnedFramework, init.sessionId()); }
                     catch (IOException e) { throw new IllegalStateException("Cannot persist native session id", e); }
+                    events.accept(HeadlessRunEvent.status(opts.sessionId(), "thinking",
+                            frameworkLabel + " is working…", config.getModel(), "", 0L));
                 } else if (event instanceof PassthroughStreamParser.TextChunk text) {
                     if (answer.length() + text.text().length() > 8_388_608)
                         throw new IllegalStateException("Native answer exceeds 8 MiB");
@@ -514,49 +581,86 @@ public final class HeadlessPassthroughRunner {
                             : ai.kompile.cli.main.chat.ToolUsageAccounting.shared().begin(opts.sessionId(), use.name(),
                                     pinnedFramework, "headless-passthrough",
                                     ai.kompile.cli.main.chat.ToolUsageAccounting.parseArgumentsNode(use.input()), id);
-                    PendingTool call = new PendingTool(id, use.name(), use.input(), new StringBuilder(),
+                    PendingTool call = new PendingTool(id, use.callId(), use.name(), use.input(),
                             System.nanoTime(), usageInv);
-                    pendingTools.computeIfAbsent(use.name(), name -> new ArrayDeque<>()).addLast(call);
+                    if (!call.nativeCallId.isEmpty()) pendingByCallId.put(call.nativeCallId, call);
+                    pendingTools.computeIfAbsent(call.name, name -> new ArrayDeque<>()).addLast(call);
                     activeTool[0] = call;
-                    events.accept(HeadlessRunEvent.toolStarted(opts.sessionId(), id, use.name(), use.input(),
-                            nativeToolDetail(use.name(), use.input(), "", false, -1)));
+                    events.accept(HeadlessRunEvent.toolStarted(opts.sessionId(), id, call.name, call.input,
+                            nativeToolDetail(call.name, call.input, "", false, -1)));
+                    emitPassthroughActivity(events, opts.sessionId(), cwd, true, persistentWorker);
+                } else if (event instanceof PassthroughStreamParser.ToolUpdate update) {
+                    PendingTool call = update.callId() != null && !update.callId().isBlank()
+                            ? pendingByCallId.get(update.callId()) : activeTool[0];
+                    if (call == null) call = activeTool[0];
+                    if (call != null) {
+                        if (update.name() != null && !update.name().isBlank() && !update.name().equals(call.name)) {
+                            var oldQueue = pendingTools.get(call.name);
+                            if (oldQueue != null) oldQueue.remove(call);
+                            call.name = update.name();
+                            pendingTools.computeIfAbsent(call.name, name -> new ArrayDeque<>()).addLast(call);
+                        }
+                        if (update.input() != null && !update.input().isBlank()) {
+                            call.input = update.input();
+                        }
+                        events.accept(HeadlessRunEvent.toolStarted(opts.sessionId(), call.id, call.name, call.input,
+                                nativeToolDetail(call.name, call.input, call.output.toString(), false, -1)));
+                    }
                 } else if (event instanceof PassthroughStreamParser.ToolOutput output) {
-                    PendingTool call = activeTool[0];
+                    PendingTool call = output.callId() != null && !output.callId().isBlank()
+                            ? pendingByCallId.get(output.callId()) : activeTool[0];
+                    if (call == null) call = activeTool[0];
                     if (call != null && output.output() != null && !output.output().isEmpty()) {
-                        // Pi sends cumulative snapshots; Codex sends deltas. Keep only a bounded preview.
-                        if ("pi".equals(pinnedFramework)) call.output().setLength(0);
-                        int remaining = 65_536 - call.output().length();
-                        call.output().append(output.output(), 0, Math.min(remaining, output.output().length()));
-                        events.accept(HeadlessRunEvent.toolOutput(opts.sessionId(), call.id(), call.name(),
-                                nativeToolDetail(call.name(), call.input(), call.output().toString(), false, -1)));
+                        // Pi and agy ACP send cumulative snapshots; Codex sends deltas. Keep a bounded preview.
+                        String chunk = output.output();
+                        if ("pi".equals(pinnedFramework)
+                                || ("agy".equals(pinnedFramework) && (call.output.isEmpty() || chunk.startsWith(call.output.toString())))) {
+                            call.output.setLength(0);
+                        }
+                        int remaining = 65_536 - call.output.length();
+                        if (remaining > 0) {
+                            call.output.append(chunk, 0, Math.min(remaining, chunk.length()));
+                        }
+                        events.accept(HeadlessRunEvent.toolOutput(opts.sessionId(), call.id, call.name,
+                                nativeToolDetail(call.name, call.input, call.output.toString(), false, -1)));
                     }
                 } else if (event instanceof PassthroughStreamParser.ToolComplete done) {
-                    var pending = pendingTools.get(done.name());
-                    PendingTool call = pending == null ? null : pending.pollFirst();
+                    PendingTool call = done.callId() != null && !done.callId().isBlank()
+                            ? pendingByCallId.remove(done.callId()) : null;
+                    if (call != null) {
+                        var byName = pendingTools.get(call.name);
+                        if (byName != null) byName.remove(call);
+                    } else {
+                        var pending = pendingTools.get(done.name());
+                        call = pending == null ? null : pending.pollFirst();
+                        if (call != null && !call.nativeCallId.isEmpty()) {
+                            pendingByCallId.remove(call.nativeCallId);
+                        }
+                    }
                     String output = done.output() == null ? "" : done.output();
-                    if (call != null && !call.output().isEmpty()) {
-                        String live = call.output().toString();
+                    if (call != null && !call.output.isEmpty()) {
+                        String live = call.output.toString();
                         // Both adapters emit only the unstreamed suffix at completion.
                         if ("pi".equals(pinnedFramework) || "codex".equals(pinnedFramework)) output = live + output;
                         else if (output.isEmpty() || live.contains(output)) output = live;
                         else if (!output.contains(live)) output = live + output;
                     }
-                    long duration = call == null ? 0 : Math.max(0, (System.nanoTime() - call.startedAt()) / 1_000_000);
+                    long duration = call == null ? 0 : Math.max(0, (System.nanoTime() - call.startedAt) / 1_000_000);
                     boolean failed = done.error() || done.exitCode() > 0;
                     String toolName = done.name() != null && !done.name().isBlank()
-                            ? done.name() : (call == null ? "tool" : call.name());
-                    String inputStr = call == null ? "" : call.input();
+                            ? done.name() : (call == null ? "tool" : call.name);
+                    String inputStr = call == null ? "" : call.input;
                     usage.recordToolCall(toolName, failed, duration);
                     ai.kompile.cli.main.chat.tools.ToolResult observedResult = failed
                             ? ai.kompile.cli.main.chat.tools.ToolResult.error(output)
                             : ai.kompile.cli.main.chat.tools.ToolResult.success(toolName, output);
-                    String invId = call != null && call.usage() != null ? call.usage().invocationId() : null;
+                    String invId = call != null && call.usage != null ? call.usage.invocationId() : null;
                     ai.kompile.cli.main.chat.ToolCallIndex.getInstance().recordWithDetails(
                             opts.sessionId(), toolName, inputStr, pinnedFramework, "headless-passthrough",
-                            failed, duration, cwd.toString(), call == null ? null : call.id(),
+                            failed, duration, cwd.toString(), call == null ? null : call.id,
                             observedResult, observedResult, invId);
-                    if (call != null && call.usage() != null) {
-                        var finalized = call.usage().finish(observedResult, observedResult,
+                    if (call != null && call.usage != null) {
+                        var finalized = call.usage.finish(observedResult, observedResult,
                                 ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED);
                         if (finalized != null && finalized.payloadMeasurement() != null
                                 && finalized.payloadMeasurement().isMeasured()) {
@@ -565,10 +669,11 @@ public final class HeadlessPassthroughRunner {
                             usage.recordToolPayloadTokens(0, false);
                         }
                     }
-                    events.accept(HeadlessRunEvent.toolCompleted(opts.sessionId(), call == null ? "" : call.id(), done.name(),
-                            call == null ? "" : call.input(), !failed, duration,
-                            nativeToolDetail(done.name(), call == null ? "" : call.input(), output, failed, done.exitCode())));
+                    events.accept(HeadlessRunEvent.toolCompleted(opts.sessionId(), call == null ? "" : call.id, toolName,
+                            inputStr, !failed, duration,
+                            nativeToolDetail(toolName, inputStr, output, failed, done.exitCode())));
                     if (call == activeTool[0]) activeTool[0] = null;
+                    emitPassthroughActivity(events, opts.sessionId(), cwd, true, persistentWorker);
                 } else if (event instanceof PassthroughStreamParser.TokenUsage reported) {
                     usage.recordTokenUsage(reported.inputTokens(), reported.outputTokens(),
                             reported.cacheReadTokens(), reported.cacheCreationTokens());
@@ -597,6 +702,20 @@ public final class HeadlessPassthroughRunner {
                     events.accept(HeadlessRunEvent.stats(opts.sessionId(), stats.toString()));
                 }
             };
+            if (activeSessionRef != null) activeSessionRef.set(opts.sessionId());
+            if (activeEventsRef != null) activeEventsRef.set(events);
+            events.accept(HeadlessRunEvent.status(opts.sessionId(), "connecting",
+                    "Starting " + frameworkLabel + "…", config.getModel(), "", 0L));
+            emitPassthroughActivity(events, opts.sessionId(), cwd, true, persistentWorker);
+            activityHeartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "passthrough-activity-heartbeat");
+                t.setDaemon(true);
+                return t;
+            });
+            activityHeartbeat.scheduleWithFixedDelay(
+                    () -> emitPassthroughActivity(events, opts.sessionId(), cwd, true, persistentWorker),
+                    1500L, 1500L, TimeUnit.MILLISECONDS);
+
             var result = runner.runHeadless(prompt, opts.timeoutMs(), passthroughConsumer);
             if (result.exitCode() != 0 && answer.isEmpty() && toolCount[0] == 0
                     && "agy".equals(framework) && nativeId != null
@@ -619,6 +738,42 @@ public final class HeadlessPassthroughRunner {
                 history.logAgentResponse(framework, answer.toString(),
                         recordedThinking.isEmpty() ? null : recordedThinking, 0);
             }
+            // Drain any follow-up user messages queued live during the persistent worker turn.
+            while (result.exitCode() == 0 && persistentWorker && followUpInputs != null) {
+                String queuedText = followUpInputs.poll();
+                if (queuedText == null) break;
+                ObjectNode turnDone = JsonUtils.standardMapper().createObjectNode();
+                turnDone.put("text", answer.toString());
+                turnDone.put("tools", toolCount[0]);
+                events.accept(new HeadlessRunEvent(0, HeadlessRunEvent.Type.TURN_COMPLETE, opts.sessionId(),
+                        "", "", "", "", true, 0, 0, "", Map.of(), turnDone));
+                ObjectNode nextStart = JsonUtils.standardMapper().createObjectNode();
+                nextStart.put("message", queuedText);
+                nextStart.put("source", "queued");
+                events.accept(new HeadlessRunEvent(0, HeadlessRunEvent.Type.TURN_STARTED, opts.sessionId(),
+                        "", "", "", "", true, 0, 0, "", Map.of(), nextStart));
+                answer.setLength(0);
+                turnThinking.setLength(0);
+                thinkingBoundary[0] = false;
+                pendingByCallId.clear();
+                pendingTools.clear();
+                activeTool[0] = null;
+                history.logUserMessage(queuedText);
+                events.accept(HeadlessRunEvent.status(opts.sessionId(), "thinking",
+                        frameworkLabel + " is working…", config.getModel(), "", 0L));
+                result = runner.runHeadless(queuedText, opts.timeoutMs(), passthroughConsumer);
+                String followThinking = turnThinking.toString().trim();
+                if (!answer.isEmpty() || !followThinking.isEmpty()) {
+                    history.logAgentResponse(framework, answer.toString(),
+                            followThinking.isEmpty() ? null : followThinking, 0);
+                }
+            }
+            if (activeEventsRef != null) activeEventsRef.set(null);
+            if (activityHeartbeat != null) {
+                activityHeartbeat.shutdownNow();
+                activityHeartbeat = null;
+            }
+            emitPassthroughActivity(events, opts.sessionId(), cwd, false, false);
             if (result.exitCode() != 0) throw new NativeFailure(result.exitCode(), result.error());
             if (result.nativeSessionId() == null || result.nativeSessionId().isBlank())
                 throw new IllegalStateException("Native adapter returned no session id; this session cannot be resumed exactly");
@@ -630,14 +785,183 @@ public final class HeadlessPassthroughRunner {
             writeAnswer(opts, out, answer.toString());
             return new HeadlessAgentRunner.Result(0, answer.toString(), opts.sessionId());
         } catch (Exception e) {
+            if (activeEventsRef != null) activeEventsRef.set(null);
+            if (activityHeartbeat != null) {
+                activityHeartbeat.shutdownNow();
+                activityHeartbeat = null;
+            }
+            emitPassthroughActivity(events, opts.sessionId(), cwd, false, false);
             int exit = e instanceof NativeFailure nativeFailure ? nativeFailure.exit : 1;
             events.accept(HeadlessRunEvent.failed(opts.sessionId(), e.getMessage(), exit));
             if (opts.outputMode() != HeadlessAgentRunner.OutputMode.JSON) err.println(e.getMessage());
             return new HeadlessAgentRunner.Result(exit, answer.toString(), opts.sessionId());
         } finally {
+            if (activeEventsRef != null) activeEventsRef.set(null);
+            if (activityHeartbeat != null) activityHeartbeat.shutdownNow();
             if (titleGeneration != null) titleGeneration.close();
             if (history != null) history.close();
         }
+    }
+
+    private static String frameworkDisplayName(String framework) {
+        if (framework == null || framework.isBlank()) return "Agent";
+        return switch (framework.toLowerCase(Locale.ROOT)) {
+            case "agy", "antigravity" -> "Antigravity";
+            case "claude" -> "Claude Code";
+            case "codex" -> "Codex";
+            case "opencode" -> "OpenCode";
+            case "gemini" -> "Gemini CLI";
+            case "pi" -> "Pi";
+            default -> framework;
+        };
+    }
+
+    private static void emitControlReply(Consumer<HeadlessRunEvent> events, String sessionId,
+                                         JsonNode frame, boolean ok, String message, JsonNode extra) {
+        if (events == null) return;
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+        data.put("requestId", frame == null ? "" : frame.path("requestId").asText(""));
+        data.put("action", frame == null ? "" : frame.path("action").asText(""));
+        data.put("ok", ok);
+        data.put("message", message == null ? "" : message);
+        if (extra != null && extra.isObject()) {
+            extra.fields().forEachRemaining(e -> data.set(e.getKey(), e.getValue()));
+        }
+        events.accept(new HeadlessRunEvent(0, HeadlessRunEvent.Type.CONTROL, sessionId,
+                "", "", "", "", ok, 0, 0, "", Map.of(), data));
+    }
+
+    private static void handlePassthroughProcessControl(Consumer<HeadlessRunEvent> events, String sessionId,
+                                                        Path cwd, JsonNode frame) {
+        String action = frame.path("action").asText("");
+        String targetId = frame.path("targetId").asText("");
+        List<ObjectNode> processes = readSessionProcessSnapshots(sessionId, cwd);
+        if ("process_list".equalsIgnoreCase(action)) {
+            emitPassthroughActivity(events, sessionId, cwd, true, true);
+            emitControlReply(events, sessionId, frame, true,
+                    processes.size() + " process(es)", null);
+            return;
+        }
+        ObjectNode match = processes.stream()
+                .filter(p -> targetId.equals(p.path("id").asText("")))
+                .findFirst().orElse(null);
+        if (match == null) {
+            emitControlReply(events, sessionId, frame, false, "Process not found: " + targetId, null);
+            return;
+        }
+        if ("process_output".equalsIgnoreCase(action)) {
+            ObjectNode extra = JsonUtils.standardMapper().createObjectNode();
+            extra.put("targetId", targetId);
+            extra.put("output", match.path("output").asText(""));
+            emitControlReply(events, sessionId, frame, true, "Loaded output for " + targetId, extra);
+            return;
+        }
+        if ("process_kill".equalsIgnoreCase(action)) {
+            long pid = match.path("pid").asLong(-1L);
+            boolean killed = false;
+            if (pid > 0) {
+                var handle = ProcessHandle.of(pid);
+                if (handle.isPresent() && handle.get().isAlive()) {
+                    handle.get().descendants().forEach(ProcessHandle::destroyForcibly);
+                    killed = handle.get().destroyForcibly();
+                }
+            }
+            emitPassthroughActivity(events, sessionId, cwd, true, true);
+            emitControlReply(events, sessionId, frame, killed,
+                    killed ? "Killed process " + targetId : "Process " + targetId + " is no longer running", null);
+        }
+    }
+
+    static void emitPassthroughActivity(Consumer<HeadlessRunEvent> events, String sessionId,
+                                        Path cwd, boolean turnActive, boolean controlsOpen) {
+        if (events == null || sessionId == null || sessionId.isBlank()) return;
+        try {
+            ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+            data.put("backgroundable", false);
+            data.put("turnActive", turnActive);
+            data.put("controlsOpen", controlsOpen);
+            ArrayNode processes = data.putArray("processes");
+            for (ObjectNode proc : readSessionProcessSnapshots(sessionId, cwd)) {
+                processes.add(proc);
+            }
+            data.putArray("tasks");
+            data.putArray("subagents");
+            events.accept(new HeadlessRunEvent(0, HeadlessRunEvent.Type.ACTIVITY, sessionId,
+                    "", "", "", "", true, 0, 0, "", Map.of(), data));
+        } catch (RuntimeException ignored) {
+            // Live activity snapshots are advisory and must never break a turn.
+        }
+    }
+
+    private static List<ObjectNode> readSessionProcessSnapshots(String sessionId, Path cwd) {
+        List<ObjectNode> result = new ArrayList<>();
+        if (sessionId == null || !BackgroundProcessManager.isSafeSessionId(sessionId)) return result;
+        Path outputDir = BackgroundProcessManager.locateOutputRoot(cwd)
+                .resolve("process-output").resolve(sessionId);
+        Path historyFile = outputDir.resolve("processes.json");
+        if (!Files.isRegularFile(historyFile)) return result;
+        try {
+            JsonNode records = JsonUtils.standardMapper().readTree(Files.readString(historyFile)).path("processes");
+            if (!records.isArray()) return result;
+            List<JsonNode> all = new ArrayList<>();
+            records.forEach(all::add);
+            int start = Math.max(0, all.size() - 12);
+            for (int i = start; i < all.size(); i++) {
+                JsonNode rec = all.get(i);
+                String id = rec.path("id").asText("");
+                if (id.isBlank()) continue;
+                String state = rec.path("state").asText("RUNNING");
+                long pid = rec.path("pid").asLong(-1L);
+                String osStartRaw = rec.path("osStart").asText("");
+                if ("RUNNING".equals(state) && pid > 0) {
+                    boolean alive = false;
+                    try {
+                        Instant osStart = osStartRaw.isBlank() ? null : Instant.parse(osStartRaw);
+                        alive = osStart != null
+                                ? BackgroundProcessManager.isProcessAlive(pid, osStart)
+                                : ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+                    } catch (Exception ignored) {
+                        alive = ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+                    }
+                    if (!alive) state = "COMPLETED";
+                }
+                ObjectNode item = JsonUtils.standardMapper().createObjectNode();
+                item.put("id", id);
+                item.put("description", rec.path("description").asText(rec.path("command").asText("")));
+                item.put("command", rec.path("command").asText(""));
+                item.put("state", state);
+                item.put("kind", "command");
+                item.put("killable", "RUNNING".equals(state) && pid > 0);
+                if (pid > 0) item.put("pid", pid);
+                String startTime = rec.path("startTime").asText("");
+                if (!startTime.isBlank()) {
+                    item.put("startedAt", startTime);
+                    try {
+                        Instant started = Instant.parse(startTime);
+                        String endTime = rec.path("endTime").asText("");
+                        Instant ended = endTime.isBlank() ? Instant.now() : Instant.parse(endTime);
+                        item.put("durationMs", Math.max(0L, Duration.between(started, ended).toMillis()));
+                    } catch (Exception ignored) { }
+                }
+                String endTime = rec.path("endTime").asText("");
+                if (!endTime.isBlank()) item.put("endedAt", endTime);
+                if (rec.has("exitCode") && rec.get("exitCode").isInt()) {
+                    item.put("exitCode", rec.get("exitCode").intValue());
+                }
+                Path logFile = outputDir.resolve(id + ".log");
+                if (Files.isRegularFile(logFile)) {
+                    item.put("logFile", logFile.toString());
+                    String tail = BackgroundProcessManager.readOutputFile(logFile, 40);
+                    if (tail != null && !tail.isBlank()) {
+                        item.put("output", tail.length() > 4000 ? tail.substring(tail.length() - 4000) : tail);
+                    }
+                }
+                result.add(item);
+            }
+        } catch (Exception ignored) {
+            // Unreadable history file during concurrent atomic swap: next heartbeat retries.
+        }
+        return result;
     }
 
     /** Native tools use the same printable, bounded row/body as in-process CLI tools. */

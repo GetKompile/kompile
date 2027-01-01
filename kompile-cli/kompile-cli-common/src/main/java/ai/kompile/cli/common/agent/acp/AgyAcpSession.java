@@ -221,6 +221,7 @@ public final class AgyAcpSession implements AutoCloseable {
     private final StringBuilder turnText = new StringBuilder();
     private final Map<String, String> toolNames = new ConcurrentHashMap<>();
     private final Map<String, String> toolInputs = new ConcurrentHashMap<>();
+    private final Map<String, String> toolOutputs = new ConcurrentHashMap<>();
     private final Set<String> announcedTools = ConcurrentHashMap.newKeySet();
     private final Set<String> settledTools = ConcurrentHashMap.newKeySet();
     private final Map<String, ContextUsage> sessionContextUsage = new ConcurrentHashMap<>();
@@ -550,6 +551,7 @@ public final class AgyAcpSession implements AutoCloseable {
         }
         toolNames.clear();
         toolInputs.clear();
+        toolOutputs.clear();
         announcedTools.clear();
         settledTools.clear();
         listenerFailure = null;
@@ -1232,6 +1234,14 @@ public final class AgyAcpSession implements AutoCloseable {
                 || "denied".equals(status) || "rejected".equals(status);
         if ((completed || failed) && settledTools.add(id)) {
             emit(new AcpEvent.ToolFinished(id, name, toolOutput(update), failed));
+        } else if (!completed && !failed && !settledTools.contains(id)) {
+            String partial = toolOutput(update);
+            if (!partial.isEmpty()) {
+                String previous = toolOutputs.put(id, partial);
+                if (!partial.equals(previous)) {
+                    emit(new AcpEvent.ToolOutput(id, name, partial));
+                }
+            }
         }
     }
 

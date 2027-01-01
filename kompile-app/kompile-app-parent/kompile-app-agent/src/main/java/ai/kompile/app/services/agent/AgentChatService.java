@@ -1519,8 +1519,33 @@ public class AgentChatService {
                             fullResponse.append(text.text());
                             diagnosticService.outputReceived(processId, text.text());
                             sendEvent(emitter, "chunk", text.text());
+                        } else if (event instanceof AcpEvent.Thought thought) {
+                            sendEvent(emitter, "thinking", thought.text());
                         } else if (event instanceof AcpEvent.ToolStarted tool) {
-                            sendEvent(emitter, "tool_use", Map.of("toolName", tool.name(), "input", tool.input()));
+                            sendEvent(emitter, "tool_use", Map.of(
+                                    "callId", tool.toolCallId(),
+                                    "toolName", tool.name(),
+                                    "input", tool.input(),
+                                    "status", "started"));
+                        } else if (event instanceof AcpEvent.ToolUpdated tool) {
+                            sendEvent(emitter, "tool_use", Map.of(
+                                    "callId", tool.toolCallId(),
+                                    "toolName", tool.name(),
+                                    "input", tool.input(),
+                                    "status", "started"));
+                        } else if (event instanceof AcpEvent.ToolOutput output) {
+                            sendEvent(emitter, "tool_output", Map.of(
+                                    "callId", output.toolCallId(),
+                                    "toolName", output.name(),
+                                    "output", output.output(),
+                                    "status", "started"));
+                        } else if (event instanceof AcpEvent.ToolFinished tool) {
+                            sendEvent(emitter, "tool_result", Map.of(
+                                    "callId", tool.toolCallId(),
+                                    "toolName", tool.name(),
+                                    "output", tool.output(),
+                                    "ok", !tool.failed(),
+                                    "status", "completed"));
                         } else if (event instanceof AcpEvent.TurnUsage usage) {
                             sendEvent(emitter, "stats", AgentSubprocessExecutor.acpTurnStats(usage, agent.getModelName()));
                         }

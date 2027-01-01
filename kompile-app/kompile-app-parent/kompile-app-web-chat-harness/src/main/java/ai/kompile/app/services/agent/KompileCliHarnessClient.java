@@ -133,8 +133,11 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private final Map<String, CompletableFuture<JsonNode>> insightProbes = new ConcurrentHashMap<>();
     /** Idle TTL for warm persistent passthrough workers (default 30 min). */
     private static final long DEFAULT_PASSTHROUGH_WORKER_IDLE_MS = TimeUnit.MINUTES.toMillis(30);
+    /** Max time to wait for a newly spawned persistent passthrough worker to emit {@code worker_ready}. */
+    static final long DEFAULT_PASSTHROUGH_WORKER_READY_TIMEOUT_MS = 15_000L;
     private static final int MAX_WORKER_READY_PREFIX_LINES = 64;
 
+    private volatile long passthroughWorkerReadyTimeoutMs = DEFAULT_PASSTHROUGH_WORKER_READY_TIMEOUT_MS;
     private final Map<String, PersistentPassthroughWorker> passthroughWorkers = new ConcurrentHashMap<>();
     private volatile boolean closed;
 
@@ -424,12 +427,9 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             if (existing.terminal.get() || existing.cancelled.get()) {
                 return false;
             }
-            if (existing.controlReady && existing.process != null) {
+            if (existing.controlReady && (existing.persistentWorker != null || existing.process != null)) {
                 try {
-                    var stdin = existing.process.getOutputStream();
-                    stdin.write(bytes);
-                    stdin.write('\n');
-                    stdin.flush();
+                    writeRunControlFrameLocked(existing, frame, bytes);
                 } catch (IOException failure) {
                     existing.controlReady = false;
                     return false;
@@ -466,21 +466,30 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private void flushPendingExternalControls(ActiveRun run) {
         synchronized (run) {
             while (run.controlReady && !run.terminal.get() && !run.cancelled.get()
-                    && run.process != null && !run.pendingExternalControls.isEmpty()) {
+                    && (run.persistentWorker != null || run.process != null)
+                    && !run.pendingExternalControls.isEmpty()) {
                 JsonNode frame = run.pendingExternalControls.pollFirst();
                 if (frame == null) break;
                 try {
-                    byte[] bytes = mapper.writeValueAsBytes(frame);
-                    var stdin = run.process.getOutputStream();
-                    stdin.write(bytes);
-                    stdin.write('\n');
-                    stdin.flush();
+                    writeRunControlFrameLocked(run, frame, mapper.writeValueAsBytes(frame));
                 } catch (IOException failure) {
                     run.controlReady = false;
                     break;
                 }
             }
         }
+    }
+
+    private void writeRunControlFrameLocked(ActiveRun run, JsonNode frame, byte[] serialized) throws IOException {
+        PersistentPassthroughWorker worker = run.persistentWorker;
+        if (worker != null) {
+            worker.writeFrame(mapper, frame);
+            return;
+        }
+        var stdin = run.process.getOutputStream();
+        stdin.write(serialized);
+        stdin.write('\n');
+        stdin.flush();
     }
 
     private String formatOutboundLiveMessage(
@@ -576,15 +585,13 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         ActiveRun run = activeRuns.get(runId);
         if (run == null) return Map.of("accepted", false, "requestId", requestId, "message", "Run is no longer active");
         synchronized (run) {
-            if (!run.controlReady || run.terminal.get() || run.cancelled.get() || run.process == null)
+            if (!run.controlReady || run.terminal.get() || run.cancelled.get()
+                    || (run.persistentWorker == null && run.process == null))
                 return Map.of("accepted", false, "requestId", requestId, "message", "Live controls are not ready");
             try {
                 byte[] bytes = mapper.writeValueAsBytes(frame);
                 if (bytes.length > 65_536) throw new IllegalArgumentException("Control frame exceeds byte limit");
-                var stdin = run.process.getOutputStream();
-                stdin.write(bytes);
-                stdin.write('\n');
-                stdin.flush();
+                writeRunControlFrameLocked(run, frame, bytes);
                 return Map.of("accepted", true, "requestId", requestId, "message", "Sent; awaiting harness acknowledgement");
             } catch (IOException failure) {
                 run.controlReady = false;
@@ -2358,27 +2365,56 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         }
     }
 
+    void setPassthroughWorkerReadyTimeoutMs(long timeoutMs) {
+        this.passthroughWorkerReadyTimeoutMs = Math.max(50L, timeoutMs);
+    }
+
     private boolean awaitPassthroughWorkerReady(PersistentPassthroughWorker worker) {
-        try {
-            int prefixLines = 0;
-            String line;
-            while ((line = worker.stdout.readLine()) != null) {
-                if (line.isBlank()) continue;
-                JsonNode node;
-                try {
-                    node = mapper.readTree(line);
-                } catch (Exception nonJson) {
-                    if (++prefixLines > MAX_WORKER_READY_PREFIX_LINES) return false;
-                    continue;
+        CompletableFuture<Boolean> ready = new CompletableFuture<>();
+        Thread reader = new Thread(() -> {
+            try {
+                int prefixLines = 0;
+                String line;
+                while ((line = worker.stdout.readLine()) != null) {
+                    if (line.isBlank()) continue;
+                    JsonNode node;
+                    try {
+                        node = mapper.readTree(line);
+                    } catch (Exception nonJson) {
+                        if (++prefixLines > MAX_WORKER_READY_PREFIX_LINES) {
+                            ready.complete(false);
+                            return;
+                        }
+                        continue;
+                    }
+                    if ("worker_ready".equals(node.path("type").asText(""))) {
+                        ready.complete(true);
+                        return;
+                    }
+                    // Older CLI binaries or unexpected startup errors will not emit worker_ready.
+                    ready.complete(false);
+                    return;
                 }
-                if ("worker_ready".equals(node.path("type").asText(""))) {
-                    return true;
-                }
-                // Older CLI binaries or unexpected startup errors will not emit worker_ready.
-                return false;
+                ready.complete(false);
+            } catch (IOException e) {
+                ready.complete(false);
             }
+        }, "web-passthrough-worker-ready-" + shortId(worker.sessionId));
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            return Boolean.TRUE.equals(ready.get(passthroughWorkerReadyTimeoutMs, TimeUnit.MILLISECONDS));
+        } catch (java.util.concurrent.TimeoutException timedOut) {
+            log.warn("Persistent agy passthrough worker for {} did not emit worker_ready within {}ms; falling back",
+                    worker.sessionId, passthroughWorkerReadyTimeoutMs);
+            worker.close(mapper);
             return false;
-        } catch (IOException e) {
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            worker.close(mapper);
+            return false;
+        } catch (Exception failure) {
+            worker.close(mapper);
             return false;
         }
     }
@@ -2471,7 +2507,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                             worker.sessionId);
                     evictPassthroughWorker(worker.sessionId, worker);
                 }
-            }, 10, TimeUnit.SECONDS);
+            }, 2, TimeUnit.SECONDS);
         } catch (RejectedExecutionException ignored) { }
     }
 
@@ -2543,7 +2579,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             return !closed.get() && process != null && process.isAlive();
         }
 
-        synchronized void writeFrame(ObjectMapper mapper, ObjectNode frame) throws IOException {
+        synchronized void writeFrame(ObjectMapper mapper, JsonNode frame) throws IOException {
             byte[] bytes = mapper.writeValueAsBytes(frame);
             stdin.write(bytes);
             stdin.write('\n');

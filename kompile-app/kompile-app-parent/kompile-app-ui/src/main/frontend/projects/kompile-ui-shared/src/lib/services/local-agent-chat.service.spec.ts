@@ -972,6 +972,40 @@ describe('LocalAgentChatService harness transport', () => {
     expect(message.toolUses?.[0].detail).toEqual(completed);
   });
 
+  it('merges in-flight started tool_use updates into open cards without reopening completed ones', async () => {
+    const session = service.createSession('agy-live-tool-update');
+    const { emit, finish } = openRun(session, 'run tests');
+    emit('start', { processId: 'agy-run' });
+    emit('tool_use', { callId: 'tc-1', toolName: 'tool', input: '', status: 'started' });
+    emit('tool_use', { callId: 'tc-1', toolName: 'mcp_kompile_bash', input: '{"command":"mvn test"}', status: 'started' });
+    const liveDetail = { displayName: 'Bash', sections: [{ label: 'output', runs: [{ text: 'Running suite...' }] }] };
+    emit('tool_output', { callId: 'tc-1', toolName: 'mcp_kompile_bash', status: 'started', detail: liveDetail });
+    await settle();
+    const message = session.messages[1];
+    expect(message.toolUses?.length).toBe(1);
+    expect(message.toolUses?.[0]).toEqual(jasmine.objectContaining({
+      callId: 'tc-1',
+      tool: 'mcp_kompile_bash',
+      input: '{"command":"mvn test"}',
+      status: 'started',
+      detail: liveDetail
+    }));
+    const doneDetail = { displayName: 'Bash', sections: [{ label: 'output', runs: [{ text: 'BUILD SUCCESS' }] }] };
+    emit('tool_result', { callId: 'tc-1', toolName: 'mcp_kompile_bash', status: 'completed', ok: true, durationMs: 42, detail: doneDetail });
+    emit('tool_use', { callId: 'tc-1', toolName: 'tool', input: '', status: 'started' });
+    await settle();
+    expect(message.toolUses?.length).toBe(1);
+    expect(message.toolUses?.[0]).toEqual(jasmine.objectContaining({
+      callId: 'tc-1',
+      tool: 'mcp_kompile_bash',
+      status: 'completed',
+      ok: true,
+      durationMs: 42,
+      detail: doneDetail
+    }));
+    await finish('Done.');
+  });
+
   it('records harness tool calls where they ran and merges each completion into its call', async () => {
     const session = service.createSession('tools');
     let calls: ToolUseEvent[] = [];

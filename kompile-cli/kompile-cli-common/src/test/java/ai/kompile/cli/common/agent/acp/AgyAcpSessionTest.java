@@ -772,6 +772,23 @@ class AgyAcpSessionTest {
     }
 
     @Test
+    void inProgressToolCallUpdatesEmitLiveToolOutputBeforeCompletion() throws Exception {
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            assertEquals("S1", session.open(launch("a"), null));
+            List<AcpEvent> events = new CopyOnWriteArrayList<>();
+            AgyAcpSession.TurnResult result = session.prompt("STREAMING_TOOL_OUTPUT", events::add, () -> false, 10_000);
+            assertEquals("stream-ok", result.text());
+            assertEquals(List.of(
+                    new AcpEvent.ToolStarted("tc-stream", "tool", ""),
+                    new AcpEvent.ToolUpdated("tc-stream", "mcp_kompile_bash", "{\"command\":\"make\"}"),
+                    new AcpEvent.ToolOutput("tc-stream", "mcp_kompile_bash", "step 1\n"),
+                    new AcpEvent.ToolOutput("tc-stream", "mcp_kompile_bash", "step 1\nstep 2\n"),
+                    new AcpEvent.ToolFinished("tc-stream", "mcp_kompile_bash", "step 1\nstep 2\ndone\n", false),
+                    new AcpEvent.Text("stream-ok")), events.subList(0, 6));
+        }
+    }
+
+    @Test
     void attachedKompileMcpToolIsApprovedAndSettingsAllowedEvenWhenSkipPermissionsIsFalse() throws Exception {
         Path permLog = dir.resolve("perm-acp.log");
         Path permFake = dir.resolve("fake-perm-agy");

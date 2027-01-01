@@ -128,8 +128,10 @@ class ProcessManagerTest {
                 streamed.add(line);
                 firstLine.countDown();
             });
+            Path script = workDir.resolve("live-stream.sh");
+            Files.writeString(script, "echo live-first\nsleep 1\necho live-second\n");
             ObjectNode params = new ObjectMapper().createObjectNode();
-            params.put("command", "echo live-first; read -t 1; echo live-second");
+            params.put("command", "bash " + script.getFileName());
 
             CompletableFuture<ToolResult> execution = CompletableFuture.supplyAsync(() -> {
                 try {
@@ -538,6 +540,43 @@ class ProcessManagerTest {
             assertTrue(result.isAborted());
             assertFalse(Files.exists(marker),
                     "an already-cancelled context must not start the command");
+        }
+
+        @Test
+        void stdinIsClosedAtEofSoStdinReadingCommandsDoNotDeadlock() {
+            long start = System.currentTimeMillis();
+            ProcessManager.ProcessResult result = ProcessManager.execute(
+                    "cat; echo after-eof", workDir, 15_000, null);
+            long took = System.currentTimeMillis() - start;
+
+            assertTrue(result.isSuccess(), "cat should see immediate EOF and exit 0");
+            assertTrue(result.getOutput().contains("after-eof"), result.getOutput());
+            assertTrue(took < 5_000, "stdin EOF must prevent interactive read hang (took " + took + "ms)");
+        }
+
+        @Test
+        void shellCommandSelectsPlatformShellAndSkipsWindowsWslStubs() {
+            assertEquals(List.of("bash", "-c", "echo hi"),
+                    ProcessManager.shellCommand("echo hi", true, java.util.Map.of(), p -> false));
+
+            java.util.Map<String, String> winGitEnv = java.util.Map.of(
+                    "ProgramFiles", "C:\\Program Files",
+                    "COMSPEC", "C:\\Windows\\System32\\cmd.exe");
+            assertEquals(List.of("C:\\Program Files\\Git\\bin\\bash.exe", "-c", "echo hi"),
+                    ProcessManager.shellCommand("echo hi", false, winGitEnv,
+                            p -> p.toString().equalsIgnoreCase("C:\\Program Files\\Git\\bin\\bash.exe")));
+
+            // Windows PATH containing WSL stub under System32 and WindowsApps must be skipped -> fall back to COMSPEC.
+            java.util.Map<String, String> winWslOnlyEnv = java.util.Map.of(
+                    "PATH", "C:\\Windows\\System32;C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps",
+                    "COMSPEC", "C:\\Windows\\System32\\cmd.exe");
+            assertEquals(List.of("C:\\Windows\\System32\\cmd.exe", "/c", "echo hi"),
+                    ProcessManager.shellCommand("echo hi", false, winWslOnlyEnv,
+                            p -> p.toString().toLowerCase(java.util.Locale.ROOT).endsWith("\\bash.exe")));
+
+            // Fallback when neither Git Bash nor COMSPEC is set.
+            assertEquals(List.of("cmd.exe", "/c", "echo hi"),
+                    ProcessManager.shellCommand("echo hi", false, java.util.Map.of(), p -> false));
         }
     }
 }

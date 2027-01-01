@@ -22,6 +22,9 @@ public sealed interface AcpEvent {
     /** A running tool call reported updated name or arguments ({@code tool_call_update}). */
     record ToolUpdated(String toolCallId, String name, String input) implements AcpEvent {}
 
+    /** A running tool call reported intermediate streaming output ({@code tool_call_update}). */
+    record ToolOutput(String toolCallId, String name, String output) implements AcpEvent {}
+
     /** A tool call settled; {@code output} is what it returned, when the agent reports it. */
     record ToolFinished(String toolCallId, String name, String output, boolean failed) implements AcpEvent {}
 

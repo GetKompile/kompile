@@ -22,11 +22,17 @@ public final class AgyAcpEvents {
             return new PassthroughStreamParser.ThinkingChunk(thought.text());
         }
         if (event instanceof AcpEvent.ToolStarted tool) {
-            return new PassthroughStreamParser.ToolUse(tool.name(), tool.input());
+            return new PassthroughStreamParser.ToolUse(tool.toolCallId(), tool.name(), tool.input());
+        }
+        if (event instanceof AcpEvent.ToolUpdated tool) {
+            return new PassthroughStreamParser.ToolUpdate(tool.toolCallId(), tool.name(), tool.input());
+        }
+        if (event instanceof AcpEvent.ToolOutput output) {
+            return new PassthroughStreamParser.ToolOutput(output.toolCallId(), output.name(), output.output());
         }
         if (event instanceof AcpEvent.ToolFinished tool) {
-            return new PassthroughStreamParser.ToolComplete(tool.name(), tool.output(), tool.failed() ? 1 : 0,
-                    tool.failed());
+            return new PassthroughStreamParser.ToolComplete(tool.toolCallId(), tool.name(), tool.output(),
+                    tool.failed() ? 1 : 0, tool.failed());
         }
         if (event instanceof AcpEvent.TurnUsage usage) {
             return new PassthroughStreamParser.TurnComplete(usage.durationMs(), 0.0, 1, usage.inputTokens(),

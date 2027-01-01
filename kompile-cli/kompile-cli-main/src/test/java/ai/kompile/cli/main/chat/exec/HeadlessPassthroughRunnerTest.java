@@ -685,9 +685,9 @@ class HeadlessPassthroughRunnerTest {
 
         String session = UUID.randomUUID().toString();
         var inPipe = new java.io.PipedOutputStream();
-        var workerIn = new java.io.PipedInputStream(inPipe);
+        var workerIn = new java.io.PipedInputStream(inPipe, 65_536);
         var outPipe = new java.io.PipedOutputStream();
-        var workerOut = new java.io.PipedInputStream(outPipe);
+        var workerOut = new java.io.PipedInputStream(outPipe, 65_536);
         var errOut = new java.io.ByteArrayOutputStream();
 
         HeadlessAgentRunner.Options baseOpts = new HeadlessAgentRunner.Options(
@@ -823,9 +823,9 @@ class HeadlessPassthroughRunnerTest {
 
         String session = UUID.randomUUID().toString();
         var inPipe = new java.io.PipedOutputStream();
-        var workerIn = new java.io.PipedInputStream(inPipe);
+        var workerIn = new java.io.PipedInputStream(inPipe, 65_536);
         var outPipe = new java.io.PipedOutputStream();
-        var workerOut = new java.io.PipedInputStream(outPipe);
+        var workerOut = new java.io.PipedInputStream(outPipe, 65_536);
         var errOut = new java.io.ByteArrayOutputStream();
 
         HeadlessAgentRunner.Options baseOpts = new HeadlessAgentRunner.Options(
@@ -854,5 +854,134 @@ class HeadlessPassthroughRunnerTest {
         assertEquals(0, workerDone.get(5, java.util.concurrent.TimeUnit.SECONDS));
         assertEquals(List.of(true), observedSkip,
                 "agy passthrough worker must pass skipPermissions=true so ACP does not auto-reject mcp tools");
+    }
+
+    @Test void liveStatusToolUpdatesActivityAndControlsFlowThroughPersistentWorker() throws Exception {
+        String session = UUID.randomUUID().toString();
+        Path procDir = directory.resolve(".kompile").resolve("process-output").resolve(session);
+        java.nio.file.Files.createDirectories(procDir);
+        java.nio.file.Files.writeString(procDir.resolve("processes.json"), """
+                {
+                  "version": 1,
+                  "processes": [
+                    {
+                      "id": "proc-001",
+                      "command": "mvn test",
+                      "description": "Running build",
+                      "state": "RUNNING",
+                      "pid": %d,
+                      "startTime": "2027-01-01T00:00:00Z"
+                    }
+                  ]
+                }
+                """.formatted(ProcessHandle.current().pid()));
+
+        var firstTurnStarted = new java.util.concurrent.CountDownLatch(1);
+        var releaseFirstTurn = new java.util.concurrent.CountDownLatch(1);
+        var observedPrompts = new java.util.concurrent.CopyOnWriteArrayList<String>();
+
+        SubprocessAgentRunner stub = new SubprocessAgentRunner("agy", directory.toString(),
+                false, false, null, 0, null, null, null) {
+            @Override public void injectMcpTools() { }
+            @Override public void cleanup() { }
+            @Override public void cancelHeadless() { releaseFirstTurn.countDown(); }
+            @Override public void restoreNativeSession(String id) { }
+            @Override public NativeResult runHeadless(String prompt, long timeout,
+                                                      Consumer<PassthroughStreamParser.PassthroughEvent> events) {
+                observedPrompts.add(prompt);
+                events.accept(new PassthroughStreamParser.SessionInit("agy-live-1"));
+                if ("first turn".equals(prompt)) {
+                    events.accept(new PassthroughStreamParser.ToolUse("tc-1", "tool", "{}"));
+                    events.accept(new PassthroughStreamParser.ToolUpdate("tc-1", "mcp_kompile_bash", "{\"command\":\"mvn test\"}"));
+                    events.accept(new PassthroughStreamParser.ToolOutput("tc-1", "mcp_kompile_bash", "Compiling module..."));
+                    firstTurnStarted.countDown();
+                    try { releaseFirstTurn.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    events.accept(new PassthroughStreamParser.ToolComplete("tc-1", "mcp_kompile_bash", "BUILD SUCCESS", 0, false));
+                    events.accept(new PassthroughStreamParser.TextChunk("first done"));
+                    return new NativeResult(0, null, "agy-live-1");
+                }
+                events.accept(new PassthroughStreamParser.TextChunk("followup done:" + prompt));
+                return new NativeResult(0, null, "agy-live-1");
+            }
+        };
+
+        var runner = new HeadlessPassthroughRunner(directory.resolve("native"), (framework, cwd, cfg, skip) -> stub,
+                new ChatWorkspaceStore(directory.resolve("workspace.json")), routed -> null, (f, t, c) -> "agy-live-1");
+
+        var inPipe = new java.io.PipedOutputStream();
+        var workerIn = new java.io.PipedInputStream(inPipe, 65_536);
+        var outPipe = new java.io.PipedOutputStream();
+        var workerOut = new java.io.PipedInputStream(outPipe, 65_536);
+        var errOut = new java.io.ByteArrayOutputStream();
+
+        HeadlessAgentRunner.Options baseOpts = new HeadlessAgentRunner.Options(
+                "", session, false, "agy", null, HeadlessAgentRunner.OutputMode.JSON,
+                directory, 10_000, null, null, null, null, config("agy"),
+                null, false, false, null, true);
+
+        var workerDone = java.util.concurrent.CompletableFuture.supplyAsync(() -> runner.runWorker(
+                baseOpts, workerIn,
+                new java.io.PrintStream(outPipe, true, java.nio.charset.StandardCharsets.UTF_8),
+                new java.io.PrintStream(errOut, true, java.nio.charset.StandardCharsets.UTF_8)));
+
+        var reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                workerOut, java.nio.charset.StandardCharsets.UTF_8));
+        String ready = reader.readLine();
+        assertNotNull(ready);
+        assertTrue(ready.contains("\"type\":\"worker_ready\""), ready);
+
+        inPipe.write(("{\"version\":1,\"action\":\"turn\",\"rawInput\":\"first turn\",\"sessionId\":\"" + session + "\"}\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+
+        assertTrue(firstTurnStarted.await(5, java.util.concurrent.TimeUnit.SECONDS), "first turn must start");
+
+        // Send a live follow-up and a process_list control while the first turn is still running.
+        inPipe.write("{\"version\":1,\"requestId\":\"r-in\",\"action\":\"input\",\"text\":\"queued followup\"}\n"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.write("{\"version\":1,\"requestId\":\"r-ls\",\"action\":\"process_list\"}\n"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+
+        // Wait until the worker emits both control acks before releasing the first turn.
+        var emitted = new ArrayList<String>();
+        boolean sawInputAck = false;
+        boolean sawListAck = false;
+        while ((!sawInputAck || !sawListAck)) {
+            String line = reader.readLine();
+            assertNotNull(line, "unexpected EOF waiting for live controls: " + emitted);
+            emitted.add(line);
+            if (line.contains("\"requestId\":\"r-in\"")) sawInputAck = true;
+            if (line.contains("\"requestId\":\"r-ls\"")) sawListAck = true;
+        }
+        releaseFirstTurn.countDown();
+
+        for (String line; (line = reader.readLine()) != null; ) {
+            emitted.add(line);
+            if (line.contains("\"type\":\"result\"")) break;
+        }
+
+        inPipe.write("{\"version\":1,\"action\":\"close\"}\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        inPipe.flush();
+        inPipe.close();
+        assertEquals(0, workerDone.get(5, java.util.concurrent.TimeUnit.SECONDS));
+
+        assertEquals(List.of("first turn", "queued followup"), observedPrompts,
+                "queued live input must run before the turn completes");
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"status\"")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"activity\"")
+                && l.contains("\"controlsOpen\":true") && l.contains("\"proc-001\"")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"tool_start\"")
+                && l.contains("\"call_id\":\"native-1\"") && l.contains("\"name\":\"mcp_kompile_bash\"")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"tool_output\"")
+                && l.contains("\"call_id\":\"native-1\"") && l.contains("Compiling module...")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"tool\"")
+                && l.contains("\"call_id\":\"native-1\"") && l.contains("\"name\":\"mcp_kompile_bash\"") && l.contains("\"ok\":true")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"control\"")
+                && l.contains("\"requestId\":\"r-ls\"") && l.contains("1 process(es)")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"turn_complete\"")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"turn_started\"")), emitted.toString());
+        assertTrue(emitted.stream().anyMatch(l -> l.contains("\"type\":\"result\"") && l.contains("followup done:queued followup")), emitted.toString());
     }
 }

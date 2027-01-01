@@ -109,6 +109,15 @@ public final class FakeAcpServer {
                     echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":8}}}'
                     continue
                   fi
+                  if [[ $line == *STREAMING_TOOL_OUTPUT* ]]; then
+                    up "$sid" '{"sessionUpdate":"tool_call","toolCallId":"tc-stream","title":"tool","status":"pending"}'
+                    up "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"tc-stream","name":"mcp_kompile_bash","rawInput":"{\\"command\\":\\"make\\"}","status":"in_progress","rawOutput":"step 1\\n"}'
+                    up "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"tc-stream","status":"in_progress","rawOutput":"step 1\\nstep 2\\n"}'
+                    up "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"tc-stream","status":"completed","rawOutput":"step 1\\nstep 2\\ndone\\n"}'
+                    up "$sid" '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stream-ok"}}'
+                    echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":6,"outputTokens":4}}}'
+                    continue
+                  fi
                   if [[ $line == *LATE_TOOL_UPDATE* ]]; then
                     up "$sid" '{"sessionUpdate":"tool_call","toolCallId":"tc-late","title":"tool","status":"pending"}'
                     up "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"tc-late","name":"call_mcp_tool","rawInput":"{\\"ServerName\\":\\"kompile\\",\\"ToolName\\":\\"process\\",\\"Arguments\\":{\\"action\\":\\"monitor\\",\\"process_id\\":\\"proc-1\\"}}","status":"in_progress"}'

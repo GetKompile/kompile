@@ -2406,8 +2406,9 @@
           data-testid="chat-input">
         </textarea>
         <button mat-mini-fab color="primary" type="button" class="send-btn" (click)="sendMessage()"
-          [disabled]="writeBlocked || isCompacting || !userInput.trim() || isLoading || harnessControlPending || !selectedAgent" [title]="isStreaming ? 'Queue follow-up for the next turn boundary' : 'Send message'"
-          *ngIf="!isStreaming || liveControlsReady" data-testid="send-btn">
+          [disabled]="writeBlocked || isCompacting || !userInput.trim() || isLoading || harnessControlPending || !selectedAgent"
+          [title]="isStreaming ? (liveControlsReady ? 'Queue follow-up for the next turn boundary' : 'Queue follow-up to send when the run finishes') : 'Send message'"
+          data-testid="send-btn">
           <mat-icon>send</mat-icon>
         </button>
         <button mat-mini-fab color="warn" type="button" class="stop-btn-send" (click)="cancelStreaming()"

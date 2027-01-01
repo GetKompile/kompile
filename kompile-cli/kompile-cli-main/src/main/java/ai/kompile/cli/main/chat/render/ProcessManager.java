@@ -167,12 +167,11 @@ public class ProcessManager {
             if (SETSID != null) {
                 argv.add(SETSID);
             }
-            argv.add("bash");
-            argv.add("-c");
-            argv.add(command);
+            argv.addAll(shellCommand(command));
             ProcessBuilder pb = new ProcessBuilder(argv);
             pb.directory(workDir.toFile());
             pb.redirectErrorStream(true);
+            pb.redirectInput(ProcessBuilder.Redirect.from(nullInputDevice()));
 
             // Inherit environment
             Map<String, String> env = pb.environment();
@@ -187,6 +186,7 @@ public class ProcessManager {
             }
 
             process = pb.start();
+            try { process.getOutputStream().close(); } catch (IOException ignored) { }
             ACTIVE_PROCESSES.add(process);
 
             // Close the small check/start race before a fast command can finish.
@@ -370,6 +370,105 @@ public class ProcessManager {
             process.destroyForcibly();
             descendants.forEach(ProcessHandle::destroyForcibly);
         }
+    }
+
+    /**
+     * Null device for non-interactive child stdin so commands reading stdin receive immediate EOF
+     * instead of deadlocking on an open pipe.
+     */
+    public static File nullInputDevice() {
+        return new File(IS_UNIX ? "/dev/null" : "NUL");
+    }
+
+    /**
+     * Resolve the cross-platform shell argv for executing a command string.
+     * On Unix, uses {@code bash -c}. On Windows, prefers native Git Bash / MSYS2 bash while
+     * explicitly skipping WSL {@code System32/bash.exe} and {@code WindowsApps/bash.exe} stubs
+     * (which hang or fail on Windows paths), falling back to {@code cmd.exe /c}.
+     */
+    public static List<String> shellCommand(String command) {
+        return shellCommand(command, IS_UNIX, System.getenv(),
+                path -> Files.isRegularFile(path));
+    }
+
+    static List<String> shellCommand(String command, boolean unix, Map<String, String> env,
+                                     java.util.function.Predicate<Path> fileExists) {
+        if (unix) {
+            return List.of("bash", "-c", command);
+        }
+        String gitBash = findWindowsNativeBash(env, fileExists);
+        if (gitBash != null) {
+            return List.of(gitBash, "-c", command);
+        }
+        String comspec = envValueIgnoreCase(env, "COMSPEC");
+        if (comspec == null || comspec.isBlank()) {
+            comspec = "cmd.exe";
+        }
+        return List.of(comspec, "/c", command);
+    }
+
+    private static String findWindowsNativeBash(Map<String, String> env,
+                                                java.util.function.Predicate<Path> fileExists) {
+        List<String> candidates = new ArrayList<>();
+        String programFiles = envValueIgnoreCase(env, "ProgramFiles");
+        String programFilesX86 = envValueIgnoreCase(env, "ProgramFiles(x86)");
+        String localAppData = envValueIgnoreCase(env, "LOCALAPPDATA");
+        for (String base : new String[]{programFiles, programFilesX86}) {
+            if (base != null && !base.isBlank()) {
+                candidates.add(base + "\\Git\\bin\\bash.exe");
+                candidates.add(base + "\\Git\\usr\\bin\\bash.exe");
+            }
+        }
+        if (localAppData != null && !localAppData.isBlank()) {
+            candidates.add(localAppData + "\\Programs\\Git\\bin\\bash.exe");
+            candidates.add(localAppData + "\\Programs\\Git\\usr\\bin\\bash.exe");
+        }
+        for (String candidate : candidates) {
+            if (isSafeWindowsBashCandidate(candidate, fileExists)) {
+                return candidate;
+            }
+        }
+        String pathEnv = envValueIgnoreCase(env, "PATH");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            for (String rawDir : pathEnv.split(";")) {
+                String dir = rawDir.trim().replace("\"", "");
+                if (dir.isEmpty()) continue;
+                String candidate = dir.endsWith("\\") || dir.endsWith("/")
+                        ? dir + "bash.exe" : dir + "\\bash.exe";
+                if (isSafeWindowsBashCandidate(candidate, fileExists)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isSafeWindowsBashCandidate(String rawPath,
+                                                      java.util.function.Predicate<Path> fileExists) {
+        String normalized = rawPath.replace('/', '\\').toLowerCase(java.util.Locale.ROOT);
+        // Never select WSL / Store stubs: they hang waiting for WSL init or fail on Windows paths.
+        if (normalized.contains("\\windows\\system32\\")
+                || normalized.contains("\\windows\\syswow64\\")
+                || normalized.contains("\\windowsapps\\")) {
+            return false;
+        }
+        try {
+            return fileExists.test(Path.of(rawPath));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String envValueIgnoreCase(Map<String, String> env, String key) {
+        if (env == null || key == null) return null;
+        String exact = env.get(key);
+        if (exact != null) return exact;
+        for (Map.Entry<String, String> entry : env.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     private static String detectSetsid() {

@@ -9,10 +9,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -2270,6 +2275,180 @@ class KompileCliHarnessClientTest {
             assertTrue(commands.get(0).contains("--web-passthrough-worker"));
             assertFalse(commands.get(1).contains("--web-passthrough-worker"));
             assertTrue(events.stream().anyMatch(e -> e.contains("fallback-ok")), events.toString());
+        } finally {
+            if (prevMode == null) System.clearProperty(WebChatContext.MODE);
+            else System.setProperty(WebChatContext.MODE, prevMode);
+        }
+    }
+
+    @Test
+    void agyPassthroughFallsBackWhenWorkerHangsBeforeEmittingReady() throws Exception {
+        String prevMode = System.getProperty(WebChatContext.MODE);
+        Path workDir = tempDir.toRealPath();
+        System.setProperty(WebChatContext.MODE, "workspace");
+        try {
+            var store = new ai.kompile.cli.common.ChatWorkspaceStore();
+            var project = store.register(workDir);
+            var chat = store.createChat(project.id(), "Stuck Worker Agy Chat", "agy", null);
+
+            var stuckPipeOut = new java.io.PipedOutputStream();
+            var stuckPipeIn = new java.io.PipedInputStream(stuckPipeOut);
+            var stuckDestroyed = new AtomicBoolean(false);
+            Process stuckWorker = new Process() {
+                @Override public OutputStream getOutputStream() { return OutputStream.nullOutputStream(); }
+                @Override public InputStream getInputStream() { return stuckPipeIn; }
+                @Override public InputStream getErrorStream() { return InputStream.nullInputStream(); }
+                @Override public int waitFor() { return 1; }
+                @Override public boolean waitFor(long timeout, TimeUnit unit) { return stuckDestroyed.get(); }
+                @Override public int exitValue() { return 1; }
+                @Override public boolean isAlive() { return !stuckDestroyed.get(); }
+                @Override public void destroy() {
+                    stuckDestroyed.set(true);
+                    try { stuckPipeOut.close(); } catch (IOException ignored) { }
+                }
+                @Override public Process destroyForcibly() { destroy(); return this; }
+            };
+
+            List<List<String>> commands = new CopyOnWriteArrayList<>();
+            client = new KompileCliHarnessClient(
+                    new ObjectMapper(),
+                    () -> List.of("fake-kompile"),
+                    (command, dir) -> {
+                        commands.add(command);
+                        if (command.contains("--web-passthrough-worker")) {
+                            return stuckWorker;
+                        }
+                        return new FakeProcess(
+                                "{\"seq\":1,\"type\":\"text\",\"text\":\"timeout-fallback-ok\"}\n"
+                                        + "{\"seq\":2,\"type\":\"result\",\"text\":\"timeout-fallback-ok\",\"exit\":0,\"tools\":0}\n",
+                                "", 0);
+                    },
+                    executor,
+                    scheduler);
+            client.setPassthroughWorkerReadyTimeoutMs(200L);
+
+            long start = System.currentTimeMillis();
+            List<String> events = new CopyOnWriteArrayList<>();
+            AgentChatRequest req = new AgentChatRequest();
+            req.setMessage("hello");
+            req.setSessionId(chat.id());
+            req.setWorkingDirectory(workDir.toString());
+            client.runTurn("harness-66666666666666666666666666666666", req, new KompileCliHarnessClient.HarnessEventSink() {
+                @Override public void send(String event, Object data) { events.add(event + ":" + data); }
+                @Override public void complete() { }
+            });
+            long elapsed = System.currentTimeMillis() - start;
+
+            assertTrue(elapsed < 5_000L, "stuck worker ready handshake must time out promptly (took " + elapsed + "ms)");
+            assertTrue(stuckDestroyed.get(), "timed-out worker must be closed and destroyed");
+            assertEquals(2, commands.size(), "must fall back to one-shot after worker_ready timeout");
+            assertTrue(events.stream().anyMatch(e -> e.contains("timeout-fallback-ok")), events.toString());
+        } finally {
+            if (prevMode == null) System.clearProperty(WebChatContext.MODE);
+            else System.setProperty(WebChatContext.MODE, prevMode);
+        }
+    }
+
+    @Test
+    void persistentWorkerRoutesLiveControlFramesThroughWorkerStdin() throws Exception {
+        String prevMode = System.getProperty(WebChatContext.MODE);
+        Path workDir = tempDir.toRealPath();
+        System.setProperty(WebChatContext.MODE, "workspace");
+        try {
+            var store = new ai.kompile.cli.common.ChatWorkspaceStore();
+            var project = store.register(workDir);
+            var chat = store.createChat(project.id(), "Live Control Worker Chat", "agy", null);
+
+            var workerStdoutWrite = new java.io.PipedOutputStream();
+            var workerStdoutRead = new java.io.PipedInputStream(workerStdoutWrite);
+            var workerStdinWrite = new java.io.PipedOutputStream();
+            var workerStdinRead = new java.io.PipedInputStream(workerStdinWrite);
+            var alive = new AtomicBoolean(true);
+            var activitySent = new CountDownLatch(1);
+            var liveControlReceived = new CountDownLatch(1);
+            var receivedControlAction = new AtomicReference<String>();
+            var receivedControlText = new AtomicReference<String>();
+
+            Thread workerLoop = new Thread(() -> {
+                ObjectMapper om = new ObjectMapper();
+                try (var reader = new BufferedReader(new InputStreamReader(workerStdinRead, StandardCharsets.UTF_8));
+                     var out = new PrintStream(workerStdoutWrite, true, StandardCharsets.UTF_8)) {
+                    out.println("{\"type\":\"worker_ready\",\"version\":1}");
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        JsonNode req = om.readTree(line);
+                        String action = req.path("action").asText("");
+                        if ("close".equals(action)) break;
+                        if ("turn".equals(action)) {
+                            out.println("{\"seq\":1,\"type\":\"activity\",\"data\":{\"controlsOpen\":true,\"turnActive\":true,\"processes\":[]}}");
+                            // Wait for the live control frame before finishing the turn
+                            String ctrlLine = reader.readLine();
+                            if (ctrlLine != null) {
+                                JsonNode ctrl = om.readTree(ctrlLine);
+                                receivedControlAction.set(ctrl.path("action").asText(""));
+                                receivedControlText.set(ctrl.path("text").asText(""));
+                                liveControlReceived.countDown();
+                                out.println("{\"seq\":2,\"type\":\"control\",\"data\":{\"requestId\":\""
+                                        + ctrl.path("requestId").asText("") + "\",\"action\":\"input\",\"ok\":true,\"queued\":true,\"message\":\"Queued\"}}");
+                            }
+                            out.println("{\"seq\":3,\"type\":\"text\",\"text\":\"done\"}");
+                            out.println("{\"seq\":4,\"type\":\"result\",\"text\":\"done\",\"exit\":0,\"tools\":0}");
+                        }
+                    }
+                } catch (IOException ignored) {
+                } finally {
+                    alive.set(false);
+                }
+            }, "fake-live-control-worker");
+            workerLoop.setDaemon(true);
+            workerLoop.start();
+
+            Process fakeWorker = new Process() {
+                @Override public OutputStream getOutputStream() { return workerStdinWrite; }
+                @Override public InputStream getInputStream() { return workerStdoutRead; }
+                @Override public InputStream getErrorStream() { return InputStream.nullInputStream(); }
+                @Override public int waitFor() { alive.set(false); return 0; }
+                @Override public boolean waitFor(long timeout, TimeUnit unit) { return !alive.get(); }
+                @Override public int exitValue() { return 0; }
+                @Override public boolean isAlive() { return alive.get(); }
+                @Override public void destroy() {
+                    alive.set(false);
+                    try { workerStdinWrite.close(); } catch (IOException ignored) { }
+                    try { workerStdoutWrite.close(); } catch (IOException ignored) { }
+                }
+                @Override public Process destroyForcibly() { destroy(); return this; }
+            };
+
+            ObjectMapper om = new ObjectMapper();
+            client = new KompileCliHarnessClient(
+                    om,
+                    () -> List.of("fake-kompile"),
+                    (command, dir) -> fakeWorker,
+                    executor,
+                    scheduler);
+
+            String runId = "harness-77777777777777777777777777777777";
+            AgentChatRequest req = new AgentChatRequest();
+            req.setMessage("first");
+            req.setSessionId(chat.id());
+            req.setWorkingDirectory(workDir.toString());
+            CompletableFuture<Void> turnFuture = CompletableFuture.runAsync(() ->
+                    client.runTurn(runId, req, new KompileCliHarnessClient.HarnessEventSink() {
+                        @Override public void send(String event, Object data) {
+                            if ("activity".equals(event)) activitySent.countDown();
+                        }
+                        @Override public void complete() { }
+                    }));
+
+            assertTrue(activitySent.await(5, TimeUnit.SECONDS), "activity event must open live controls");
+            JsonNode controlFrame = om.readTree("{\"version\":1,\"requestId\":\"ctrl-1\",\"action\":\"input\",\"text\":\"follow up\"}");
+            Map<String, Object> ack = client.control(runId, controlFrame);
+            assertEquals(Boolean.TRUE, ack.get("accepted"), String.valueOf(ack));
+            assertTrue(liveControlReceived.await(5, TimeUnit.SECONDS), "worker must receive control frame on stdin");
+            assertEquals("input", receivedControlAction.get());
+            assertEquals("follow up", receivedControlText.get());
+            turnFuture.get(5, TimeUnit.SECONDS);
+            client.close();
         } finally {
             if (prevMode == null) System.clearProperty(WebChatContext.MODE);
             else System.setProperty(WebChatContext.MODE, prevMode);

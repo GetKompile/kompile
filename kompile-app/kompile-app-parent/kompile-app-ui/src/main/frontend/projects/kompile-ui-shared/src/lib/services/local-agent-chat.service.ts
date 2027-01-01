@@ -1905,7 +1905,9 @@ export class LocalAgentChatService extends BaseService {
                 if (message?.toolUses && call.callId && call.detail) {
                   const index = message.toolUses.findIndex(open => open.callId === call.callId && open.status === 'started');
                   if (index >= 0) {
-                    message.toolUses = message.toolUses.map((open, i) => i === index ? { ...open, detail: call.detail } : open);
+                    message.toolUses = message.toolUses.map((open, i) => i === index
+                      ? { ...open, tool: call.tool || open.tool, detail: call.detail }
+                      : open);
                     this.toolCalls$.next(message.toolUses);
                   }
                 }
@@ -2194,14 +2196,32 @@ export class LocalAgentChatService extends BaseService {
     if (!message || !call.status) return;
     const calls = message.toolUses ?? [];
     let index = call.callId ? calls.findIndex(open => open.callId === call.callId) : -1;
-    if (index >= 0 && call.status === 'started') return; // replay cannot reopen a completed card
+    if (index >= 0 && call.status === 'started') {
+      if (calls[index].status === 'completed') return; // replay cannot reopen a completed card
+      const existing = calls[index];
+      message.toolUses = calls.map((open, i) => i !== index ? open : {
+        ...existing,
+        tool: call.tool || existing.tool,
+        input: call.input || existing.input,
+        detail: call.detail ?? existing.detail
+      });
+      this.toolCalls$.next(message.toolUses);
+      return;
+    }
     if (index < 0 && call.status === 'completed' && !call.callId) {
       for (let i = calls.length - 1; i >= 0 && index < 0; i--) {
         if (calls[i].status === 'started' && calls[i].tool === call.tool) index = i;
       }
     }
     message.toolUses = index < 0 ? [...calls, call] : calls.map((open, i) => i !== index ? open
-      : { ...open, status: call.status, ok: call.ok, durationMs: call.durationMs, detail: call.detail });
+      : {
+        ...open,
+        tool: call.tool || open.tool,
+        status: call.status,
+        ok: call.ok,
+        durationMs: call.durationMs,
+        detail: call.detail
+      });
     this.toolCalls$.next(message.toolUses);
   }
 

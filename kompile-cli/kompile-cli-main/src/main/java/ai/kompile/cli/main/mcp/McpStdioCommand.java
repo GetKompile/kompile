@@ -2135,7 +2135,12 @@ public class McpStdioCommand implements Callable<Integer> {
         var pool = new SharedResourcePool(wd);
         var agentRegistry = pool.agentRegistry();
         var roleManager = pool.roleManager();
-        var processManager = new BackgroundProcessManager(transcriptId, wd);
+        String processSessionId = toolContextSessionId(transcriptId);
+        if (!BackgroundProcessManager.isSafeSessionId(processSessionId)) {
+            processSessionId = transcriptId;
+        }
+        var processManager = new BackgroundProcessManager(processSessionId, wd);
+        processManager.enableSessionHistory();
         var subagentRunner = new DirectSubagentRunnerStdio(wd, roleManager);
         System.err.println("[MCP] SharedResourcePool: " + (System.currentTimeMillis() - t0) + "ms");
 

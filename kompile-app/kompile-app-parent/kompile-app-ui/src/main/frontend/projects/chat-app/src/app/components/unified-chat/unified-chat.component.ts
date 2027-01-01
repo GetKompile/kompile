@@ -4489,6 +4489,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           target.isStreaming = latestAssistant.streaming;
           this.updateCurrentSession();
           this.shouldScrollToBottom = true;
+          this.cdr.detectChanges();
+          this.stickyScroll?.scrollIfPinned();
         }
         return;
       }
@@ -4499,6 +4501,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       })));
       this.updateCurrentSession();
       this.shouldScrollToBottom = true;
+      this.cdr.detectChanges();
+      this.stickyScroll?.scrollIfPinned();
     });
 
     // Subscribe to streaming content updates
@@ -4530,7 +4534,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
         lastMsg.toolUses = calls;
         this.shouldScrollToBottom = true;
-        this.cdr.markForCheck();
+        this.cdr.detectChanges();
+        this.stickyScroll?.scrollIfPinned();
       }
     });
 
@@ -4541,6 +4546,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
         lastMsg.reasoningTrails = trails;
         this.shouldScrollToBottom = true;
+        this.cdr.detectChanges();
+        this.stickyScroll?.scrollIfPinned();
       }
     });
 
@@ -4555,6 +4562,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (!this.streamIsCurrent(revision)) return;
       this.updateRunStatus(status);
       if (status) this.shouldScrollToBottom = true;
+      this.cdr.detectChanges();
+      this.stickyScroll?.scrollIfPinned();
     });
 
     // Persistent per-turn prompt injection & detected model capacity notice.
