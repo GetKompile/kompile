@@ -507,84 +507,153 @@ struct PeerChatTranscriptSheet: View {
     @EnvironmentObject var harnessVm: HarnessViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var replyText: String = ""
+    @State private var pinnedToBottom: Bool = true
+    @State private var lastStartIndex: Int? = nil
+
+    private func tailFingerprint(_ transcript: HarnessPeerChatTranscript) -> String {
+        let last = transcript.turns.last
+        return "\(transcript.peer):\(transcript.sessionId):\(transcript.turns.count):\(transcript.totalTurns):\(last?.content.count ?? 0):\(last?.thinking.count ?? 0):\(last?.toolUses.count ?? 0):\(last?.streaming ?? false)"
+    }
 
     var body: some View {
         NavigationStack {
             Group {
                 if let transcript = harnessVm.activePeerChat {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            metadataHeader(transcript)
+                    ScrollViewReader { proxy in
+                        ZStack(alignment: .bottomTrailing) {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 10) {
+                                    metadataHeader(transcript)
 
-                            if let err = harnessVm.peerChatError, !err.isEmpty {
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.red.opacity(0.1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                            }
-
-                            if transcript.hasMore && transcript.nextBefore != nil {
-                                Button {
-                                    Task { await harnessVm.loadOlderPeerChatTurns() }
-                                } label: {
-                                    HStack {
-                                        Spacer()
-                                        if harnessVm.peerChatLoading {
-                                            ProgressView()
-                                        } else {
-                                            Text("Load older messages (\(transcript.startIndex) earlier)")
-                                                .font(.caption.bold())
-                                        }
-                                        Spacer()
+                                    if let err = harnessVm.peerChatError, !err.isEmpty {
+                                        Text(err)
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                            .padding(10)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(Color.red.opacity(0.1))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
                                     }
-                                    .padding(.vertical, 8)
+
+                                    if transcript.hasMore && transcript.nextBefore != nil {
+                                        Button {
+                                            pinnedToBottom = false
+                                            Task { await harnessVm.loadOlderPeerChatTurns() }
+                                        } label: {
+                                            HStack {
+                                                Spacer()
+                                                if harnessVm.peerChatLoading {
+                                                    ProgressView()
+                                                } else {
+                                                    Text("Load older messages (\(transcript.startIndex) earlier)")
+                                                        .font(.caption.bold())
+                                                }
+                                                Spacer()
+                                            }
+                                            .padding(.vertical, 8)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .disabled(harnessVm.peerChatLoading)
+                                    }
+
+                                    if transcript.turns.isEmpty && !harnessVm.peerChatLoading {
+                                        Text("No messages recorded in this peer chat yet.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .padding(.vertical, 16)
+                                    } else {
+                                        ForEach(transcript.turns) { turn in
+                                            PeerChatTurnRow(turn: turn)
+                                        }
+                                    }
+
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("transcript_bottom_anchor")
+                                        .onAppear {
+                                            pinnedToBottom = true
+                                        }
                                 }
-                                .buttonStyle(.bordered)
-                                .disabled(harnessVm.peerChatLoading)
+                                .padding(12)
+                            }
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 12).onChanged { value in
+                                    if value.translation.height > 12 {
+                                        pinnedToBottom = false
+                                    }
+                                }
+                            )
+                            .scrollDismissesKeyboard(.interactively)
+                            .onAppear {
+                                lastStartIndex = transcript.startIndex
+                                pinnedToBottom = true
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
+                                }
+                            }
+                            .onChange(of: tailFingerprint(transcript)) { _ in
+                                if let prev = lastStartIndex, transcript.startIndex < prev {
+                                    lastStartIndex = transcript.startIndex
+                                    pinnedToBottom = false
+                                    return
+                                }
+                                lastStartIndex = transcript.startIndex
+                                guard pinnedToBottom else { return }
+                                DispatchQueue.main.async {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
+                                    }
+                                }
                             }
 
-                            if transcript.turns.isEmpty && !harnessVm.peerChatLoading {
-                                Text("No messages recorded in this peer chat yet.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.vertical, 16)
-                            } else {
-                                ForEach(transcript.turns) { turn in
-                                    PeerChatTurnRow(turn: turn)
+                            if !pinnedToBottom && !transcript.turns.isEmpty {
+                                Button {
+                                    pinnedToBottom = true
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                        .font(.caption.bold())
+                                        .padding(10)
+                                        .background(.ultraThinMaterial)
+                                        .clipShape(Circle())
+                                        .shadow(radius: 3)
                                 }
+                                .padding(14)
+                                .accessibilityLabel("Jump to latest message")
                             }
                         }
-                        .padding(12)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        VStack(spacing: 0) {
-                            Divider()
-                            HStack(spacing: 8) {
-                                TextField("Send follow-up to \(transcript.peer) session…", text: $replyText)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                                if harnessVm.peerChatReplying {
-                                    ProgressView()
-                                } else {
-                                    Button {
-                                        let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        guard !text.isEmpty else { return }
-                                        replyText = ""
-                                        Task { await harnessVm.replyToActivePeerChat(prompt: text) }
-                                    } label: {
-                                        Image(systemName: "arrow.up.circle.fill")
-                                            .font(.title2)
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            VStack(spacing: 0) {
+                                Divider()
+                                HStack(spacing: 8) {
+                                    TextField("Send follow-up to \(transcript.peer) session…", text: $replyText)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                    if harnessVm.peerChatReplying {
+                                        ProgressView()
+                                    } else {
+                                        Button {
+                                            let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            guard !text.isEmpty else { return }
+                                            replyText = ""
+                                            pinnedToBottom = true
+                                            withAnimation {
+                                                proxy.scrollTo("transcript_bottom_anchor", anchor: .bottom)
+                                            }
+                                            Task { await harnessVm.replyToActivePeerChat(prompt: text) }
+                                        } label: {
+                                            Image(systemName: "arrow.up.circle.fill")
+                                                .font(.title2)
+                                        }
+                                        .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                     }
-                                    .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.bar)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(.bar)
                         }
                     }
                     .navigationTitle(transcript.title.isEmpty ? transcript.sessionId : transcript.title)
@@ -602,6 +671,16 @@ struct PeerChatTranscriptSheet: View {
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     if let transcript = harnessVm.activePeerChat {
+                        ShareLink(
+                            item: ChatDeepLink.buildDeepLink(
+                                chatId: transcript.sessionId,
+                                peer: transcript.peer,
+                                source: transcript.source
+                            )
+                        ) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel("Share peer chat link")
                         Button(harnessVm.peerChatResuming ? "Opening…" : "Continue in Chat") {
                             Task {
                                 await harnessVm.resumePeerChat(
@@ -643,15 +722,27 @@ struct PeerChatTranscriptSheet: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
             Spacer()
-            if transcript.externallyActive {
-                Text("LIVE")
+            Button {
+                harnessVm.setPeerChatLiveTailing(!harnessVm.peerChatLiveTailing)
+            } label: {
+                let isLive = transcript.externallyActive || (transcript.turns.last?.streaming == true)
+                let labelText: String = {
+                    if isLive && harnessVm.peerChatLiveTailing { return "● LIVE" }
+                    if isLive { return "LIVE (paused)" }
+                    if harnessVm.peerChatLiveTailing { return "Auto-tail" }
+                    return "Tail off"
+                }()
+                let tint: Color = (isLive && harnessVm.peerChatLiveTailing) ? .green : (harnessVm.peerChatLiveTailing ? .accentColor : .secondary)
+                Text(labelText)
                     .font(.caption2.bold())
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.2))
-                    .foregroundStyle(.green)
+                    .background(tint.opacity(0.18))
+                    .foregroundStyle(tint)
                     .clipShape(Capsule())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(harnessVm.peerChatLiveTailing ? "Pause live tailing" : "Resume live tailing")
         }
         .padding(.bottom, 4)
     }

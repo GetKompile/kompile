@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -42,12 +43,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddComment
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
@@ -55,6 +58,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -73,6 +77,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -82,11 +87,13 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -349,6 +356,8 @@ fun ChatScreen(
     var showSessionConfigDialog by remember { mutableStateOf(false) }
     var showSessionInsightsDialog by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showOpenByIdDialog by remember { mutableStateOf(false) }
+    var openByIdInput by remember { mutableStateOf("") }
 
     val localMessages by vm.messages.collectAsState()
     val localThinking  by vm.thinking.collectAsState()
@@ -373,6 +382,22 @@ fun ChatScreen(
     val huggingFaceImportState by vm.huggingFaceImportState.collectAsState()
     val clipboard = LocalClipboardManager.current
     val traceContext = LocalContext.current
+    val shareChatDeepLink: (String, String, String) -> Unit = { sessionId, peer, source ->
+        val link = ai.kompile.chat.local.android.harness.ChatDeepLink.buildDeepLink(
+            chatId = sessionId,
+            peer = peer,
+            source = source,
+        )
+        clipboard.setText(AnnotatedString(link))
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Kompile Chat ($sessionId)")
+            putExtra(Intent.EXTRA_TEXT, link)
+        }
+        runCatching {
+            traceContext.startActivity(Intent.createChooser(sendIntent, "Share Kompile chat link"))
+        }
+    }
     val copySmokeDecodeTrace = {
         clipboard.setText(AnnotatedString(SmokeDecodeTraceLog(traceContext).readContents()))
     }
@@ -505,17 +530,44 @@ fun ChatScreen(
 
     val engineReady = modelState is ModelUiState.Ready && graphState is GraphUiState.Ready
     val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val isListDragged by listState.interactionSource.collectIsDraggedAsState()
+    var pinnedToBottom by remember(harnessActiveSessionId) { mutableStateOf(true) }
+    val isListAtBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) return@derivedStateOf true
+            val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            lastVisible.index >= total - 1 && !listState.canScrollForward
+        }
+    }
 
-    // Auto-scroll to newest message (including when the soft keyboard opens).
+    // Sticky-bottom tracking: unpin when user scrolls up; re-pin once back at bottom.
+    LaunchedEffect(isListDragged, listState.isScrollInProgress, isListAtBottom) {
+        if (isListDragged && !isListAtBottom) {
+            pinnedToBottom = false
+        } else if (!isListDragged && !listState.isScrollInProgress && isListAtBottom) {
+            pinnedToBottom = true
+        }
+    }
+
+    // Smart auto-scroll to the true bottom sentinel only while pinned to bottom.
     LaunchedEffect(
+        harnessActiveSessionId,
         messages.size,
         thinking,
         streaming?.content?.length,
         streaming?.reasoning?.length,
         isImeVisible,
+        pinnedToBottom,
     ) {
-        val target = messages.size + (if (streaming != null || thinking) 1 else 0)
-        if (target > 0) listState.animateScrollToItem(target - 1)
+        if (!pinnedToBottom) return@LaunchedEffect
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0) {
+            withFrameNanos { }
+            val latestTarget = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            listState.scrollToItem(latestTarget)
+        }
     }
 
     // Connect and load local + connected-peer chats automatically whenever the chat sidebar opens.
@@ -560,9 +612,19 @@ fun ChatScreen(
                         onDeleteSession = { sessionId ->
                             harnessVm.deleteSession(sessionId)
                         },
+                        onShareSessionLink = { sessionId ->
+                            shareChatDeepLink(sessionId, "", "kompile")
+                        },
                         onSelectPeerChat = { chat ->
                             scope.launch { drawerState.close() }
                             harnessVm.openPeerChat(chat.peer, chat.sessionId, chat.source)
+                        },
+                        onSharePeerChatLink = { chat ->
+                            shareChatDeepLink(chat.sessionId, chat.peer, chat.source)
+                        },
+                        onOpenById = {
+                            scope.launch { drawerState.close() }
+                            showOpenByIdDialog = true
                         },
                         onSearchPeerChats = { query ->
                             if (harnessPeers.isNotEmpty()) {
@@ -621,6 +683,7 @@ fun ChatScreen(
                     canCancelGeneration = if (useHarnessRoute) true else routeCanCancelGeneration(route),
                     slashCommands = if (useHarnessRoute) harnessSlashCommands else emptyList(),
                     onSend = { text ->
+                        pinnedToBottom = true
                         if (useHarnessRoute) {
                             harnessVm?.sendHarnessMessage(
                                 userText = text,
@@ -701,6 +764,32 @@ fun ChatScreen(
                             expanded = showOverflowMenu,
                             onDismissRequest = { showOverflowMenu = false },
                         ) {
+                            if (harnessVm != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Share chat link") },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = "Share chat link") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        shareChatDeepLink(harnessActiveSessionId, "", "kompile")
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Copy chat ID") },
+                                    leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = "Copy chat ID") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        clipboard.setText(AnnotatedString(harnessActiveSessionId))
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Open chat by ID / link") },
+                                    leadingIcon = { Icon(Icons.Default.Link, contentDescription = "Open chat by ID") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showOpenByIdDialog = true
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Copy transcript") },
                                 leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = "Copy transcript") },
@@ -980,42 +1069,74 @@ fun ChatScreen(
                     )
                 }
             } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                 ) {
-                    items(messages, key = { it.id }) { msg ->
-                        val speakingId = harnessVm?.speakingMessageId?.collectAsState()?.value
-                        val msgKey = msg.id.toString()
-                        val stagingUrl = remember(traceContext) {
-                            AppPreferences(traceContext).modelStagingUrl
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(messages, key = { it.id }) { msg ->
+                            val speakingId = harnessVm?.speakingMessageId?.collectAsState()?.value
+                            val msgKey = msg.id.toString()
+                            val stagingUrl = remember(traceContext) {
+                                AppPreferences(traceContext).modelStagingUrl
+                            }
+                            MessageRow(
+                                msg = msg,
+                                isSpeaking = speakingId == msgKey,
+                                onToggleSpeak = if (harnessVm != null && msg.role != "user" && msg.content.isNotBlank()) {
+                                    {
+                                        harnessVm.toggleSpeakMessage(
+                                            messageId = msgKey,
+                                            text = msg.content,
+                                            stagingBaseUrl = stagingUrl,
+                                        )
+                                    }
+                                } else null,
+                            )
                         }
-                        MessageRow(
-                            msg = msg,
-                            isSpeaking = speakingId == msgKey,
-                            onToggleSpeak = if (harnessVm != null && msg.role != "user" && msg.content.isNotBlank()) {
-                                {
-                                    harnessVm.toggleSpeakMessage(
-                                        messageId = msgKey,
-                                        text = msg.content,
-                                        stagingBaseUrl = stagingUrl,
-                                    )
-                                }
-                            } else null,
-                        )
+                        streaming?.let { live ->
+                            item(key = "streaming-assistant") {
+                                StreamingAssistantRow(live)
+                            }
+                        } ?: if (thinking) {
+                            item(key = "thinking") {
+                                ThinkingBubble()
+                            }
+                        } else {
+                            // No live generation row.
+                        }
+                        item(key = "chat_bottom_anchor") {
+                            Spacer(Modifier.height(4.dp))
+                        }
                     }
-                    streaming?.let { live ->
-                        item(key = "streaming-assistant") {
-                            StreamingAssistantRow(live)
+
+                    if (!pinnedToBottom && !isListAtBottom && (messages.isNotEmpty() || streaming != null)) {
+                        SmallFloatingActionButton(
+                            onClick = {
+                                pinnedToBottom = true
+                                scope.launch {
+                                    val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                    listState.animateScrollToItem(target)
+                                }
+                            },
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(14.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ArrowDownward,
+                                contentDescription = "Jump to latest message",
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
-                    } ?: if (thinking) {
-                        item(key = "thinking") {
-                            ThinkingBubble()
-                        }
-                    } else {
-                        // No live generation row.
                     }
                 }
             }
@@ -1034,6 +1155,53 @@ fun ChatScreen(
         SessionInsightsDialog(
             harnessVm = harnessVm,
             onDismiss = { showSessionInsightsDialog = false },
+        )
+    }
+
+    if (showOpenByIdDialog && harnessVm != null) {
+        AlertDialog(
+            onDismissRequest = { showOpenByIdDialog = false },
+            title = { Text("Open chat by ID or link") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Paste a chat ID, kompile://chat/<id> link, or Web Harness URL.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = openByIdInput,
+                        onValueChange = { openByIdInput = it },
+                        singleLine = true,
+                        placeholder = { Text("kompile://chat/… or chat-id") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val raw = openByIdInput.trim()
+                        if (raw.isNotEmpty()) {
+                            val accepted = harnessVm.handleIncomingDeepLink(raw)
+                            if (accepted) {
+                                openByIdInput = ""
+                                showOpenByIdDialog = false
+                            } else {
+                                harnessVm.openChatById(raw)
+                            }
+                        }
+                    },
+                    enabled = openByIdInput.trim().isNotEmpty(),
+                ) {
+                    Text("Open")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOpenByIdDialog = false }) {
+                    Text("Cancel")
+                }
+            },
         )
     }
 }

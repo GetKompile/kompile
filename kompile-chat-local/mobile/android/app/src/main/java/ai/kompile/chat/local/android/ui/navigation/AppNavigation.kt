@@ -136,6 +136,7 @@ fun AppNavigation(
     val peerChatLoading = harnessVm?.peerChatLoading?.collectAsState()?.value ?: false
     val peerChatResuming = harnessVm?.peerChatResuming?.collectAsState()?.value ?: false
     val peerChatReplying = harnessVm?.peerChatReplying?.collectAsState()?.value ?: false
+    val peerChatLiveTailing = harnessVm?.peerChatLiveTailing?.collectAsState()?.value ?: true
     val peerChatError = harnessVm?.peerChatError?.collectAsState()?.value
     var pendingOpenChatsDrawer by remember { mutableStateOf(false) }
 
@@ -339,8 +340,10 @@ fun AppNavigation(
             loading = peerChatLoading,
             resuming = peerChatResuming,
             replying = peerChatReplying,
+            liveTailing = peerChatLiveTailing,
             error = peerChatError,
             onRefresh = { harnessVm.refreshActivePeerChat() },
+            onToggleLiveTailing = { harnessVm.setPeerChatLiveTailing(it) },
             onLoadOlder = { harnessVm.loadOlderPeerChatTurns() },
             onContinueInChat = {
                 harnessVm.resumePeerChat(

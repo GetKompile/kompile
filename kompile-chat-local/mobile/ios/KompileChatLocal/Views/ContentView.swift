@@ -11,6 +11,7 @@ struct ContentView: View {
     @ObservedObject private var kourierNotifications = KourierNotificationService.shared
     @State private var showKourierFromNotification = false
     @State private var showPeerChatFromBrowser = false
+    @State private var openByIdInput = ""
 
     var body: some View {
         TabView(selection: $harnessViewModel.selectedTab) {
@@ -75,11 +76,43 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showPeerChatFromBrowser, onDismiss: {
-            harnessViewModel.closePeerChat()
-        }) {
+        .sheet(
+            isPresented: Binding(
+                get: { showPeerChatFromBrowser || harnessViewModel.showPeerChatFromDeepLink },
+                set: { next in
+                    if !next {
+                        showPeerChatFromBrowser = false
+                        harnessViewModel.showPeerChatFromDeepLink = false
+                    }
+                }
+            ),
+            onDismiss: {
+                harnessViewModel.closePeerChat()
+                harnessViewModel.showPeerChatFromDeepLink = false
+            }
+        ) {
             PeerChatTranscriptSheet()
                 .environmentObject(harnessViewModel)
+        }
+        .alert("Open Chat by ID or Link", isPresented: $harnessViewModel.showOpenByIdPrompt) {
+            TextField("kompile://chat/… or chat-id", text: $openByIdInput)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            Button("Open") {
+                let raw = openByIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                openByIdInput = ""
+                if !raw.isEmpty {
+                    let accepted = harnessViewModel.handleIncomingDeepLink(raw)
+                    if !accepted {
+                        Task { await harnessViewModel.openChatById(chatId: raw) }
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                openByIdInput = ""
+            }
+        } message: {
+            Text("Paste a chat ID, kompile://chat/<id> link, or Web Harness URL.")
         }
         .sheet(isPresented: $harnessViewModel.showPeersSheet) {
             NavigationStack {

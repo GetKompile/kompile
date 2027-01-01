@@ -22,6 +22,9 @@ struct KompileChatLocalApp: App {
                         await harnessViewModel.performBackgroundKourierRefresh()
                     }
                 }
+                .onOpenURL { url in
+                    harnessViewModel.handleIncomingURL(url)
+                }
         }
     }
 }

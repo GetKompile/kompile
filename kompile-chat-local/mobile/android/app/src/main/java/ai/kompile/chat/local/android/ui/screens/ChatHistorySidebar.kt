@@ -42,8 +42,10 @@ import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -253,7 +255,10 @@ internal fun ChatHistorySidebar(
     onRenameSession: (String, String) -> Unit,
     onClearSessionContext: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
+    onShareSessionLink: (String) -> Unit = {},
     onSelectPeerChat: (HarnessPeerChatSummaryUi) -> Unit,
+    onSharePeerChatLink: (HarnessPeerChatSummaryUi) -> Unit = {},
+    onOpenById: () -> Unit = {},
     onSearchPeerChats: (String) -> Unit = {},
     onLoadMorePeerChats: () -> Unit = {},
     onRefreshAll: (String, String) -> Unit,
@@ -332,6 +337,9 @@ internal fun ChatHistorySidebar(
                 fontWeight = FontWeight.SemiBold,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onOpenById) {
+                    Icon(Icons.Default.Link, contentDescription = "Open chat by ID or link")
+                }
                 IconButton(
                     onClick = { onRefreshAll("all", searchQuery.trim()) },
                     enabled = !peerChatsLoading,
@@ -470,6 +478,7 @@ internal fun ChatHistorySidebar(
                             },
                             onCancelRename = { editingSessionId = null },
                             onClearContext = { onClearSessionContext(session.id) },
+                            onShareLink = { onShareSessionLink(session.id) },
                             onDelete = {
                                 if (editingSessionId == session.id) editingSessionId = null
                                 onDeleteSession(session.id)
@@ -613,6 +622,7 @@ internal fun ChatHistorySidebar(
                                 SidebarPeerChatRow(
                                     chat = chat,
                                     onClick = { onSelectPeerChat(chat) },
+                                    onShareLink = { onSharePeerChatLink(chat) },
                                 )
                             }
                             val showPager = pagedChats.totalPages > 1 || (canLoadMorePeerChats && !pagedChats.hasNext)
@@ -833,6 +843,7 @@ private fun SidebarLocalSessionRow(
     onSaveRename: () -> Unit,
     onCancelRename: () -> Unit,
     onClearContext: () -> Unit,
+    onShareLink: () -> Unit = {},
     onDelete: () -> Unit,
 ) {
     val containerColor = if (isActive) {
@@ -937,6 +948,9 @@ private fun SidebarLocalSessionRow(
                         modifier = Modifier.weight(1f),
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onShareLink, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.Share, contentDescription = "Share chat link", modifier = Modifier.size(15.dp))
+                        }
                         IconButton(onClick = onStartRename, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Default.Edit, contentDescription = "Rename chat", modifier = Modifier.size(15.dp))
                         }
@@ -957,6 +971,7 @@ private fun SidebarLocalSessionRow(
 private fun SidebarPeerChatRow(
     chat: HarnessPeerChatSummaryUi,
     onClick: () -> Unit,
+    onShareLink: () -> Unit = {},
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
@@ -1021,13 +1036,22 @@ private fun SidebarPeerChatRow(
                     )
                 }
             }.joinToString(" · ")
-            if (footer.isNotBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Text(
-                    text = footer,
+                    text = footer.ifBlank { chat.sessionId },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                IconButton(onClick = onShareLink, modifier = Modifier.size(26.dp)) {
+                    Icon(Icons.Default.Share, contentDescription = "Share peer chat link", modifier = Modifier.size(14.dp))
+                }
             }
         }
     }

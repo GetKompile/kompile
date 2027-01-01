@@ -27,15 +27,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Devices
@@ -45,6 +48,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WifiFind
 import androidx.compose.material3.AssistChip
@@ -61,6 +65,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
@@ -71,10 +76,13 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -96,6 +104,7 @@ import ai.kompile.chat.local.android.harness.HarnessPeerComputerResultUi
 import ai.kompile.chat.local.android.phone.KompilePhoneAccessibilityService
 import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -923,14 +932,100 @@ internal fun PeerChatTranscriptDialog(
     loading: Boolean,
     resuming: Boolean,
     replying: Boolean,
+    liveTailing: Boolean = true,
     error: String?,
     onRefresh: () -> Unit,
+    onToggleLiveTailing: (Boolean) -> Unit = {},
     onLoadOlder: () -> Unit,
     onContinueInChat: () -> Unit,
     onSendReply: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var replyText by remember(transcript.peer, transcript.sessionId) { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val isDragged by listState.interactionSource.collectIsDraggedAsState()
+    var pinnedToBottom by remember(transcript.peer, transcript.sessionId) { mutableStateOf(true) }
+    var initialScrolled by remember(transcript.peer, transcript.sessionId) { mutableStateOf(false) }
+    var lastObservedStartIndex by remember(transcript.peer, transcript.sessionId) { mutableStateOf(transcript.startIndex) }
+
+    val isAtBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) return@derivedStateOf true
+            val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            lastVisible.index >= total - 1 && !listState.canScrollForward
+        }
+    }
+
+    // Unpin when the user actively drags away from the bottom; re-pin once back at the bottom.
+    LaunchedEffect(isDragged, listState.isScrollInProgress, isAtBottom) {
+        if (isDragged && !isAtBottom) {
+            pinnedToBottom = false
+        } else if (!isDragged && !listState.isScrollInProgress && isAtBottom) {
+            pinnedToBottom = true
+        }
+    }
+
+    // Scroll straight to the latest message on initial open (two layout frames so tall Markdown cards settle).
+    LaunchedEffect(transcript.peer, transcript.sessionId, transcript.turns.isNotEmpty()) {
+        if (!initialScrolled && transcript.turns.isNotEmpty()) {
+            withFrameNanos { }
+            val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            listState.scrollToItem(target)
+            withFrameNanos { }
+            val settledTarget = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            listState.scrollToItem(settledTarget)
+            initialScrolled = true
+        }
+    }
+
+    // Track live tail updates and keep pinned to the true bottom unless the user scrolled up or loaded older turns.
+    val lastTurn = transcript.turns.lastOrNull()
+    val tailFingerprint = remember(
+        transcript.turns.size,
+        transcript.totalTurns,
+        lastTurn?.content?.length,
+        lastTurn?.thinking?.length,
+        lastTurn?.toolUses?.size,
+        lastTurn?.streaming,
+    ) {
+        "${transcript.turns.size}:${transcript.totalTurns}:${lastTurn?.content?.length ?: 0}:${lastTurn?.thinking?.length ?: 0}:${lastTurn?.toolUses?.size ?: 0}:${lastTurn?.streaming ?: false}"
+    }
+    LaunchedEffect(transcript.startIndex, tailFingerprint) {
+        if (transcript.startIndex < lastObservedStartIndex) {
+            // Prepended older turns via "Load older messages" — preserve user's scroll position.
+            lastObservedStartIndex = transcript.startIndex
+            pinnedToBottom = false
+            return@LaunchedEffect
+        }
+        lastObservedStartIndex = transcript.startIndex
+        if (initialScrolled && pinnedToBottom && transcript.turns.isNotEmpty()) {
+            withFrameNanos { }
+            val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            listState.scrollToItem(target)
+        }
+    }
+
+    val dialogContext = androidx.compose.ui.platform.LocalContext.current
+    val dialogClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val sharePeerLink: () -> Unit = {
+        val link = ai.kompile.chat.local.android.harness.ChatDeepLink.buildDeepLink(
+            chatId = transcript.sessionId,
+            peer = transcript.peer,
+            source = transcript.source,
+        )
+        dialogClipboard.setText(androidx.compose.ui.text.AnnotatedString(link))
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, transcript.title.ifBlank { transcript.sessionId })
+            putExtra(Intent.EXTRA_TEXT, link)
+        }
+        runCatching {
+            dialogContext.startActivity(Intent.createChooser(sendIntent, "Share Kompile chat link"))
+        }
+    }
 
     BackHandler(onBack = onDismiss)
 
@@ -958,14 +1053,23 @@ internal fun PeerChatTranscriptDialog(
                                 add(transcript.sourceDisplayName.ifBlank { transcript.source })
                                 if (transcript.projectName.isNotBlank()) add(transcript.projectName)
                                 if (transcript.model.isNotBlank()) add(transcript.model)
-                                if (transcript.externallyActive) add("LIVE")
+                                if (transcript.externallyActive) {
+                                    add(if (liveTailing) "● LIVE" else "LIVE (paused)")
+                                } else if (liveTailing) {
+                                    add("Auto-tail")
+                                }
                             }.joinToString(" • ")
                             Text(
                                 text = subtitle,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (transcript.externallyActive && liveTailing) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.clickable { onToggleLiveTailing(!liveTailing) },
                             )
                         }
                     },
@@ -980,6 +1084,9 @@ internal fun PeerChatTranscriptDialog(
                             enabled = !resuming && !loading,
                         ) {
                             Text(if (resuming) "Opening…" else "Continue in Chat")
+                        }
+                        IconButton(onClick = sharePeerLink) {
+                            Icon(Icons.Default.Share, contentDescription = "Share peer chat link")
                         }
                         if (loading) {
                             CircularProgressIndicator(
@@ -1017,8 +1124,13 @@ internal fun PeerChatTranscriptDialog(
                             onClick = {
                                 val text = replyText.trim()
                                 if (text.isNotEmpty()) {
+                                    pinnedToBottom = true
                                     onSendReply(text)
                                     replyText = ""
+                                    scope.launch {
+                                        val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                        listState.animateScrollToItem(target)
+                                    }
                                 }
                             },
                             enabled = replyText.isNotBlank() && !replying,
@@ -1033,60 +1145,91 @@ internal fun PeerChatTranscriptDialog(
                 }
             },
         ) { padding ->
-            LazyColumn(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(padding)
-                    .padding(horizontal = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(padding),
             ) {
-                if (!error.isNullOrBlank()) {
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (!error.isNullOrBlank()) {
+                        item(key = "transcript_error") {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = error,
+                                    modifier = Modifier.padding(10.dp),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
+
+                    if (transcript.hasMore && transcript.nextBefore != null) {
+                        item(key = "transcript_load_older") {
+                            OutlinedButton(
+                                onClick = onLoadOlder,
+                                enabled = !loading,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Load older messages (${transcript.startIndex} earlier)")
+                            }
+                        }
+                    }
+
+                    if (transcript.turns.isEmpty() && !loading) {
+                        item(key = "transcript_empty") {
                             Text(
-                                text = error,
-                                modifier = Modifier.padding(10.dp),
-                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                text = "No messages recorded in this peer chat yet.",
                                 style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 16.dp),
                             )
                         }
-                    }
-                }
-
-                if (transcript.hasMore && transcript.nextBefore != null) {
-                    item {
-                        OutlinedButton(
-                            onClick = onLoadOlder,
-                            enabled = !loading,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Load older messages (${transcript.startIndex} earlier)")
+                    } else {
+                        itemsIndexed(
+                            items = transcript.turns,
+                            key = { index, turn -> "${transcript.startIndex + index}-${turn.role}-${turn.timestamp}" },
+                        ) { _, turn ->
+                            PeerChatTurnCard(turn = turn)
                         }
                     }
+
+                    item(key = "transcript_bottom_anchor") {
+                        Spacer(Modifier.height(12.dp))
+                    }
                 }
 
-                if (transcript.turns.isEmpty() && !loading) {
-                    item {
-                        Text(
-                            text = "No messages recorded in this peer chat yet.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 16.dp),
+                if (!pinnedToBottom && !isAtBottom && transcript.turns.isNotEmpty()) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            pinnedToBottom = true
+                            scope.launch {
+                                val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                listState.animateScrollToItem(target)
+                            }
+                        },
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowDownward,
+                            contentDescription = "Jump to latest message",
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                } else {
-                    itemsIndexed(
-                        items = transcript.turns,
-                        key = { index, turn -> "${transcript.startIndex + index}-${turn.role}-${turn.timestamp}" },
-                    ) { _, turn ->
-                        PeerChatTurnCard(turn = turn)
-                    }
                 }
-
-                item { Spacer(Modifier.height(16.dp)) }
             }
         }
     }

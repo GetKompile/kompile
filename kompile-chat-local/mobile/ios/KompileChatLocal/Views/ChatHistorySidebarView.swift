@@ -170,6 +170,16 @@ struct ChatHistorySidebarView: View {
                     .font(.headline)
                 Spacer()
                 Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        isPresented = false
+                    }
+                    harnessVm.showOpenByIdPrompt = true
+                } label: {
+                    Image(systemName: "link")
+                }
+                .accessibilityLabel("Open chat by ID or link")
+
+                Button {
                     refreshAll()
                 } label: {
                     if harnessVm.peerChatsLoading {
@@ -672,6 +682,10 @@ struct ChatHistorySidebarView: View {
                 .buttonStyle(.plain)
 
                 HStack(spacing: 12) {
+                    ShareLink(item: ChatDeepLink.buildDeepLink(chatId: session.id)) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.caption2)
+                    }
                     Button {
                         editingSessionId = session.id
                         editingTitle = session.title
@@ -708,45 +722,64 @@ struct ChatHistorySidebarView: View {
 
     @ViewBuilder
     private func peerChatRow(_ chat: HarnessPeerChatSummary) -> some View {
-        Button {
-            onOpenPeerChat(chat)
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(chat.title.isEmpty ? chat.sessionId : chat.title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer()
-                    if chat.liveActive {
-                        Text("LIVE")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.accentColor)
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                onOpenPeerChat(chat)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(chat.title.isEmpty ? chat.sessionId : chat.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        if chat.liveActive {
+                            Text("LIVE")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor)
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
                     }
+                    let metaParts = [
+                        chat.sourceDisplayName.isEmpty ? chat.source : chat.sourceDisplayName,
+                        chat.projectName
+                    ].filter { !$0.isEmpty }
+                    Text(metaParts.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
                 }
-                let metaParts = [
-                    chat.sourceDisplayName.isEmpty ? chat.source : chat.sourceDisplayName,
-                    chat.projectName
-                ].filter { !$0.isEmpty }
-                Text(metaParts.joined(separator: " · "))
-                    .font(.caption2)
-                    .foregroundStyle(Color.accentColor)
-                    .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+
+            HStack {
                 if chat.messageCount > 0 {
                     Text("\(chat.messageCount) turns")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                Spacer()
+                ShareLink(
+                    item: ChatDeepLink.buildDeepLink(
+                        chatId: chat.sessionId,
+                        peer: chat.peer,
+                        source: chat.source
+                    )
+                ) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }

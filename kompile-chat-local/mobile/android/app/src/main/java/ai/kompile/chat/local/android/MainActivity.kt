@@ -24,7 +24,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        dispatchNotificationIntent(intent)
+        dispatchLaunchIntent(intent)
         setContent {
             KompileChatTheme {
                 AppNavigation(vm = chatViewModel, harnessVm = harnessViewModel)
@@ -35,11 +35,25 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        dispatchNotificationIntent(intent)
+        dispatchLaunchIntent(intent)
     }
 
-    private fun dispatchNotificationIntent(intent: Intent?) {
-        val route = intent?.getStringExtra(KourierNotificationManager.EXTRA_NAV_ROUTE) ?: return
+    private fun dispatchLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        val dataUri = intent.dataString
+        if (!dataUri.isNullOrBlank() && harnessViewModel.handleIncomingDeepLink(dataUri)) {
+            return
+        }
+        val extraChatId = intent.getStringExtra("chat_id")
+            ?: intent.getStringExtra("session_id")
+            ?: ""
+        if (extraChatId.isNotBlank()) {
+            val peer = intent.getStringExtra("peer").orEmpty()
+            val source = intent.getStringExtra("source").orEmpty().ifBlank { "kompile" }
+            harnessViewModel.openChatById(extraChatId, peer = peer, source = source)
+            return
+        }
+        val route = intent.getStringExtra(KourierNotificationManager.EXTRA_NAV_ROUTE) ?: return
         val peer = intent.getStringExtra(KourierNotificationManager.EXTRA_KOURIER_PEER).orEmpty()
         val sessionId = intent.getStringExtra(KourierNotificationManager.EXTRA_KOURIER_SESSION_ID).orEmpty()
         val source = intent.getStringExtra(KourierNotificationManager.EXTRA_KOURIER_SOURCE).orEmpty()

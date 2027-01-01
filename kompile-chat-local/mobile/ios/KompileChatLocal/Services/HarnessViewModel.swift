@@ -91,10 +91,16 @@ final class HarnessViewModel: ObservableObject {
     @Published var peerChatsScopeAll: Bool = true
     @Published var peerChatsLoading: Bool = false
     @Published var activePeerChat: HarnessPeerChatTranscript? = nil
+    @Published var showPeerChatFromDeepLink: Bool = false
+    @Published var showOpenByIdPrompt: Bool = false
     @Published var peerChatLoading: Bool = false
     @Published var peerChatError: String? = nil
     @Published var peerChatResuming: Bool = false
     @Published var peerChatReplying: Bool = false
+    @Published var peerChatLiveTailing: Bool = true
+
+    private var peerChatTailTask: Task<Void, Never>? = nil
+    private var peerChatFastTailUntil: Date = .distantPast
 
     @Published var remoteComputerPeer: String? = nil
     @Published var remoteComputer: HarnessPeerComputerResponse? = nil
@@ -160,6 +166,9 @@ final class HarnessViewModel: ObservableObject {
         self.isHarnessAvailable = gateway.isAvailable
     }
 
+    private var harnessBootstrapped = false
+    private var pendingChatLaunch: ChatDeepLinkTarget? = nil
+
     func initialise() {
         gateway.initialise()
         isHarnessAvailable = gateway.isAvailable
@@ -190,6 +199,118 @@ final class HarnessViewModel: ObservableObject {
         if !peers.isEmpty && peerChats.isEmpty && !peerChatsLoading {
             await refreshPeerChats(peerName: "all")
         }
+        harnessBootstrapped = true
+        if let queued = pendingChatLaunch {
+            pendingChatLaunch = nil
+            await executeChatLaunch(queued)
+        }
+    }
+
+    // MARK: - Chat-ID Deep Linking & Launching
+
+    func handleIncomingURL(_ url: URL) {
+        _ = handleIncomingDeepLink(url.absoluteString)
+    }
+
+    @discardableResult
+    func handleIncomingDeepLink(_ rawUrlOrId: String) -> Bool {
+        guard let target = ChatDeepLink.parse(rawUrlOrId) else {
+            return false
+        }
+        if target.route == "kourier" && target.chatId.isEmpty {
+            selectedTab = 3
+            Task { await refreshKourier() }
+            return true
+        }
+        if !harnessBootstrapped {
+            pendingChatLaunch = target
+            return true
+        }
+        Task { await executeChatLaunch(target) }
+        return true
+    }
+
+    func openChatById(
+        chatId: String,
+        peer: String = "",
+        source: String = "kompile",
+        resumePeer: Bool = false
+    ) async {
+        let cleanId = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ChatDeepLink.isValidChatId(cleanId) else {
+            errorBanner = "Invalid chat ID: \(chatId)"
+            return
+        }
+        let target = ChatDeepLinkTarget(
+            chatId: cleanId,
+            peer: peer.trimmingCharacters(in: .whitespacesAndNewlines),
+            source: source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "kompile" : source.trimmingCharacters(in: .whitespacesAndNewlines),
+            mode: resumePeer ? "resume" : ""
+        )
+        if !harnessBootstrapped {
+            pendingChatLaunch = target
+            return
+        }
+        await executeChatLaunch(target)
+    }
+
+    private func executeChatLaunch(_ target: ChatDeepLinkTarget) async {
+        let cleanId = target.chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        let cleanPeer = target.peer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSource = target.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "kompile"
+            : target.source.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        errorBanner = nil
+
+        // 1. Explicit remote peer chat
+        if !cleanPeer.isEmpty && cleanPeer.lowercased() != "local" {
+            if target.mode == "resume" {
+                await resumePeerChat(peer: cleanPeer, sessionId: cleanId, source: cleanSource)
+                selectedTab = 0
+            } else {
+                showPeerChatFromDeepLink = true
+                await openPeerChatByIds(peer: cleanPeer, sessionId: cleanId, source: cleanSource)
+            }
+            return
+        }
+
+        // 2. Local session lookup first, then automatic search across paired peers
+        let latestSessions = await gateway.listSessions()
+        sessions = latestSessions
+        let localListed = latestSessions.contains { $0.id == cleanId }
+        let localMessages = await gateway.readSessionMessages(sessionId: cleanId)
+        if localListed || !localMessages.isEmpty {
+            activePeerChat = nil
+            showPeerChatFromDeepLink = false
+            activeSessionId = cleanId
+            harnessMessages = localMessages
+            contextBudget = await gateway.fetchContextBudget(sessionId: cleanId)
+            selectedTab = 0
+            let title = latestSessions.first(where: { $0.id == cleanId })?.title
+            let displayName = (title?.isEmpty == false) ? title! : cleanId
+            statusBanner = "Opened chat \(displayName)"
+            return
+        }
+
+        // 3. Search cached and live paired peer chats for this chat ID
+        if let cachedMatch = peerChats.first(where: { $0.sessionId == cleanId }) {
+            showPeerChatFromDeepLink = true
+            await openPeerChatByIds(peer: cachedMatch.peer, sessionId: cachedMatch.sessionId, source: cachedMatch.source)
+            return
+        }
+
+        if !peers.isEmpty {
+            if case .success(let res) = await gateway.fetchPeerChats(peerName: "all", query: cleanId, source: "", limit: 25),
+               let peerMatch = res.chats.first(where: { $0.sessionId == cleanId }) {
+                showPeerChatFromDeepLink = true
+                await openPeerChatByIds(peer: peerMatch.peer, sessionId: peerMatch.sessionId, source: peerMatch.source)
+                return
+            }
+        }
+
+        errorBanner = "Chat \"\(cleanId)\" was not found on this device or paired peers."
     }
 
     func ensurePeersAndChatsLoaded(forcePeerRefresh: Bool = false) async {
@@ -773,7 +894,11 @@ final class HarnessViewModel: ObservableObject {
         switch res {
         case .success:
             statusBanner = "Sent follow-up to \(current.peer) (\(current.title.isEmpty ? current.sessionId : current.title))."
-            await refreshActivePeerChat()
+            peerChatFastTailUntil = Date().addingTimeInterval(30)
+            peerChatLiveTailing = true
+            startPeerChatLiveTail()
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await pollActivePeerChatTail()
         case .failure(let err):
             peerChatError = err.localizedDescription
         }
@@ -842,16 +967,115 @@ final class HarnessViewModel: ObservableObject {
     }
 
     func openPeerChatByIds(peer: String, sessionId: String, source: String = "kompile", limit: Int = 100) async {
+        stopPeerChatLiveTail()
         peerChatLoading = true
         peerChatError = nil
         switch await gateway.readPeerChat(peerName: peer, sessionId: sessionId, source: source.isEmpty ? "kompile" : source, limit: limit, before: nil) {
         case .success(let transcript):
             activePeerChat = transcript
+            if peerChatLiveTailing {
+                startPeerChatLiveTail()
+            }
         case .failure(let err):
             peerChatError = err.localizedDescription
             errorBanner = err.localizedDescription
         }
         peerChatLoading = false
+    }
+
+    func setPeerChatLiveTailing(_ enabled: Bool) {
+        peerChatLiveTailing = enabled
+        if enabled && activePeerChat != nil {
+            startPeerChatLiveTail()
+        } else {
+            stopPeerChatLiveTail()
+        }
+    }
+
+    private func startPeerChatLiveTail() {
+        peerChatTailTask?.cancel()
+        guard peerChatLiveTailing else { return }
+        peerChatTailTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.peerChatLiveTailing, let current = self.activePeerChat else { break }
+                let isFast = current.externallyActive
+                    || (current.turns.last?.streaming == true)
+                    || Date() < self.peerChatFastTailUntil
+                let intervalNs: UInt64 = isFast ? 1_500_000_000 : 4_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
+                if Task.isCancelled || !self.peerChatLiveTailing || self.activePeerChat == nil { break }
+                await self.pollActivePeerChatTail()
+            }
+        }
+    }
+
+    private func stopPeerChatLiveTail() {
+        peerChatTailTask?.cancel()
+        peerChatTailTask = nil
+    }
+
+    private func mergePeerTranscriptTail(
+        current: HarnessPeerChatTranscript,
+        latest: HarnessPeerChatTranscript
+    ) -> HarnessPeerChatTranscript? {
+        guard current.peer.caseInsensitiveCompare(latest.peer) == .orderedSame,
+              current.sessionId == latest.sessionId else {
+            return latest
+        }
+        let mergedStartIndex: Int
+        let mergedHasMore: Bool
+        let mergedNextBefore: Int?
+        let mergedTurns: [HarnessPeerChatTurn]
+        if current.startIndex < latest.startIndex {
+            let prefixCount = min(latest.startIndex - current.startIndex, current.turns.count)
+            mergedStartIndex = current.startIndex
+            mergedHasMore = current.hasMore
+            mergedNextBefore = current.nextBefore
+            mergedTurns = Array(current.turns.prefix(prefixCount)) + latest.turns
+        } else {
+            mergedStartIndex = latest.startIndex
+            mergedHasMore = latest.hasMore
+            mergedNextBefore = latest.nextBefore
+            mergedTurns = latest.turns
+        }
+
+        let merged = HarnessPeerChatTranscript(
+            peer: current.peer,
+            sessionId: current.sessionId,
+            source: current.source,
+            sourceDisplayName: current.sourceDisplayName,
+            title: latest.title.isEmpty ? current.title : latest.title,
+            workingDirectory: latest.workingDirectory.isEmpty ? current.workingDirectory : latest.workingDirectory,
+            projectName: latest.projectName.isEmpty ? current.projectName : latest.projectName,
+            totalTurns: max(latest.totalTurns, mergedTurns.count),
+            startIndex: mergedStartIndex,
+            hasMore: mergedHasMore,
+            nextBefore: mergedNextBefore,
+            externallyActive: latest.externallyActive,
+            activeReason: latest.activeReason,
+            route: latest.route.isEmpty ? current.route : latest.route,
+            model: latest.model.isEmpty ? current.model : latest.model,
+            provider: latest.provider.isEmpty ? current.provider : latest.provider,
+            thinkingLevel: latest.thinkingLevel.isEmpty ? current.thinkingLevel : latest.thinkingLevel,
+            turns: mergedTurns
+        )
+        return merged == current ? nil : merged
+    }
+
+    func pollActivePeerChatTail(limit: Int = 100) async {
+        guard let current = activePeerChat, !peerChatLoading else { return }
+        if case .success(let latest) = await gateway.readPeerChat(
+            peerName: current.peer,
+            sessionId: current.sessionId,
+            source: current.source,
+            limit: limit,
+            before: nil
+        ) {
+            if let stillCurrent = activePeerChat,
+               let merged = mergePeerTranscriptTail(current: stillCurrent, latest: latest) {
+                activePeerChat = merged
+            }
+        }
     }
 
     func refreshActivePeerChat(limit: Int = 100) async {
@@ -860,7 +1084,11 @@ final class HarnessViewModel: ObservableObject {
         peerChatError = nil
         switch await gateway.readPeerChat(peerName: current.peer, sessionId: current.sessionId, source: current.source, limit: limit, before: nil) {
         case .success(let transcript):
-            activePeerChat = transcript
+            if let stillCurrent = activePeerChat {
+                activePeerChat = mergePeerTranscriptTail(current: stillCurrent, latest: transcript) ?? stillCurrent
+            } else {
+                activePeerChat = transcript
+            }
         case .failure(let err):
             peerChatError = err.localizedDescription
         }
@@ -900,6 +1128,7 @@ final class HarnessViewModel: ObservableObject {
     }
 
     func closePeerChat() {
+        stopPeerChatLiveTail()
         activePeerChat = nil
         peerChatError = nil
     }

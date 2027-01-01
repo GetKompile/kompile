@@ -99,12 +99,39 @@ struct ChatView: View {
                         }
                     }
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button {
-                            clearHistory()
+                        Menu {
+                            let chatLink = ChatDeepLink.buildDeepLink(chatId: harnessVm.activeSessionId)
+                            ShareLink(item: chatLink) {
+                                Label("Share Chat Link", systemImage: "square.and.arrow.up")
+                            }
+                            Button {
+                                UIPasteboard.general.string = chatLink
+                                harnessVm.statusBanner = "Copied chat link"
+                            } label: {
+                                Label("Copy Chat Link", systemImage: "link")
+                            }
+                            Button {
+                                UIPasteboard.general.string = harnessVm.activeSessionId
+                                harnessVm.statusBanner = "Copied chat ID (\(harnessVm.activeSessionId))"
+                            } label: {
+                                Label("Copy Chat ID", systemImage: "doc.on.doc")
+                            }
+                            Button {
+                                harnessVm.showOpenByIdPrompt = true
+                            } label: {
+                                Label("Open Chat by ID or Link…", systemImage: "arrow.up.forward.app")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                clearHistory()
+                            } label: {
+                                Label("Clear Chat", systemImage: "trash")
+                            }
+                            .disabled((messages.isEmpty && harnessVm.harnessMessages.isEmpty) || isGenerating || harnessVm.isStreamingTurn)
                         } label: {
-                            Image(systemName: "trash")
+                            Image(systemName: "ellipsis.circle")
                         }
-                        .disabled((messages.isEmpty && harnessVm.harnessMessages.isEmpty) || isGenerating || harnessVm.isStreamingTurn)
+                        .accessibilityLabel("Chat actions")
                     }
                     ToolbarItemGroup(placement: .keyboard) {
                         Spacer()
@@ -263,6 +290,9 @@ struct ChatView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     messageListContent
+                    Color.clear
+                        .frame(height: 1)
+                        .id("chat_bottom_anchor")
                 }
                 .padding(.vertical, 12)
             }
@@ -270,9 +300,15 @@ struct ChatView: View {
             .onChange(of: totalMessageCount) { _ in
                 withAnimation { scrollToLast(proxy: proxy) }
             }
+            .onChange(of: harnessVm.harnessMessages.last?.content.count ?? 0) { _ in
+                scrollToLast(proxy: proxy)
+            }
+            .onChange(of: messages.last?.content.count ?? 0) { _ in
+                scrollToLast(proxy: proxy)
+            }
             .onChange(of: isAnyTurnActive) { generating in
                 if generating {
-                    withAnimation { proxy.scrollTo("typing", anchor: .bottom) }
+                    withAnimation { scrollToLast(proxy: proxy) }
                 }
             }
             .onChange(of: isInputFocused) { focused in
@@ -751,13 +787,7 @@ struct ChatView: View {
     }
 
     private func scrollToLast(proxy: ScrollViewProxy) {
-        if isGenerating || harnessVm.isStreamingTurn {
-            proxy.scrollTo("typing", anchor: .bottom)
-        } else if let lastHarness = harnessVm.harnessMessages.last?.id {
-            proxy.scrollTo(lastHarness, anchor: .bottom)
-        } else if let lastId = messages.last?.id {
-            proxy.scrollTo(lastId, anchor: .bottom)
-        }
+        proxy.scrollTo("chat_bottom_anchor", anchor: .bottom)
     }
 
     private func ensureChatEngine() {

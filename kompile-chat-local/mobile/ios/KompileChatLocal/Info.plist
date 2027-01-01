@@ -51,6 +51,20 @@
     <array>
         <string>ai.kompile.chat.local.kourier.refresh</string>
     </array>
+    <!-- Custom URL scheme for chat-ID deep links: kompile://chat/<chatId>[?peer=...&source=...] -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>ai.kompile.chat.local</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>kompile</string>
+            </array>
+        </dict>
+    </array>
     <!-- Privacy strings (required if submitting to App Store) -->
     <key>NSFileProviderDomainUsageDescription</key>
     <string>Kompile Chat imports .kgraph graphs, compiled .sdz models, and local GGUF/GGML component files.</string>

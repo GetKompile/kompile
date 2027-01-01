@@ -177,6 +177,9 @@ class HarnessViewModel @JvmOverloads constructor(
     private val _peerChatReplying = MutableStateFlow(false)
     val peerChatReplying: StateFlow<Boolean> = _peerChatReplying.asStateFlow()
 
+    private val _peerChatLiveTailing = MutableStateFlow(true)
+    val peerChatLiveTailing: StateFlow<Boolean> = _peerChatLiveTailing.asStateFlow()
+
     private val _sources = MutableStateFlow<List<HarnessSourceUi>>(emptyList())
     val sources: StateFlow<List<HarnessSourceUi>> = _sources.asStateFlow()
 
@@ -405,9 +408,14 @@ class HarnessViewModel @JvmOverloads constructor(
     private val _pendingNavigationRoute = MutableStateFlow<String?>(null)
     val pendingNavigationRoute: StateFlow<String?> = _pendingNavigationRoute.asStateFlow()
 
+    private var harnessBootstrapped = false
+    private var pendingChatLaunch: ai.kompile.chat.local.android.harness.ChatDeepLinkTarget? = null
+
     private var activeChatJob: Job? = null
     private var oauthPollJob: Job? = null
     private var kourierPollJob: Job? = null
+    private var peerChatTailJob: Job? = null
+    private var peerChatFastTailUntilMs: Long = 0L
 
     init {
         runCatching { kourierNotificationManager.ensureChannels() }
@@ -429,9 +437,15 @@ class HarnessViewModel @JvmOverloads constructor(
             ensurePeersAndChatsLoaded(forcePeerRefresh = true, quiet = true)
             refreshSourcesAndBlobs()
             refreshComponents()
-            refreshSessions()
+            runCatching { _sessions.value = HarnessJsonParser.parseSessions(gateway.callJson("sessions.list")) }
             refreshSlashCommands()
             refreshSessionStateAndBudget()
+            harnessBootstrapped = true
+            val queued = pendingChatLaunch
+            if (queued != null) {
+                pendingChatLaunch = null
+                executeChatLaunch(queued)
+            }
         }
     }
 
@@ -974,7 +988,11 @@ class HarnessViewModel @JvmOverloads constructor(
                     throw IllegalStateException(HarnessJsonParser.str(obj, "error").ifBlank { "Failed to send reply to peer session" })
                 }
                 _statusBanner.value = "Sent message to ${current.peer} (${current.title.ifBlank { current.sessionId }})"
-                refreshActivePeerChat()
+                peerChatFastTailUntilMs = System.currentTimeMillis() + 30_000L
+                _peerChatLiveTailing.value = true
+                startPeerChatLiveTail()
+                delay(400L)
+                pollActivePeerChatTail()
             }.onFailure { err ->
                 _peerChatError.value = err.message ?: "Failed to send reply to peer session"
             }
@@ -1084,6 +1102,7 @@ class HarnessViewModel @JvmOverloads constructor(
 
     fun openPeerChat(peerName: String, sessionId: String, source: String = "kompile", limit: Int = 100) {
         if (peerName.isBlank() || sessionId.isBlank()) return
+        stopPeerChatLiveTail()
         viewModelScope.launch {
             _peerChatLoading.value = true
             _peerChatError.value = null
@@ -1097,6 +1116,9 @@ class HarnessViewModel @JvmOverloads constructor(
                 )
                 val transcript = HarnessJsonParser.parsePeerChatTranscript(gateway.callJson("peer.execute", payload))
                 _activePeerChat.value = transcript
+                if (_peerChatLiveTailing.value) {
+                    startPeerChatLiveTail()
+                }
             }.onFailure { err ->
                 _peerChatError.value = err.message ?: "Failed to read peer chat"
                 _errorBanner.value = _peerChatError.value
@@ -1105,9 +1127,82 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
+    fun setPeerChatLiveTailing(enabled: Boolean) {
+        _peerChatLiveTailing.value = enabled
+        if (enabled && _activePeerChat.value != null) {
+            startPeerChatLiveTail()
+        } else {
+            stopPeerChatLiveTail()
+        }
+    }
+
+    private fun startPeerChatLiveTail() {
+        peerChatTailJob?.cancel()
+        if (!_peerChatLiveTailing.value) return
+        peerChatTailJob = viewModelScope.launch {
+            while (isActive && _peerChatLiveTailing.value) {
+                val current = _activePeerChat.value ?: break
+                val isFast = current.externallyActive ||
+                    current.turns.lastOrNull()?.streaming == true ||
+                    System.currentTimeMillis() < peerChatFastTailUntilMs
+                delay(if (isFast) 1_500L else 4_000L)
+                if (!_peerChatLiveTailing.value || _activePeerChat.value == null) break
+                pollActivePeerChatTail()
+            }
+        }
+    }
+
+    private fun stopPeerChatLiveTail() {
+        peerChatTailJob?.cancel()
+        peerChatTailJob = null
+    }
+
+    private suspend fun pollActivePeerChatTail(limit: Int = 100) {
+        val current = _activePeerChat.value ?: return
+        if (_peerChatLoading.value) return
+        runCatching {
+            val payload = json(
+                "action" to "chat_read",
+                "peer" to current.peer,
+                "sessionId" to current.sessionId,
+                "source" to current.source.ifBlank { "kompile" },
+                "limit" to limit,
+            )
+            val raw = withContext(Dispatchers.IO) { gateway.callJson("peer.execute", payload) }
+            val latest = HarnessJsonParser.parsePeerChatTranscript(raw)
+            val stillCurrent = _activePeerChat.value ?: return@runCatching
+            val merged = PeerTranscriptTailMerge.merge(stillCurrent, latest)
+            if (merged != null) {
+                _activePeerChat.value = merged
+            }
+        }
+    }
+
     fun refreshActivePeerChat(limit: Int = 100) {
         val current = _activePeerChat.value ?: return
-        openPeerChat(current.peer, current.sessionId, current.source, limit)
+        viewModelScope.launch {
+            _peerChatLoading.value = true
+            _peerChatError.value = null
+            runCatching {
+                val payload = json(
+                    "action" to "chat_read",
+                    "peer" to current.peer,
+                    "sessionId" to current.sessionId,
+                    "source" to current.source.ifBlank { "kompile" },
+                    "limit" to limit,
+                )
+                val latest = HarnessJsonParser.parsePeerChatTranscript(gateway.callJson("peer.execute", payload))
+                val stillCurrent = _activePeerChat.value
+                _activePeerChat.value = if (stillCurrent != null) {
+                    PeerTranscriptTailMerge.merge(stillCurrent, latest) ?: stillCurrent
+                } else {
+                    latest
+                }
+            }.onFailure { err ->
+                _peerChatError.value = err.message ?: "Failed to refresh peer chat"
+            }
+            _peerChatLoading.value = false
+        }
     }
 
     fun loadOlderPeerChatTurns(limit: Int = 100) {
@@ -1144,6 +1239,7 @@ class HarnessViewModel @JvmOverloads constructor(
     }
 
     fun closePeerChat() {
+        stopPeerChatLiveTail()
         _activePeerChat.value = null
         _peerChatError.value = null
     }
@@ -2885,11 +2981,141 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Parses a {@code kompile://} URI, Web Harness URL, or bare chat ID and queues or immediately
+     * launches the matching local or peer chat.
+     */
+    fun handleIncomingDeepLink(rawUrlOrId: String): Boolean {
+        val target = ai.kompile.chat.local.android.harness.ChatDeepLink.parse(rawUrlOrId) ?: return false
+        if (target.route == "kourier" && target.chatId.isBlank()) {
+            _pendingNavigationRoute.value = "kourier"
+            refreshKourier()
+            return true
+        }
+        if (!harnessBootstrapped) {
+            pendingChatLaunch = target
+            return true
+        }
+        executeChatLaunch(target)
+        return true
+    }
+
+    fun openChatById(
+        chatId: String,
+        peer: String = "",
+        source: String = "kompile",
+        resumePeer: Boolean = false,
+    ) {
+        val cleanId = chatId.trim()
+        if (!ai.kompile.chat.local.android.harness.ChatDeepLink.isValidChatId(cleanId)) {
+            _errorBanner.value = "Invalid chat ID: $chatId"
+            return
+        }
+        val target = ai.kompile.chat.local.android.harness.ChatDeepLinkTarget(
+            chatId = cleanId,
+            peer = peer.trim(),
+            source = source.trim().ifBlank { "kompile" },
+            mode = if (resumePeer) "resume" else "",
+        )
+        if (!harnessBootstrapped) {
+            pendingChatLaunch = target
+            return
+        }
+        executeChatLaunch(target)
+    }
+
+    private fun executeChatLaunch(target: ai.kompile.chat.local.android.harness.ChatDeepLinkTarget) {
+        val cleanId = target.chatId.trim()
+        if (cleanId.isEmpty()) return
+        val cleanPeer = target.peer.trim()
+        val cleanSource = target.source.trim().ifBlank { "kompile" }
+
+        // 1. Explicit remote peer chat
+        if (cleanPeer.isNotEmpty() && !cleanPeer.equals("local", ignoreCase = true)) {
+            if (target.mode == "resume") {
+                resumePeerChat(
+                    peerName = cleanPeer,
+                    sessionId = cleanId,
+                    source = cleanSource,
+                    onResumed = { _pendingNavigationRoute.value = "chat" },
+                )
+            } else {
+                openPeerChat(cleanPeer, cleanId, cleanSource)
+            }
+            return
+        }
+
+        // 2. Local session lookup first, then automatic search across paired peers
+        viewModelScope.launch {
+            _errorBanner.value = null
+            val latestSessions = runCatching {
+                HarnessJsonParser.parseSessions(gateway.callJson("sessions.list"))
+            }.getOrDefault(_sessions.value)
+            _sessions.value = latestSessions
+
+            val localListed = latestSessions.any { it.id == cleanId }
+            val localRead = runCatching {
+                HarnessJsonParser.parseObject(gateway.callJson("sessions.read", json("sessionId" to cleanId)))
+            }.getOrNull()
+            val localOk = localRead != null && HarnessJsonParser.bool(localRead, "ok")
+            val localTurns = if (localOk) HarnessJsonParser.list(localRead!!, "turns") else emptyList()
+
+            if (localListed || localTurns.isNotEmpty()) {
+                cancelGeneration()
+                val loaded = localTurns.mapNotNull { entry ->
+                    val t = entry as? Map<*, *> ?: return@mapNotNull null
+                    val role = HarnessJsonParser.str(t, "role", "assistant")
+                    val rawContent = HarnessJsonParser.str(t, "content")
+                    UiMessage(
+                        role = role,
+                        content = if (role == "compaction") formatCompactionDivider(rawContent) else rawContent,
+                    )
+                }
+                _activePeerChat.value = null
+                _activeSessionId.value = cleanId
+                _messages.value = loaded
+                _streamingState.value = null
+                _pendingNavigationRoute.value = "chat"
+                val title = latestSessions.firstOrNull { it.id == cleanId }?.title?.ifBlank { cleanId } ?: cleanId
+                _statusBanner.value = "Opened chat $title"
+                refreshSessionStateAndBudget()
+                return@launch
+            }
+
+            // 3. Not on this device — check cached or live paired peer chats for this chat ID
+            val cachedMatch = _peerChats.value.firstOrNull { it.sessionId == cleanId }
+            if (cachedMatch != null) {
+                openPeerChat(cachedMatch.peer, cachedMatch.sessionId, cachedMatch.source)
+                return@launch
+            }
+
+            if (_peers.value.isNotEmpty()) {
+                val searched = runCatching {
+                    val payload = json(
+                        "action" to "chats_list",
+                        "peer" to "all",
+                        "query" to cleanId,
+                        "limit" to 25,
+                    )
+                    HarnessJsonParser.parsePeerChats(gateway.callJson("peer.execute", payload))
+                }.getOrNull()
+                val peerMatch = searched?.chats?.firstOrNull { it.sessionId == cleanId }
+                if (peerMatch != null) {
+                    openPeerChat(peerMatch.peer, peerMatch.sessionId, peerMatch.source)
+                    return@launch
+                }
+            }
+
+            _errorBanner.value = "Chat \"$cleanId\" was not found on this device or paired peers."
+        }
+    }
+
     fun consumePendingNavigationRoute() {
         _pendingNavigationRoute.value = null
     }
 
     override fun onCleared() {
+        peerChatTailJob?.cancel()
         kourierPollJob?.cancel()
         oauthPollJob?.cancel()
         activeChatJob?.cancel()
