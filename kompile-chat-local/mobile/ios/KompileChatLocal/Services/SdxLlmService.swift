@@ -54,6 +54,12 @@ final class SdxLlmService: ObservableObject {
     @Published var loadError: String?
     @Published private(set) var abiVersion: Int32 = 0
     @Published var liveState: LocalInferenceLiveState? = nil
+    @Published private(set) var expertStreamSummary: String? = nil
+
+    /// Flash MoE expert offloading mode for direct GGUF loads ("auto", "enabled", "disabled").
+    var flashMoeOffloadMode: String = "auto"
+    /// Optional explicit hot-cache budget in MiB when flashMoeOffloadMode == "enabled" (0 = auto).
+    var flashMoeCacheBudgetMb: Int = 0
 
     #if canImport(SdxLlm)
     // Graal isolate handles are OS-thread-affine. A serial DispatchQueue is not enough:
@@ -236,23 +242,7 @@ final class SdxLlmService: ObservableObject {
                         return
                     }
                 case .manualComponents:
-                    let manualOptions: String?
-                    if let kvCache = try? self.kvPrefixCacheDirectory(),
-                       let data = try? JSONSerialization.data(
-                           withJSONObject: [
-                               "prefixCacheEnabled": true,
-                               "prefixCacheDiskEnabled": true,
-                               "prefixCacheDiskDir": kvCache.path,
-                               "prefixCacheDiskMaxBytes": 512 * 1024 * 1024,
-                               "prefixCacheDiskMinTokens": 64,
-                               "prefixCacheModelFingerprint": "manual|model=\(bundle.modelPath)"
-                           ],
-                           options: []
-                       ) {
-                        manualOptions = String(data: data, encoding: .utf8)
-                    } else {
-                        manualOptions = nil
-                    }
+                    let manualOptions = self.buildManualLoadOptionsJson(modelPath: bundle.modelPath)
                     handle = sdxLlmLoadModel(
                         rt,
                         bundle.modelPath,
@@ -262,10 +252,12 @@ final class SdxLlmService: ObservableObject {
                 }
 
                 let error = handle == nil ? self.lastError(rt: rt) : nil
+                let moeSummary = handle.flatMap { self.queryExpertStreamSummary(rt: rt, model: $0) }
                 self.modelHandle = handle
                 DispatchQueue.main.async {
                     self.isModelLoaded = handle != nil
                     self.loadError = error
+                    self.expertStreamSummary = moeSummary
                     continuation.resume()
                 }
             }
@@ -619,6 +611,92 @@ final class SdxLlmService: ObservableObject {
     }
 
     #if canImport(SdxLlm)
+    private func buildManualLoadOptionsJson(modelPath: String) -> String? {
+        var root: [String: Any] = [:]
+        if let kvCache = try? self.kvPrefixCacheDirectory() {
+            root["prefixCacheEnabled"] = true
+            root["prefixCacheDiskEnabled"] = true
+            root["prefixCacheDiskDir"] = kvCache.path
+            root["prefixCacheDiskMaxBytes"] = 512 * 1024 * 1024
+            root["prefixCacheDiskMinTokens"] = 64
+            root["prefixCacheModelFingerprint"] = "manual|model=\(modelPath)"
+        }
+
+        let mode = self.flashMoeOffloadMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode == "disabled" || mode == "off" || mode == "false" {
+            root["ssdExpertOffload"] = false
+        } else {
+            var ssd: [String: Any] = [
+                "auto": true,
+                "tierMode": "UNIFIED_2TIER",
+                "hostCacheBytes": 0,
+                "useODirect": true,
+                "apstKeepAlive": false,
+                "widePrefillEnabled": true,
+                "widePrefillMaxChunkSize": 2048
+            ]
+            if let histDir = try? self.expertHistogramDirectory() {
+                let modelName = URL(fileURLWithPath: modelPath).lastPathComponent
+                ssd["histogramPath"] = histDir.appendingPathComponent("\(modelName).expert-histogram").path
+                ssd["autoHistogram"] = true
+            }
+            if mode == "enabled" || mode == "on" || mode == "true" {
+                ssd["enabled"] = true
+                let budgetBytes: Int64
+                if self.flashMoeCacheBudgetMb > 0 {
+                    budgetBytes = Int64(self.flashMoeCacheBudgetMb) * 1024 * 1024
+                } else {
+                    let avail = Int64(os_proc_available_memory())
+                    let fallback = Int64(ProcessInfo.processInfo.physicalMemory / 3)
+                    let base = avail > 0 ? avail : fallback
+                    let target = (base * 45) / 100
+                    budgetBytes = min(max(target, 256 * 1024 * 1024), 2 * 1024 * 1024 * 1024)
+                }
+                ssd["deviceCacheBytes"] = budgetBytes
+            } else {
+                ssd["memoryFraction"] = 0.55
+            }
+            root["ssdExpertOffload"] = ssd
+        }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: []) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func expertHistogramDirectory() throws -> URL {
+        let caches = try FileManager.default.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dir = caches.appendingPathComponent("SDXExpertHistograms", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func queryExpertStreamSummary(rt: OpaquePointer, model: OpaquePointer) -> String? {
+        var out: UnsafeMutablePointer<CChar>?
+        guard sdxLlmInfoJson(rt, model, &out) == SDX_LLM_STATUS_OK, let ptr = out else {
+            if let ptr = out { sdxLlmFree(rt, ptr) }
+            return nil
+        }
+        let jsonString = String(cString: ptr)
+        sdxLlmFree(rt, ptr)
+        guard let data = jsonString.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let stats = obj["expertStreamStats"] as? [String: Any] else {
+            return nil
+        }
+        let io = stats["ioBackend"] as? String ?? "parallel_pread"
+        let poolMb = (stats["devicePoolBytes"] as? NSNumber)?.doubleValue ?? 0.0
+        let slots = (stats["activeDeviceSlots"] as? NSNumber)?.intValue ?? 0
+        let hitRate = ((stats["tier0HitRate"] as? NSNumber)?.doubleValue ?? 0.0) * 100.0
+        return String(format: "%@ · %.0f MB (%d slots) · %.0f%% hit", io, poolMb / (1024.0 * 1024.0), slots, hitRate)
+    }
+
     private func prepareLivePhaseFileURL() throws -> URL {
         let caches = try FileManager.default.url(
             for: .cachesDirectory,

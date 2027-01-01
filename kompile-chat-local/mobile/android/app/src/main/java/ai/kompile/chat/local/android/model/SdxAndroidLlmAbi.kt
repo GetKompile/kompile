@@ -79,6 +79,18 @@ internal object SdxAndroidLlmAbi {
         )
     }
 
+    fun sdxLlmLoadModel(
+        runtime: SdxNativeHandle,
+        modelPath: String,
+        tokenizerPath: String?,
+        optionsJson: String?
+    ): SdxNativeHandle? = SdxAndroidLlmNative.nativeLoadModel(
+        runtime.address,
+        modelPath.utf8(),
+        tokenizerPath.utf8OrNull(),
+        optionsJson.utf8OrNull()
+    ).toHandle()
+
     fun sdxLlmLoadCompiledModel(
         runtime: SdxNativeHandle,
         bundlePath: String,

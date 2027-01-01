@@ -29,8 +29,10 @@ The Settings screen exposes two independent paths:
   are resolved directly through the public Hugging Face API. Repository/tree discovery
   pins the returned commit; exact file URLs retain the requested revision and skip the
   metadata request. One complete candidate starts app-owned transfer immediately, several
-  GGUF/GGML quantizations require explicit selection, and split GGUF shards are not offered
-  individually. The app follows only strict HTTPS Hugging Face redirects, streams through
+  GGUF/GGML quantizations require explicit selection, and complete contiguous split GGUF
+  shard sets (`-00001-of-000NN.gguf` .. `N`) are grouped and downloaded together into the
+  same directory with preserved sibling filenames (incomplete or standalone shards are
+  rejected). The app follows only strict HTTPS Hugging Face redirects, streams through
   a bounded cancellable temporary file, and atomically publishes into private storage.
 - an optional Kompile artifact service opens only prepared `.sdz`/`.kproject` downloads in
   an external browser.
@@ -62,11 +64,13 @@ in the Hugging Face path.
 The application layer depends only on `ChatModel` and
 `AcceleratedChatModelAndroid`. Every `PlatformLocalChatSession` receives canonical SDZ:
 
-- Raw `.gguf`/`.ggml` is accepted only by `SdxGgufModelImporter`, a direct JNI ingestion adapter
-  over the stable `libsdx_llm` ABI-v2 surface. The disposable Graal process imports directly
-  to sharded canonical SDZ, populates the shared `SdxModelCompiler` cache, destroys its runtime,
-  and is observed dead before the application opens a session. It never renders prompts or runs
-  generation.
+- Raw `.gguf`/`.ggml` is accepted by `SdxGgufModelImporter`, a direct JNI ingestion adapter
+  over the stable `libsdx_llm` ABI-v2 surface. By default the disposable Graal process imports
+  directly to sharded canonical SDZ, populates the shared `SdxModelCompiler` cache, destroys its
+  runtime, and is observed dead before the application opens a session. For large sparse MoE
+  GGUF models (including multi-shard sets), enabling the opt-in **Flash MoE offload** setting
+  skips `.sdz` materialization and opens the GGUF directly in the isolated `:sdx_model_runtime`
+  process through `sdxLlmLoadModel` with `UNIFIED_2TIER` flash-backed expert streaming.
 - Vulkan, Hexagon, and Tensor G3 canonical `.sdz` share one SDX JavaCPP session lifecycle
   using `SdxRuntime`, `NativeTokenizer`, and `SdxTextSession`. Only their strict model
   options and route identity differ: `mobileVulkan()`, `mobileHexagon()`, and

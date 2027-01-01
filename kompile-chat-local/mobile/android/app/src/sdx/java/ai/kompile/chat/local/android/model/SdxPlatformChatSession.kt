@@ -1,10 +1,12 @@
 package ai.kompile.chat.local.android.model
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import ai.kompile.chat.local.ChatException
 import ai.kompile.chat.local.GenOptions
 import ai.kompile.chat.local.android.BuildConfig
+import ai.kompile.chat.local.android.acquisition.HuggingFaceGgmlAcquisition
 import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
 import ai.kompile.chat.local.android.diagnostics.DspLivePhaseFile
 import ai.kompile.chat.local.android.diagnostics.NativeOperationCheckpoint
@@ -118,11 +120,17 @@ internal object SdxPlatformRuntimeOwner {
         var model: SdxNativeHandle? = null
         try {
             val source = File(modelPath).canonicalFile
+            val isRawGguf = source.extension.equals("gguf", ignoreCase = true) ||
+                source.extension.equals("ggml", ignoreCase = true)
             require(source.isFile && source.canRead()) {
-                "Canonical SDZ model is not readable: ${source.absolutePath}"
+                if (isRawGguf) {
+                    "GGUF model is not readable: ${source.absolutePath}"
+                } else {
+                    "Canonical SDZ model is not readable: ${source.absolutePath}"
+                }
             }
-            require(source.extension.equals("sdz", ignoreCase = true)) {
-                "Local SDX models use the canonical sharded .sdz format"
+            require(source.extension.equals("sdz", ignoreCase = true) || isRawGguf) {
+                "Local SDX models use the canonical sharded .sdz format or opt-in Flash MoE direct .gguf/.ggml"
             }
 
             checkpointLoad(trace, loadTransaction, NativeOperationCheckpoint.PREPARE_DEVICE_CACHE)
@@ -153,6 +161,85 @@ internal object SdxPlatformRuntimeOwner {
             val runtimeAbi = abi.sdxLlmAbiVersion(runtimeHandle)
             check(runtimeAbi == SdxAndroidLlmAbi.ABI_VERSION) {
                 "libsdx_llm ABI mismatch: app=${SdxAndroidLlmAbi.ABI_VERSION} library=$runtimeAbi"
+            }
+
+            if (isRawGguf) {
+                checkpointLoad(trace, loadTransaction, NativeOperationCheckpoint.RESOLVE_MODEL_ASSETS)
+                val companionTokenizer = HuggingFaceGgmlAcquisition
+                    .existingTokenizerJsonPath(source.toPath())
+                    ?.toFile()
+                    ?.absolutePath
+                val activityManager = applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val memInfo = ActivityManager.MemoryInfo()
+                activityManager?.getMemoryInfo(memInfo)
+                val availMemBytes = if (memInfo.availMem > 0L) memInfo.availMem else 1024L * 1024L * 1024L
+                val deviceCacheBytes = ((availMemBytes * 40L) / 100L)
+                    .coerceIn(256L * 1024L * 1024L, 2L * 1024L * 1024L * 1024L)
+                val histogramPath = File(deviceCache, "${source.name}.moe-hist.bin").absolutePath
+                val moeOptions = JSONObject()
+                    .put("enabled", true)
+                    .put("tierMode", "UNIFIED_2TIER")
+                    .put("deviceCacheBytes", deviceCacheBytes)
+                    .put("hostCacheBytes", 0L)
+                    .put("useIoUring", false)
+                    .put("useODirect", true)
+                    .put("apstKeepAlive", false)
+                    .put("autoHistogram", true)
+                    .put("histogramPath", histogramPath)
+                    .put("widePrefillEnabled", true)
+                    .put("widePrefillMaxChunkSize", 2048)
+                val loadOptionsJson = JSONObject()
+                    .put("ssdExpertOffload", moeOptions)
+                    .put("prefixCacheDiskEnabled", true)
+                    .put("prefixCacheDiskDir", kvPrefixCache.absolutePath)
+                    .put("prefixCacheDiskMaxBytes", 512L * 1024L * 1024L)
+                    .put("prefixCacheDiskMinTokens", 64)
+                    .put(
+                        "prefixCacheModelFingerprint",
+                        "target=FLASH_MOE_GGUF|file=${source.absolutePath}|len=${source.length()}"
+                    )
+                    .toString()
+
+                val effectiveRoute = "$routeName/FLASH_MOE_GGUF"
+                val livePhaseFile = DspLivePhaseFile.prepare(applicationContext)
+                DspLivePhaseFile.writeStage(
+                    target = livePhaseFile,
+                    phase = "model_load",
+                    detail = "Loading ${source.name} via Flash MoE direct GGUF",
+                    source = "app",
+                )
+                checkpointLoad(trace, loadTransaction, NativeOperationCheckpoint.LOAD_MODEL_BUNDLE)
+                val loadHeartbeat = trace.startHeartbeat(
+                    loadTransaction.snapshot().attemptId,
+                    "sdxLlmLoadModel"
+                )
+                val modelHandle = try {
+                    abi.sdxLlmLoadModel(
+                        runtimeHandle,
+                        source.absolutePath,
+                        companionTokenizer,
+                        loadOptionsJson
+                    )
+                } finally {
+                    loadHeartbeat.close()
+                    DspLivePhaseFile.writeStage(livePhaseFile, phase = "idle", source = "app")
+                } ?: throw ChatException(
+                    "SDX could not load direct Flash MoE GGUF ${source.name}: " +
+                        lastError(abi, runtimeHandle)
+                )
+                model = modelHandle
+
+                val session = Session(
+                    native = abi,
+                    runtime = runtimeHandle,
+                    model = modelHandle,
+                    routeName = effectiveRoute,
+                    modelId = "$modelIdPrefix:${source.name}",
+                    trace = trace,
+                    livePhaseFile = livePhaseFile,
+                )
+                loadTransaction.complete()
+                return session
             }
 
             checkpointLoad(trace, loadTransaction, NativeOperationCheckpoint.RESOLVE_MODEL_ASSETS)

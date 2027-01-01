@@ -128,6 +128,28 @@ internal fun ModelOptimizationOptionsPane(
             )
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Flash MoE offload (direct GGUF)")
+                Text(
+                    "Streams cold MoE experts directly from flash storage without .sdz duplication so 16B–35B MoE models fit in mobile RAM.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = options.flashMoeOffload,
+                onCheckedChange = {
+                    onOptionsChanged(options.copy(flashMoeOffload = it))
+                },
+                enabled = enabled,
+            )
+        }
+
         Text(
             "Profile ${options.profileSha256().take(12)} · original GGUF/GGML is retained",
             style = MaterialTheme.typography.bodySmall,

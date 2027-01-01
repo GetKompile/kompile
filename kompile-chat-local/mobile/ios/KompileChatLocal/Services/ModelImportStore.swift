@@ -92,11 +92,22 @@ struct ModelImportStore {
 
         try fileManager.createDirectory(at: partial, withIntermediateDirectories: true)
         let modelExtension = indexed.model.pathExtension.lowercased()
-        let model = partial.appendingPathComponent("model.\(modelExtension)")
+        let installedModelFilename: String
+        if indexed.modelShards.count > 1 {
+            // Preserve exact -00001-of-000NN.gguf shard filenames so GGUFReader resolves every sibling.
+            for shard in indexed.modelShards {
+                let dst = partial.appendingPathComponent(shard.lastPathComponent)
+                try fileManager.copyItem(at: shard, to: dst)
+            }
+            installedModelFilename = indexed.modelShards[0].lastPathComponent
+        } else {
+            installedModelFilename = "model.\(modelExtension)"
+            let model = partial.appendingPathComponent(installedModelFilename)
+            try fileManager.copyItem(at: indexed.model, to: model)
+        }
         let tokenizer = partial.appendingPathComponent("tokenizer.json")
         let tokenizerConfig = partial.appendingPathComponent("tokenizer_config.json")
 
-        try fileManager.copyItem(at: indexed.model, to: model)
         try fileManager.copyItem(at: indexed.tokenizer, to: tokenizer)
         try requireJsonObject(tokenizer, label: "tokenizer.json")
 
@@ -151,7 +162,7 @@ struct ModelImportStore {
         let bundle = LocalModelBundle(
             sourceKind: .manualComponents,
             targetProfile: targetProfile,
-            modelPath: root.appendingPathComponent("model.\(modelExtension)").path,
+            modelPath: root.appendingPathComponent(installedModelFilename).path,
             tokenizerPath: root.appendingPathComponent("tokenizer.json").path,
             tokenizerConfigPath: root.appendingPathComponent("tokenizer_config.json").path,
             textGenerationConfigPath: textGeneration.map {
@@ -210,12 +221,13 @@ struct ModelImportStore {
             default:
                 let ext = url.pathExtension.lowercased()
                 if ext == "gguf" || ext == "ggml" {
-                    try assignUnique(&result.model, url, label: "GGUF/GGML model")
+                    result.ggufCandidates.append(url)
                 }
             }
         }
+        try resolveModelShards(&result)
         guard result.model != nil else {
-            throw ModelImportError.invalid("Select exactly one .gguf or .ggml model.")
+            throw ModelImportError.invalid("Select one .gguf/.ggml model or a complete split GGUF shard set.")
         }
         guard result.tokenizer != nil else {
             throw ModelImportError.invalid("Select tokenizer.json.")
@@ -229,6 +241,78 @@ struct ModelImportStore {
             throw ModelImportError.invalid("Select config.json or text-generation.json.")
         }
         return result.required()
+    }
+
+    private func resolveModelShards(_ result: inout ManualComponents) throws {
+        let candidates = result.ggufCandidates
+        guard !candidates.isEmpty else { return }
+        if candidates.count == 1 {
+            let single = candidates[0]
+            if parseSplitShard(single.lastPathComponent) != nil {
+                throw ModelImportError.invalid(
+                    "Split GGUF shard \(single.lastPathComponent) requires all sibling shards."
+                )
+            }
+            result.model = single
+            result.modelShards = [single]
+            return
+        }
+        var groupedPrefix: String?
+        var expectedCount: Int?
+        var byIndex: [Int: URL] = [:]
+        for url in candidates {
+            guard let parsed = parseSplitShard(url.lastPathComponent) else {
+                throw ModelImportError.invalid("Select only one GGUF/GGML model or one complete split GGUF shard set.")
+            }
+            if let prefix = groupedPrefix, prefix != parsed.prefix {
+                throw ModelImportError.invalid("Selected split GGUF shards belong to different models.")
+            }
+            if let count = expectedCount, count != parsed.total {
+                throw ModelImportError.invalid("Selected split GGUF shards have mismatched shard counts.")
+            }
+            guard parsed.total >= 2, parsed.index >= 1, parsed.index <= parsed.total else {
+                throw ModelImportError.invalid("Invalid split GGUF shard index in \(url.lastPathComponent).")
+            }
+            if byIndex[parsed.index] != nil {
+                throw ModelImportError.invalid("Duplicate split GGUF shard \(url.lastPathComponent).")
+            }
+            groupedPrefix = parsed.prefix
+            expectedCount = parsed.total
+            byIndex[parsed.index] = url
+        }
+        guard let total = expectedCount, byIndex.count == total else {
+            throw ModelImportError.invalid(
+                "Incomplete split GGUF shard set: selected \(byIndex.count) of \(expectedCount ?? 0) shards."
+            )
+        }
+        var ordered: [URL] = []
+        ordered.reserveCapacity(total)
+        for idx in 1...total {
+            guard let shard = byIndex[idx] else {
+                throw ModelImportError.invalid("Missing split GGUF shard \(idx) of \(total).")
+            }
+            ordered.append(shard)
+        }
+        result.model = ordered[0]
+        result.modelShards = ordered
+    }
+
+    private func parseSplitShard(_ filename: String) -> (prefix: String, index: Int, total: Int)? {
+        let pattern = #"^(.+)-([0-9]{5})-of-([0-9]{5})\.gguf$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(filename.startIndex..<filename.endIndex, in: filename)
+        guard let match = regex.firstMatch(in: filename, options: [], range: range),
+              match.numberOfRanges == 4,
+              let r1 = Range(match.range(at: 1), in: filename),
+              let r2 = Range(match.range(at: 2), in: filename),
+              let r3 = Range(match.range(at: 3), in: filename),
+              let idx = Int(filename[r2]),
+              let total = Int(filename[r3]) else {
+            return nil
+        }
+        return (String(filename[r1]).lowercased(), idx, total)
     }
 
     private func assignUnique(_ slot: inout URL?, _ value: URL, label: String) throws {
@@ -266,6 +350,8 @@ struct ModelImportStore {
 
 private struct ManualComponents {
     var model: URL?
+    var modelShards: [URL] = []
+    var ggufCandidates: [URL] = []
     var tokenizer: URL?
     var tokenizerConfig: URL?
     var modelConfig: URL?
@@ -276,6 +362,7 @@ private struct ManualComponents {
     func required() -> RequiredManualComponents {
         RequiredManualComponents(
             model: model!,
+            modelShards: modelShards,
             tokenizer: tokenizer!,
             tokenizerConfig: tokenizerConfig,
             modelConfig: modelConfig,
@@ -288,6 +375,7 @@ private struct ManualComponents {
 
 private struct RequiredManualComponents {
     let model: URL
+    let modelShards: [URL]
     let tokenizer: URL
     let tokenizerConfig: URL?
     let modelConfig: URL?

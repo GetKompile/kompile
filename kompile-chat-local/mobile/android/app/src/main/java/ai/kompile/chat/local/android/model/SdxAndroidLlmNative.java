@@ -56,6 +56,12 @@ public final class SdxAndroidLlmNative {
             byte[] cacheDirectory,
             long[] outJson);
 
+    public static native long nativeLoadModel(
+            long runtime,
+            byte[] modelPath,
+            byte[] tokenizerPath,
+            byte[] optionsJson);
+
     public static native long nativeLoadCompiledModel(
             long runtime,
             byte[] bundlePath,

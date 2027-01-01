@@ -197,4 +197,17 @@ class SdxRawGgufContractTest {
             SdxRawGgufContract.preparationOptionsJson("a".repeat(64), 0L, options)
         }
     }
+
+    @Test
+    fun flashMoeOffloadPersistsAcrossWireWithoutMutatingSdzProfileHash() {
+        val baseline = ModelPreparationOptions()
+        assertFalse(baseline.flashMoeOffload)
+        val restoredDefault = ModelPreparationOptions.fromWire(null, null, 4, true, null)
+        assertFalse(restoredDefault.flashMoeOffload)
+
+        val enabled = ModelPreparationOptions.fromWire(null, null, 4, true, null, flashMoeOffload = true)
+        assertTrue(enabled.flashMoeOffload)
+        assertEquals(baseline.profileSha256(), enabled.profileSha256())
+        assertEquals(true, enabled.traceFields("moe-00001-of-00002.gguf", 1024L)["flash_moe_offload"])
+    }
 }

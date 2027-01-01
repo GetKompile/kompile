@@ -10,10 +10,13 @@ import ai.kompile.chat.local.Message
 import java.util.function.Consumer
 
 /**
- * Android's only local-model seam. Every session opens canonical SDZ through the
- * flavor-specific [PlatformLocalChatModelFactory]. GGUF/GGML is only an ingestion
+ * Android's only local-model seam. By default every session opens canonical SDZ through the
+ * flavor-specific [PlatformLocalChatModelFactory], where GGUF/GGML is only an ingestion
  * format: [SdxGgufModelImporter] commits canonical SDZ, exits its disposable process,
- * and never participates in runtime execution.
+ * and never participates in runtime execution. When the user explicitly enables
+ * [ModelPreparationOptions.flashMoeOffload] for large sparse MoE GGUF models, the session
+ * bypasses `.sdz` materialization and opens the GGUF directly through `sdxLlmLoadModel`
+ * with native flash-backed expert streaming.
  */
 internal class AcceleratedChatModelAndroid(
     context: Context,
@@ -30,7 +33,7 @@ internal class AcceleratedChatModelAndroid(
 ) : ChatModel, AutoCloseable {
 
     val preparationInfo: PreparedModelInfo? =
-        preparedModelInfo ?: if (SdxGgufModelImporter.supports(modelPath)) {
+        preparedModelInfo ?: if (!preparationOptions.flashMoeOffload && SdxGgufModelImporter.supports(modelPath)) {
             SdxGgufModelImporter.prepare(
                 context = context.applicationContext,
                 modelPath = modelPath,

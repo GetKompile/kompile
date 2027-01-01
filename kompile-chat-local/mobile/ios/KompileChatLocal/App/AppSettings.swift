@@ -87,6 +87,15 @@ final class AppSettings: ObservableObject {
     @AppStorage("maxToolRounds")
     var maxToolRounds: Int = 4
 
+    // ── Flash MoE expert offloading (GGUF) ────────────────────────────────
+    /// Controls NVMe flash streaming for sparse MoE GGUF models ("auto", "enabled", "disabled").
+    @AppStorage("flashMoeOffloadMode")
+    var flashMoeOffloadMode: String = "auto"
+
+    /// Optional explicit RAM hot-cache cap in MiB when flashMoeOffloadMode == "enabled" (0 = auto).
+    @AppStorage("flashMoeCacheBudgetMb")
+    var flashMoeCacheBudgetMb: Int = 0
+
     // ── Derived helpers ───────────────────────────────────────────────────
 
     /// A path alone is deliberately insufficient: chat needs tokenizer/config metadata.

@@ -218,6 +218,21 @@ Java_ai_kompile_chat_local_android_model_SdxAndroidLlmNative_nativeResolveModelB
 }
 
 extern "C" JNIEXPORT jlong JNICALL
+Java_ai_kompile_chat_local_android_model_SdxAndroidLlmNative_nativeLoadModel(
+        JNIEnv* env, jclass, jlong runtime, jbyteArray model_path,
+        jbyteArray tokenizer_path, jbyteArray options_json) {
+    Utf8Bytes model(env, model_path);
+    Utf8Bytes tokenizer(env, tokenizer_path);
+    Utf8Bytes options(env, options_json);
+    if (!model.valid() || !tokenizer.valid() || !options.valid()) {
+        return 0;
+    }
+    return to_handle(sdxLlmLoadModel(
+            from_handle<sdx_llm_runtime_t>(runtime), model.get(), tokenizer.get(),
+            options.get()));
+}
+
+extern "C" JNIEXPORT jlong JNICALL
 Java_ai_kompile_chat_local_android_model_SdxAndroidLlmNative_nativeLoadCompiledModel(
         JNIEnv* env, jclass, jlong runtime, jbyteArray bundle_path,
         jbyteArray tokenizer_path, jbyteArray target_profile, jbyteArray options_json) {

@@ -607,20 +607,37 @@ class HuggingFaceGgmlAcquisitionTest {
     }
 
     @Test
-    fun rejectsStandaloneSplitGgufShards() {
-        val failure = runCatching {
+    fun resolvesCompleteSplitGgufShardSetsAndRejectsIncompleteShards() {
+        val complete = HuggingFaceGgmlAcquisition.discover("acme/tiny-chat") {
+            """{
+              "sha":"$sha",
+              "siblings":[
+                {"rfilename":"model-Q4_K_M-00001-of-00002.gguf","size":100},
+                {"rfilename":"model-Q4_K_M-00002-of-00002.gguf","size":150},
+                {"rfilename":"tokenizer.json","size":10},
+                {"rfilename":"tokenizer_config.json","size":10},
+                {"rfilename":"config.json","size":10}
+              ]
+            }"""
+        }
+        val splitCandidate = complete.selectedCandidate().orElseThrow()
+        assertTrue(splitCandidate.isSplitArchive)
+        assertEquals(2, splitCandidate.shardCount)
+        assertEquals(250L, splitCandidate.size)
+        assertEquals("model-Q4_K_M-00001-of-00002.gguf", splitCandidate.path)
+
+        val incompleteFailure = runCatching {
             HuggingFaceGgmlAcquisition.discover("acme/tiny-chat") {
                 """{
                   "sha":"$sha",
                   "siblings":[
-                    {"rfilename":"model-00001-of-00002.gguf","size":100},
-                    {"rfilename":"model-00002-of-00002.gguf","size":100}
+                    {"rfilename":"model-00001-of-00002.gguf","size":100}
                   ]
                 }"""
             }
         }.exceptionOrNull()
 
-        assertTrue(failure?.message.orEmpty().contains("Split GGUF shard"))
+        assertTrue(incompleteFailure?.message.orEmpty().contains("Split GGUF shard"))
     }
 
     @Test
@@ -973,6 +990,121 @@ class HuggingFaceGgmlAcquisitionTest {
             Files.deleteIfExists(destination.resolveSibling("retry.gguf.partial"))
             Files.deleteIfExists(destination.resolveSibling("retry.gguf.partial.metadata"))
             Files.deleteIfExists(directory)
+        }
+    }
+
+    @Test
+    fun splitGgufShardsDownloadAllPartsWithCombinedSha256AndRollbackOnFailure() {
+        val shard1Bytes = "GGUF-shard-one-payload".toByteArray()
+        val shard2Bytes = "GGUF-shard-two-payload".toByteArray()
+        val combinedBytes = shard1Bytes + shard2Bytes
+        val discovery = HuggingFaceGgmlAcquisition.discover("acme/moe-30b") {
+            """{
+              "sha":"$sha",
+              "siblings":[
+                {"rfilename":"q4/moe-00001-of-00002.gguf","size":${shard1Bytes.size},"lfs":{"sha256":"${sha256(shard1Bytes)}"}},
+                {"rfilename":"q4/moe-00002-of-00002.gguf","size":${shard2Bytes.size},"lfs":{"sha256":"${sha256(shard2Bytes)}"}}
+              ]
+            }"""
+        }
+        val splitCandidate = discovery.selectedCandidate().orElseThrow()
+        assertTrue(splitCandidate.isSplitArchive)
+        assertEquals(2, splitCandidate.shardCount)
+
+        val directory = Files.createTempDirectory("hf-split-download")
+        val destination = directory.resolve("moe-00001-of-00002.gguf")
+        val sibling2 = directory.resolve("moe-00002-of-00002.gguf")
+        val downloader = ResumableModelDownloader(
+            { uri ->
+                val raw = uri.toASCIIString()
+                when {
+                    raw.contains("00001-of-00002") -> FakeConnection(
+                        uri, 200, shard1Bytes, shard1Bytes.size.toLong(), mapOf("ETag" to "\"s1\"")
+                    )
+                    raw.contains("00002-of-00002") -> FakeConnection(
+                        uri, 200, shard2Bytes, shard2Bytes.size.toLong(), mapOf("ETag" to "\"s2\"")
+                    )
+                    else -> error("Unexpected shard URI $raw")
+                }
+            },
+            object : ResumableModelDownloader.MonotonicClock {
+                override fun nanoTime(): Long = System.nanoTime()
+                override fun currentTimeMillis(): Long = System.currentTimeMillis()
+            },
+            { _, _ -> Unit },
+            { delay, _ -> delay }
+        )
+        val progress = mutableListOf<HuggingFaceGgmlAcquisition.DownloadProgress>()
+        try {
+            val result = HuggingFaceGgmlAcquisition.downloadWithSharedUtility(
+                splitCandidate,
+                destination,
+                4096,
+                progress::add,
+                HuggingFaceGgmlAcquisition.newDownloadCancellation(),
+                downloader
+            )
+
+            assertEquals(destination.toAbsolutePath().normalize(), result.finalPath)
+            assertEquals(combinedBytes.size.toLong(), result.downloadedBytes)
+            assertEquals(sha256(combinedBytes), result.sha256)
+            assertEquals(shard1Bytes.toList(), Files.readAllBytes(destination).toList())
+            assertEquals(shard2Bytes.toList(), Files.readAllBytes(sibling2).toList())
+            assertEquals(HuggingFaceGgmlAcquisition.DownloadEvent.COMPLETE, progress.last().event)
+            assertEquals(combinedBytes.size.toLong(), progress.last().downloadedBytes)
+            assertEquals(combinedBytes.size.toLong(), progress.last().expectedBytes)
+        } finally {
+            Files.deleteIfExists(destination)
+            Files.deleteIfExists(sibling2)
+            Files.deleteIfExists(destination.resolveSibling("${destination.fileName}.partial"))
+            Files.deleteIfExists(destination.resolveSibling("${destination.fileName}.partial.metadata"))
+            Files.deleteIfExists(sibling2.resolveSibling("${sibling2.fileName}.partial"))
+            Files.deleteIfExists(sibling2.resolveSibling("${sibling2.fileName}.partial.metadata"))
+            Files.deleteIfExists(directory)
+        }
+
+        // Verify rollback when shard 2 fails with 404.
+        val failDir = Files.createTempDirectory("hf-split-rollback")
+        val failDest = failDir.resolve("moe-00001-of-00002.gguf")
+        val failSibling2 = failDir.resolve("moe-00002-of-00002.gguf")
+        val failingDownloader = ResumableModelDownloader(
+            { uri ->
+                val raw = uri.toASCIIString()
+                if (raw.contains("00001-of-00002")) {
+                    FakeConnection(uri, 200, shard1Bytes, shard1Bytes.size.toLong(), mapOf("ETag" to "\"s1\""))
+                } else {
+                    FakeConnection(uri, 404, ByteArray(0), 0L, emptyMap())
+                }
+            },
+            object : ResumableModelDownloader.MonotonicClock {
+                override fun nanoTime(): Long = System.nanoTime()
+                override fun currentTimeMillis(): Long = System.currentTimeMillis()
+            },
+            { _, _ -> Unit },
+            { delay, _ -> delay }
+        )
+        try {
+            val failure = runCatching {
+                HuggingFaceGgmlAcquisition.downloadWithSharedUtility(
+                    splitCandidate,
+                    failDest,
+                    4096,
+                    {},
+                    HuggingFaceGgmlAcquisition.newDownloadCancellation(),
+                    failingDownloader
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected failure when shard 2 returns 404", failure != null)
+            assertFalse("Shard 1 must be rolled back on shard 2 failure", Files.exists(failDest))
+            assertFalse(Files.exists(failSibling2))
+        } finally {
+            Files.deleteIfExists(failDest)
+            Files.deleteIfExists(failSibling2)
+            Files.deleteIfExists(failDest.resolveSibling("${failDest.fileName}.partial"))
+            Files.deleteIfExists(failDest.resolveSibling("${failDest.fileName}.partial.metadata"))
+            Files.deleteIfExists(failSibling2.resolveSibling("${failSibling2.fileName}.partial"))
+            Files.deleteIfExists(failSibling2.resolveSibling("${failSibling2.fileName}.partial.metadata"))
+            Files.deleteIfExists(failDir)
         }
     }
 

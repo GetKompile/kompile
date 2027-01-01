@@ -201,6 +201,7 @@ class AppPreferences(context: Context) {
             tensorBatchSize = prefs.getInt(KEY_MODEL_TENSOR_BATCH_SIZE, 4),
             useMemoryMapping = prefs.getBoolean(KEY_MODEL_USE_MEMORY_MAPPING, true),
             diagnosticMode = prefs.getString(KEY_MODEL_DIAGNOSTIC_MODE, null),
+            flashMoeOffload = prefs.getBoolean(KEY_MODEL_FLASH_MOE_OFFLOAD, false),
         )
         set(value) {
             prefs.edit()
@@ -209,6 +210,7 @@ class AppPreferences(context: Context) {
                 .putInt(KEY_MODEL_TENSOR_BATCH_SIZE, value.tensorBatchSize)
                 .putBoolean(KEY_MODEL_USE_MEMORY_MAPPING, value.useMemoryMapping)
                 .putString(KEY_MODEL_DIAGNOSTIC_MODE, value.diagnosticMode.wireValue)
+                .putBoolean(KEY_MODEL_FLASH_MOE_OFFLOAD, value.flashMoeOffload)
                 .apply()
         }
 
@@ -387,6 +389,7 @@ class AppPreferences(context: Context) {
         private const val KEY_MODEL_TENSOR_BATCH_SIZE = "model_tensor_batch_size"
         private const val KEY_MODEL_USE_MEMORY_MAPPING = "model_use_memory_mapping"
         private const val KEY_MODEL_DIAGNOSTIC_MODE = "model_diagnostic_mode"
+        private const val KEY_MODEL_FLASH_MOE_OFFLOAD = "model_flash_moe_offload"
         private const val KEY_HUGGING_FACE_REFERENCE = "hugging_face_reference"
         private const val KEY_HF_IMPORT_VERSION = "hf_import_version"
         private const val KEY_HF_IMPORT_RAW_REFERENCE = "hf_import_raw_reference"

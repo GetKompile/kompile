@@ -322,8 +322,31 @@ struct SettingsView: View {
                 value: $appSettings.maxToolRounds,
                 in: 1...8
             )
+            Picker("Flash MoE offload", selection: $appSettings.flashMoeOffloadMode) {
+                Text("Auto").tag("auto")
+                Text("Force On").tag("enabled")
+                Text("Off").tag("disabled")
+            }
+            .onChange(of: appSettings.flashMoeOffloadMode) { _ in
+                inferenceRouter.configure(settings: appSettings)
+            }
+            if appSettings.flashMoeOffloadMode == "enabled" {
+                Stepper(
+                    appSettings.flashMoeCacheBudgetMb == 0
+                        ? "Expert cache: Auto"
+                        : "Expert cache: \(appSettings.flashMoeCacheBudgetMb) MB",
+                    value: $appSettings.flashMoeCacheBudgetMb,
+                    in: 0...4096,
+                    step: 256
+                )
+                .onChange(of: appSettings.flashMoeCacheBudgetMb) { _ in
+                    inferenceRouter.configure(settings: appSettings)
+                }
+            }
         } header: {
             Text("Generation Parameters")
+        } footer: {
+            Text("Auto streams cold MoE experts from flash when a GGUF exceeds device memory headroom.")
         }
     }
 
@@ -333,6 +356,14 @@ struct SettingsView: View {
                 Text(inferenceRouter.activeRoute.rawValue)
                     .foregroundStyle(inferenceRouter.activeRoute == .local ? .green : .red)
                     .font(.subheadline.weight(.semibold))
+            }
+            if let moeSummary = inferenceRouter.sdxService.expertStreamSummary {
+                LabeledContent("Flash MoE") {
+                    Text(moeSummary)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
             }
             LabeledContent("SdxLlm ABI") {
                 Text(

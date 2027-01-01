@@ -130,6 +130,7 @@ data class ModelPreparationOptions(
     val tensorBatchSize: Int = 4,
     val useMemoryMapping: Boolean = true,
     val diagnosticMode: ModelDiagnosticMode = ModelDiagnosticMode.OFF,
+    val flashMoeOffload: Boolean = false,
 ) {
     init {
         require(tensorBatchSize in 1..256) { "tensorBatchSize must be between 1 and 256" }
@@ -171,6 +172,7 @@ data class ModelPreparationOptions(
         "tensor_batch_size" to tensorBatchSize,
         "use_memory_mapping" to useMemoryMapping,
         "diagnostic_mode" to diagnosticMode.name,
+        "flash_moe_offload" to flashMoeOffload,
     )
 
     fun toWireBundle(bundle: android.os.Bundle): android.os.Bundle = bundle.apply {
@@ -179,6 +181,7 @@ data class ModelPreparationOptions(
         putInt(WireKeys.TENSOR_BATCH_SIZE, tensorBatchSize)
         putBoolean(WireKeys.USE_MEMORY_MAPPING, useMemoryMapping)
         putString(WireKeys.DIAGNOSTIC_MODE, diagnosticMode.name)
+        putBoolean(WireKeys.FLASH_MOE_OFFLOAD, flashMoeOffload)
     }
 
     fun optionsJson(verifiedSourceSha256: String?, verifiedSourceBytes: Long?): String {
@@ -212,6 +215,7 @@ data class ModelPreparationOptions(
             const val TENSOR_BATCH_SIZE = "tensor_batch_size"
             const val USE_MEMORY_MAPPING = "use_memory_mapping"
             const val DIAGNOSTIC_MODE = "diagnostic_mode"
+            const val FLASH_MOE_OFFLOAD = "flash_moe_offload"
         }
 
         private fun jsonString(value: String): String = buildString(value.length + 2) {
@@ -235,12 +239,14 @@ data class ModelPreparationOptions(
             tensorBatchSize: Int,
             useMemoryMapping: Boolean,
             diagnosticMode: String?,
+            flashMoeOffload: Boolean = false,
         ): ModelPreparationOptions = ModelPreparationOptions(
             weightOptimization = enumValueOrDefault(weightOptimization, WeightOptimization.Q4_K),
             kvCacheOptimization = enumValueOrDefault(kvCacheOptimization, KvCacheOptimization.INT8),
             tensorBatchSize = tensorBatchSize,
             useMemoryMapping = useMemoryMapping,
             diagnosticMode = diagnosticModeOrDefault(diagnosticMode),
+            flashMoeOffload = flashMoeOffload,
         )
 
         private inline fun <reified T : Enum<T>> enumValueOrDefault(value: String?, fallback: T): T =

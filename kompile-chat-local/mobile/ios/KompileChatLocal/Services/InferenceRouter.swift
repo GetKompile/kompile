@@ -14,6 +14,7 @@ final class InferenceRouter: ObservableObject {
     let sdxService: SdxLlmService
 
     private var desiredBundle: LocalModelBundle?
+    private var desiredFlashMoeKey: String = ""
     private var attemptedSignature: String?
     private var loadedSignature: String?
     private var cancellables = Set<AnyCancellable>()
@@ -46,8 +47,14 @@ final class InferenceRouter: ObservableObject {
             )
         }
 
-        if next != desiredBundle {
+        let nextFlashMoeKey = "\(settings.flashMoeOffloadMode):\(settings.flashMoeCacheBudgetMb)"
+        sdxService.flashMoeOffloadMode = settings.flashMoeOffloadMode
+        sdxService.flashMoeCacheBudgetMb = settings.flashMoeCacheBudgetMb
+        let flashMoeChangedForManual = next?.sourceKind == .manualComponents && nextFlashMoeKey != desiredFlashMoeKey
+
+        if next != desiredBundle || flashMoeChangedForManual {
             desiredBundle = next
+            desiredFlashMoeKey = nextFlashMoeKey
             attemptedSignature = nil
             loadedSignature = nil
             if sdxService.isModelLoaded {

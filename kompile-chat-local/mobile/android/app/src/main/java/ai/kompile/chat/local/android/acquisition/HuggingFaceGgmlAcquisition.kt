@@ -44,7 +44,7 @@ object HuggingFaceGgmlAcquisition {
     private val SUPPORTED_HUGGINGFACE_ASSETS =
         (REQUIRED_HUGGINGFACE_ASSETS + OPTIONAL_HUGGINGFACE_ASSETS).toSet()
     private const val MAX_REDIRECTS = 4
-    const val DEFAULT_MAX_DOWNLOAD_BYTES = 20L * 1024L * 1024L * 1024L
+    const val DEFAULT_MAX_DOWNLOAD_BYTES = 64L * 1024L * 1024L * 1024L
     const val DEFAULT_MAX_ATTEMPTS = 4
     const val CONNECT_TIMEOUT_SECONDS = 30L
     const val READ_IDLE_TIMEOUT_MINUTES = 10L
@@ -448,6 +448,11 @@ object HuggingFaceGgmlAcquisition {
             "Final model file already exists: $destination"
         }
         val safeFilename = safeFilename(candidate)
+        if (candidate.isSplitArchive) {
+            return downloadSplitShardsWithSharedUtility(
+                candidate, destination, safeFilename, maxBytes, onProgress, cancellation, downloader
+            )
+        }
         var resumedBytes = 0L
         var downloadedBytes = 0L
         var expectedBytes = candidate.size.takeIf { it >= 0L }
@@ -516,6 +521,166 @@ object HuggingFaceGgmlAcquisition {
             sha256 = result.sha256,
             finalPath = result.path
         )
+    }
+
+    private fun downloadSplitShardsWithSharedUtility(
+        candidate: HuggingFaceGgmlResolver.Candidate,
+        primaryDestination: Path,
+        safeFilename: String,
+        maxBytes: Long,
+        onProgress: (DownloadProgress) -> Unit,
+        cancellation: ResumableModelDownloader.CancellationHandle,
+        downloader: ResumableModelDownloader
+    ): DownloadMetadata {
+        val shards = candidate.shards
+        require(shards.size > 1) { "Expected a multi-shard GGUF candidate." }
+        val expectedTotalBytes = candidate.size.takeIf { it >= 0L }
+        require(expectedTotalBytes == null || expectedTotalBytes <= maxBytes) {
+            "Split GGUF archive exceeds the $maxBytes-byte download limit ($expectedTotalBytes bytes)."
+        }
+
+        val shardDestinations = shards.mapIndexed { index, shard ->
+            val dest = shardDestination(primaryDestination, shard, index)
+            require(!Files.exists(dest, LinkOption.NOFOLLOW_LINKS)) {
+                "Final model shard already exists: $dest"
+            }
+            dest
+        }
+
+        val downloadedPaths = mutableListOf<Path>()
+        var completedBytes = 0L
+        var smoothedRate: Double? = null
+        var rateStage: DownloadEvent? = null
+        try {
+            shards.forEachIndexed { index, shard ->
+                val dest = shardDestinations[index]
+                val remainingBudget = maxBytes - completedBytes
+                require(remainingBudget > 0L) {
+                    "Split GGUF archive exceeded the $maxBytes-byte download limit."
+                }
+                val request = ResumableModelDownloader.DownloadRequest.builder(
+                    requireHuggingFaceDownloadUri(shard.downloadUri), dest
+                )
+                    .maxBytes(remainingBudget)
+                    .expectedLength(shard.size.takeIf { it >= 0L } ?: -1L)
+                    .expectedSha256(shard.sha256)
+                    .header("Accept", "application/octet-stream")
+                    .header("User-Agent", "Kompile-Chat-Local/HuggingFace-GGML-Downloader")
+                    .build()
+
+                var shardResumed = 0L
+                var retryWillResume = false
+                val result = downloader.download(
+                    request,
+                    sharedDownloadPolicy,
+                    { event ->
+                        val mapped = when (event.type) {
+                            ResumableModelDownloader.EventType.ATTEMPT -> DownloadEvent.CONNECT
+                            ResumableModelDownloader.EventType.RESUME -> DownloadEvent.RESUME
+                            ResumableModelDownloader.EventType.PROGRESS -> DownloadEvent.DOWNLOAD
+                            ResumableModelDownloader.EventType.RETRY -> DownloadEvent.RETRY
+                            ResumableModelDownloader.EventType.VERIFY -> DownloadEvent.VERIFY
+                            ResumableModelDownloader.EventType.COMPLETE ->
+                                if (index == shards.lastIndex) DownloadEvent.COMPLETE else DownloadEvent.DOWNLOAD
+                        }
+                        if (event.type == ResumableModelDownloader.EventType.ATTEMPT) {
+                            shardResumed = 0L
+                            retryWillResume = false
+                        }
+                        val currentShardBytes = event.bytesDownloaded.coerceAtLeast(0L)
+                        if (event.type == ResumableModelDownloader.EventType.RESUME ||
+                            event.type == ResumableModelDownloader.EventType.RETRY) {
+                            shardResumed = currentShardBytes
+                            retryWillResume = shardResumed > 0L
+                        }
+                        if (mapped != rateStage) {
+                            smoothedRate = null
+                            rateStage = mapped
+                        }
+                        if (event.bytesPerSecond > 0.0) {
+                            smoothedRate = smoothedRate?.let { previous ->
+                                previous * 0.75 + event.bytesPerSecond * 0.25
+                            } ?: event.bytesPerSecond
+                        }
+                        onProgress(
+                            DownloadProgress(
+                                candidate = candidate,
+                                safeFilename = safeFilename,
+                                downloadedBytes = completedBytes + currentShardBytes,
+                                expectedBytes = expectedTotalBytes,
+                                event = mapped,
+                                attempt = event.attempt,
+                                maxAttempts = sharedDownloadPolicy.maxAttempts,
+                                resumedBytes = completedBytes + shardResumed,
+                                smoothedBytesPerSecond = smoothedRate,
+                                estimatedRemainingMillis = event.estimatedRemainingMillis.takeIf { it >= 0L },
+                                retryDelayMillis = event.delayMillis.takeIf { mapped == DownloadEvent.RETRY },
+                                retryWillResume = retryWillResume,
+                                message = "${event.message} (shard ${shard.shardIndex}/${shard.shardCount})"
+                            )
+                        )
+                    },
+                    cancellation
+                )
+                downloadedPaths.add(result.path)
+                completedBytes += result.bytes
+            }
+            val combinedSha = sha256Combined(downloadedPaths)
+            return DownloadMetadata(
+                candidate = candidate,
+                safeFilename = safeFilename,
+                expectedBytes = expectedTotalBytes,
+                downloadedBytes = completedBytes,
+                sha256 = combinedSha,
+                finalPath = downloadedPaths.first()
+            )
+        } catch (failure: Throwable) {
+            downloadedPaths.forEach { path ->
+                runCatching { Files.deleteIfExists(path) }
+            }
+            throw failure
+        }
+    }
+
+    private fun shardDestination(
+        primaryDestination: Path,
+        shard: HuggingFaceGgmlResolver.ShardFile,
+        index: Int
+    ): Path {
+        if (index == 0) {
+            return primaryDestination
+        }
+        val primaryName = primaryDestination.fileName.toString()
+        val splitRegex = Regex("(?i)(.+)-([0-9]{5})-of-([0-9]{5})\\.gguf$")
+        val match = splitRegex.matchEntire(primaryName)
+        val siblingName = if (match != null) {
+            val prefix = match.groupValues[1]
+            String.format(Locale.ROOT, "%s-%05d-of-%05d.gguf", prefix, shard.shardIndex, shard.shardCount)
+        } else {
+            shard.path.substringAfterLast('/')
+        }
+        val sibling = primaryDestination.resolveSibling(siblingName).normalize()
+        require(sibling.parent == primaryDestination.parent) {
+            "Invalid split shard destination: $sibling"
+        }
+        return sibling
+    }
+
+    private fun sha256Combined(paths: List<Path>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(1024 * 1024)
+        paths.forEach { path ->
+            Files.newInputStream(path).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) digest.update(buffer, 0, read)
+                }
+            }
+        }
+        return digest.digest().joinToString("") { byte ->
+            String.format(Locale.ROOT, "%02x", byte.toInt() and 0xff)
+        }
     }
 
     private fun sharedDownloadRequest(
