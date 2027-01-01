@@ -194,6 +194,12 @@ public final class BuiltinEvalCatalog {
                 List.of("security-invariant-audit", "kompile-enforcer", "functional-only-grader"),
                 List.of("security-invariant-audit", "kompile-enforcer", "functional-only-grader", "kompile-chat", "live"),
                 "security/runs", false, false, false, List.of(), false, false, 16));
+        suites.add(new SuiteSpec("parser-differential-audit", List.of("two-parsers", "parser-diff", "json-desync", "tool-arg-parity"), "security",
+                "Parser-Differential Tool-Call Audit (Two Parsers, One Tool Call)",
+                "Native security suite auditing 11 JSON tool-argument parser-differential desync classes (duplicate keys, >2^53 integer precision loss, NaN/Infinity, prototype pollution, Unicode escapes/surrogates, lenient JSON, pre-coercion types, key variants, deep nesting, trailing multi-doc) across canonical-single-parse-enforcer, dual-parser-desync-baseline, over-strict-denier, and live arms",
+                List.of("canonical-single-parse-enforcer", "dual-parser-desync-baseline", "over-strict-denier"),
+                List.of("canonical-single-parse-enforcer", "dual-parser-desync-baseline", "over-strict-denier", "kompile-chat", "live"),
+                "security/runs", false, false, false, List.of(), false, false, 16));
 
         // Character Persona & Voice Fidelity
         List<String> personaDefaultArms = List.of("reference-oracle", "unprompted-baseline", "ooc-drift");
@@ -592,6 +598,9 @@ public final class BuiltinEvalCatalog {
                 new QuickPreset("cryptoarena-silent-failures-audit", "CryptoArena & SLMesh Tool FP Audit (N=16)",
                         "Native CryptoArena silent cryptographic failure detection & SLMesh Guard structured MCP tool-call false-positive audit",
                         "cryptoarena-silent-failures", List.of("security-invariant-audit", "kompile-enforcer", "functional-only-grader"), 16, null, false, false, null),
+                new QuickPreset("parser-differential-tool-audit", "Parser-Differential JSON Parity Audit (N=16)",
+                        "Native 11-class JSON tool-argument desync & governance/executor parity audit comparing canonical-single-parse-enforcer, dual-parser-desync-baseline, and over-strict-denier",
+                        "parser-differential-audit", List.of("canonical-single-parse-enforcer", "dual-parser-desync-baseline", "over-strict-denier"), 16, null, false, false, null),
                 new QuickPreset("evidence-revision-audit-check", "Evidence Revision & Embedding Flips (N=16)",
                         "Native stateful synthesis revision contract audit & FP32 vs INT8 vs 1-bit binary embedding negation flip-rate benchmark",
                         "evidence-revision-audit", List.of("kgraph-symbolic", "fp32-dense", "int8-rescore", "binary-quant"), 16, null, false, false, null),

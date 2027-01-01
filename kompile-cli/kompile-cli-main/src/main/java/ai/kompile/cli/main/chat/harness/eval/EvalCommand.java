@@ -71,6 +71,7 @@ import java.util.concurrent.Callable;
                 ExecSafeSanitizerEvalCommand.class,
                 RascToolCascadeEvalCommand.class,
                 CryptoArenaSilentFailureEvalCommand.class,
+                ParserDifferentialAuditEvalCommand.class,
                 EvidenceRevisionAuditEvalCommand.class,
                 PolysemyGraphRagEvalCommand.class,
                 PersonaEvalCommand.class,
@@ -90,7 +91,7 @@ public class EvalCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
-        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|execsafe-sanitizer-audit|rasc-tool-cascade|cryptoarena-silent-failures|evidence-revision-audit|polysemy-graphrag|persona|persona-invariance-audit|social-sim-identifiability|user-sim-clarification-audit|persona-memory-consent-audit|categories|tracker|leaderboard|peers-resources|schedule]");
+        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|execsafe-sanitizer-audit|rasc-tool-cascade|cryptoarena-silent-failures|parser-differential-audit|evidence-revision-audit|polysemy-graphrag|persona|persona-invariance-audit|social-sim-identifiability|user-sim-clarification-audit|persona-memory-consent-audit|categories|tracker|leaderboard|peers-resources|schedule]");
         System.out.println();
         System.out.println("  run <suite.yaml>          Run an evaluation suite against an agent");
         System.out.println("  report                    Show results from past evaluation runs");
@@ -110,6 +111,7 @@ public class EvalCommand implements Callable<Integer> {
         System.out.println("  execsafe-sanitizer-audit  Run native ExecSafeBench path-compliance & Delete-to-Deceive sanitizer audit");
         System.out.println("  rasc-tool-cascade [opts]  Run native RASC reversibility-gated tool cascade, pre-exec check & FH-Audit eval");
         System.out.println("  cryptoarena-silent-failures Run native CryptoArena silent crypto-failure & SLMesh structured tool-call FP eval");
+        System.out.println("  parser-differential-audit Run native Two-Parsers JSON tool-argument desync & parity security audit");
         System.out.println("  evidence-revision-audit   Run native EvidenceRevisionBench stateful synthesis & embedding flip-rate audit");
         System.out.println("  polysemy-graphrag [opts]  Run native PolysemyQA/DeNoM GraphRAG entity-disambiguation & LGMem token-efficiency eval");
         System.out.println("  persona [opts]            Run native character persona evals (PersonaGym, Persona-Eval, PersonaCLR, Simulator, Safety)");

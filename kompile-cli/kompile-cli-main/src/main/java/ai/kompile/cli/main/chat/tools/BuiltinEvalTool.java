@@ -94,7 +94,7 @@ public class BuiltinEvalTool implements CliTool {
         addIntProp(props, "error_count", "Error count for record_eval");
         addIntProp(props, "offset", "Pagination offset for tracker");
         addStringProp(props, "suite",
-                "Built-in suite ID or alias for run (e.g. polysemy-graphrag, polysemyqa, denom, rasc-tool-cascade, rasc, fh-audit, cryptoarena-silent-failures, cryptoarena, slmesh-tool-fp, execsafe-sanitizer-audit, execsafe, d2d, persona-bench, personagym, persona-eval, personaclr, persona-simulator, persona-safety, timechara, incharacter, goose-test, swaybench, mcp-guardrail-safety, agentdojo, stepshield, computer-use-safety, gui-grounding, long-context, graph, qa, hotpotqa, officeqa, longmemeval, locomo, beam-100k, ragbench, squadv1)");
+                "Built-in suite ID or alias for run (e.g. parser-differential-audit, two-parsers, json-desync, polysemy-graphrag, polysemyqa, denom, rasc-tool-cascade, rasc, fh-audit, cryptoarena-silent-failures, cryptoarena, slmesh-tool-fp, execsafe-sanitizer-audit, execsafe, d2d, persona-bench, personagym, persona-eval, personaclr, persona-simulator, persona-safety, timechara, incharacter, goose-test, swaybench, mcp-guardrail-safety, agentdojo, stepshield, computer-use-safety, gui-grounding, long-context, graph, qa, hotpotqa, officeqa, longmemeval, locomo, beam-100k, ragbench, squadv1)");
         addStringProp(props, "family",
                 "Optional family filter for list_suites / list_reports (core, throughput, long-context, computer-use, security, persona, memory, officeqa, multihop, ragbench, legal, multilingual, reading)");
         addStringProp(props, "query",

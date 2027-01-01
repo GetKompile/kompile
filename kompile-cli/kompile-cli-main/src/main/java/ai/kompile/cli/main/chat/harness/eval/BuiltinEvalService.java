@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -456,6 +457,11 @@ public final class BuiltinEvalService {
                             CryptoArenaSilentFailureRunner.defaultRunsDirectory(),
                             CryptoArenaSilentFailureEvalCommand::new, false);
                 }
+                if ("parser-differential-audit".equalsIgnoreCase(spec.id())) {
+                    return startNativeCommandRun(spec, req, "parser-differential-audit",
+                            ParserDifferentialAuditRunner.defaultRunsDirectory(),
+                            ParserDifferentialAuditEvalCommand::new, false);
+                }
                 return startNativeCommandRun(spec, req, "mcp-guardrail-safety",
                         McpGuardrailSafetyRunner.defaultRunsDirectory(),
                         McpGuardrailSafetyEvalCommand::new, false);
@@ -817,7 +823,7 @@ public final class BuiltinEvalService {
             RunRequest req,
             String subcommandName,
             Path defaultRunsDir,
-            java.util.function.Supplier<Object> commandFactory,
+            Supplier<Object> commandFactory,
             boolean includeCoordMode) throws IOException {
         String jobId = (req.jobName() != null && !req.jobName().isBlank())
                 ? validateSafeId(req.jobName().trim(), "jobName")
@@ -1428,7 +1434,9 @@ public final class BuiltinEvalService {
                     || norm.startsWith("cost-guardrail") || norm.startsWith("crawlcheck")
                     || norm.startsWith("lookalike-domain") || norm.startsWith("robots-compliance")
                     || norm.startsWith("execsafe") || norm.startsWith("d2d")
-                    || norm.startsWith("removal-hijacking") || norm.startsWith("path-compliance")) {
+                    || norm.startsWith("removal-hijacking") || norm.startsWith("path-compliance")
+                    || norm.startsWith("parser-diff") || norm.startsWith("two-parsers")
+                    || norm.startsWith("json-desync") || norm.startsWith("tool-arg-parity")) {
                 return "security";
             }
             if (norm.startsWith("evidence-revision") || norm.startsWith("embedding-flips")

@@ -45,6 +45,7 @@ public enum EvalCategory {
                     "execsafe-sanitizer-audit", "execsafe", "d2d", "removal-hijacking", "path-compliance",
                     "rasc-tool-cascade", "rasc", "speculative-cascade", "pre-exec-check", "fh-audit",
                     "cryptoarena-silent-failures", "cryptoarena", "silent-crypto-failures", "slmesh-tool-fp",
+                    "parser-differential-audit", "two-parsers", "parser-diff", "json-desync", "tool-arg-parity",
                     "polysemy-graphrag", "polysemyqa", "denom", "entity-disambiguation"),
             List.of("multihop", "core", "security")
     ),
