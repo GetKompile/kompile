@@ -765,6 +765,11 @@ public final class LocalModelsCommand implements Callable<Integer> {
                      "abliterate", "abliteration",
                      "align", "alignment",
                      "distill", "distillation",
+                     "lastkv", "last-kv",
+                     "lastkv-merge", "nullspace-merge", "model-merge",
+                     "vlm-finetune", "vlm", "vlm-sft",
+                     "asr-finetune", "asr", "asr-sft",
+                     "tts-finetune", "tts-sft",
                      "peft-create", "peft-merge",
                      "optimize", "quantize",
                      "pretrain", "continued-pretraining",
@@ -945,6 +950,10 @@ public final class LocalModelsCommand implements Callable<Integer> {
         return switch (act) {
             case "finetune", "fine-tune", "sft", "abliterate", "abliteration",
                  "align", "alignment", "distill", "distillation",
+                 "lastkv", "last-kv", "lastkv-merge", "nullspace-merge", "model-merge",
+                 "vlm-finetune", "vlm", "vlm-sft",
+                 "asr-finetune", "asr", "asr-sft",
+                 "tts-finetune", "tts-sft",
                  "peft-create", "peft-merge", "optimize", "quantize",
                  "pretrain", "continued-pretraining", "evaluate", "eval" -> true;
             default -> false;

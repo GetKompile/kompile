@@ -313,4 +313,58 @@ class ModelWorkflowServiceAndToolTest {
         assertEquals("STRICT_SINGLE_PLAN", trainCfg.path("dspPlanManagement").asText());
         assertEquals(2, trainCfg.path("maxCachedPlans").asInt());
     }
+
+    @Test
+    void catalogAndDryRunExposeLastKvMultimodalAndUnifiedDatasetInspection(@TempDir Path tempDir) throws Exception {
+        ObjectNode cat = ModelWorkflowService.catalog(tempDir, tempDir);
+        assertTrue(cat.path("ok").asBoolean());
+        List<String> wfIds = new java.util.ArrayList<>();
+        cat.path("workflows").forEach(w -> wfIds.add(w.path("id").asText()));
+        assertTrue(wfIds.containsAll(List.of("lastkv", "lastkv-merge", "vlm-finetune", "asr-finetune", "tts-finetune")));
+        assertTrue(cat.path("lastkvModes").size() >= 4);
+        assertTrue(cat.path("lastkvAdapterModes").size() >= 4);
+        assertTrue(cat.path("datasetFormats").size() >= 15);
+        List<String> templates = new java.util.ArrayList<>();
+        cat.path("chatTemplates").forEach(t -> templates.add(t.asText()));
+        assertTrue(templates.containsAll(List.of("GEMMA", "PHI", "SHAREGPT")));
+
+        // Unified dataset inspection: CSV, ShareGPT, FIM, Contrastive, Parquet, Memmap, HF URI
+        Path csv = tempDir.resolve("pairs.csv");
+        Files.writeString(csv, "prompt,completion\n\"hi\",\"hello\"\n");
+        ObjectNode csvInsp = PostTrainDatasetService.inspectDataset(tempDir, csv.toString(), "GEMMA", 5);
+        assertTrue(csvInsp.path("ok").asBoolean());
+        assertEquals("SFT_CONVERSATIONS", csvInsp.path("schema").asText());
+        assertEquals(1, csvInsp.path("totalRows").asInt());
+
+        Path contrastive = tempDir.resolve("contrastive.jsonl");
+        Files.writeString(contrastive, "{\"harmful\":\"bad\",\"harmless\":\"good\"}\n");
+        ObjectNode conInsp = PostTrainDatasetService.inspectDataset(tempDir, contrastive.toString(), "CHATML", 5);
+        assertEquals("CONTRASTIVE_PROMPTS", conInsp.path("schema").asText());
+
+        Path bin = tempDir.resolve("shard.bin");
+        Files.write(bin, new byte[64]);
+        ObjectNode binInsp = PostTrainDatasetService.inspectDataset(tempDir, bin.toString(), "RAW", 5);
+        assertEquals("MEMMAP_TOKENS", binInsp.path("containerFormat").asText());
+
+        ObjectNode hfInsp = PostTrainDatasetService.inspectDataset(tempDir, "hf://tatsu-lab/alpaca:default:train", "CHATML", 5);
+        assertEquals("HUGGINGFACE_DATASETS_SERVER", hfInsp.path("containerFormat").asText());
+
+        // Dry-run LastKV workflow forwarding options + datasetFormat
+        Path fakeModel = tempDir.resolve("tiny.sdz");
+        Files.writeString(fakeModel, "placeholder");
+        ModelWorkflowService.WorkflowRequest lastkvReq = new ModelWorkflowService.WorkflowRequest(
+                "lastkv", fakeModel.toString(), "tiny-lastkv", null, null,
+                "hf://tatsu-lab/alpaca:default:train", null, null, null, null, true,
+                1, 2, 2e-3, "adam", 128,
+                null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
+                "sdz", true, false, false, true, null, null, null, null, null,
+                Map.of("datasetFormat", "PARQUET",
+                        "lastkvConfig", Map.of("mode", "SLIDING_1C", "adapterMode", "MKMV", "stage", "DISTILL")));
+        ObjectNode dry = ModelWorkflowService.startWorkflow(tempDir, tempDir, lastkvReq, null);
+        assertTrue(dry.path("ok").asBoolean());
+        assertEquals("LASTKV", dry.path("workflowType").asText());
+        assertEquals("PARQUET", dry.path("args").path("datasetFormat").asText());
+        assertEquals("SLIDING_1C", dry.path("args").path("options").path("lastkvConfig").path("mode").asText());
+    }
 }

@@ -65,6 +65,7 @@ export interface DatasetInspectionResponse {
   fileName: string;
   sizeBytes: number;
   schema: string;
+  containerFormat?: string;
   chatTemplate: string;
   totalRows: number;
   uniqueRows: number;
@@ -247,6 +248,12 @@ export interface ModelWorkflowCatalogResponse {
   quantizationDtypes: string[];
   evalBenchmarks: string[];
   chatTemplates?: string[];
+  datasetFormats?: string[];
+  lastkvModes?: string[];
+  lastkvAdapterModes?: string[];
+  lastkvStages?: string[];
+  asrObjectives?: string[];
+  memmapTokenWidths?: string[];
   lrSchedules?: string[];
   dspExecutionModes?: string[];
   bucketStrategies?: string[];
@@ -277,6 +284,9 @@ export interface MetricHistoryPoint {
   kl?: number;
   klLoss?: number;
   ceLoss?: number;
+  opdLoss?: number;
+  adapterGradNorm?: number;
+  kvCompressionRatio?: number;
 }
 
 export interface PipelineStageState {

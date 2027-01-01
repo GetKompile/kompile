@@ -667,6 +667,79 @@ describe('Browser conversation lifecycle', () => {
     expect((component as any).stickyScroll.pinToBottom).toHaveBeenCalled();
   });
 
+  it('preserves turn DOM identities across multi-turn snapshots and respects unpinned stickyScroll', () => {
+    spyOn<any>(component, 'attachLiveTranscriptStream');
+    openWorkspace().flush({
+      sessionId: workspaceId,
+      turns: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'working...', streaming: true }
+      ],
+      totalTurns: 2,
+      externallyActive: true,
+      activeReason: 'CLI responding'
+    });
+    const prevAssistantId = component.messages[1].id;
+    const fakeEl = {
+      scrollHeight: 4000,
+      clientHeight: 600,
+      scrollTop: 3340 // 60px from bottom (> 48px threshold, intentionally unpinned)
+    };
+    (component as any).conversationArea = { nativeElement: fakeEl };
+    (component as any).stickyScroll = {
+      isPinned: false,
+      pinToBottom: jasmine.createSpy('pinToBottom'),
+      scrollIfPinned: jasmine.createSpy('scrollIfPinned')
+    };
+    (component as any).shouldScrollToBottom = false;
+    (component as any).scrollForcePin = false;
+
+    (component as any).applyTranscriptSnapshot({
+      sessionId: workspaceId,
+      turns: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'working... done!', streaming: false },
+        { role: 'user', content: 'next question' }
+      ],
+      totalTurns: 3,
+      externallyActive: true,
+      activeReason: 'CLI responding'
+    }, workspaceId);
+
+    // Previous assistant turn finished while a new turn arrived: its id must stay stable so
+    // its inner turn scroller is not torn down.
+    expect(component.messages[1].id).toBe(prevAssistantId);
+    // Respect the user's unpinned viewport rather than force-scrolling back down.
+    expect((component as any).shouldScrollToBottom).toBeFalse();
+  });
+
+  it('classifies active vs historical turns for intra-turn sticky scroll and running tool calls', () => {
+    const longContent = 'x'.repeat(component.LARGE_MESSAGE_THRESHOLD + 50);
+    const olderMsg: any = { id: 'm1', role: 'assistant', content: longContent, isStreaming: false, timestamp: new Date() };
+    const runningToolMsg: any = {
+      id: 'm2',
+      role: 'assistant',
+      content: longContent,
+      isStreaming: false,
+      toolUses: [{ callId: 'c1', tool: 'bash', status: 'running' }],
+      timestamp: new Date()
+    };
+    const tailLiveMsg: any = { id: 'm3', role: 'assistant', content: longContent, isStreaming: false, timestamp: new Date() };
+
+    component.messages = [olderMsg, runningToolMsg, tailLiveMsg];
+    component.isStreaming = false;
+    component.externalUpdateLabel = 'CLI responding';
+
+    expect(component.isActiveTurn(olderMsg, 0)).toBeFalse();
+    expect(component.isLargeMessage(olderMsg)).toBeTrue();
+
+    expect(component.isActiveTurn(runningToolMsg, 1)).toBeTrue();
+    expect(component.isLargeMessage(runningToolMsg)).toBeFalse();
+
+    expect(component.isActiveTurn(tailLiveMsg, 2)).toBeTrue();
+    expect(component.isLargeMessage(tailLiveMsg)).toBeTrue();
+  });
+
   it('preserves local error diagnostics when disk only persisted a partial streamed prefix', () => {
     openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
     component.messages = [

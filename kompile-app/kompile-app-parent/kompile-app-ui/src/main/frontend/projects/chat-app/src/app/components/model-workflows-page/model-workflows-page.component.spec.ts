@@ -466,4 +466,93 @@ describe('ModelWorkflowsPageComponent', () => {
     expect(pipeReq.request.body.stages[0].dspPlanManagement).toBe('STRICT_SINGLE_PLAN');
     pipeReq.flush({ ok: true, jobId: 'wf-dsp-pipe-1', workflowType: 'PIPELINE', status: 'COMPLETED', dryRun: true });
   });
+
+  it('launches LastKV retrofit, LastKV nullspace merge, and VLM/ASR/TTS with unified dataset formats', () => {
+    const extCatalog = {
+      ...sampleCatalog,
+      workflows: [
+        ...sampleCatalog.workflows,
+        {
+          id: 'lastkv',
+          label: 'LastKV Post-Training',
+          description: 'N->1L KV compression',
+          requiresDataset: true,
+          supportsPeft: false,
+          supportsTeacher: false,
+          supportsReward: false,
+          producesModel: true,
+          defaultOutputSuffix: '-lastkv'
+        },
+        {
+          id: 'lastkv-merge',
+          label: 'LastKV Nullspace Merge',
+          description: 'SVD nullspace merge',
+          requiresDataset: false,
+          supportsPeft: false,
+          supportsTeacher: true,
+          supportsReward: true,
+          producesModel: true,
+          defaultOutputSuffix: '-lastkv-merged'
+        },
+        {
+          id: 'vlm-finetune',
+          label: 'VLM Fine-Tune',
+          description: 'Vision-language SFT',
+          requiresDataset: true,
+          supportsPeft: true,
+          supportsTeacher: false,
+          supportsReward: false,
+          producesModel: true,
+          defaultOutputSuffix: '-vlm-finetuned'
+        }
+      ],
+      lastkvModes: ['SLIDING_1C', 'BLEND', 'SLIDING_1C_BLEND_1C'],
+      lastkvAdapterModes: ['MKMV', 'XH_MKMV', 'REGAIN_ROPE', 'NONE'],
+      lastkvStages: ['DISTILL', 'OPD_RL', 'DISTILL_AND_OPD_RL'],
+      datasetFormats: ['AUTO', 'PARQUET', 'WEBDATASET_TAR', 'MEMMAP_TOKENS', 'LLAVA_JSON']
+    };
+    fixture.detectChanges();
+    http.expectOne('/api/agents/chat/models/workflows/catalog').flush(extCatalog);
+    http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
+
+    // 1. LastKV retrofit + distill on Parquet dataset
+    component.selectWorkflow('lastkv');
+    component.datasetMode = 'file';
+    component.datasetPath = '/tmp/corpus.parquet';
+    component.datasetFormat = 'PARQUET';
+    component.lastkvMode = 'SLIDING_1C_BLEND_1C';
+    component.lastkvAdapterMode = 'XH_MKMV';
+    component.lastkvStage = 'DISTILL_AND_OPD_RL';
+    component.lastkvChunkSize = 512;
+    component.lastkvOpdTopK = 16;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const lkvReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(lkvReq.request.body.workflowType).toBe('lastkv');
+    expect(lkvReq.request.body.postTrainOptions.datasetFormat).toBe('PARQUET');
+    expect(lkvReq.request.body.postTrainOptions.lastkvConfig.mode).toBe('SLIDING_1C_BLEND_1C');
+    expect(lkvReq.request.body.postTrainOptions.lastkvConfig.adapterMode).toBe('XH_MKMV');
+    expect(lkvReq.request.body.postTrainOptions.lastkvConfig.stage).toBe('DISTILL_AND_OPD_RL');
+    expect(lkvReq.request.body.postTrainOptions.lastkvConfig.topK).toBe(16);
+    lkvReq.flush({ ok: true, jobId: 'wf-lastkv-1', workflowType: 'LASTKV', status: 'COMPLETED', dryRun: true });
+
+    // 2. LastKV nullspace model merge
+    component.selectWorkflow('lastkv-merge');
+    component.teacherModelId = 'qwen-math';
+    component.rewardModelId = 'qwen-code';
+    component.lastkvMergeRankK = 24;
+    component.lastkvMergeBusEmaWeight = 0.8;
+    component.dryRun = true;
+    component.launchWorkflow();
+
+    const mergeReq = http.expectOne('/api/agents/chat/models/workflows/run');
+    expect(mergeReq.request.body.workflowType).toBe('lastkv-merge');
+    expect(mergeReq.request.body.teacherModelId).toBe('qwen-math');
+    expect(mergeReq.request.body.rewardModelId).toBe('qwen-code');
+    expect(mergeReq.request.body.postTrainOptions.lastkvConfig.rankK).toBe(24);
+    expect(mergeReq.request.body.postTrainOptions.lastkvConfig.busEmaWeight).toBe(0.8);
+    mergeReq.flush({ ok: true, jobId: 'wf-merge-1', workflowType: 'LASTKV_MERGE', status: 'COMPLETED', dryRun: true });
+  });
 });

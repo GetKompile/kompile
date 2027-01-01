@@ -54,9 +54,11 @@ public final class ModelWorkflowTool implements CliTool {
     @Override
     public String description() {
         return "Run and manage local model adaptation & evaluation workflows (finetune/SFT/PEFT, "
-                + "abliterate, align DPO/ORPO/GRPO/KTO/SimPO/PPO, distill, peft-create, peft-merge, "
-                + "optimize/quantize, pretrain, evaluate) and save resulting models into the local "
-                + "model catalog. Actions: catalog, run, list_jobs, status, logs, cancel, register_model.";
+                + "abliterate, align DPO/ORPO/GRPO/KTO/SimPO/PPO, distill, lastkv N->1L KV retrofit/distill/OPD-RL, "
+                + "lastkv-merge nullspace specialist merge, vlm-finetune, asr-finetune, tts-finetune, "
+                + "peft-create, peft-merge, optimize/quantize, pretrain, evaluate) across JSONL/Parquet/WebDataset/CSV/TSV/Memmap/HF "
+                + "datasets and save resulting models into the local model catalog. "
+                + "Actions: catalog, run, run_pipeline, list_jobs, status, logs, cancel, register_model.";
     }
 
     @Override
@@ -74,7 +76,7 @@ public final class ModelWorkflowTool implements CliTool {
         ACTIONS.stream().sorted().forEach(actions::add);
 
         props.putObject("workflowType").put("type", "string")
-                .put("description", "run: finetune | abliterate | align | distill | peft-create | peft-merge | optimize | pretrain | evaluate.");
+                .put("description", "run: finetune | abliterate | align | distill | lastkv | lastkv-merge | vlm-finetune | asr-finetune | tts-finetune | peft-create | peft-merge | optimize | pretrain | evaluate.");
         props.putObject("baseModelId").put("type", "string")
                 .put("description", "run/register_model: base model id from local catalog or path to .sdz/.fb/.gguf.");
         props.putObject("outputModelId").put("type", "string")
@@ -82,11 +84,11 @@ public final class ModelWorkflowTool implements CliTool {
         props.putObject("sourcePath").put("type", "string")
                 .put("description", "register_model: local file or directory path of the artifact to save into the catalog.");
         props.putObject("teacherModelId").put("type", "string")
-                .put("description", "run (distill): teacher model id or path.");
+                .put("description", "run (distill / lastkv-merge): teacher model or primary specialist model id/path.");
         props.putObject("rewardModelId").put("type", "string")
-                .put("description", "run (align): optional reward model id or path.");
+                .put("description", "run (align / lastkv-merge): optional reward model or secondary specialist model id/path.");
         props.putObject("datasetPath").put("type", "string")
-                .put("description", "run: path to JSONL/CSV/text training or evaluation dataset.");
+                .put("description", "run: path to JSONL/JSON/Parquet/WebDataset(.tar/.tar.gz)/CSV/TSV/Memmap(.bin)/text dataset, directory (LibriSpeech/LJSpeech), or hf://dataset[:config[:split]].");
         props.putObject("fromSessions").put("type", "string")
                 .put("description", "run (finetune): export Kompile chat sessions ('all' or sessionId) as dataset.");
         props.putObject("peftType").put("type", "string")

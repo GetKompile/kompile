@@ -1648,7 +1648,19 @@ public class TrainingSubprocessMain {
         }
 
         String normalized = format != null ? format.toLowerCase(Locale.ROOT) : inferred;
-        if ("jsonl".equals(normalized) || dataFile.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jsonl")) {
+        String fileNameLower = dataFile.getFileName().toString().toLowerCase(Locale.ROOT);
+        if ("parquet".equals(normalized) || "webdataset".equals(normalized) || "webdataset_tar".equals(normalized)
+                || fileNameLower.endsWith(".parquet") || fileNameLower.endsWith(".tar")
+                || fileNameLower.endsWith(".tar.gz") || fileNameLower.endsWith(".tgz")) {
+            List<Map<String, Object>> records = org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader
+                    .loadRecords(dataFile.toFile(), MAX_DATASET_ROWS_IN_MEMORY);
+            List<TrainingSample> samples = new ArrayList<>(records.size());
+            for (Map<String, Object> rec : records) {
+                samples.add(sampleFromMap(rec, meta));
+            }
+            return samples;
+        }
+        if ("jsonl".equals(normalized) || fileNameLower.endsWith(".jsonl")) {
             return readJsonlSamples(dataFile, meta);
         }
         if ("json".equals(normalized)) {

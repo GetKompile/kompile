@@ -695,6 +695,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.isStreaming = false;
       this.lastLocalTurnEndedAt = Date.now();
       this.updateCurrentSession();
+      this.shouldScrollToBottom = true;
       this.cdr.markForCheck();
     }
   }
@@ -885,7 +886,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   @ViewChild('conversationArea') private conversationArea!: ElementRef;
-  @ViewChild(StickyBottomScrollDirective) private stickyScroll?: StickyBottomScrollDirective;
+  @ViewChild('conversationArea', { read: StickyBottomScrollDirective }) private stickyScroll?: StickyBottomScrollDirective;
   @ViewChild(ChatModelSelectorComponent) private modelSelector?: ChatModelSelectorComponent;
 
   // Destroy subject for cleanup
@@ -1604,6 +1605,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.initBrowserWebGpuFromQuery();
     this.registerSessionConfigOpener();
     this.loadSessions();
+    this.initSingleChatIdFromRoute();
     this.loadAgents();
     this.refreshComputerStatus();
     this.refreshComputerPermission();
@@ -2501,10 +2503,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const container = this.conversationArea?.nativeElement;
     const wasPinned = this.shouldScrollToBottom
       || this.scrollForcePin
-      || Boolean(this.stickyScroll?.isPinned)
-      || !container
-      || container.clientHeight === 0
-      || (container.scrollHeight - container.scrollTop - container.clientHeight) < 80;
+      || (this.stickyScroll
+        ? this.stickyScroll.isPinned
+        : (!container
+          || container.clientHeight === 0
+          || (container.scrollHeight - container.scrollTop - container.clientHeight) <= StickyBottomScrollDirective.BOTTOM_THRESHOLD_PX));
     const prevScrollTop = container ? container.scrollTop : 0;
 
     const mapped = this.mapTranscriptTurns(transcript.turns || []);
@@ -2521,8 +2524,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           && Boolean(prev.isStreaming) === Boolean(next.isStreaming)
           && this.sameToolUses(prev.toolUses, next.toolUses)) {
         mapped[i] = prev;
-      } else if (prev.role === next.role && i === mapped.length - 1) {
-        // Keep stable DOM identity on the live-updating final turn so markdown/tool cards update smoothly.
+      } else if (prev.role === next.role) {
+        // Keep stable DOM identity on live-updating turns so markdown, tool cards,
+        // and intra-turn scroll containers update smoothly without tearing down DOM state.
         mapped[i] = { ...next, id: prev.id };
       }
     }
@@ -2621,13 +2625,31 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   /**
+   * Check whether a turn has any in-flight tool call that has not completed yet.
+   */
+  hasRunningToolCall(message: UnifiedMessage): boolean {
+    return Boolean(message.toolUses?.some(call => call.status && call.status !== 'completed'));
+  }
+
+  /**
+   * True when this turn is actively receiving intra-turn updates (local streaming,
+   * running tool calls, or live-tailing an externally active session's latest turn).
+   */
+  isActiveTurn(message: UnifiedMessage, index: number): boolean {
+    if (message.isStreaming || this.hasRunningToolCall(message)) return true;
+    return index === this.messages.length - 1
+      && (this.isStreaming || Boolean(this.externalUpdateLabel));
+  }
+
+  /**
    * Check if a message is considered "large" based on content length.
-   * Never clamp actively streaming messages into an inner 400px scroll box —
-   * doing so traps long thinking/text streams at scrollTop=0 while the outer
-   * conversation scrollbar stays pinned at the bottom.
+   * Never clamp actively streaming messages (or turns with running tool calls) into an inner
+   * 400px scroll box — doing so traps long thinking/text streams while the outer scrollbar
+   * follows the bottom. Completed or live-tailed large turns still auto-scroll internally
+   * via appStickyBottomScroll when the user is at the bottom of the turn.
    */
   isLargeMessage(message: UnifiedMessage): boolean {
-    if (message.isStreaming) return false;
+    if (message.isStreaming || this.hasRunningToolCall(message)) return false;
     return message.content.length > this.LARGE_MESSAGE_THRESHOLD;
   }
 
@@ -3514,7 +3536,73 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.saveSessions();
     this.updateMonitorSubscription();
     this.refreshComputerPermission(true);
+    this.syncSingleChatUrl(session.id);
     this.cdr.detectChanges();
+  }
+
+  private initSingleChatIdFromRoute(): void {
+    if (this.sessionChat || this.managedEmbedding || this.oneOffMode) return;
+    const applyId = (rawId: string | null | undefined) => {
+      const chatId = (rawId || '').trim();
+      if (!chatId) {
+        if (this.currentSession?.id) {
+          this.syncSingleChatUrl(this.currentSession.id);
+        }
+        return;
+      }
+      if (this.currentSession?.id === chatId) {
+        this.syncSingleChatUrl(chatId);
+        return;
+      }
+      this.openSingleChatById(chatId);
+    };
+    const initialQuery = this.readCurrentQueryParams();
+    const initialId = this.route?.snapshot?.paramMap?.get('chatId')
+      || initialQuery.get('chatId')
+      || initialQuery.get('sessionId');
+    applyId(initialId);
+    if (this.route?.paramMap) {
+      this.subscriptions.push(
+        this.route.paramMap.subscribe(pm => {
+          const id = pm.get('chatId');
+          if (id) applyId(id);
+        })
+      );
+    }
+  }
+
+  openSingleChatById(chatId: string): void {
+    const cleanId = (chatId || '').trim();
+    if (!cleanId || this.sessionChat || this.managedEmbedding) return;
+    const existing = this.sessions.find(s => s.id === cleanId);
+    if (existing) {
+      this.loadSession(existing);
+      return;
+    }
+    const now = new Date().toISOString();
+    const session: ChatSession = {
+      id: cleanId,
+      name: cleanId,
+      messages: [],
+      createdAt: now,
+      updatedAt: now,
+      agentName: this.selectedAgent?.name
+    };
+    this.sessions.unshift(session);
+    this.loadSession(session);
+  }
+
+  private syncSingleChatUrl(sessionId: string | null): void {
+    if (this.sessionChat || this.managedEmbedding || this.oneOffMode || !this.router) return;
+    const hasRoute = !!(this.router.config?.length
+      && this.router.config.some(r => r.path === 'single-chat/:chatId'));
+    if (!hasRoute) return;
+    const currentUrl = this.router.url || '';
+    if (!currentUrl.startsWith('/single-chat')) return;
+    const target = sessionId ? ['/single-chat', sessionId] : ['/single-chat'];
+    const targetUrl = this.router.createUrlTree(target).toString();
+    if (currentUrl === targetUrl) return;
+    void this.router.navigate(target, { replaceUrl: true }).catch(() => { /* ignore */ });
   }
 
   loadSession(session: ChatSession): void {
@@ -3542,6 +3630,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.scrollForcePin = true;
     this.updateMonitorSubscription();
     this.syncChatLeaseForCurrentSession();
+    this.syncSingleChatUrl(session.id);
     this.resumeSavedRun();
   }
 

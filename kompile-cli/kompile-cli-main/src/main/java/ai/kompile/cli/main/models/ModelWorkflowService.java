@@ -85,7 +85,22 @@ public final class ModelWorkflowService {
     private static final List<String> EVAL_BENCHMARKS = List.of(
             "verifiable", "perplexity", "mmlu", "gsm8k", "arc_easy", "arc_challenge", "hellaswag", "truthfulqa", "custom");
     private static final List<String> CHAT_TEMPLATES = List.of(
-            "AUTO", "CHATML", "QWEN", "LLAMA3", "MISTRAL", "ALPACA", "RAW");
+            "AUTO", "CHATML", "QWEN", "LLAMA3", "MISTRAL", "GEMMA", "PHI", "SHAREGPT", "ALPACA", "RAW");
+    private static final List<String> DATASET_FORMATS = List.of(
+            "AUTO", "OPENAI_MESSAGES", "SHAREGPT", "ALPACA", "PROMPT_RESPONSE", "FIM", "COMPLETION",
+            "PREFERENCE_PAIR", "KTO_BINARY", "VERIFIABLE_PROMPT", "CONTRASTIVE_PROMPTS",
+            "LLAVA_JSON", "OPENAI_VISION", "ASR_MANIFEST", "LIBRISPEECH", "COMMON_VOICE_TSV",
+            "LJSPEECH", "MEMMAP_TOKENS", "WEBDATASET_TAR", "PARQUET", "CSV", "TSV");
+    private static final List<String> LASTKV_MODES = List.of(
+            "SLIDING_1C", "BLEND", "SLIDING_1C_BLEND_1C", "SHARED_LAST", "AKV_LOCAL", "REPLACE_SOURCE", "CHUNK_BLEND_PAGED");
+    private static final List<String> LASTKV_ADAPTER_MODES = List.of(
+            "MKMV", "XH_MKMV", "REGAIN_ROPE", "NONE");
+    private static final List<String> LASTKV_STAGES = List.of(
+            "DISTILL", "OPD_RL", "DISTILL_AND_OPD_RL", "RETROFIT_ONLY");
+    private static final List<String> ASR_OBJECTIVES = List.of(
+            "SEQ2SEQ", "CTC");
+    private static final List<String> MEMMAP_TOKEN_WIDTHS = List.of(
+            "UINT16", "INT32", "INT64");
     private static final List<String> LR_SCHEDULES = List.of(
             "cosine", "linear", "constant");
     private static final List<String> VERIFIER_TYPES = List.of(
@@ -308,17 +323,32 @@ public final class ModelWorkflowService {
 
         ArrayNode workflows = out.putArray("workflows");
         workflows.add(workflowSpec("finetune", "Fine-Tune (SFT / PEFT)",
-                "Supervised fine-tuning (full weights or LoRA/QLoRA/DoRA/AdaLoRA/DyLoRA/IA3) on JSONL datasets or Kompile chat sessions.",
+                "Supervised fine-tuning (full weights or LoRA/QLoRA/DoRA/AdaLoRA/DyLoRA/IA3) on JSONL/Parquet/WebDataset/CSV/TSV/Memmap/HF datasets or Kompile chat sessions.",
                 true, true, false, false, true, "-finetuned"));
         workflows.add(workflowSpec("abliterate", "Abliterate (Refusal Removal)",
-                "Training-free weight orthogonalization along computed refusal directions using built-in or custom harmful/harmless prompt sets.",
+                "Training-free weight orthogonalization along computed refusal directions using built-in, paired, or combined contrastive prompt sets (JSONL/Parquet/CSV/TSV).",
                 false, false, false, false, true, "-abliterated"));
         workflows.add(workflowSpec("align", "Align (DPO / ORPO / GRPO / KTO / SimPO)",
-                "Preference & reinforcement alignment on chosen/rejected datasets with optional PEFT adapters.",
+                "Preference & reinforcement alignment on chosen/rejected, KTO, or verifiable RLVR datasets with optional PEFT adapters.",
                 true, true, false, true, true, "-aligned"));
         workflows.add(workflowSpec("distill", "Knowledge Distillation",
                 "Distill a larger teacher model into a smaller local student model using soft-target KL blending.",
                 true, true, true, false, true, "-distilled"));
+        workflows.add(workflowSpec("lastkv", "LastKV Post-Training (N->1L KV Retrofit)",
+                "Retrofit an N-layer CausalLM into a 1-layer LastKV model (SLIDING_1C / BLEND / SLIDING_1C_BLEND_1C) with same-weight Full-KV -> 1-KV Deep-Chunk KL distillation and optional OPD-RL.",
+                true, false, false, false, true, "-lastkv"));
+        workflows.add(workflowSpec("lastkv-merge", "LastKV Nullspace Model Merge",
+                "Merge two fine-tuned/specialist checkpoints onto a base model using randomized-SVD nullspace orthogonal grafting on 2D/3D weights and Polyak bus-EMA on adapters/gates/norms.",
+                false, false, true, true, true, "-lastkv-merged"));
+        workflows.add(workflowSpec("vlm-finetune", "VLM Fine-Tune (Vision-Language)",
+                "Multimodal vision-language SFT via DL4J VlmTrainingPipeline (LLaVA JSON, OpenAI Vision, COCO, Parquet, WebDataset, Video-QA) with vision encoder freezing and LoRA/projector tuning.",
+                true, true, false, false, true, "-vlm-finetuned"));
+        workflows.add(workflowSpec("asr-finetune", "ASR Fine-Tune (Speech-to-Text)",
+                "Speech recognition fine-tuning (SEQ2SEQ / CTC) via DL4J AsrTrainingPipeline on NeMo manifests, LibriSpeech, CommonVoice TSV, Parquet, or WebDataset shards.",
+                true, true, false, false, true, "-asr-finetuned"));
+        workflows.add(workflowSpec("tts-finetune", "TTS Fine-Tune (Text-to-Speech)",
+                "Text-to-speech fine-tuning via DL4J TtsTrainingPipeline on LJSpeech, pipe-delimited, Parquet, or WebDataset audio corpora with waveform resampling and speaker conditioning.",
+                true, true, false, false, true, "-tts-finetuned"));
         workflows.add(workflowSpec("peft-create", "Create PEFT Adapter",
                 "Attach trainable LoRA/QLoRA/DoRA/AdaLoRA/DyLoRA/IA3/Prompt/Prefix adapters to a base model.",
                 false, true, false, false, true, "-peft-lora"));
@@ -329,7 +359,7 @@ public final class ModelWorkflowService {
                 "Apply SameDiff graph optimization passes (fusion, dead-code elimination, quantization) and weight precision casting.",
                 false, false, false, false, true, "-optimized"));
         workflows.add(workflowSpec("pretrain", "Continued Pretraining",
-                "Domain-adapt a local model on raw text or JSONL corpora before instruction fine-tuning.",
+                "Domain-adapt a local model on raw text, JSONL, Parquet, WebDataset, or pre-tokenized Memmap (.bin) shards before instruction fine-tuning.",
                 true, false, false, false, true, "-pretrained"));
         workflows.add(workflowSpec("evaluate", "Evaluate Local Model",
                 "Measure perplexity or benchmark/dataset loss on any local catalog model for before/after comparison.",
@@ -344,6 +374,12 @@ public final class ModelWorkflowService {
         out.set("quantizationDtypes", MAPPER.valueToTree(QUANTIZATION_DTYPES));
         out.set("evalBenchmarks", MAPPER.valueToTree(EVAL_BENCHMARKS));
         out.set("chatTemplates", MAPPER.valueToTree(CHAT_TEMPLATES));
+        out.set("datasetFormats", MAPPER.valueToTree(DATASET_FORMATS));
+        out.set("lastkvModes", MAPPER.valueToTree(LASTKV_MODES));
+        out.set("lastkvAdapterModes", MAPPER.valueToTree(LASTKV_ADAPTER_MODES));
+        out.set("lastkvStages", MAPPER.valueToTree(LASTKV_STAGES));
+        out.set("asrObjectives", MAPPER.valueToTree(ASR_OBJECTIVES));
+        out.set("memmapTokenWidths", MAPPER.valueToTree(MEMMAP_TOKEN_WIDTHS));
         out.set("lrSchedules", MAPPER.valueToTree(LR_SCHEDULES));
         out.set("dspExecutionModes", MAPPER.valueToTree(DSP_EXECUTION_MODES));
         out.set("bucketStrategies", MAPPER.valueToTree(BUCKET_STRATEGIES));
@@ -388,6 +424,14 @@ public final class ModelWorkflowService {
         s3.addObject().put("name", "Masked SFT").put("workflowType", "finetune").put("peftType", "LORA").put("epochs", 1).put("learningRate", 2e-4);
         s3.addObject().put("name", "SimPO Alignment").put("workflowType", "align").put("alignmentAlgorithm", "SIMPO").put("alignmentBeta", 2.0).put("peftType", "LORA").put("epochs", 1).put("learningRate", 5e-5);
         s3.addObject().put("name", "Inference Optimize").put("workflowType", "optimize").put("optimizationProfile", "INFERENCE").put("optimizationDtype", "bf16");
+
+        ObjectNode lastkvPreset = presets.addObject();
+        lastkvPreset.put("id", "lastkv-retrofit-distill-eval");
+        lastkvPreset.put("label", "LastKV N->1L Retrofit + Distill -> Eval");
+        lastkvPreset.put("description", "Retrofit a CausalLM to 1-layer LastKV (SLIDING_1C + MKMV) via same-weight Full-KV -> 1-KV Deep-Chunk KL distillation and OPD-RL, then evaluate perplexity.");
+        ArrayNode s4 = lastkvPreset.putArray("stages");
+        s4.addObject().put("name", "LastKV Retrofit & Distill").put("workflowType", "lastkv").put("epochs", 1).put("learningRate", 2e-3);
+        s4.addObject().put("name", "Perplexity Eval Gate").put("workflowType", "evaluate").put("evalBenchmark", "perplexity").put("evalLimit", 32);
         return presets;
     }
 
@@ -415,9 +459,11 @@ public final class ModelWorkflowService {
         // Export chat sessions if --from-sessions requested, or resolve managed dataset ID
         String effectiveDatasetPath = req.datasetPath();
         if (effectiveDatasetPath != null && !effectiveDatasetPath.isBlank()) {
-            Path resolvedDs = PostTrainDatasetService.resolveDatasetPath(normHome, effectiveDatasetPath);
-            if (resolvedDs != null && Files.isRegularFile(resolvedDs)) {
-                effectiveDatasetPath = resolvedDs.toString();
+            if (!effectiveDatasetPath.trim().toLowerCase(Locale.ROOT).startsWith("hf://")) {
+                Path resolvedDs = PostTrainDatasetService.resolveDatasetPath(normHome, effectiveDatasetPath);
+                if (resolvedDs != null && Files.exists(resolvedDs)) {
+                    effectiveDatasetPath = resolvedDs.toString();
+                }
             }
         } else if (req.fromSessions() != null && !req.fromSessions().isBlank()) {
             Path exported = exportSessionsToJsonl(normHome, req.fromSessions().trim(), dir.resolve("sessions-dataset.jsonl"));
@@ -430,6 +476,12 @@ public final class ModelWorkflowService {
         }
         if ("DISTILL".equals(normType) && (req.teacherModelId() == null || req.teacherModelId().isBlank())) {
             throw new IllegalArgumentException("Workflow 'DISTILL' requires --teacher <model-id>");
+        }
+        if ("LASTKV_MERGE".equals(normType)
+                && ((req.teacherModelId() == null || req.teacherModelId().isBlank())
+                || (req.rewardModelId() == null || req.rewardModelId().isBlank()))) {
+            throw new IllegalArgumentException(
+                    "Workflow 'LASTKV_MERGE' requires --teacher <primary-specialist-id> and --reward-model <secondary-specialist-id>");
         }
 
         String outputModelId = producesModel(normType)
@@ -1155,9 +1207,13 @@ public final class ModelWorkflowService {
         if (req.optimizer() != null && !req.optimizer().isBlank()) trainCfg.put("optimizer", req.optimizer());
         if (req.maxSeqLength() != null) trainCfg.put("maxSeqLength", req.maxSeqLength());
         Map<String, Object> pt = req.postTrainOptions() != null ? req.postTrainOptions() : Map.of();
+        if (pt.get("datasetFormat") != null && !String.valueOf(pt.get("datasetFormat")).isBlank()) {
+            root.put("datasetFormat", String.valueOf(pt.get("datasetFormat")).trim());
+        }
         copyOpt(pt, trainCfg, "chatTemplate", "maskPromptTokens", "lrSchedule", "warmupRatio",
                 "gradientAccumulationSteps", "maxGradNorm", "weightDecay", "valSplitRatio",
                 "evalEverySteps", "saveEverySteps", "maxSamples", "deduplicate", "seed",
+                "memmapTokenWidth",
                 "maxTokensPerBatch", "maxTokens", "dspEnabled", "dspExecutionMode",
                 "bucketStrategy", "seqBucketSize", "dspPlanManagement", "planManagement", "maxCachedPlans");
 
@@ -1236,6 +1292,9 @@ public final class ModelWorkflowService {
             }
         }
 
+        if (!pt.isEmpty()) {
+            root.set("options", MAPPER.valueToTree(pt));
+        }
         return root;
     }
 
@@ -1618,18 +1677,25 @@ public final class ModelWorkflowService {
             case "ABLITERATE", "ABLITERATION" -> "ABLITERATE";
             case "ALIGN", "ALIGNMENT", "DPO", "ORPO", "KTO", "SIMPO", "GRPO", "DRGRPO", "DAPO", "GSPO", "PPO" -> "ALIGN";
             case "DISTILL", "DISTILLATION" -> "DISTILL";
+            case "LASTKV", "LAST_KV" -> "LASTKV";
+            case "LASTKV_MERGE", "NULLSPACE_MERGE", "MODEL_MERGE" -> "LASTKV_MERGE";
+            case "VLM_FINETUNE", "VLM", "VLM_SFT" -> "VLM_FINETUNE";
+            case "ASR_FINETUNE", "ASR", "ASR_SFT" -> "ASR_FINETUNE";
+            case "TTS_FINETUNE", "TTS_SFT" -> "TTS_FINETUNE";
             case "PEFT_CREATE", "CREATE_PEFT" -> "PEFT_CREATE";
             case "PEFT_MERGE", "MERGE_PEFT", "MERGE_ADAPTER" -> "PEFT_MERGE";
             case "OPTIMIZE", "QUANTIZE", "COMPILE" -> "OPTIMIZE";
             case "PRETRAIN", "CONTINUED_PRETRAINING" -> "PRETRAIN";
             case "EVALUATE", "EVAL" -> "EVALUATE";
             default -> throw new IllegalArgumentException(
-                    "Unsupported workflow '" + raw + "' (expected: finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate)");
+                    "Unsupported workflow '" + raw + "' (expected: finetune, abliterate, align, distill, lastkv, lastkv-merge, vlm-finetune, asr-finetune, tts-finetune, peft-create, peft-merge, optimize, pretrain, evaluate)");
         };
     }
 
     private static boolean requiresDataset(String type) {
-        return "FINETUNE".equals(type) || "ALIGN".equals(type) || "DISTILL".equals(type) || "PRETRAIN".equals(type);
+        return "FINETUNE".equals(type) || "ALIGN".equals(type) || "DISTILL".equals(type)
+                || "PRETRAIN".equals(type) || "VLM_FINETUNE".equals(type)
+                || "ASR_FINETUNE".equals(type) || "TTS_FINETUNE".equals(type);
     }
 
     private static boolean producesModel(String type) {
@@ -1649,6 +1715,11 @@ public final class ModelWorkflowService {
             case "ALIGN" -> base + "-" + (req.alignmentAlgorithm() != null
                     ? req.alignmentAlgorithm().trim().toLowerCase(Locale.ROOT) : "aligned");
             case "DISTILL" -> base + "-distilled";
+            case "LASTKV" -> base + "-lastkv";
+            case "LASTKV_MERGE" -> base + "-lastkv-merged";
+            case "VLM_FINETUNE" -> base + "-vlm-finetuned";
+            case "ASR_FINETUNE" -> base + "-asr-finetuned";
+            case "TTS_FINETUNE" -> base + "-tts-finetuned";
             case "PEFT_CREATE" -> base + "-peft-" + (req.peftType() != null
                     ? req.peftType().trim().toLowerCase(Locale.ROOT) : "lora");
             case "PEFT_MERGE" -> base + "-merged";

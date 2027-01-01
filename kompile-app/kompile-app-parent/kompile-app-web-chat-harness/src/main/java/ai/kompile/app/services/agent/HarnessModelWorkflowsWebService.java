@@ -50,6 +50,7 @@ public class HarnessModelWorkflowsWebService {
     private static final Set<String> VALID_STATUSES = Set.of("all", "running", "completed", "failed", "cancelled");
     private static final Set<String> VALID_WORKFLOWS = Set.of(
             "finetune", "abliterate", "align", "distill",
+            "lastkv", "lastkv-merge", "vlm-finetune", "asr-finetune", "tts-finetune",
             "peft-create", "peft-merge", "optimize", "pretrain", "evaluate");
 
     @FunctionalInterface
@@ -479,6 +480,11 @@ public class HarnessModelWorkflowsWebService {
         if ("abliteration".equals(norm)) norm = "abliterate";
         if ("alignment".equals(norm)) norm = "align";
         if ("distillation".equals(norm)) norm = "distill";
+        if ("last-kv".equals(norm)) norm = "lastkv";
+        if ("nullspace-merge".equals(norm) || "model-merge".equals(norm)) norm = "lastkv-merge";
+        if ("vlm".equals(norm) || "vlm-sft".equals(norm)) norm = "vlm-finetune";
+        if ("asr".equals(norm) || "asr-sft".equals(norm)) norm = "asr-finetune";
+        if ("tts-sft".equals(norm)) norm = "tts-finetune";
         if ("quantize".equals(norm)) norm = "optimize";
         if ("continued-pretraining".equals(norm)) norm = "pretrain";
         if ("eval".equals(norm)) norm = "evaluate";

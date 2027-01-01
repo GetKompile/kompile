@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.deeplearning4j.llm.eval.benchmark.*;
 import org.eclipse.deeplearning4j.llm.eval.dataset.*;
 import org.eclipse.deeplearning4j.llm.eval.metrics.EvalMetric;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -110,6 +111,8 @@ public class DatasetService {
                 totalSamples = TranscriptJsonlDatasetSupport
                         .scan(dataFile.toPath(), nativeFormat, 0)
                         .totalSamples();
+            } else if (isUnifiedContainerFile(dataFile, storedFormat)) {
+                totalSamples = FineTuneDatasetLoader.loadRecords(dataFile).size();
             } else {
                 long totalLines = countLines(dataFile);
                 totalSamples = totalLines;
@@ -270,6 +273,8 @@ public class DatasetService {
             String format = info.getFormat();
             if (TranscriptJsonlDatasetSupport.supports(format)) {
                 result = TranscriptJsonlDatasetSupport.scan(dataFile.toPath(), format, rows).rows();
+            } else if (isUnifiedContainerFile(dataFile, format)) {
+                result = FineTuneDatasetLoader.loadRecords(dataFile, Math.max(1, rows));
             } else if ("jsonl".equalsIgnoreCase(format) || "json".equalsIgnoreCase(format)) {
                 result = previewJsonl(dataFile, rows);
             } else if ("csv".equalsIgnoreCase(format)) {
@@ -285,6 +290,13 @@ public class DatasetService {
         }
 
         return result;
+    }
+
+    private static boolean isUnifiedContainerFile(File file, String format) {
+        String name = file != null ? file.getName().toLowerCase(Locale.ROOT) : "";
+        String fmt = format != null ? format.trim().toLowerCase(Locale.ROOT) : "";
+        return name.endsWith(".parquet") || name.endsWith(".tar") || name.endsWith(".tar.gz") || name.endsWith(".tgz")
+                || "parquet".equals(fmt) || "webdataset".equals(fmt) || "webdataset_tar".equals(fmt);
     }
 
     /**
@@ -321,6 +333,21 @@ public class DatasetService {
                 totalTokenLen = scan.totalTokenCount();
                 minTokenLen = scan.minTokenCount();
                 maxTokenLen = scan.maxTokenCount();
+            } else if (isUnifiedContainerFile(dataFile, format)) {
+                List<Map<String, Object>> recs = FineTuneDatasetLoader.loadRecords(dataFile);
+                totalSamples = recs.size();
+                for (Map<String, Object> rec : recs) {
+                    String text = rec.toString();
+                    int tokenCount = Math.max(1, text.split("\\s+").length);
+                    totalTokenLen += tokenCount;
+                    maxTokenLen = Math.max(maxTokenLen, tokenCount);
+                    minTokenLen = Math.min(minTokenLen, tokenCount);
+                    sampleCount++;
+                    Object labelObj = rec.get("label");
+                    if (labelObj != null) {
+                        labelDistribution.merge(String.valueOf(labelObj), 1L, Long::sum);
+                    }
+                }
             } else {
                 long totalLines = countLines(dataFile);
                 totalSamples = totalLines;

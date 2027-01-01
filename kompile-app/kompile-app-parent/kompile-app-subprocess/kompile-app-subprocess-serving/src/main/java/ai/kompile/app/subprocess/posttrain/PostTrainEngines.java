@@ -127,9 +127,12 @@ public final class PostTrainEngines {
                         + ", bucket=" + planManager.config().bucketStrategy()
                         + ", maxTokens=" + planManager.config().maxTokensPerBatch() + ")");
 
+        String memmapWidth = strVal(trainCfg, "memmapTokenWidth",
+                args.options() != null && args.options().get("memmapTokenWidth") != null
+                        ? String.valueOf(args.options().get("memmapTokenWidth")) : null);
         PostTrainData.SplitResult<PostTrainData.TokenizedSample> split = PostTrainData.prepareSftDataset(
                 Path.of(args.datasetPath()), tokenizer, templateStyle, effectiveMaxSeqLen,
-                maskPromptTokens, deduplicate, valSplit, maxSamples, seed);
+                maskPromptTokens, deduplicate, valSplit, maxSamples, seed, memmapWidth);
         if (split.train().isEmpty()) {
             throw new IllegalArgumentException("Dataset produced 0 trainable samples after formatting/masking: " + args.datasetPath());
         }

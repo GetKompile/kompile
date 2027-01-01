@@ -206,4 +206,164 @@ describe('StickyBottomScrollDirective', () => {
       freshFixture.destroy();
     }
   });
+
+  it('stays pinned when intra-turn DOM replacement shrinks and regrows before a clamped scroll event fires', async () => {
+    const block = document.createElement('div');
+    block.style.height = '320px';
+    scroller.appendChild(block);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(host.directive.isPinned).toBeTrue();
+    const prevTop = scroller.scrollTop;
+    expect(prevTop).toBeGreaterThan(200);
+
+    // Simulate innerHTML replacement / thinking collapse + answer growth where browser clamped scrollTop downward
+    // while the resulting maxScroll is larger than before.
+    block.style.height = '460px';
+    await Promise.resolve(); // allow MutationObserver microtask to arm mutation grace
+    scroller.scrollTop = Math.max(0, prevTop - 150);
+    scroller.dispatchEvent(new Event('scroll'));
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(host.directive.isPinned).toBeTrue();
+    const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    expect(distance).toBeLessThanOrEqual(2);
+  });
+
+  it('unpins immediately on upward wheel even while a streaming mutation is in flight', async () => {
+    const block = document.createElement('div');
+    block.style.height = '320px';
+    scroller.appendChild(block);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(host.directive.isPinned).toBeTrue();
+
+    // Trigger a DOM mutation, then immediately scroll upward via user wheel input.
+    block.style.height = '420px';
+    await Promise.resolve();
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event('scroll'));
+
+    expect(host.directive.isPinned).toBeFalse();
+    expect(scroller.scrollTop).toBe(0);
+  });
+});
+
+@Component({
+  standalone: true,
+  imports: [StickyBottomScrollDirective],
+  template: `
+    <div #outer appStickyBottomScroll
+         style="height: 220px; overflow-y: auto; border: 1px solid #ccc;">
+      <div style="height: 180px;">earlier turn</div>
+      <div #inner appStickyBottomScroll [stickyStartPinned]="innerStartPinned"
+           [style.max-height]="innerClamped ? '100px' : 'none'"
+           [style.overflow-y]="innerClamped ? 'auto' : 'visible'">
+        <div #innerBody style="height: 260px;">current turn content</div>
+      </div>
+    </div>
+  `
+})
+class NestedTurnScrollHostComponent {
+  innerStartPinned = false;
+  innerClamped = true;
+  @ViewChild('outer', { read: StickyBottomScrollDirective, static: true }) outerDir!: StickyBottomScrollDirective;
+  @ViewChild('inner', { read: StickyBottomScrollDirective, static: true }) innerDir!: StickyBottomScrollDirective;
+}
+
+describe('StickyBottomScrollDirective intra-turn scrolling', () => {
+  let fixture: ComponentFixture<NestedTurnScrollHostComponent>;
+  let host: NestedTurnScrollHostComponent;
+  let outer: HTMLElement;
+  let inner: HTMLElement;
+
+  beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [NestedTurnScrollHostComponent]
+    }).compileComponents();
+    fixture = TestBed.createComponent(NestedTurnScrollHostComponent);
+    host = fixture.componentInstance;
+  });
+
+  afterEach(() => fixture.destroy());
+
+  it('keeps historical inner turn boxes at top when stickyStartPinned is false, then auto-scrolls once scrolled to bottom', async () => {
+    host.innerStartPinned = false;
+    host.innerClamped = true;
+    fixture.detectChanges();
+    const divs = fixture.nativeElement.querySelectorAll('div') as NodeListOf<HTMLElement>;
+    outer = divs[0];
+    inner = divs[2];
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    // Historical inner turn starts at top and unpinned.
+    expect(host.innerDir.isPinned).toBeFalse();
+    expect(inner.scrollTop).toBe(0);
+
+    // User scrolls to the bottom of the inner turn box within the chat.
+    inner.scrollTop = inner.scrollHeight;
+    inner.dispatchEvent(new Event('scroll'));
+    expect(host.innerDir.isPinned).toBeTrue();
+
+    // Intra-turn content grows (e.g. live tool output / streamed continuation) -> inner box auto-scrolls!
+    const appended = document.createElement('div');
+    appended.style.height = '180px';
+    appended.textContent = 'intra-turn appended output';
+    inner.appendChild(appended);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    expect(host.innerDir.isPinned).toBeTrue();
+    const innerDist = inner.scrollHeight - inner.scrollTop - inner.clientHeight;
+    expect(innerDist).toBeLessThanOrEqual(2);
+  });
+
+  it('scrolling up inside an inner turn unpins only the inner turn and leaves the outer chat pinned', async () => {
+    host.innerStartPinned = true;
+    host.innerClamped = true;
+    fixture.detectChanges();
+    const divs = fixture.nativeElement.querySelectorAll('div') as NodeListOf<HTMLElement>;
+    outer = divs[0];
+    inner = divs[2];
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(host.outerDir.isPinned).toBeTrue();
+    expect(host.innerDir.isPinned).toBeTrue();
+
+    // User scrolls up inside the inner turn only; outer scrollTop does not move.
+    inner.dispatchEvent(new WheelEvent('wheel', { deltaY: -80, bubbles: true }));
+    inner.scrollTop = 0;
+    inner.dispatchEvent(new Event('scroll'));
+
+    expect(host.innerDir.isPinned).toBeFalse();
+    expect(host.outerDir.isPinned).toBeTrue();
+
+    // Subsequent new turn appended to outer chat still auto-scrolls outer cleanly.
+    const nextTurn = document.createElement('div');
+    nextTurn.style.height = '180px';
+    nextTurn.textContent = 'next turn';
+    outer.appendChild(nextTurn);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    expect(host.outerDir.isPinned).toBeTrue();
+    const outerDist = outer.scrollHeight - outer.scrollTop - outer.clientHeight;
+    expect(outerDist).toBeLessThanOrEqual(2);
+  });
+
+  it('keeps an active streaming turn scrolled to its bottom when large-message clamping activates on completion', async () => {
+    host.innerStartPinned = true;
+    host.innerClamped = false;
+    fixture.detectChanges();
+    const divs = fixture.nativeElement.querySelectorAll('div') as NodeListOf<HTMLElement>;
+    inner = divs[2];
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(host.innerDir.isPinned).toBeTrue();
+
+    // Turn finishes and .large-message activates (max-height: 100px; overflow-y: auto).
+    host.innerClamped = true;
+    fixture.detectChanges();
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(host.innerDir.isPinned).toBeTrue();
+    const innerDist = inner.scrollHeight - inner.scrollTop - inner.clientHeight;
+    expect(innerDist).toBeLessThanOrEqual(2);
+  });
 });

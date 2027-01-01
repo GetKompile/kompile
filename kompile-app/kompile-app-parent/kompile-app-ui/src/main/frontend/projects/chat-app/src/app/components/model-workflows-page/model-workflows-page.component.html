@@ -135,14 +135,19 @@
                     <mat-select [(ngModel)]="st.workflowType">
                       <mat-option value="finetune">Fine-Tune (SFT)</mat-option>
                       <mat-option value="align">Align (DPO/SimPO/ORPO/KTO/GRPO)</mat-option>
+                      <mat-option value="lastkv">LastKV N-&gt;1L Retrofit &amp; Distill</mat-option>
+                      <mat-option value="lastkv-merge">LastKV Nullspace Model Merge</mat-option>
+                      <mat-option value="vlm-finetune">VLM Fine-Tune (Vision-Language)</mat-option>
+                      <mat-option value="asr-finetune">ASR Fine-Tune (Speech-to-Text)</mat-option>
+                      <mat-option value="tts-finetune">TTS Fine-Tune (Text-to-Speech)</mat-option>
                       <mat-option value="evaluate">Eval Gate</mat-option>
                       <mat-option value="optimize">Optimize &amp; Quantize</mat-option>
                       <mat-option value="abliterate">Abliterate</mat-option>
                     </mat-select>
                   </mat-form-field>
-                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align', 'evaluate'].includes(st.workflowType)">
+                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align', 'lastkv', 'vlm-finetune', 'asr-finetune', 'tts-finetune', 'evaluate'].includes(st.workflowType)">
                     <mat-label>Dataset ID or Path</mat-label>
-                    <input matInput [(ngModel)]="st.datasetPath" placeholder="curated-id or /path/to/data.jsonl" />
+                    <input matInput [(ngModel)]="st.datasetPath" placeholder="curated-id or /path/to/data.parquet|.jsonl" />
                   </mat-form-field>
                   <mat-form-field appearance="outline" *ngIf="st.workflowType === 'align'">
                     <mat-label>Algorithm</mat-label>
@@ -150,11 +155,11 @@
                       <mat-option *ngFor="let a of catalog?.alignmentAlgorithms || ['DPO','SIMPO','ORPO','KTO','GRPO','DRGRPO','DAPO','PPO']" [value]="a">{{ a }}</mat-option>
                     </mat-select>
                   </mat-form-field>
-                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align'].includes(st.workflowType)">
+                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align', 'lastkv', 'vlm-finetune', 'asr-finetune', 'tts-finetune'].includes(st.workflowType)">
                     <mat-label>Epochs</mat-label>
                     <input matInput type="number" [(ngModel)]="st.epochs" min="1" max="50" />
                   </mat-form-field>
-                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align'].includes(st.workflowType)">
+                  <mat-form-field appearance="outline" *ngIf="['finetune', 'align', 'lastkv', 'vlm-finetune', 'asr-finetune', 'tts-finetune'].includes(st.workflowType)">
                     <mat-label>Learning Rate</mat-label>
                     <input matInput type="number" step="0.00001" [(ngModel)]="st.learningRate" />
                   </mat-form-field>
@@ -221,31 +226,31 @@
                 <input matInput [(ngModel)]="outputModelId" placeholder="Auto-generated (e.g. qwen-sft-v1)" data-testid="workflow-output-model-input" />
               </mat-form-field>
 
-              <mat-form-field appearance="outline" *ngIf="selectedWorkflow === 'distill'">
-                <mat-label>Teacher Model (matching vocab)</mat-label>
+              <mat-form-field appearance="outline" *ngIf="selectedWorkflow === 'distill' || selectedWorkflow === 'lastkv-merge'">
+                <mat-label>{{ selectedWorkflow === 'lastkv-merge' ? 'Primary Specialist Model' : 'Teacher Model (matching vocab)' }}</mat-label>
                 <mat-select [(ngModel)]="teacherModelId" data-testid="workflow-teacher-model-select">
                   <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
                 </mat-select>
               </mat-form-field>
 
-              <mat-form-field appearance="outline" *ngIf="selectedWorkflow === 'align' && isOnlineRlAlgorithm">
-                <mat-label>Reward Model (optional; blank = Verifier)</mat-label>
-                <mat-select [(ngModel)]="rewardModelId">
-                  <mat-option value="">None (use Pluggable Verifier / RLVR)</mat-option>
+              <mat-form-field appearance="outline" *ngIf="(selectedWorkflow === 'align' && isOnlineRlAlgorithm) || selectedWorkflow === 'lastkv-merge'">
+                <mat-label>{{ selectedWorkflow === 'lastkv-merge' ? 'Secondary Specialist Model' : 'Reward Model (optional; blank = Verifier)' }}</mat-label>
+                <mat-select [(ngModel)]="rewardModelId" data-testid="workflow-reward-model-select">
+                  <mat-option value="" *ngIf="selectedWorkflow !== 'lastkv-merge'">None (use Pluggable Verifier / RLVR)</mat-option>
                   <mat-option *ngFor="let m of standaloneModels" [value]="m.id">{{ m.id }}</mat-option>
                 </mat-select>
               </mat-form-field>
             </div>
 
             <!-- Dataset selector + live mask inspection button -->
-            <div class="subsection" *ngIf="currentWorkflowSpec?.requiresDataset || selectedWorkflow === 'evaluate'">
-              <div class="subsection-title">Dataset &amp; Formatting</div>
+            <div class="subsection" *ngIf="currentWorkflowSpec?.requiresDataset || selectedWorkflow === 'evaluate' || selectedWorkflow === 'abliterate' || selectedWorkflow === 'lastkv'">
+              <div class="subsection-title">Dataset &amp; Unified Format</div>
               <div class="row-controls">
                 <mat-form-field appearance="outline">
                   <mat-label>Dataset Source</mat-label>
                   <mat-select [(ngModel)]="datasetMode" data-testid="workflow-dataset-mode">
                     <mat-option value="managed" *ngIf="datasets.length > 0">Curated Studio Dataset ({{ datasets.length }})</mat-option>
-                    <mat-option value="file">Local JSONL / Text File</mat-option>
+                    <mat-option value="file">Local File / Dir / hf:// URI</mat-option>
                     <mat-option value="sessions" *ngIf="selectedWorkflow === 'finetune'">Export Kompile Chat Sessions</mat-option>
                   </mat-select>
                 </mat-form-field>
@@ -265,8 +270,22 @@
                 </mat-form-field>
 
                 <mat-form-field appearance="outline" *ngIf="datasetMode === 'file'" class="grow">
-                  <mat-label>Dataset Path (JSONL — messages, chosen/rejected, or RLVR prompts)</mat-label>
-                  <input matInput [(ngModel)]="datasetPath" placeholder="/path/to/train.jsonl" data-testid="workflow-dataset-input" />
+                  <mat-label>Dataset Path (JSONL / Parquet / WebDataset .tar.gz / CSV / TSV / Memmap .bin / hf://)</mat-label>
+                  <input matInput [(ngModel)]="datasetPath" placeholder="/path/to/train.parquet, .jsonl, .tar.gz, .bin, or hf://org/dataset:default:train" data-testid="workflow-dataset-input" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="datasetMode === 'file'">
+                  <mat-label>Data Format</mat-label>
+                  <mat-select [(ngModel)]="datasetFormat" data-testid="workflow-dataset-format-select">
+                    <mat-option *ngFor="let fmt of catalog?.datasetFormats || ['AUTO','OPENAI_MESSAGES','SHAREGPT','ALPACA','FIM','PREFERENCE_PAIR','KTO_BINARY','VERIFIABLE_PROMPT','CONTRASTIVE_PROMPTS','LLAVA_JSON','OPENAI_VISION','ASR_MANIFEST','LIBRISPEECH','COMMON_VOICE_TSV','LJSPEECH','MEMMAP_TOKENS','WEBDATASET_TAR','PARQUET','CSV','TSV']" [value]="fmt">{{ fmt }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="datasetMode === 'file' && (datasetFormat === 'MEMMAP_TOKENS' || datasetPath.toLowerCase().endsWith('.bin') || datasetPath.toLowerCase().endsWith('.memmap'))">
+                  <mat-label>Memmap Token Width</mat-label>
+                  <mat-select [(ngModel)]="memmapTokenWidth" data-testid="workflow-memmap-width-select">
+                    <mat-option *ngFor="let w of catalog?.memmapTokenWidths || ['UINT16','INT32','INT64']" [value]="w">{{ w }}</mat-option>
+                  </mat-select>
                 </mat-form-field>
 
                 <button mat-stroked-button type="button" *ngIf="datasetMode !== 'sessions'"
@@ -502,6 +521,172 @@
               </mat-form-field>
             </div>
 
+            <!-- LastKV N->1L Post-Training options -->
+            <div *ngIf="selectedWorkflow === 'lastkv'">
+              <div class="subsection-title">LastKV N-&gt;1L KV-Compression Retrofit, Distillation &amp; OPD-RL</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>LastKV Mode</mat-label>
+                  <mat-select [(ngModel)]="lastkvMode" data-testid="lastkv-mode-select">
+                    <mat-option *ngFor="let m of catalog?.lastkvModes || ['SLIDING_1C','BLEND','SLIDING_1C_BLEND_1C','SHARED_LAST','AKV_LOCAL','REPLACE_SOURCE','CHUNK_BLEND_PAGED']" [value]="m">{{ m }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Adapter Mode</mat-label>
+                  <mat-select [(ngModel)]="lastkvAdapterMode" data-testid="lastkv-adapter-select">
+                    <mat-option *ngFor="let a of catalog?.lastkvAdapterModes || ['MKMV','XH_MKMV','REGAIN_ROPE','NONE']" [value]="a">{{ a }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Post-Training Stage</mat-label>
+                  <mat-select [(ngModel)]="lastkvStage" data-testid="lastkv-stage-select">
+                    <mat-option *ngFor="let s of catalog?.lastkvStages || ['DISTILL','OPD_RL','DISTILL_AND_OPD_RL','RETROFIT_ONLY']" [value]="s">{{ s }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Chunk Size (tokens)</mat-label>
+                  <input matInput type="number" [(ngModel)]="lastkvChunkSize" min="8" max="16384" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Sink Tokens</mat-label>
+                  <input matInput type="number" [(ngModel)]="lastkvSinkTokens" min="0" max="4096" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Donor Layer IDs (CSV, blank = last layer)</mat-label>
+                  <input matInput [(ngModel)]="lastkvDonorLayers" placeholder="e.g. 23 or 11,23" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Dynamic Residual Rank (0 = static)</mat-label>
+                  <input matInput type="number" [(ngModel)]="lastkvDynRank" min="0" max="256" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Deep-Chunk KL Weight</mat-label>
+                  <input matInput type="number" step="0.5" [(ngModel)]="lastkvDeepChunkWeight" min="0.1" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>CE Loss Weight (0 = pure KL)</mat-label>
+                  <input matInput type="number" step="0.1" [(ngModel)]="lastkvCeWeight" min="0" />
+                </mat-form-field>
+                <mat-form-field appearance="outline" *ngIf="lastkvStage === 'OPD_RL' || lastkvStage === 'DISTILL_AND_OPD_RL'">
+                  <mat-label>OPD Top-K Teacher Logits</mat-label>
+                  <input matInput type="number" [(ngModel)]="lastkvOpdTopK" min="4" max="256" />
+                </mat-form-field>
+                <mat-form-field appearance="outline" *ngIf="lastkvStage === 'OPD_RL' || lastkvStage === 'DISTILL_AND_OPD_RL'">
+                  <mat-label>OPD Weight (beta_opd)</mat-label>
+                  <input matInput type="number" step="0.05" [(ngModel)]="lastkvBetaOpd" min="0" />
+                </mat-form-field>
+                <div class="toggle-cell">
+                  <mat-slide-toggle [(ngModel)]="lastkvGatedDyn">SwiGLU Gated Dynamic Residual</mat-slide-toggle>
+                </div>
+                <div class="toggle-cell">
+                  <mat-slide-toggle [(ngModel)]="lastkvFreezeBackboneMlp">Freeze Backbone MLP</mat-slide-toggle>
+                </div>
+              </div>
+            </div>
+
+            <!-- LastKV Nullspace Model Merge options -->
+            <div *ngIf="selectedWorkflow === 'lastkv-merge'">
+              <div class="subsection-title">LastKV Randomized-SVD Nullspace Orthogonal Grafting &amp; Polyak Bus-EMA</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>SVD Subspace Rank (K)</mat-label>
+                  <input matInput type="number" [(ngModel)]="lastkvMergeRankK" min="1" max="256" data-testid="lastkv-merge-rank-input" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Primary Specialist Scale</mat-label>
+                  <input matInput type="number" step="0.1" [(ngModel)]="lastkvMergePrimaryScale" min="0.1" max="2.0" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Secondary Specialist Scale</mat-label>
+                  <input matInput type="number" step="0.1" [(ngModel)]="lastkvMergeSecondaryScale" min="0.1" max="2.0" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Polyak Bus-EMA Weight (0–1)</mat-label>
+                  <input matInput type="number" step="0.05" [(ngModel)]="lastkvMergeBusEmaWeight" min="0" max="1" />
+                </mat-form-field>
+              </div>
+            </div>
+
+            <!-- VLM Fine-Tune options -->
+            <div *ngIf="selectedWorkflow === 'vlm-finetune'">
+              <div class="subsection-title">Vision-Language Model (VLM) Configuration</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>Vision Encoder Path (optional; auto-detected in model dir)</mat-label>
+                  <input matInput [(ngModel)]="vlmVisionEncoderPath" placeholder="/path/to/vision_encoder.sdz" data-testid="vlm-encoder-input" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Media Root Directory (optional)</mat-label>
+                  <input matInput [(ngModel)]="vlmMediaRootDir" placeholder="/path/to/images" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Image Resolution (px)</mat-label>
+                  <input matInput type="number" [(ngModel)]="vlmImageSize" min="56" max="1024" step="14" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Patch Size</mat-label>
+                  <input matInput type="number" [(ngModel)]="vlmPatchSize" min="7" max="32" />
+                </mat-form-field>
+                <div class="toggle-cell">
+                  <mat-slide-toggle [(ngModel)]="vlmFreezeVisionEncoder">Freeze Vision Encoder</mat-slide-toggle>
+                </div>
+                <div class="toggle-cell">
+                  <mat-slide-toggle [(ngModel)]="vlmTrainProjector">Train Multimodal Projector</mat-slide-toggle>
+                </div>
+              </div>
+            </div>
+
+            <!-- ASR Fine-Tune options -->
+            <div *ngIf="selectedWorkflow === 'asr-finetune'">
+              <div class="subsection-title">ASR (Speech-to-Text) Configuration</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>ASR Training Objective</mat-label>
+                  <mat-select [(ngModel)]="asrObjective" data-testid="asr-objective-select">
+                    <mat-option *ngFor="let obj of catalog?.asrObjectives || ['SEQ2SEQ','CTC']" [value]="obj">{{ obj }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Sample Rate (Hz)</mat-label>
+                  <input matInput type="number" [(ngModel)]="asrSampleRate" min="8000" max="48000" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Mel Filterbank Bins</mat-label>
+                  <input matInput type="number" [(ngModel)]="asrNumMelBins" min="40" max="160" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Audio Root Directory (optional)</mat-label>
+                  <input matInput [(ngModel)]="asrAudioRootDir" placeholder="/path/to/wavs" />
+                </mat-form-field>
+                <div class="toggle-cell">
+                  <mat-slide-toggle [(ngModel)]="asrFreezeAudioEncoder">Freeze Audio Encoder</mat-slide-toggle>
+                </div>
+              </div>
+            </div>
+
+            <!-- TTS Fine-Tune options -->
+            <div *ngIf="selectedWorkflow === 'tts-finetune'">
+              <div class="subsection-title">TTS (Text-to-Speech) Configuration</div>
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>Sample Rate (Hz)</mat-label>
+                  <input matInput type="number" [(ngModel)]="ttsSampleRate" min="8000" max="48000" data-testid="tts-sample-rate-input" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Mel Bins</mat-label>
+                  <input matInput type="number" [(ngModel)]="ttsNumMelBins" min="40" max="160" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>FFT Size</mat-label>
+                  <input matInput type="number" [(ngModel)]="ttsFftSize" min="256" max="4096" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Hop Length</mat-label>
+                  <input matInput type="number" [(ngModel)]="ttsHopLength" min="64" max="1024" />
+                </mat-form-field>
+              </div>
+            </div>
+
             <!-- Optimization options -->
             <div class="form-grid" *ngIf="selectedWorkflow === 'optimize'">
               <mat-form-field appearance="outline">
@@ -547,13 +732,13 @@
             </div>
 
             <!-- Real Training & Optimization Schedule Controls -->
-            <div *ngIf="['finetune', 'align', 'distill', 'pretrain'].includes(selectedWorkflow)">
+            <div *ngIf="['finetune', 'align', 'distill', 'pretrain', 'lastkv', 'vlm-finetune', 'asr-finetune', 'tts-finetune'].includes(selectedWorkflow)">
               <div class="subsection-title">Chat Template, Loss Masking &amp; Optimizer Schedule</div>
               <div class="form-grid">
                 <mat-form-field appearance="outline">
                   <mat-label>Chat Template</mat-label>
                   <mat-select [(ngModel)]="chatTemplate" data-testid="chat-template-select">
-                    <mat-option *ngFor="let ct of catalog?.chatTemplates || ['AUTO','CHATML','QWEN','LLAMA3','MISTRAL','ALPACA','RAW']" [value]="ct">{{ ct }}</mat-option>
+                    <mat-option *ngFor="let ct of catalog?.chatTemplates || ['AUTO','CHATML','QWEN','LLAMA3','MISTRAL','GEMMA','PHI','SHAREGPT','ALPACA','RAW']" [value]="ct">{{ ct }}</mat-option>
                   </mat-select>
                 </mat-form-field>
                 <div class="toggle-cell" *ngIf="selectedWorkflow === 'finetune'">
@@ -702,7 +887,7 @@
             <mat-form-field appearance="outline">
               <mat-label>Preview Chat Template</mat-label>
               <mat-select [(ngModel)]="curateChatTemplate">
-                <mat-option *ngFor="let ct of catalog?.chatTemplates || ['CHATML','QWEN','LLAMA3','MISTRAL','ALPACA','RAW']" [value]="ct">{{ ct }}</mat-option>
+                <mat-option *ngFor="let ct of catalog?.chatTemplates || ['CHATML','QWEN','LLAMA3','MISTRAL','GEMMA','PHI','SHAREGPT','ALPACA','RAW']" [value]="ct">{{ ct }}</mat-option>
               </mat-select>
             </mat-form-field>
             <mat-form-field appearance="outline">

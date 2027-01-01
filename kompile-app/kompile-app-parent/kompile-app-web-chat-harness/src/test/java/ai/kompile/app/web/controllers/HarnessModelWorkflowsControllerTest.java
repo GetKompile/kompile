@@ -200,4 +200,50 @@ class HarnessModelWorkflowsControllerTest {
         assertEquals("BUCKET_GROUPED", ptNode.path("dspPlanManagement").asText());
         assertEquals(3, ptNode.path("maxCachedPlans").asInt());
     }
+
+    @Test
+    void startWorkflowAcceptsLastKvAndMultimodalWorkflows() throws Exception {
+        List<List<String>> recorded = new ArrayList<>();
+        HarnessModelWorkflowsWebService svc = new HarnessModelWorkflowsWebService((args, timeout) -> {
+            recorded.add(List.copyOf(args));
+            return new HarnessModelWorkflowsWebService.CommandOutcome(
+                    0, "{\"ok\":true,\"jobId\":\"wf-lastkv-1\",\"workflowType\":\"LASTKV\",\"status\":\"RUNNING\"}", "");
+        });
+        HarnessModelWorkflowsController ctrl = new HarnessModelWorkflowsController(svc);
+
+        var req = new HarnessModelWorkflowsWebService.StartWorkflowRequest(
+                "lastkv", "qwen-base", "qwen-lastkv", null, null, "/tmp/train.parquet", null,
+                null, null, null, true, false, 1, 2, 2e-3, "adam", 512,
+                null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
+                "sdz", true, false, true, List.of(),
+                java.util.Map.of(
+                        "datasetFormat", "PARQUET",
+                        "lastkvConfig", java.util.Map.of(
+                                "mode", "SLIDING_1C",
+                                "adapterMode", "MKMV",
+                                "stage", "DISTILL")));
+
+        var res = ctrl.startWorkflow(req);
+        assertEquals("LASTKV", res.path("workflowType").asText());
+        List<String> cliArgs = recorded.get(0);
+        assertEquals("lastkv", cliArgs.get(1));
+        int ptIdx = cliArgs.indexOf("--post-train-json");
+        assertTrue(ptIdx >= 0 && ptIdx + 1 < cliArgs.size());
+        var ptNode = ai.kompile.cli.common.util.JsonUtils.standardMapper().readTree(cliArgs.get(ptIdx + 1));
+        assertEquals("PARQUET", ptNode.path("datasetFormat").asText());
+        assertEquals("SLIDING_1C", ptNode.path("lastkvConfig").path("mode").asText());
+
+        // Also verify lastkv-merge, vlm-finetune, asr-finetune, tts-finetune normalize cleanly
+        for (String wf : List.of("lastkv-merge", "vlm-finetune", "asr-finetune", "tts-finetune")) {
+            var mReq = new HarnessModelWorkflowsWebService.StartWorkflowRequest(
+                    wf, "qwen-base", null, "pri", "sec", "/tmp/data.tar.gz", null,
+                    null, null, null, true, false, 1, 2, 1e-4, "adam", 128,
+                    null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null,
+                    "sdz", true, false, true, List.of(), java.util.Map.of());
+            ctrl.startWorkflow(mReq);
+            assertEquals(wf, recorded.get(recorded.size() - 1).get(1));
+        }
+    }
 }

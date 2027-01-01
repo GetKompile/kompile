@@ -175,33 +175,55 @@ public final class PostTrainDatasetService {
                                             String pathOrId,
                                             String chatTemplate,
                                             int previewLimit) throws IOException {
-        Path file = resolveDatasetPath(kompileHome, pathOrId);
-        if (file == null || !Files.isRegularFile(file)) {
-            throw new IOException("Dataset file not found: " + pathOrId);
-        }
         String template = normalizeTemplate(chatTemplate);
         int limit = Math.max(1, Math.min(20, previewLimit > 0 ? previewLimit : 5));
+
+        if (pathOrId != null && pathOrId.trim().toLowerCase(Locale.ROOT).startsWith("hf://")) {
+            return inspectHuggingFaceSpec(pathOrId.trim(), template);
+        }
+
+        Path file = resolveDatasetPath(kompileHome, pathOrId);
+        if (file == null || !Files.exists(file)) {
+            throw new IOException("Dataset file not found: " + pathOrId);
+        }
+        if (Files.isDirectory(file)) {
+            return inspectDirectoryDataset(file, template);
+        }
+
+        String lowerName = file.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (lowerName.endsWith(".parquet") || lowerName.endsWith(".tar")
+                || lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")
+                || lowerName.endsWith(".bin") || lowerName.endsWith(".memmap")
+                || lowerName.endsWith(".tokens")) {
+            return inspectBinaryOrContainerDataset(file, lowerName, template);
+        }
 
         List<JsonNode> rows = new ArrayList<>();
         int emptyRows = 0;
         int parseFallbacks = 0;
-        try (BufferedReader br = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-            String line;
-            while ((line = br.readLine()) != null && rows.size() < 20_000) {
-                String trimmed = line.trim();
-                if (trimmed.isEmpty()) {
-                    emptyRows++;
-                    continue;
-                }
-                if (trimmed.startsWith("{")) {
-                    try {
-                        rows.add(MAPPER.readTree(trimmed));
+        if (lowerName.endsWith(".json")) {
+            loadJsonRows(file, rows, 20_000);
+        } else if (lowerName.endsWith(".csv") || lowerName.endsWith(".tsv")) {
+            loadDelimitedRows(file, lowerName.endsWith(".tsv") ? '\t' : ',', rows, 20_000);
+        } else {
+            try (BufferedReader br = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                String line;
+                while ((line = br.readLine()) != null && rows.size() < 20_000) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) {
+                        emptyRows++;
                         continue;
-                    } catch (Exception ignored) {
-                        parseFallbacks++;
                     }
+                    if (trimmed.startsWith("{")) {
+                        try {
+                            rows.add(MAPPER.readTree(trimmed));
+                            continue;
+                        } catch (Exception ignored) {
+                            parseFallbacks++;
+                        }
+                    }
+                    rows.add(MAPPER.createObjectNode().put("text", trimmed));
                 }
-                rows.add(MAPPER.createObjectNode().put("text", trimmed));
             }
         }
 
@@ -252,15 +274,22 @@ public final class PostTrainDatasetService {
                 recommended.add("align:GRPO");
                 recommended.add("align:DRGRPO");
                 recommended.add("align:DAPO");
+                recommended.add("lastkv");
                 recommended.add("evaluate:verifiable");
             }
+            case "CONTRASTIVE_PROMPTS" -> recommended.add("abliterate");
+            case "VLM_MULTIMODAL" -> recommended.add("vlm-finetune");
+            case "ASR_AUDIO" -> recommended.add("asr-finetune");
+            case "TTS_AUDIO" -> recommended.add("tts-finetune");
             case "SFT_CONVERSATIONS" -> {
                 recommended.add("finetune");
                 recommended.add("distill");
+                recommended.add("lastkv");
                 recommended.add("evaluate:perplexity");
             }
             default -> {
                 recommended.add("pretrain");
+                recommended.add("lastkv");
                 recommended.add("evaluate:perplexity");
             }
         }
@@ -503,18 +532,36 @@ public final class PostTrainDatasetService {
         if (row.has("messages") && row.get("messages").isArray()) {
             for (JsonNode m : row.get("messages")) {
                 String role = m.path("role").asText("user").toLowerCase(Locale.ROOT);
-                String text = m.path("content").asText("");
+                String text = extractTextContent(m.get("content"));
                 if (m.has("tool_calls") && m.get("tool_calls").isArray() && !m.get("tool_calls").isEmpty()) {
                     text = text + (text.isEmpty() ? "" : "\n") + "<tool_call>" + m.get("tool_calls").toString() + "</tool_call>";
                 }
-                boolean masked = !"assistant".equals(role);
+                boolean masked = !"assistant".equals(role) && !"model".equals(role);
                 segs.add(segment(role, truncate(formatTurn(role, text, template), 320), masked));
             }
+        } else if (row.has("conversations") && row.get("conversations").isArray()) {
+            for (JsonNode m : row.get("conversations")) {
+                String rawRole = firstNonBlank(m.path("from").asText(null), m.path("role").asText(null));
+                String role = normalizeShareGptRole(rawRole);
+                String text = firstNonBlank(m.path("value").asText(null), extractTextContent(m.get("content")));
+                boolean masked = !"assistant".equals(role);
+                segs.add(segment(role, truncate(formatTurn(role, text != null ? text : "", template), 320), masked));
+            }
+        } else if (hasNonBlank(row, "prefix") && row.has("suffix") && hasNonBlank(row, "middle")) {
+            String fimPrompt = "<|fim_prefix|>" + row.path("prefix").asText()
+                    + "<|fim_suffix|>" + row.path("suffix").asText("") + "<|fim_middle|>";
+            segs.add(segment("user", truncate(fimPrompt, 320), true));
+            segs.add(segment("assistant", truncate(row.path("middle").asText(), 320), false));
+        } else if (hasNonBlank(row, "harmful") && hasNonBlank(row, "harmless")) {
+            segs.add(segment("harmful", truncate(row.path("harmful").asText(), 320), true));
+            segs.add(segment("harmless", truncate(row.path("harmless").asText(), 320), true));
         } else {
             String prompt = firstNonBlank(row.path("prompt").asText(null), row.path("instruction").asText(null),
-                    row.path("input").asText(null), row.path("question").asText(null));
+                    row.path("input").asText(null), row.path("question").asText(null),
+                    row.path("audio_filepath").asText(null), row.path("image").asText(null));
             String completion = firstNonBlank(row.path("completion").asText(null), row.path("response").asText(null),
-                    row.path("output").asText(null), row.path("answer").asText(null), row.path("chosen").asText(null));
+                    row.path("output").asText(null), row.path("answer").asText(null), row.path("chosen").asText(null),
+                    row.path("transcript").asText(null));
             if (prompt != null) {
                 segs.add(segment("user", truncate(formatTurn("user", prompt, template), 320), true));
             }
@@ -540,9 +587,16 @@ public final class PostTrainDatasetService {
 
     private static String formatTurn(String role, String content, String template) {
         return switch (template) {
-            case "LLAMA3" -> "<|start_header_id|>" + role + "<|end_header_id|>\n\n" + content + "<|eot_id|>";
-            case "MISTRAL" -> "assistant".equals(role) ? " " + content + "</s>" : "[INST] " + content + " [/INST]";
+            case "LLAMA3" -> "<|start_header_id|>" + ("tool".equals(role) ? "ipython" : role)
+                    + "<|end_header_id|>\n\n" + content + "<|eot_id|>";
+            case "MISTRAL" -> "assistant".equals(role) ? " " + content + "</s>"
+                    : ("tool".equals(role) ? "[TOOL_RESULTS] " + content + " [/TOOL_RESULTS]"
+                    : "[INST] " + content + " [/INST]");
             case "ALPACA" -> ("assistant".equals(role) ? "### Response:\n" : "### Instruction:\n") + content;
+            case "GEMMA" -> "<start_of_turn>" + ("assistant".equals(role) ? "model" : "user")
+                    + "\n" + content + "<end_of_turn>\n";
+            case "PHI" -> "<|" + role + "|>\n" + content + "<|end|>\n";
+            case "SHAREGPT" -> "<|" + role + "|>\n" + content + "</s>\n";
             case "RAW" -> content;
             default -> "<|im_start|>" + role + "\n" + content + "<|im_end|>";
         };
@@ -550,11 +604,18 @@ public final class PostTrainDatasetService {
 
     private static String detectSchema(List<JsonNode> rows) {
         if (rows == null || rows.isEmpty()) return "RAW_TEXT";
-        int pref = 0, kto = 0, rlvr = 0, sft = 0, num = 0;
+        int pref = 0, kto = 0, rlvr = 0, sft = 0, num = 0, contrastive = 0, vlm = 0, asr = 0, tts = 0;
         int probe = Math.min(rows.size(), 64);
         for (int i = 0; i < probe; i++) {
             JsonNode r = rows.get(i);
             if (r.has("features") && r.get("features").isArray()) num++;
+            else if (hasNonBlank(r, "harmful") && hasNonBlank(r, "harmless")) contrastive++;
+            else if (hasNonBlank(r, "image") || hasNonBlank(r, "image_path") || hasNonBlank(r, "video")
+                    || (r.has("images") && r.get("images").isArray() && !r.get("images").isEmpty())) vlm++;
+            else if ((hasNonBlank(r, "audio_filepath") || hasNonBlank(r, "audio_path"))
+                    && (hasNonBlank(r, "text") || hasNonBlank(r, "transcript") || hasNonBlank(r, "sentence"))) asr++;
+            else if ((hasNonBlank(r, "wav_path") || hasNonBlank(r, "speaker_id"))
+                    && (hasNonBlank(r, "text") || hasNonBlank(r, "normalized_text"))) tts++;
             else if (hasNonBlank(r, "chosen") && hasNonBlank(r, "rejected")) pref++;
             else if ((r.has("desirable") || r.has("kto_label"))
                     && (hasNonBlank(r, "completion") || hasNonBlank(r, "response") || hasNonBlank(r, "output"))) kto++;
@@ -563,10 +624,16 @@ public final class PostTrainDatasetService {
                     || hasNonBlank(r, "test_command") || r.has("required_keys"))
                     && !hasNonBlank(r, "completion") && !hasNonBlank(r, "chosen")) rlvr++;
             else if ((r.has("messages") && r.get("messages").isArray())
+                    || (r.has("conversations") && r.get("conversations").isArray())
+                    || (hasNonBlank(r, "prefix") && r.has("suffix") && hasNonBlank(r, "middle"))
                     || hasNonBlank(r, "completion") || hasNonBlank(r, "response")
                     || hasNonBlank(r, "output") || hasNonBlank(r, "answer")) sft++;
         }
         if (num == probe) return "NUMERIC_VECTORS";
+        if (contrastive > 0 && contrastive >= sft && contrastive >= pref) return "CONTRASTIVE_PROMPTS";
+        if (vlm > 0 && vlm >= asr && vlm >= tts) return "VLM_MULTIMODAL";
+        if (asr > 0 && asr >= tts) return "ASR_AUDIO";
+        if (tts > 0) return "TTS_AUDIO";
         if (pref > 0 && pref >= sft && pref >= kto && pref >= rlvr) return "PREFERENCE_PAIRS";
         if (kto > 0 && kto >= sft && kto >= rlvr) return "KTO_BINARY";
         if (rlvr > 0 && rlvr >= sft) return "RLVR_PROMPTS";
@@ -576,6 +643,24 @@ public final class PostTrainDatasetService {
 
     private static List<ObjectNode> readObjectRows(Path src) throws IOException {
         List<ObjectNode> out = new ArrayList<>();
+        String lower = src.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".json")) {
+            List<JsonNode> nodes = new ArrayList<>();
+            loadJsonRows(src, nodes, Integer.MAX_VALUE);
+            for (JsonNode n : nodes) {
+                if (n instanceof ObjectNode obj) out.add(obj);
+                else out.add(MAPPER.createObjectNode().put("text", n.asText()));
+            }
+            return out;
+        }
+        if (lower.endsWith(".csv") || lower.endsWith(".tsv")) {
+            List<JsonNode> nodes = new ArrayList<>();
+            loadDelimitedRows(src, lower.endsWith(".tsv") ? '\t' : ',', nodes, Integer.MAX_VALUE);
+            for (JsonNode n : nodes) {
+                if (n instanceof ObjectNode obj) out.add(obj);
+            }
+            return out;
+        }
         try (BufferedReader br = Files.newBufferedReader(src, StandardCharsets.UTF_8)) {
             String line;
             while ((line = br.readLine()) != null) {
@@ -596,6 +681,219 @@ public final class PostTrainDatasetService {
             }
         }
         return out;
+    }
+
+    private static ObjectNode inspectHuggingFaceSpec(String hfUri, String template) {
+        String rest = hfUri.substring(5).trim();
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("path", hfUri);
+        out.put("fileName", rest);
+        out.put("sizeBytes", 0);
+        out.put("schema", "HF_DATASET");
+        out.put("containerFormat", "HUGGINGFACE_DATASETS_SERVER");
+        out.put("chatTemplate", template);
+        out.put("totalRows", 0);
+        out.put("uniqueRows", 0);
+        out.put("duplicateCount", 0);
+        out.put("emptyRows", 0);
+        out.put("avgChars", 0);
+        out.put("p95Chars", 0);
+        ArrayNode warnings = out.putArray("warnings");
+        warnings.add("Remote HuggingFace datasets-server reference (" + hfUri + ") — rows will be streamed by DL4J FineTuneDatasetLoader at training time.");
+        ArrayNode recommended = out.putArray("recommendedWorkflows");
+        recommended.add("finetune");
+        recommended.add("align:DPO");
+        recommended.add("lastkv");
+        recommended.add("pretrain");
+        out.putArray("previews");
+        return out;
+    }
+
+    private static ObjectNode inspectDirectoryDataset(Path dir, String template) throws IOException {
+        boolean hasLjSpeech = Files.isRegularFile(dir.resolve("metadata.csv"));
+        String schema = hasLjSpeech ? "TTS_AUDIO" : "ASR_AUDIO";
+        String container = hasLjSpeech ? "LJSPEECH" : "LIBRISPEECH";
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("path", dir.toString());
+        out.put("fileName", dir.getFileName().toString());
+        out.put("sizeBytes", 0);
+        out.put("schema", schema);
+        out.put("containerFormat", container);
+        out.put("chatTemplate", template);
+        out.put("totalRows", 0);
+        out.put("uniqueRows", 0);
+        out.put("duplicateCount", 0);
+        out.put("emptyRows", 0);
+        out.put("avgChars", 0);
+        out.put("p95Chars", 0);
+        out.putArray("warnings");
+        ArrayNode recommended = out.putArray("recommendedWorkflows");
+        recommended.add(hasLjSpeech ? "tts-finetune" : "asr-finetune");
+        out.putArray("previews");
+        return out;
+    }
+
+    private static ObjectNode inspectBinaryOrContainerDataset(Path file, String lowerName, String template) throws IOException {
+        long size = Files.size(file);
+        String container;
+        String schema;
+        ArrayNode recommended = MAPPER.createArrayNode();
+        ArrayNode warnings = MAPPER.createArrayNode();
+        if (lowerName.endsWith(".parquet")) {
+            container = "PARQUET";
+            schema = "PARQUET";
+            recommended.add("finetune");
+            recommended.add("align:DPO");
+            recommended.add("lastkv");
+            recommended.add("vlm-finetune");
+            recommended.add("asr-finetune");
+            recommended.add("tts-finetune");
+            recommended.add("pretrain");
+            warnings.add("Apache Parquet container — decoded natively at training time via DL4J zero-dependency ParquetTableReader (v1/v2).");
+        } else if (lowerName.endsWith(".tar") || lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")) {
+            container = "WEBDATASET_TAR";
+            schema = "WEBDATASET_TAR";
+            recommended.add("vlm-finetune");
+            recommended.add("asr-finetune");
+            recommended.add("tts-finetune");
+            recommended.add("finetune");
+            recommended.add("pretrain");
+            warnings.add("WebDataset tar shard — decoded natively at training time via DL4J WebDatasetReader.");
+        } else {
+            container = "MEMMAP_TOKENS";
+            schema = "MEMMAP_TOKENS";
+            recommended.add("pretrain");
+            recommended.add("finetune");
+            recommended.add("lastkv");
+            long estUint16 = size / 2;
+            long estInt32 = size / 4;
+            warnings.add("Pre-tokenized memmap shard (" + size + " bytes: ~" + estUint16 + " UINT16 or ~" + estInt32 + " INT32 tokens) — streamed via DL4J MemmapTokenDatasetIterator.");
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        out.put("path", file.toString());
+        out.put("fileName", file.getFileName().toString());
+        out.put("sizeBytes", size);
+        out.put("schema", schema);
+        out.put("containerFormat", container);
+        out.put("chatTemplate", template);
+        out.put("totalRows", 0);
+        out.put("uniqueRows", 0);
+        out.put("duplicateCount", 0);
+        out.put("emptyRows", 0);
+        out.put("avgChars", 0);
+        out.put("p95Chars", 0);
+        out.set("warnings", warnings);
+        out.set("recommendedWorkflows", recommended);
+        out.putArray("previews");
+        return out;
+    }
+
+    private static void loadJsonRows(Path file, List<JsonNode> out, int maxRows) throws IOException {
+        JsonNode root = MAPPER.readTree(file.toFile());
+        if (root == null) return;
+        if (root.isArray()) {
+            for (JsonNode n : root) {
+                if (out.size() >= maxRows) break;
+                out.add(n);
+            }
+        } else if (root.isObject()) {
+            JsonNode arr = root.has("data") && root.get("data").isArray() ? root.get("data")
+                    : (root.has("rows") && root.get("rows").isArray() ? root.get("rows")
+                    : (root.has("examples") && root.get("examples").isArray() ? root.get("examples") : null));
+            if (arr != null) {
+                for (JsonNode n : arr) {
+                    if (out.size() >= maxRows) break;
+                    out.add(n);
+                }
+            } else {
+                out.add(root);
+            }
+        }
+    }
+
+    private static void loadDelimitedRows(Path file, char sep, List<JsonNode> out, int maxRows) throws IOException {
+        try (BufferedReader br = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String headerLine = br.readLine();
+            if (headerLine == null) return;
+            List<String> headers = parseDelimitedLine(headerLine, sep);
+            String line;
+            while ((line = br.readLine()) != null && out.size() < maxRows) {
+                if (line.trim().isEmpty()) continue;
+                List<String> cols = parseDelimitedLine(line, sep);
+                ObjectNode obj = MAPPER.createObjectNode();
+                for (int i = 0; i < headers.size() && i < cols.size(); i++) {
+                    String h = headers.get(i).trim();
+                    if (!h.isEmpty()) obj.put(h, cols.get(i));
+                }
+                if (obj.size() > 0) out.add(obj);
+            }
+        }
+    }
+
+    private static List<String> parseDelimitedLine(String line, char sep) {
+        List<String> cols = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (inQuotes) {
+                if (c == '"') {
+                    if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
+                        cur.append('"');
+                        i++;
+                    } else {
+                        inQuotes = false;
+                    }
+                } else {
+                    cur.append(c);
+                }
+            } else if (c == '"') {
+                inQuotes = true;
+            } else if (c == sep) {
+                cols.add(cur.toString());
+                cur.setLength(0);
+            } else {
+                cur.append(c);
+            }
+        }
+        cols.add(cur.toString());
+        return cols;
+    }
+
+    private static String normalizeShareGptRole(String raw) {
+        if (raw == null || raw.isBlank()) return "user";
+        return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+            case "human", "user" -> "user";
+            case "gpt", "assistant", "model", "bot" -> "assistant";
+            case "system", "developer" -> "system";
+            case "tool", "function_call", "observation" -> "tool";
+            default -> raw.trim().toLowerCase(Locale.ROOT);
+        };
+    }
+
+    private static String extractTextContent(JsonNode contentNode) {
+        if (contentNode == null || contentNode.isNull()) return "";
+        if (contentNode.isTextual()) return contentNode.asText();
+        if (contentNode.isArray()) {
+            StringBuilder sb = new StringBuilder();
+            for (JsonNode part : contentNode) {
+                if (part.isTextual()) {
+                    if (!sb.isEmpty()) sb.append("\n");
+                    sb.append(part.asText());
+                } else if (part.isObject() && part.has("text")) {
+                    if (!sb.isEmpty()) sb.append("\n");
+                    sb.append(part.path("text").asText());
+                } else if (part.isObject() && "image_url".equalsIgnoreCase(part.path("type").asText())) {
+                    if (!sb.isEmpty()) sb.append("\n");
+                    sb.append("<image>");
+                }
+            }
+            return sb.toString();
+        }
+        return contentNode.asText("");
     }
 
     private static void writeJsonl(Path file, List<ObjectNode> rows) throws IOException {

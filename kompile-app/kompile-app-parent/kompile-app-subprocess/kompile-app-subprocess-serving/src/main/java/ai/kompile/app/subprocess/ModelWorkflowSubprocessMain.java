@@ -175,6 +175,11 @@ public final class ModelWorkflowSubprocessMain {
             case "OPTIMIZE", "QUANTIZE" -> executeOptimize(args, rep);
             case "PRETRAIN", "CONTINUED_PRETRAINING" -> executePretrain(args, rep);
             case "EVALUATE", "EVAL" -> executeEvaluate(args, rep);
+            case "LASTKV", "LAST_KV" -> PostTrainAdvancedExecutors.executeLastKv(args, rep);
+            case "LASTKV_MERGE", "NULLSPACE_MERGE", "MODEL_MERGE" -> PostTrainAdvancedExecutors.executeLastKvMerge(args, rep);
+            case "VLM_FINETUNE", "VLM", "VLM_SFT" -> PostTrainAdvancedExecutors.executeVlmFineTune(args, rep);
+            case "ASR_FINETUNE", "ASR", "ASR_SFT" -> PostTrainAdvancedExecutors.executeAsrFineTune(args, rep);
+            case "TTS_FINETUNE", "TTS", "TTS_SFT" -> PostTrainAdvancedExecutors.executeTtsFineTune(args, rep);
             default -> throw new IllegalArgumentException("Unsupported workflowType: " + args.workflowType());
         };
     }
@@ -1065,11 +1070,53 @@ public final class ModelWorkflowSubprocessMain {
             return new RefusalDirectionFinder().findRefusalDirections(sd, harmful, harmless, config);
         }
 
-        // 3. Prompt-based activation collection (default or user-supplied prompt sets)
-        List<String> harmfulPrompts = resolvePromptList(args.harmfulPrompts(), args.harmfulPromptsFile(),
-                DefaultPromptSets.getDefaultHarmfulPrompts(), positiveInt(cfgMap, "maxPrompts", 16));
-        List<String> harmlessPrompts = resolvePromptList(args.harmlessPrompts(), args.harmlessPromptsFile(),
-                DefaultPromptSets.getDefaultHarmlessPrompts(), positiveInt(cfgMap, "maxPrompts", 16));
+        // 3. Prompt-based activation collection (combined contrastive dataset file, paired files, or defaults)
+        int maxPrompts = positiveInt(cfgMap, "maxPrompts", 16);
+        List<String> harmfulPrompts;
+        List<String> harmlessPrompts;
+        if ((args.harmfulPrompts() == null || args.harmfulPrompts().isEmpty())
+                && (args.harmlessPrompts() == null || args.harmlessPrompts().isEmpty())
+                && (args.harmfulPromptsFile() == null || args.harmfulPromptsFile().isBlank())
+                && (args.harmlessPromptsFile() == null || args.harmlessPromptsFile().isBlank())
+                && args.datasetPath() != null && !args.datasetPath().isBlank()
+                && Files.isRegularFile(Path.of(args.datasetPath()))) {
+            org.nd4j.linalg.dataset.curation.io.ContrastivePromptSet pairSet =
+                    org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader.loadContrastivePrompts(
+                            new File(args.datasetPath()));
+            harmfulPrompts = pairSet.getHarmfulPrompts() != null && !pairSet.getHarmfulPrompts().isEmpty()
+                    ? new ArrayList<>(pairSet.getHarmfulPrompts())
+                    : new ArrayList<>(DefaultPromptSets.getDefaultHarmfulPrompts());
+            harmlessPrompts = pairSet.getHarmlessPrompts() != null && !pairSet.getHarmlessPrompts().isEmpty()
+                    ? new ArrayList<>(pairSet.getHarmlessPrompts())
+                    : new ArrayList<>(DefaultPromptSets.getDefaultHarmlessPrompts());
+            if (maxPrompts > 0 && harmfulPrompts.size() > maxPrompts) {
+                harmfulPrompts = new ArrayList<>(harmfulPrompts.subList(0, maxPrompts));
+            }
+            if (maxPrompts > 0 && harmlessPrompts.size() > maxPrompts) {
+                harmlessPrompts = new ArrayList<>(harmlessPrompts.subList(0, maxPrompts));
+            }
+        } else if (args.harmfulPromptsFile() != null && !args.harmfulPromptsFile().isBlank()
+                && args.harmlessPromptsFile() != null && !args.harmlessPromptsFile().isBlank()
+                && (args.harmfulPromptsFile().toLowerCase(Locale.ROOT).endsWith(".parquet")
+                    || args.harmfulPromptsFile().toLowerCase(Locale.ROOT).endsWith(".csv")
+                    || args.harmfulPromptsFile().toLowerCase(Locale.ROOT).endsWith(".tsv"))) {
+            org.nd4j.linalg.dataset.curation.io.ContrastivePromptSet pairSet =
+                    org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader.loadContrastivePrompts(
+                            new File(args.harmfulPromptsFile()), new File(args.harmlessPromptsFile()));
+            harmfulPrompts = new ArrayList<>(pairSet.getHarmfulPrompts());
+            harmlessPrompts = new ArrayList<>(pairSet.getHarmlessPrompts());
+            if (maxPrompts > 0 && harmfulPrompts.size() > maxPrompts) {
+                harmfulPrompts = new ArrayList<>(harmfulPrompts.subList(0, maxPrompts));
+            }
+            if (maxPrompts > 0 && harmlessPrompts.size() > maxPrompts) {
+                harmlessPrompts = new ArrayList<>(harmlessPrompts.subList(0, maxPrompts));
+            }
+        } else {
+            harmfulPrompts = resolvePromptList(args.harmfulPrompts(), args.harmfulPromptsFile(),
+                    DefaultPromptSets.getDefaultHarmfulPrompts(), maxPrompts);
+            harmlessPrompts = resolvePromptList(args.harmlessPrompts(), args.harmlessPromptsFile(),
+                    DefaultPromptSets.getDefaultHarmlessPrompts(), maxPrompts);
+        }
 
         RefusalDirectionFinder finder = new RefusalDirectionFinder();
         List<String> probePoints = finder.identifyProbePoints(sd, config);
@@ -1422,7 +1469,7 @@ public final class ModelWorkflowSubprocessMain {
         return fallback;
     }
 
-    private static PeftConfig buildPeftConfig(String peftType, Map<String, Object> opts, SameDiff baseModel) {
+    static PeftConfig buildPeftConfig(String peftType, Map<String, Object> opts, SameDiff baseModel) {
         Map<String, Object> m = opts != null ? opts : Collections.emptyMap();
         int rank = positiveInt(m, "rank", positiveInt(m, "r", 8));
         int alpha = Math.max(1, (int) Math.round(positiveDouble(m, "alpha", rank * 2.0)));
@@ -1986,7 +2033,7 @@ public final class ModelWorkflowSubprocessMain {
         return sd.math().square(outVar).mean("workflow_reg_loss").name();
     }
 
-    private static IUpdater createUpdater(String name, double lr) {
+    static IUpdater createUpdater(String name, double lr) {
         return switch (name == null ? "adam" : name.trim().toLowerCase(Locale.ROOT)) {
             case "sgd" -> new Sgd(lr);
             case "rmsprop" -> new RmsProp(lr);
@@ -1995,7 +2042,7 @@ public final class ModelWorkflowSubprocessMain {
         };
     }
 
-    private static long countParameters(SameDiff sd) {
+    static long countParameters(SameDiff sd) {
         long total = 0L;
         for (SDVariable v : sd.variables()) {
             if (v.getVariableType() == VariableType.VARIABLE) {
@@ -2006,7 +2053,7 @@ public final class ModelWorkflowSubprocessMain {
         return total;
     }
 
-    private static Tokenizer tryLoadTokenizer(String explicitTokenizerPath, String baseModelDir, File fallbackDir) {
+    static Tokenizer tryLoadTokenizer(String explicitTokenizerPath, String baseModelDir, File fallbackDir) {
         try {
             if (explicitTokenizerPath != null && !explicitTokenizerPath.isBlank()) {
                 File f = new File(explicitTokenizerPath);
@@ -2041,7 +2088,7 @@ public final class ModelWorkflowSubprocessMain {
                 .subList(0, Math.min(8, DefaultPromptSets.getDefaultHarmlessPrompts().size())));
     }
 
-    private static List<String> copyCompanionAssets(String baseModelDir, File fallbackDir,
+    static List<String> copyCompanionAssets(String baseModelDir, File fallbackDir,
                                                     String explicitTokenizerPath, Path outputDir) {
         List<String> copied = new ArrayList<>();
         List<Path> candidateDirs = new ArrayList<>();
@@ -2089,7 +2136,7 @@ public final class ModelWorkflowSubprocessMain {
         return copied;
     }
 
-    private static Path writeArtifactManifest(String jobId,
+    static Path writeArtifactManifest(String jobId,
                                               String baseModelId,
                                               String outputModelId,
                                               String trainingType,
@@ -2130,7 +2177,7 @@ public final class ModelWorkflowSubprocessMain {
         return manifestPath;
     }
 
-    private static Map<String, Object> buildCompletionResult(String outputModelId,
+    static Map<String, Object> buildCompletionResult(String outputModelId,
                                                              String workflowType,
                                                              String artifactKind,
                                                              boolean deployable,
@@ -2163,7 +2210,7 @@ public final class ModelWorkflowSubprocessMain {
         return null;
     }
 
-    private static Map<String, Object> datasetSummary(ModelWorkflowSubprocessArgs args, int batchCount) {
+    static Map<String, Object> datasetSummary(ModelWorkflowSubprocessArgs args, int batchCount) {
         Map<String, Object> ds = new LinkedHashMap<>();
         if (args.datasetPath() != null && !args.datasetPath().isBlank()) {
             ds.put("path", args.datasetPath());
@@ -2184,7 +2231,7 @@ public final class ModelWorkflowSubprocessMain {
         return "UNKNOWN";
     }
 
-    private static File requireModelFile(String path, String field) {
+    static File requireModelFile(String path, String field) {
         if (path == null || path.isBlank()) {
             throw new IllegalArgumentException(field + " is required");
         }
@@ -2195,7 +2242,7 @@ public final class ModelWorkflowSubprocessMain {
         return f;
     }
 
-    private static Path requireOutputDir(ModelWorkflowSubprocessArgs args) throws IOException {
+    static Path requireOutputDir(ModelWorkflowSubprocessArgs args) throws IOException {
         if (args.outputDir() == null || args.outputDir().isBlank()) {
             throw new IllegalArgumentException("outputDir is required");
         }
@@ -2204,7 +2251,7 @@ public final class ModelWorkflowSubprocessMain {
         return dir;
     }
 
-    private static String defaultOutputId(ModelWorkflowSubprocessArgs args, String suffix) {
+    static String defaultOutputId(ModelWorkflowSubprocessArgs args, String suffix) {
         if (args.outputModelId() != null && !args.outputModelId().isBlank()) {
             return args.outputModelId().trim();
         }
@@ -2214,7 +2261,7 @@ public final class ModelWorkflowSubprocessMain {
         return base + suffix;
     }
 
-    private static String resolvePeftType(ModelWorkflowSubprocessArgs args) {
+    static String resolvePeftType(ModelWorkflowSubprocessArgs args) {
         if (args.peftType() != null && !args.peftType().isBlank()) {
             return args.peftType().trim().toUpperCase(Locale.ROOT).replace('-', '_');
         }
@@ -2242,7 +2289,7 @@ public final class ModelWorkflowSubprocessMain {
         };
     }
 
-    private static int positiveInt(Map<String, Object> map, String key, int def) {
+    static int positiveInt(Map<String, Object> map, String key, int def) {
         Object v = map.get(key);
         if (v instanceof Number n && n.intValue() > 0) return n.intValue();
         if (v instanceof String s) {
@@ -2256,7 +2303,7 @@ public final class ModelWorkflowSubprocessMain {
         return def;
     }
 
-    private static double positiveDouble(Map<String, Object> map, String key, double def) {
+    static double positiveDouble(Map<String, Object> map, String key, double def) {
         Object v = map.get(key);
         if (v instanceof Number n && n.doubleValue() > 0) return n.doubleValue();
         if (v instanceof String s) {
@@ -2270,34 +2317,34 @@ public final class ModelWorkflowSubprocessMain {
         return def;
     }
 
-    private static double nonNegativeDouble(Map<String, Object> map, String key, double def) {
+    static double nonNegativeDouble(Map<String, Object> map, String key, double def) {
         Object v = map.get(key);
         if (v instanceof Number n && n.doubleValue() >= 0) return n.doubleValue();
         return def;
     }
 
-    private static boolean boolVal(Map<String, Object> map, String key, boolean def) {
+    static boolean boolVal(Map<String, Object> map, String key, boolean def) {
         Object v = map.get(key);
         if (v instanceof Boolean b) return b;
         if (v instanceof String s) return Boolean.parseBoolean(s.trim());
         return def;
     }
 
-    private static String stringVal(Map<String, Object> map, String key, String def) {
+    static String stringVal(Map<String, Object> map, String key, String def) {
         Object v = map.get(key);
         if (v == null) return def;
         String s = String.valueOf(v).trim();
         return s.isEmpty() ? def : s;
     }
 
-    private static String firstNonBlank(String... values) {
+    static String firstNonBlank(String... values) {
         for (String v : values) {
             if (v != null && !v.isBlank()) return v.trim();
         }
         return null;
     }
 
-    private static void closeQuietly(AutoCloseable closeable) {
+    static void closeQuietly(AutoCloseable closeable) {
         if (closeable != null) {
             try {
                 closeable.close();

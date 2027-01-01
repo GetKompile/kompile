@@ -1448,7 +1448,9 @@
             </div>
           </div>
 
-          <div class="message-content markdown-body" data-testid="message-content" [class.large-message]="isLargeMessage(message)">
+          <div class="message-content markdown-body" data-testid="message-content"
+            [class.large-message]="isLargeMessage(message)"
+            appStickyBottomScroll [attr.data-sticky-start-pinned]="isActiveTurn(message, i) ? 'true' : 'false'">
             <!-- Assistant messages: render markdown with segment support -->
             <ng-container *ngIf="message.role === 'assistant'">
               <ng-container *ngFor="let segment of getMessageSegments(message); trackBy: trackBySegment; let si = index">
@@ -1524,7 +1526,8 @@
                   </div>
                   <div class="tool-call-section" *ngFor="let section of call.sections">
                     <div class="tool-call-dim">↳ {{ section.label }}:</div>
-                    <pre class="tool-call-body" [class.tool-call-diff]="section.diff"><code class="hljs" [innerHTML]="section.html"></code></pre>
+                    <pre class="tool-call-body" [class.tool-call-diff]="section.diff"
+                      appStickyBottomScroll [attr.data-sticky-start-pinned]="(call.state === 'running' || isActiveTurn(message, i)) ? 'true' : 'false'"><code class="hljs" [innerHTML]="section.html"></code></pre>
                     <div class="tool-call-dim" *ngIf="section.note">{{ section.note }}</div>
                   </div>
                 </details>
@@ -2022,14 +2025,14 @@
           title="Show processes &amp; subagents, as /processes does in the terminal">Refresh</button>
         <details *ngFor="let task of harnessActivity.tasks; trackBy: trackHarnessEntry">
           <summary>{{ task.description }} — {{ task.state }}</summary>
-          <pre class="harness-output">{{ task.output }}</pre>
+          <pre class="harness-output" appStickyBottomScroll>{{ task.output }}</pre>
         </details>
         <details *ngFor="let child of harnessActivity.subagents; trackBy: trackHarnessEntry" data-testid="subagent-activity">
           <summary (keydown)="handleSubagentKey($event, child.id, false)"
             title="Delete stops only this child"><span class="process-state-icon" [attr.data-state]="child.running ? 'RUNNING' : child.state" aria-hidden="true">{{ child.running ? '●' : '○' }}</span>
             [{{ child.id }}] {{ child.type }}: {{ child.description }} — {{ child.state }}
             <span class="agent-summary"> · {{ harnessAgentIdentity(child) }} · {{ harnessAgentUsage(child) }}</span></summary>
-          <div class="harness-viewer">
+          <div class="harness-viewer" appStickyBottomScroll>
             <ng-container *ngTemplateOutlet="agentTelemetry; context: { $implicit: child }"></ng-container>
             <pre class="harness-output">{{ child.output || 'No child output yet.' }}</pre>
           </div>
@@ -2079,7 +2082,7 @@
               (click)="view.process.state === 'RUNNING' && view.process.killable !== false && sendHarnessControl('process_kill', view.id)"
               [disabled]="!liveControlsReady || harnessControlPending || view.process.state !== 'RUNNING' || view.process.killable === false"
               [title]="view.process.killable === false ? 'Shared by ' + (view.process.owner || 'another session') + '; only its owner can stop it' : 'Stop this process, as /process-kill does in the terminal'">Stop process</button>
-            <div class="harness-viewer">
+            <div class="harness-viewer" appStickyBottomScroll>
               <ng-container *ngIf="isHarnessAgent(view.process)">
                 <ng-container *ngTemplateOutlet="agentTelemetry; context: { $implicit: view.process }"></ng-container>
               </ng-container>
@@ -2144,7 +2147,7 @@
             class="live-cost-report"
             [command]="liveCommandOutput.command"
             [text]="liveCommandOutput.text"></app-dashboard-report>
-          <ng-template #plainLiveOutput><pre>{{ liveCommandOutput.text }}</pre></ng-template>
+          <ng-template #plainLiveOutput><pre appStickyBottomScroll>{{ liveCommandOutput.text }}</pre></ng-template>
         </ng-template>
       </div>
       <!-- Streaming indicator with stop button -->

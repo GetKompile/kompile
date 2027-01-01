@@ -204,6 +204,53 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
   distillationTemperature = 2.0;
   distillationAlpha = 0.5;
 
+  // Unified data format & memmap options
+  datasetFormat = 'AUTO';
+  memmapTokenWidth = 'INT32';
+
+  // LastKV N->1L post-training options
+  lastkvMode = 'SLIDING_1C';
+  lastkvAdapterMode = 'MKMV';
+  lastkvStage = 'DISTILL';
+  lastkvChunkSize = 1024;
+  lastkvSinkTokens = 0;
+  lastkvDonorLayers = '';
+  lastkvDynRank = 0;
+  lastkvGatedDyn = false;
+  lastkvBlendRatio: number | null = null;
+  lastkvFreezeBackboneMlp = false;
+  lastkvDeepChunkWeight = 4.0;
+  lastkvCeWeight = 0.0;
+  lastkvOpdTopK = 32;
+  lastkvBetaOpd = 0.25;
+
+  // LastKV Nullspace Model Merge options
+  lastkvMergeRankK = 16;
+  lastkvMergePrimaryScale = 1.0;
+  lastkvMergeSecondaryScale = 1.0;
+  lastkvMergeBusEmaWeight = 0.75;
+
+  // VLM Fine-Tune options
+  vlmVisionEncoderPath = '';
+  vlmMediaRootDir = '';
+  vlmImageSize = 224;
+  vlmPatchSize = 14;
+  vlmFreezeVisionEncoder = true;
+  vlmTrainProjector = true;
+
+  // ASR Fine-Tune options
+  asrObjective = 'SEQ2SEQ';
+  asrSampleRate = 16000;
+  asrNumMelBins = 80;
+  asrAudioRootDir = '';
+  asrFreezeAudioEncoder = false;
+
+  // TTS Fine-Tune options
+  ttsSampleRate = 22050;
+  ttsNumMelBins = 80;
+  ttsFftSize = 1024;
+  ttsHopLength = 256;
+
   // Optimization options
   optimizationProfile = 'INFERENCE';
   optimizationDtype = '';
@@ -428,12 +475,26 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       return;
     }
     if (spec?.supportsTeacher && !this.teacherModelId.trim()) {
-      this.notify('Select a teacher model for distillation.');
+      this.notify(this.selectedWorkflow === 'lastkv-merge'
+        ? 'Select a primary specialist model for LastKV nullspace merge.'
+        : 'Select a teacher model for distillation.');
+      return;
+    }
+    if (this.selectedWorkflow === 'lastkv-merge' && !this.rewardModelId.trim()) {
+      this.notify('Select a secondary specialist model for LastKV nullspace merge.');
       return;
     }
 
     const postTrainOptions: Record<string, any> = {};
-    if (['finetune', 'align', 'distill', 'pretrain'].includes(this.selectedWorkflow)) {
+    if (this.datasetFormat && this.datasetFormat !== 'AUTO') {
+      postTrainOptions['datasetFormat'] = this.datasetFormat;
+    }
+    const resolvedLower = (resolvedDs || '').toLowerCase();
+    if (this.datasetFormat === 'MEMMAP_TOKENS' || resolvedLower.endsWith('.bin') || resolvedLower.endsWith('.memmap')) {
+      postTrainOptions['memmapTokenWidth'] = this.memmapTokenWidth;
+    }
+    const trainingWorkflows = ['finetune', 'align', 'distill', 'pretrain', 'lastkv', 'vlm-finetune', 'asr-finetune', 'tts-finetune'];
+    if (trainingWorkflows.includes(this.selectedWorkflow)) {
       postTrainOptions['chatTemplate'] = this.chatTemplate;
       postTrainOptions['maskPromptTokens'] = this.selectedWorkflow === 'pretrain' ? false : this.maskPromptTokens;
       postTrainOptions['lrSchedule'] = this.lrSchedule;
@@ -479,7 +540,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       }
     }
 
-    if (['finetune', 'align', 'distill', 'pretrain'].includes(this.selectedWorkflow)) {
+    if (trainingWorkflows.includes(this.selectedWorkflow)) {
       req.epochs = this.epochs;
       req.batchSize = this.batchSize;
       req.learningRate = this.learningRate;
@@ -535,6 +596,72 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       req.teacherModelId = this.teacherModelId.trim();
       req.distillationTemperature = this.distillationTemperature;
       req.distillationAlpha = this.distillationAlpha;
+    }
+
+    if (this.selectedWorkflow === 'lastkv') {
+      const lastkvConfig: Record<string, any> = {
+        mode: this.lastkvMode,
+        adapterMode: this.lastkvAdapterMode,
+        stage: this.lastkvStage,
+        chunkSize: this.lastkvChunkSize,
+        sinkTokens: this.lastkvSinkTokens,
+        dynRank: this.lastkvDynRank,
+        gatedDyn: this.lastkvGatedDyn,
+        freezeBackboneMlp: this.lastkvFreezeBackboneMlp,
+        temperature: this.distillationTemperature,
+        deepChunkWeight: this.lastkvDeepChunkWeight,
+        ceWeight: this.lastkvCeWeight,
+        topK: this.lastkvOpdTopK,
+        betaOpd: this.lastkvBetaOpd
+      };
+      if (this.lastkvDonorLayers.trim()) lastkvConfig['donorLayerIds'] = this.lastkvDonorLayers.trim();
+      if (this.lastkvBlendRatio !== null && this.lastkvBlendRatio !== undefined) {
+        lastkvConfig['blendRatio'] = this.lastkvBlendRatio;
+      }
+      postTrainOptions['lastkvConfig'] = lastkvConfig;
+    }
+
+    if (this.selectedWorkflow === 'lastkv-merge') {
+      req.teacherModelId = this.teacherModelId.trim();
+      req.rewardModelId = this.rewardModelId.trim();
+      postTrainOptions['lastkvConfig'] = {
+        rankK: this.lastkvMergeRankK,
+        primaryScale: this.lastkvMergePrimaryScale,
+        secondaryScale: this.lastkvMergeSecondaryScale,
+        busEmaWeight: this.lastkvMergeBusEmaWeight
+      };
+    }
+
+    if (this.selectedWorkflow === 'vlm-finetune') {
+      const vlmConfig: Record<string, any> = {
+        freezeVisionEncoder: this.vlmFreezeVisionEncoder,
+        trainProjector: this.vlmTrainProjector,
+        imageSize: this.vlmImageSize,
+        patchSize: this.vlmPatchSize
+      };
+      if (this.vlmVisionEncoderPath.trim()) vlmConfig['visionEncoderPath'] = this.vlmVisionEncoderPath.trim();
+      if (this.vlmMediaRootDir.trim()) vlmConfig['mediaRootDir'] = this.vlmMediaRootDir.trim();
+      postTrainOptions['vlmConfig'] = vlmConfig;
+    }
+
+    if (this.selectedWorkflow === 'asr-finetune') {
+      const asrConfig: Record<string, any> = {
+        objective: this.asrObjective,
+        sampleRate: this.asrSampleRate,
+        numMelBins: this.asrNumMelBins,
+        freezeAudioEncoder: this.asrFreezeAudioEncoder
+      };
+      if (this.asrAudioRootDir.trim()) asrConfig['audioRootDir'] = this.asrAudioRootDir.trim();
+      postTrainOptions['asrConfig'] = asrConfig;
+    }
+
+    if (this.selectedWorkflow === 'tts-finetune') {
+      postTrainOptions['ttsConfig'] = {
+        sampleRate: this.ttsSampleRate,
+        numMelBins: this.ttsNumMelBins,
+        fftSize: this.ttsFftSize,
+        hopLength: this.ttsHopLength
+      };
     }
 
     if (this.selectedWorkflow === 'optimize') {

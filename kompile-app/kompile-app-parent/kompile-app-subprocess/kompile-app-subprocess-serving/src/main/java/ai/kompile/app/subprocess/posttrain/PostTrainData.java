@@ -16,9 +16,12 @@ import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader;
+import org.nd4j.linalg.dataset.curation.io.MemmapTokenDatasetIterator;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -56,6 +59,11 @@ public final class PostTrainData {
         PREFERENCE_PAIRS,
         KTO_BINARY,
         RLVR_PROMPTS,
+        CONTRASTIVE_PROMPTS,
+        VLM_MULTIMODAL,
+        ASR_AUDIO,
+        TTS_AUDIO,
+        MEMMAP_TOKENS,
         NUMERIC_VECTORS,
         RAW_TEXT
     }
@@ -66,6 +74,9 @@ public final class PostTrainData {
         QWEN,
         LLAMA3,
         MISTRAL,
+        GEMMA,
+        PHI,
+        SHAREGPT,
         ALPACA,
         RAW
     }
@@ -204,6 +215,10 @@ public final class PostTrainData {
                     if (text.contains("qwen")) return TemplateStyle.QWEN;
                     if (text.contains("llama-3") || text.contains("llama3")) return TemplateStyle.LLAMA3;
                     if (text.contains("mistral") || text.contains("mixtral")) return TemplateStyle.MISTRAL;
+                    if (text.contains("gemma")) return TemplateStyle.GEMMA;
+                    if (text.contains("phi-3") || text.contains("phi3") || text.contains("phi-4") || text.contains("phi4")) {
+                        return TemplateStyle.PHI;
+                    }
                 }
                 Path tokCfg = modelDir.resolve("tokenizer_config.json");
                 if (Files.isRegularFile(tokCfg)) {
@@ -211,6 +226,8 @@ public final class PostTrainData {
                     if (text.contains("<|im_start|>")) return TemplateStyle.CHATML;
                     if (text.contains("<|start_header_id|>")) return TemplateStyle.LLAMA3;
                     if (text.contains("[INST]")) return TemplateStyle.MISTRAL;
+                    if (text.contains("<start_of_turn>")) return TemplateStyle.GEMMA;
+                    if (text.contains("<|end|>")) return TemplateStyle.PHI;
                 }
             } catch (IOException ignored) {
                 // default below
@@ -219,14 +236,111 @@ public final class PostTrainData {
         return TemplateStyle.CHATML;
     }
 
+    /** Returns true if the given path is a binary memmap token shard ({@code .bin}/{@code .memmap}/{@code .tokens}). */
+    public static boolean isMemmapTokenFile(Path path) {
+        if (path == null) return false;
+        String lower = path.getFileName().toString().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".bin") || lower.endsWith(".memmap") || lower.endsWith(".tokens");
+    }
+
     /**
-     * Reads JSONL or plain-text dataset rows up to {@code maxSamples}.
+     * Reads pre-tokenized fixed-length windows from a memmap binary shard via DL4J's
+     * {@link MemmapTokenDatasetIterator} (supporting {@code UINT16}, {@code INT32}, and {@code INT64}).
+     */
+    public static List<TokenizedSample> loadMemmapSftSamples(Path binPath,
+                                                             String tokenWidthName,
+                                                             int seqLen,
+                                                             int maxSamples) throws IOException {
+        if (binPath == null || !Files.isRegularFile(binPath)) {
+            throw new IOException("Memmap token shard not found: " + binPath);
+        }
+        MemmapTokenDatasetIterator.TokenWidth width = MemmapTokenDatasetIterator.TokenWidth.INT32;
+        if (tokenWidthName != null && !tokenWidthName.isBlank()) {
+            try {
+                width = MemmapTokenDatasetIterator.TokenWidth.valueOf(tokenWidthName.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException ignored) {
+                width = MemmapTokenDatasetIterator.TokenWidth.INT32;
+            }
+        }
+        int effSeq = Math.max(4, seqLen > 0 ? seqLen : 512);
+        int cap = maxSamples > 0 ? maxSamples : DEFAULT_MAX_SAMPLES;
+        List<TokenizedSample> samples = new ArrayList<>();
+        try (MemmapTokenDatasetIterator it = new MemmapTokenDatasetIterator(binPath.toFile(), width, effSeq, 1)) {
+            while (it.hasNext() && samples.size() < cap) {
+                org.nd4j.linalg.dataset.api.MultiDataSet mds = it.next();
+                INDArray f = mds.getFeatures(0);
+                INDArray l = mds.getLabels(0);
+                long[] inLong = f.reshape(-1).toLongVector();
+                long[] tgtLong = l.reshape(-1).toLongVector();
+                int len = Math.min(inLong.length, tgtLong.length);
+                int[] inIds = new int[len];
+                int[] tgtIds = new int[len];
+                float[] mask = new float[len];
+                for (int i = 0; i < len; i++) {
+                    inIds[i] = (int) inLong[i];
+                    tgtIds[i] = (int) tgtLong[i];
+                    mask[i] = 1.0f;
+                }
+                samples.add(new TokenizedSample(inIds, tgtIds, mask, 0, len, ""));
+            }
+        }
+        return samples;
+    }
+
+    /**
+     * Reads dataset rows from a local path or HuggingFace URI ({@code hf://dataset[:config[:split]]}).
+     */
+    public static List<JsonNode> readRows(String datasetSource, int maxSamples) throws IOException {
+        if (datasetSource == null || datasetSource.isBlank()) {
+            throw new IOException("Dataset source is required");
+        }
+        String trimmed = datasetSource.trim();
+        int cap = maxSamples > 0 ? maxSamples : DEFAULT_MAX_SAMPLES;
+        if (trimmed.toLowerCase(Locale.ROOT).startsWith("hf://")) {
+            String spec = trimmed.substring(5).trim();
+            String[] parts = spec.split(":");
+            String dataset = parts[0].trim();
+            String config = parts.length > 1 && !parts[1].isBlank() ? parts[1].trim() : "default";
+            String split = parts.length > 2 && !parts[2].isBlank() ? parts[2].trim() : "train";
+            List<Map<String, Object>> records = FineTuneDatasetLoader.loadHuggingFaceRows(dataset, config, split, cap);
+            List<JsonNode> rows = new ArrayList<>(records.size());
+            for (Map<String, Object> rec : records) {
+                rows.add(MAPPER.valueToTree(rec));
+            }
+            return rows;
+        }
+        return readRows(Path.of(trimmed), maxSamples);
+    }
+
+    /**
+     * Reads dataset rows up to {@code maxSamples} across JSONL, JSON, Parquet, WebDataset
+     * ({@code .tar}/{@code .tar.gz}/{@code .tgz}), CSV, TSV, and plain text via DL4J's
+     * {@link FineTuneDatasetLoader}.
      */
     public static List<JsonNode> readRows(Path datasetPath, int maxSamples) throws IOException {
-        if (datasetPath == null || !Files.isRegularFile(datasetPath)) {
+        if (datasetPath == null) {
+            throw new IOException("Dataset file not found: null");
+        }
+        String rawPath = datasetPath.toString();
+        if (rawPath.toLowerCase(Locale.ROOT).startsWith("hf:/")) {
+            String normalized = rawPath.startsWith("hf://") ? rawPath : "hf://" + rawPath.substring(4);
+            return readRows(normalized, maxSamples);
+        }
+        if (!Files.isRegularFile(datasetPath)) {
             throw new IOException("Dataset file not found: " + datasetPath);
         }
         int cap = maxSamples > 0 ? maxSamples : DEFAULT_MAX_SAMPLES;
+        String lower = datasetPath.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".parquet") || lower.endsWith(".tar") || lower.endsWith(".tar.gz")
+                || lower.endsWith(".tgz") || lower.endsWith(".csv") || lower.endsWith(".tsv")
+                || lower.endsWith(".json")) {
+            List<Map<String, Object>> records = FineTuneDatasetLoader.loadRecords(datasetPath.toFile(), cap);
+            List<JsonNode> rows = new ArrayList<>(records.size());
+            for (Map<String, Object> rec : records) {
+                rows.add(MAPPER.valueToTree(rec));
+            }
+            return rows;
+        }
         List<JsonNode> rows = new ArrayList<>();
         try (BufferedReader br = Files.newBufferedReader(datasetPath, StandardCharsets.UTF_8)) {
             String line;
@@ -254,12 +368,23 @@ public final class PostTrainData {
         if (rows == null || rows.isEmpty()) {
             return SchemaKind.RAW_TEXT;
         }
-        int pref = 0, kto = 0, rlvr = 0, sft = 0, num = 0;
+        int pref = 0, kto = 0, rlvr = 0, sft = 0, num = 0, contrastive = 0, vlm = 0, asr = 0, tts = 0;
         int probe = Math.min(rows.size(), 64);
         for (int i = 0; i < probe; i++) {
             JsonNode r = rows.get(i);
             if (r.has("features") && r.get("features").isArray()) {
                 num++;
+            } else if (hasNonBlank(r, "harmful") && hasNonBlank(r, "harmless")) {
+                contrastive++;
+            } else if (hasNonBlank(r, "image") || hasNonBlank(r, "image_path") || hasNonBlank(r, "video")
+                    || (r.has("images") && r.get("images").isArray() && !r.get("images").isEmpty())) {
+                vlm++;
+            } else if ((hasNonBlank(r, "audio_filepath") || hasNonBlank(r, "audio_path"))
+                    && (hasNonBlank(r, "text") || hasNonBlank(r, "transcript") || hasNonBlank(r, "sentence"))) {
+                asr++;
+            } else if ((hasNonBlank(r, "wav_path") || hasNonBlank(r, "speaker_id"))
+                    && (hasNonBlank(r, "text") || hasNonBlank(r, "normalized_text"))) {
+                tts++;
             } else if (hasNonBlank(r, "chosen") && hasNonBlank(r, "rejected")) {
                 pref++;
             } else if ((r.has("desirable") || r.has("kto_label"))
@@ -271,12 +396,18 @@ public final class PostTrainData {
                     && !hasNonBlank(r, "completion") && !hasNonBlank(r, "chosen")) {
                 rlvr++;
             } else if ((r.has("messages") && r.get("messages").isArray())
+                    || (r.has("conversations") && r.get("conversations").isArray())
+                    || (hasNonBlank(r, "prefix") && r.has("suffix") && hasNonBlank(r, "middle"))
                     || hasNonBlank(r, "completion") || hasNonBlank(r, "response")
                     || hasNonBlank(r, "output") || hasNonBlank(r, "answer") || hasNonBlank(r, "target")) {
                 sft++;
             }
         }
         if (num == probe) return SchemaKind.NUMERIC_VECTORS;
+        if (contrastive > 0 && contrastive >= sft && contrastive >= pref) return SchemaKind.CONTRASTIVE_PROMPTS;
+        if (vlm > 0 && vlm >= asr && vlm >= tts) return SchemaKind.VLM_MULTIMODAL;
+        if (asr > 0 && asr >= tts) return SchemaKind.ASR_AUDIO;
+        if (tts > 0) return SchemaKind.TTS_AUDIO;
         if (pref > 0 && pref >= sft && pref >= kto && pref >= rlvr) return SchemaKind.PREFERENCE_PAIRS;
         if (kto > 0 && kto >= sft && kto >= rlvr) return SchemaKind.KTO_BINARY;
         if (rlvr > 0 && rlvr >= sft) return SchemaKind.RLVR_PROMPTS;
@@ -285,14 +416,15 @@ public final class PostTrainData {
     }
 
     /**
-     * Extracts structured conversation messages from a JSONL row.
+     * Extracts structured conversation messages from a row (OpenAI messages/tools/vision,
+     * ShareGPT conversations, FIM prefix/suffix/middle, Alpaca, or prompt/completion).
      */
     public static List<ChatMessage> extractMessages(JsonNode row) {
         List<ChatMessage> out = new ArrayList<>();
         if (row.has("messages") && row.get("messages").isArray()) {
             for (JsonNode msg : row.get("messages")) {
-                String role = msg.path("role").asText("user").trim().toLowerCase(Locale.ROOT);
-                String content = msg.path("content").asText("");
+                String role = normalizeRole(msg.path("role").asText("user"));
+                String content = extractMessageContent(msg.get("content"));
                 String thinking = firstNonBlank(
                         msg.path("thinking").asText(null),
                         msg.path("reasoning_content").asText(null));
@@ -307,6 +439,25 @@ public final class PostTrainData {
             if (!out.isEmpty()) {
                 return out;
             }
+        }
+        if (row.has("conversations") && row.get("conversations").isArray()) {
+            for (JsonNode msg : row.get("conversations")) {
+                String role = normalizeRole(firstNonBlank(msg.path("from").asText(null), msg.path("role").asText(null)));
+                String content = firstNonBlank(msg.path("value").asText(null), extractMessageContent(msg.get("content")));
+                if (content != null && !content.isBlank()) {
+                    out.add(new ChatMessage(role, content, null, null));
+                }
+            }
+            if (!out.isEmpty()) {
+                return out;
+            }
+        }
+        if (hasNonBlank(row, "prefix") && row.has("suffix") && hasNonBlank(row, "middle")) {
+            String fimPrompt = "<|fim_prefix|>" + row.path("prefix").asText()
+                    + "<|fim_suffix|>" + row.path("suffix").asText("") + "<|fim_middle|>";
+            out.add(new ChatMessage("user", fimPrompt, null, null));
+            out.add(new ChatMessage("assistant", row.path("middle").asText(), null, null));
+            return out;
         }
         String system = row.path("system").asText(null);
         if (system != null && !system.isBlank()) {
@@ -363,7 +514,8 @@ public final class PostTrainData {
             }
             case LLAMA3 -> {
                 for (ChatMessage m : messages) {
-                    sb.append("<|start_header_id|>").append(m.role()).append("<|end_header_id|>\n\n")
+                    String hdrRole = "tool".equals(m.role()) ? "ipython" : m.role();
+                    sb.append("<|start_header_id|>").append(hdrRole).append("<|end_header_id|>\n\n")
                             .append(m.renderedContent())
                             .append("<|eot_id|>");
                 }
@@ -377,12 +529,45 @@ public final class PostTrainData {
                         sb.append("[INST] ").append(m.renderedContent()).append(" [/INST]");
                     } else if ("assistant".equals(m.role())) {
                         sb.append(" ").append(m.renderedContent()).append("</s>");
+                    } else if ("tool".equals(m.role())) {
+                        sb.append("[TOOL_RESULTS] ").append(m.renderedContent()).append(" [/TOOL_RESULTS]");
                     } else {
                         sb.append("\n[").append(m.role()).append("] ").append(m.renderedContent()).append("\n");
                     }
                 }
                 if (addGenerationPrompt) {
                     sb.append(" ");
+                }
+            }
+            case GEMMA -> {
+                for (ChatMessage m : messages) {
+                    String gRole = "assistant".equals(m.role()) ? "model" : "user";
+                    sb.append("<start_of_turn>").append(gRole).append("\n")
+                            .append(m.renderedContent())
+                            .append("<end_of_turn>\n");
+                }
+                if (addGenerationPrompt) {
+                    sb.append("<start_of_turn>model\n");
+                }
+            }
+            case PHI -> {
+                for (ChatMessage m : messages) {
+                    sb.append("<|").append(m.role()).append("|>\n")
+                            .append(m.renderedContent())
+                            .append("<|end|>\n");
+                }
+                if (addGenerationPrompt) {
+                    sb.append("<|assistant|>\n");
+                }
+            }
+            case SHAREGPT -> {
+                for (ChatMessage m : messages) {
+                    sb.append("<|").append(m.role()).append("|>\n")
+                            .append(m.renderedContent())
+                            .append("</s>\n");
+                }
+                if (addGenerationPrompt) {
+                    sb.append("<|assistant|>\n");
                 }
             }
             case ALPACA -> {
@@ -521,6 +706,24 @@ public final class PostTrainData {
                                                                  double valSplitRatio,
                                                                  int maxSamples,
                                                                  long seed) throws IOException {
+        return prepareSftDataset(datasetPath, tokenizer, style, maxSeqLen, maskPromptTokens,
+                deduplicate, valSplitRatio, maxSamples, seed, null);
+    }
+
+    public static SplitResult<TokenizedSample> prepareSftDataset(Path datasetPath,
+                                                                 Tokenizer tokenizer,
+                                                                 TemplateStyle style,
+                                                                 int maxSeqLen,
+                                                                 boolean maskPromptTokens,
+                                                                 boolean deduplicate,
+                                                                 double valSplitRatio,
+                                                                 int maxSamples,
+                                                                 long seed,
+                                                                 String memmapTokenWidth) throws IOException {
+        if (isMemmapTokenFile(datasetPath)) {
+            List<TokenizedSample> memmapSamples = loadMemmapSftSamples(datasetPath, memmapTokenWidth, maxSeqLen, maxSamples);
+            return splitDeterministically(memmapSamples, valSplitRatio, seed, memmapSamples.size(), 0, 0);
+        }
         List<JsonNode> rows = readRows(datasetPath, maxSamples);
         List<TokenizedSample> samples = new ArrayList<>();
         Set<String> seenHashes = new HashSet<>();
@@ -1221,6 +1424,39 @@ public final class PostTrainData {
         int i = 0;
         while (i < lim && a[i] == b[i]) i++;
         return i;
+    }
+
+    private static String normalizeRole(String raw) {
+        if (raw == null || raw.isBlank()) return "user";
+        return switch (raw.trim().toLowerCase(Locale.ROOT)) {
+            case "human", "user" -> "user";
+            case "gpt", "assistant", "model", "bot" -> "assistant";
+            case "system", "developer" -> "system";
+            case "tool", "function_call", "observation" -> "tool";
+            default -> raw.trim().toLowerCase(Locale.ROOT);
+        };
+    }
+
+    private static String extractMessageContent(JsonNode contentNode) {
+        if (contentNode == null || contentNode.isNull()) return "";
+        if (contentNode.isTextual()) return contentNode.asText();
+        if (contentNode.isArray()) {
+            StringBuilder sb = new StringBuilder();
+            for (JsonNode part : contentNode) {
+                if (part.isTextual()) {
+                    if (!sb.isEmpty()) sb.append("\n");
+                    sb.append(part.asText());
+                } else if (part.isObject() && part.has("text")) {
+                    if (!sb.isEmpty()) sb.append("\n");
+                    sb.append(part.path("text").asText());
+                } else if (part.isObject() && "image_url".equalsIgnoreCase(part.path("type").asText())) {
+                    if (!sb.isEmpty()) sb.append("\n");
+                    sb.append("<image>");
+                }
+            }
+            return sb.toString();
+        }
+        return contentNode.asText("");
     }
 
     private static boolean hasNonBlank(JsonNode node, String field) {
