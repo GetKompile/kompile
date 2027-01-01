@@ -777,6 +777,11 @@ public final class UpdateCommand implements Callable<Integer> {
         Path resolvedRoot = root.toRealPath();
         Path metadata = resolvedRoot.resolve(".dist-info.json");
         if (!Files.isRegularFile(metadata)) {
+            InstalledDistribution reconstructed = reconstructBaseDistribution(
+                    resolvedRoot, null, null, null, currentPlatform, objectMapper);
+            if (reconstructed != null) {
+                return reconstructed;
+            }
             throw new IllegalArgumentException("this is not a managed distribution (missing .dist-info.json)");
         }
         return readDistributionMetadata(resolvedRoot, metadata, currentPlatform, objectMapper, null);
@@ -792,8 +797,11 @@ public final class UpdateCommand implements Callable<Integer> {
         for (String overlayVariant : COMPANION_OVERLAY_VARIANTS) {
             Path metadata = resolvedRoot.resolve("." + overlayVariant + "-dist-info.json");
             if (Files.isRegularFile(metadata)) {
-                overlays.add(readDistributionMetadata(
-                        resolvedRoot, metadata, currentPlatform, objectMapper, overlayVariant));
+                InstalledDistribution parsed = readOverlayDistributionResilient(
+                        resolvedRoot, metadata, currentPlatform, objectMapper, overlayVariant);
+                if (parsed != null) {
+                    overlays.add(parsed);
+                }
             } else if ("local-runtime".equals(overlayVariant)) {
                 InstalledDistribution fallback = readLocalRuntimeFallbackMetadata(
                         resolvedRoot, currentPlatform, objectMapper);
@@ -805,6 +813,27 @@ public final class UpdateCommand implements Callable<Integer> {
         return List.copyOf(overlays);
     }
 
+    private static InstalledDistribution readOverlayDistributionResilient(
+            Path resolvedRoot,
+            Path metadata,
+            String currentPlatform,
+            ObjectMapper objectMapper,
+            String overlayVariant) {
+        try {
+            return readDistributionMetadata(resolvedRoot, metadata, currentPlatform, objectMapper, overlayVariant);
+        } catch (IOException | IllegalArgumentException corrupt) {
+            if (!isOverlayPayloadPresent(resolvedRoot, overlayVariant)) {
+                return null;
+            }
+            InstalledDistribution repaired = reconstructOverlayDistribution(
+                    resolvedRoot, metadata, null, overlayVariant, currentPlatform, objectMapper);
+            if (repaired != null) {
+                persistDistributionMetadata(resolvedRoot, metadata, repaired, null, objectMapper, false);
+            }
+            return repaired;
+        }
+    }
+
     private static InstalledDistribution readLocalRuntimeFallbackMetadata(
             Path resolvedRoot, String currentPlatform, ObjectMapper objectMapper) throws IOException {
         Path runtimeJar = resolvedRoot.resolve("lib").resolve("kompile-local-runtime.jar");
@@ -812,34 +841,32 @@ public final class UpdateCommand implements Callable<Integer> {
         if (!Files.isRegularFile(runtimeJar) || !Files.isRegularFile(infoFile)) {
             return null;
         }
-        JsonNode info = objectMapper.readTree(infoFile.toFile());
-        String recordedPlatform = optionalToken(info, "platform", currentPlatform);
+        JsonNode info = readJsonObjectQuietly(infoFile, objectMapper);
+        String recordedPlatform = info != null
+                ? safeOptionalToken(info, "platform", currentPlatform)
+                : currentPlatform;
         if (!"any".equals(recordedPlatform) && !"noarch".equals(recordedPlatform)
                 && !recordedPlatform.equals(currentPlatform)) {
             return null;
         }
-        String backendProfile = optionalToken(info, "backendProfile", "cpu");
-        String version = info.path("version").isTextual() && !info.path("version").asText().isBlank()
-                ? validateToken("version", info.path("version").asText().trim())
-                : "";
+        String inferredBackend = inferInstalledLocalRuntimeBackend(resolvedRoot);
+        String backendProfile = info != null
+                ? safeOptionalToken(info, "backendProfile", inferredBackend)
+                : inferredBackend;
+        String version = info != null ? safeOptionalToken(info, "version", "") : "";
         if (version.isBlank()) {
-            Path baseDistInfo = resolvedRoot.resolve(".dist-info.json");
-            if (Files.isRegularFile(baseDistInfo)) {
-                JsonNode baseNode = objectMapper.readTree(baseDistInfo.toFile());
-                if (baseNode.path("version").isTextual() && !baseNode.path("version").asText().isBlank()) {
-                    version = validateToken("version", baseNode.path("version").asText().trim());
-                }
-            }
-        }
-        if (version.isBlank()) {
-            version = "0.0.0";
+            version = readVersionFromRoot(resolvedRoot, objectMapper);
         }
         String classifier = ("none".equals(backendProfile) || "cpu".equals(backendProfile))
                 ? "local-runtime-" + recordedPlatform
                 : "local-runtime-" + recordedPlatform + "-" + backendProfile;
-        return new InstalledDistribution(
+        InstalledDistribution overlay = new InstalledDistribution(
                 resolvedRoot, normalizeVersion(version), "local-runtime",
                 recordedPlatform, backendProfile, classifier);
+        persistDistributionMetadata(
+                resolvedRoot, resolvedRoot.resolve(".local-runtime-dist-info.json"),
+                overlay, null, objectMapper, false);
+        return overlay;
     }
 
     private static InstalledDistribution readDistributionMetadata(
@@ -849,69 +876,132 @@ public final class UpdateCommand implements Callable<Integer> {
             ObjectMapper objectMapper,
             String expectedOverlayVariant) throws IOException {
         String rawMetadata = Files.readString(metadata, java.nio.charset.StandardCharsets.UTF_8);
-        if (!rawMetadata.isEmpty() && rawMetadata.charAt(0) == '\uFEFF') {
+        boolean hadBom = !rawMetadata.isEmpty() && rawMetadata.charAt(0) == '\uFEFF';
+        if (hadBom) {
             rawMetadata = rawMetadata.substring(1);
         }
-        JsonNode json = objectMapper.readTree(rawMetadata);
-        String version = requiredToken(json, "version");
-        String variant = requiredToken(json, "variant");
-        String installedPlatform = requiredToken(json, "platform");
-        String classifier = requiredToken(json, "distributionClassifier");
-        String backendProfile = optionalToken(json, "backendProfile", "none");
+        JsonNode parsedNode = null;
+        try {
+            if (!rawMetadata.isBlank()) {
+                parsedNode = objectMapper.readTree(rawMetadata);
+            }
+        } catch (IOException corruptJson) {
+            if (expectedOverlayVariant == null) {
+                InstalledDistribution repaired = reconstructBaseDistribution(
+                        resolvedRoot, metadata, null, null, currentPlatform, objectMapper);
+                if (repaired != null) {
+                    return repaired;
+                }
+            }
+            throw corruptJson;
+        }
+        if (parsedNode == null || !parsedNode.isObject()) {
+            if (expectedOverlayVariant == null) {
+                InstalledDistribution repaired = reconstructBaseDistribution(
+                        resolvedRoot, metadata, null, null, currentPlatform, objectMapper);
+                if (repaired != null) {
+                    return repaired;
+                }
+            }
+            throw new IllegalArgumentException("corrupt metadata in " + metadata.getFileName());
+        }
+        com.fasterxml.jackson.databind.node.ObjectNode json =
+                (com.fasterxml.jackson.databind.node.ObjectNode) parsedNode;
+        String version = safeOptionalToken(json, "version", "");
+        String variant = safeOptionalToken(json, "variant", "");
+        String installedPlatform = safeOptionalToken(json, "platform", "");
+        String classifier = safeOptionalToken(json, "distributionClassifier", "");
+        String backendProfile = safeOptionalToken(json, "backendProfile", "none");
+        boolean needsPatch = hadBom;
 
         if (expectedOverlayVariant != null) {
-            if (!expectedOverlayVariant.equals(variant)) {
+            if (variant.isBlank() || !expectedOverlayVariant.equals(variant)) {
+                if (isOverlayPayloadPresent(resolvedRoot, expectedOverlayVariant)) {
+                    InstalledDistribution repaired = reconstructOverlayDistribution(
+                            resolvedRoot, metadata, json, expectedOverlayVariant, currentPlatform, objectMapper);
+                    if (repaired != null) {
+                        persistDistributionMetadata(resolvedRoot, metadata, repaired, json, objectMapper, false);
+                        return repaired;
+                    }
+                }
                 throw new IllegalArgumentException("overlay metadata " + metadata.getFileName()
                         + " declares unexpected variant: " + variant);
             }
-        } else if (!SUPPORTED_VARIANTS.contains(variant)) {
+        } else if (variant.isBlank() || !SUPPORTED_VARIANTS.contains(variant)) {
             InstalledDistribution recovered = recoverClobberedBaseDistribution(
-                    resolvedRoot, metadata, version, variant, currentPlatform);
+                    resolvedRoot, metadata, version, variant, currentPlatform, json, objectMapper);
             if (recovered != null) {
                 return recovered;
             }
+            InstalledDistribution repaired = reconstructBaseDistribution(
+                    resolvedRoot, metadata, json, version, currentPlatform, objectMapper);
+            if (repaired != null) {
+                return repaired;
+            }
             throw new IllegalArgumentException("unsupported installed variant: " + variant);
+        }
+
+        if (version.isBlank()) {
+            version = readVersionFromRoot(resolvedRoot, objectMapper);
+            needsPatch = true;
+        }
+        if (installedPlatform.isBlank()) {
+            installedPlatform = (expectedOverlayVariant != null && isPortableOverlayVariant(expectedOverlayVariant))
+                    ? "any"
+                    : currentPlatform;
+            needsPatch = true;
         }
         boolean platformNeutral = "any".equals(installedPlatform) || "noarch".equals(installedPlatform);
         if (!platformNeutral && !installedPlatform.equals(currentPlatform)) {
             throw new IllegalArgumentException("installed platform " + installedPlatform
                     + " does not match this machine (" + currentPlatform + ")");
         }
-        boolean classifierMatches = classifier.equals(variant)
-                || (classifier.startsWith(variant + "-") && classifier.contains(installedPlatform));
-        if (!classifierMatches) {
-            throw new IllegalArgumentException("distribution classifier does not match its variant/platform: "
-                    + classifier);
-        }
         // Slim cli-harness archives are backend-agnostic (backendProfile=none) even when a
         // local-runtime companion overlay or peer deploy has stamped a backend into .dist-info.json.
         if (expectedOverlayVariant == null && "cli-harness".equals(variant)) {
             if (!"none".equals(backendProfile)) {
                 backendProfile = "none";
+                needsPatch = true;
             }
             String backendSuffixedPrefix = "cli-harness-" + installedPlatform + "-";
             if (classifier.startsWith(backendSuffixedPrefix)) {
                 classifier = "cli-harness-" + installedPlatform;
+                needsPatch = true;
             }
         }
+        boolean classifierMatches = !classifier.isBlank()
+                && (classifier.equals(variant)
+                || (classifier.startsWith(variant + "-") && classifier.contains(installedPlatform)));
+        if (!classifierMatches) {
+            classifier = computeClassifier(variant, installedPlatform, backendProfile);
+            needsPatch = true;
+        }
 
-        return new InstalledDistribution(resolvedRoot, normalizeVersion(version), variant, installedPlatform,
-                backendProfile, classifier);
+        InstalledDistribution resolved = new InstalledDistribution(
+                resolvedRoot, normalizeVersion(version), variant, installedPlatform, backendProfile, classifier);
+        if (needsPatch) {
+            persistDistributionMetadata(
+                    resolvedRoot, metadata, resolved, json, objectMapper, expectedOverlayVariant == null);
+        }
+        return resolved;
     }
 
     /**
      * Self-heals installations where a companion overlay (e.g. {@code local-runtime} installed by an
      * earlier Windows {@code install.ps1}) overwrote {@code .dist-info.json}. Preserves the overlay
-     * metadata under {@code .<overlay>-dist-info.json} so companion updates continue working, and
-     * infers the actual base distribution variant from the installed binaries/JARs.
+     * metadata under {@code .<overlay>-dist-info.json} so companion updates continue working, infers
+     * the actual base distribution variant from the installed binaries/JARs, and patches
+     * {@code .dist-info.json} (and its digest in {@code manifest.sha256}) on disk.
      */
     private static InstalledDistribution recoverClobberedBaseDistribution(
             Path resolvedRoot,
             Path metadata,
             String version,
             String clobberingVariant,
-            String currentPlatform) {
-        if (!COMPANION_OVERLAY_VARIANT_SET.contains(clobberingVariant)) {
+            String currentPlatform,
+            com.fasterxml.jackson.databind.node.ObjectNode clobberingJson,
+            ObjectMapper objectMapper) {
+        if (clobberingVariant == null || !COMPANION_OVERLAY_VARIANT_SET.contains(clobberingVariant)) {
             return null;
         }
         String inferredVariant = inferBaseVariantFromInstalledFiles(resolvedRoot);
@@ -919,17 +1009,243 @@ public final class UpdateCommand implements Callable<Integer> {
             return null;
         }
         Path overlayDistInfo = resolvedRoot.resolve("." + clobberingVariant + "-dist-info.json");
-        if (!Files.isRegularFile(overlayDistInfo)) {
+        if (!Files.isRegularFile(overlayDistInfo) || readJsonObjectQuietly(overlayDistInfo, objectMapper) == null) {
             try {
-                Files.copy(metadata, overlayDistInfo, StandardCopyOption.REPLACE_EXISTING);
+                // Write BOM-free overlay metadata so future overlay updates parse cleanly.
+                String cleanOverlay = objectMapper.writerWithDefaultPrettyPrinter()
+                        .writeValueAsString(clobberingJson) + "\n";
+                writeFileAtomically(overlayDistInfo, cleanOverlay);
             } catch (IOException ignored) {
                 // Best effort preservation; base update still proceeds safely.
             }
         }
+        String effectiveVersion = !version.isBlank() ? version : readVersionFromRoot(resolvedRoot, objectMapper);
+        String normalizedVersion = normalizeVersion(effectiveVersion);
+        String classifier = inferredVariant + "-" + currentPlatform;
+        InstalledDistribution recovered = new InstalledDistribution(
+                resolvedRoot, normalizedVersion, inferredVariant, currentPlatform, "none", classifier);
+        persistDistributionMetadata(resolvedRoot, metadata, recovered, null, objectMapper, true);
+        return recovered;
+    }
+
+    private static InstalledDistribution reconstructBaseDistribution(
+            Path resolvedRoot,
+            Path metadata,
+            com.fasterxml.jackson.databind.node.ObjectNode existing,
+            String candidateVersion,
+            String currentPlatform,
+            ObjectMapper objectMapper) {
+        String inferredVariant = inferBaseVariantFromInstalledFiles(resolvedRoot);
+        if (inferredVariant == null) {
+            return null;
+        }
+        String version = (candidateVersion != null && !candidateVersion.isBlank())
+                ? candidateVersion
+                : readVersionFromRoot(resolvedRoot, objectMapper);
         String normalizedVersion = normalizeVersion(version);
         String classifier = inferredVariant + "-" + currentPlatform;
-        return new InstalledDistribution(
+        InstalledDistribution reconstructed = new InstalledDistribution(
                 resolvedRoot, normalizedVersion, inferredVariant, currentPlatform, "none", classifier);
+        Path target = metadata != null ? metadata : resolvedRoot.resolve(".dist-info.json");
+        persistDistributionMetadata(resolvedRoot, target, reconstructed, existing, objectMapper, true);
+        return reconstructed;
+    }
+
+    private static InstalledDistribution reconstructOverlayDistribution(
+            Path resolvedRoot,
+            Path metadata,
+            com.fasterxml.jackson.databind.node.ObjectNode existing,
+            String overlayVariant,
+            String currentPlatform,
+            ObjectMapper objectMapper) {
+        String version = existing != null ? safeOptionalToken(existing, "version", "") : "";
+        if (version.isBlank()) {
+            version = readVersionFromRoot(resolvedRoot, objectMapper);
+        }
+        String platform = isPortableOverlayVariant(overlayVariant) ? "any" : currentPlatform;
+        String backendProfile = "none";
+        if ("local-runtime".equals(overlayVariant)) {
+            String existingBackend = existing != null ? safeOptionalToken(existing, "backendProfile", "") : "";
+            backendProfile = (!existingBackend.isBlank() && !"none".equals(existingBackend))
+                    ? existingBackend
+                    : inferInstalledLocalRuntimeBackend(resolvedRoot);
+        } else if ("pipeline-serving".equals(overlayVariant)) {
+            String existingBackend = existing != null ? safeOptionalToken(existing, "backendProfile", "") : "";
+            backendProfile = !existingBackend.isBlank() ? existingBackend : "cpu";
+        }
+        String classifier = computeClassifier(overlayVariant, platform, backendProfile);
+        return new InstalledDistribution(
+                resolvedRoot, normalizeVersion(version), overlayVariant, platform, backendProfile, classifier);
+    }
+
+    private static String computeClassifier(String variant, String platform, String backendProfile) {
+        if ("none".equals(backendProfile) || "cli-harness".equals(variant) || "cli-only".equals(variant)
+                || "full".equals(variant) || isPortableOverlayVariant(variant)) {
+            return variant + "-" + platform;
+        }
+        if ("local-runtime".equals(variant) && "cpu".equals(backendProfile)) {
+            return "local-runtime-" + platform;
+        }
+        return variant + "-" + platform + "-" + backendProfile;
+    }
+
+    private static boolean isPortableOverlayVariant(String variant) {
+        return "contextual-intelligence".equals(variant)
+                || "coding-tools".equals(variant)
+                || "kourier".equals(variant)
+                || "crawl-manager".equals(variant)
+                || "model-staging".equals(variant);
+    }
+
+    private static boolean isOverlayPayloadPresent(Path root, String overlayVariant) {
+        return Files.isRegularFile(root.resolve("lib").resolve("kompile-" + overlayVariant + ".jar"));
+    }
+
+    private static String inferInstalledLocalRuntimeBackend(Path root) {
+        Path infoFile = root.resolve(InstallLocalRuntime.LOCAL_RUNTIME_INFO_FILE);
+        JsonNode info = readJsonObjectQuietly(infoFile, JsonUtils.standardMapper());
+        if (info != null) {
+            String recorded = safeOptionalToken(info, "backendProfile", "");
+            if (!recorded.isBlank() && !"none".equals(recorded)) {
+                return recorded;
+            }
+        }
+        Path backendsDir = root.resolve("lib").resolve("backends");
+        if (Files.isDirectory(backendsDir)) {
+            try (Stream<Path> dirs = Files.list(backendsDir)) {
+                List<String> names = dirs.filter(Files::isDirectory)
+                        .map(p -> p.getFileName().toString())
+                        .filter(n -> SAFE_TOKEN.matcher(n).matches())
+                        .sorted()
+                        .toList();
+                for (String name : names) {
+                    if (!"cpu".equals(name)) {
+                        return name;
+                    }
+                }
+                if (!names.isEmpty()) {
+                    return names.get(0);
+                }
+            } catch (IOException ignored) {
+                // Fall back to cpu.
+            }
+        }
+        return "cpu";
+    }
+
+    private static String readVersionFromRoot(Path resolvedRoot, ObjectMapper objectMapper) {
+        Path versionFile = resolvedRoot.resolve(".version");
+        if (Files.isRegularFile(versionFile)) {
+            try {
+                String raw = Files.readString(versionFile, java.nio.charset.StandardCharsets.UTF_8);
+                if (!raw.isEmpty() && raw.charAt(0) == '\uFEFF') {
+                    raw = raw.substring(1);
+                }
+                String trimmed = raw.trim();
+                if (!trimmed.isBlank() && SAFE_TOKEN.matcher(trimmed).matches()) {
+                    return trimmed;
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        Path baseDistInfo = resolvedRoot.resolve(".dist-info.json");
+        JsonNode baseNode = readJsonObjectQuietly(baseDistInfo, objectMapper);
+        if (baseNode != null) {
+            String v = safeOptionalToken(baseNode, "version", "");
+            if (!v.isBlank()) {
+                return v;
+            }
+        }
+        try {
+            String runtimeVersion = Info.getVersion();
+            if (runtimeVersion != null && !runtimeVersion.isBlank()) {
+                String trimmed = runtimeVersion.trim();
+                if (SAFE_TOKEN.matcher(trimmed).matches() && !trimmed.endsWith("-SNAPSHOT")) {
+                    return trimmed;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "0.0.0";
+    }
+
+    private static JsonNode readJsonObjectQuietly(Path file, ObjectMapper objectMapper) {
+        if (file == null || !Files.isRegularFile(file)) {
+            return null;
+        }
+        try {
+            String raw = Files.readString(file, java.nio.charset.StandardCharsets.UTF_8);
+            if (!raw.isEmpty() && raw.charAt(0) == '\uFEFF') {
+                raw = raw.substring(1);
+            }
+            if (raw.isBlank()) {
+                return null;
+            }
+            JsonNode parsed = objectMapper.readTree(raw);
+            return parsed != null && parsed.isObject() ? parsed : null;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static String safeOptionalToken(JsonNode json, String field, String defaultValue) {
+        if (json == null || !json.isObject()) {
+            return defaultValue;
+        }
+        JsonNode value = json.path(field);
+        if (!value.isTextual() || value.asText().isBlank()) {
+            return defaultValue;
+        }
+        String trimmed = value.asText().trim();
+        return SAFE_TOKEN.matcher(trimmed).matches() ? trimmed : defaultValue;
+    }
+
+    private static void persistDistributionMetadata(
+            Path resolvedRoot,
+            Path target,
+            InstalledDistribution dist,
+            com.fasterxml.jackson.databind.node.ObjectNode existing,
+            ObjectMapper objectMapper,
+            boolean refreshBaseManifest) {
+        try {
+            com.fasterxml.jackson.databind.node.ObjectNode outNode = existing != null
+                    ? existing.deepCopy()
+                    : objectMapper.createObjectNode();
+            outNode.put("version", dist.version());
+            outNode.put("variant", dist.variant());
+            outNode.put("platform", dist.platform());
+            outNode.put("backendProfile", dist.backendProfile());
+            outNode.put("distributionClassifier", dist.distributionClassifier());
+            String content = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(outNode) + "\n";
+            writeFileAtomically(target, content);
+            if (refreshBaseManifest) {
+                Path manifestPath = resolvedRoot.resolve("manifest.sha256");
+                if (Files.isRegularFile(manifestPath)) {
+                    DistributionArchiveInstaller.refreshManifestDigestIfPresent(
+                            manifestPath, ".dist-info.json", target);
+                }
+            }
+        } catch (IOException ignored) {
+            // Best-effort disk patch: callers still receive the repaired in-memory InstalledDistribution.
+        }
+    }
+
+    private static void writeFileAtomically(Path target, String content) throws IOException {
+        Path parent = target.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Path temp = Files.createTempFile(parent, target.getFileName().toString() + ".", ".tmp");
+        try {
+            Files.writeString(temp, content, java.nio.charset.StandardCharsets.UTF_8);
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
     }
 
     private static String inferBaseVariantFromInstalledFiles(Path root) {

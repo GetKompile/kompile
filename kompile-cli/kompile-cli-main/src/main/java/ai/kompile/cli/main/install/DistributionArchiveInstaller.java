@@ -1030,7 +1030,7 @@ public final class DistributionArchiveInstaller {
         if (!Files.isRegularFile(metadataPath, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Archive is missing .dist-info.json");
         }
-        JsonNode meta = objectMapper.readTree(metadataPath.toFile());
+        JsonNode meta = readJsonStrippingBom(metadataPath, objectMapper);
         String actualVersion = meta.path("version").asText("");
         String actualVariant = meta.path("variant").asText("");
         String actualPlatform = meta.path("platform").asText("");
@@ -1066,13 +1066,17 @@ public final class DistributionArchiveInstaller {
             throw new IOException("Missing internal manifest: " + manifest);
         }
         Map<String, String> entries = new LinkedHashMap<>();
-        for (String line : Files.readAllLines(manifest, StandardCharsets.UTF_8)) {
-            if (line.isEmpty()) continue;
+        for (String rawLine : Files.readAllLines(manifest, StandardCharsets.UTF_8)) {
+            String line = stripLeadingBom(rawLine);
+            if (!line.isEmpty() && line.charAt(line.length() - 1) == '\r') {
+                line = line.substring(0, line.length() - 1);
+            }
+            if (line.isBlank()) continue;
             int sep = line.indexOf("  ");
             if (sep <= 0) {
                 throw new IOException("Malformed manifest line: " + line);
             }
-            String digest = line.substring(0, sep).trim();
+            String digest = stripLeadingBom(line.substring(0, sep).trim());
             String path = line.substring(sep + 2);
             if (!SHA256_HEX.matcher(digest).matches()) {
                 throw new IOException("Invalid manifest checksum for " + path);
@@ -1089,6 +1093,33 @@ public final class DistributionArchiveInstaller {
             entries.put(path, digest.toLowerCase(Locale.ROOT));
         }
         return entries;
+    }
+
+    private static Map<String, String> readExistingInstalledManifest(Path oldManifestPath, PrintWriter out) {
+        if (!Files.isRegularFile(oldManifestPath, LinkOption.NOFOLLOW_LINKS)) {
+            return Map.of();
+        }
+        try {
+            return readManifestEntries(oldManifestPath, true);
+        } catch (IOException corrupt) {
+            if (out != null) {
+                out.println("==> Warning: existing manifest.sha256 is corrupt (" + corrupt.getMessage()
+                        + "); rebuilding from update archive.");
+            }
+            return Map.of();
+        }
+    }
+
+    private static String stripLeadingBom(String value) {
+        if (value == null || value.isEmpty()) {
+            return value == null ? "" : value;
+        }
+        return value.charAt(0) == '\uFEFF' ? value.substring(1) : value;
+    }
+
+    private static JsonNode readJsonStrippingBom(Path file, ObjectMapper mapper) throws IOException {
+        String raw = stripLeadingBom(Files.readString(file, StandardCharsets.UTF_8));
+        return mapper.readTree(raw);
     }
 
     private static List<String> readManifestPaths(Path manifest, boolean ignoreState) throws IOException {
@@ -1116,6 +1147,15 @@ public final class DistributionArchiveInstaller {
 
     // ── Managed atomic base update with backup & rollback ────────────────────
 
+    private static boolean isInstallerMetadataPath(String relativePath) {
+        return ".dist-info.json".equals(relativePath)
+                || ".version".equals(relativePath)
+                || ".variant".equals(relativePath)
+                || ".local-runtime-info.json".equals(relativePath)
+                || (relativePath != null && relativePath.startsWith(".")
+                        && (relativePath.endsWith("-dist-info.json") || relativePath.endsWith("-manifest.sha256")));
+    }
+
     private static void verifyUnmodifiedManagedFiles(
             Path installRoot,
             Map<String, String> oldManaged,
@@ -1125,6 +1165,9 @@ public final class DistributionArchiveInstaller {
         }
         List<Map.Entry<String, String>> existingOld = new ArrayList<>();
         for (Map.Entry<String, String> oldEntry : oldManaged.entrySet()) {
+            if (isInstallerMetadataPath(oldEntry.getKey())) {
+                continue;
+            }
             Path target = installRoot.resolve(oldEntry.getKey());
             if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
                 existingOld.add(oldEntry);
@@ -1199,9 +1242,7 @@ public final class DistributionArchiveInstaller {
         Map<String, String> newAll = readManifestEntries(newManifestPath, false);
 
         Path oldManifestPath = installRoot.resolve("manifest.sha256");
-        Map<String, String> oldManaged = Files.isRegularFile(oldManifestPath, LinkOption.NOFOLLOW_LINKS)
-                ? readManifestEntries(oldManifestPath, true)
-                : Map.of();
+        Map<String, String> oldManaged = readExistingInstalledManifest(oldManifestPath, out);
 
         // Run all local-modification and symlink checks in-process BEFORE handing off.
         verifyUnmodifiedManagedFiles(installRoot, oldManaged, force);
@@ -1515,9 +1556,7 @@ public final class DistributionArchiveInstaller {
         Map<String, String> newAll = readManifestEntries(newManifestPath, false);
 
         Path oldManifestPath = installRoot.resolve("manifest.sha256");
-        Map<String, String> oldManaged = Files.isRegularFile(oldManifestPath, LinkOption.NOFOLLOW_LINKS)
-                ? readManifestEntries(oldManifestPath, true)
-                : Map.of();
+        Map<String, String> oldManaged = readExistingInstalledManifest(oldManifestPath, null);
 
         // Reject locally modified managed files unless --force (hash in parallel across cores).
         verifyUnmodifiedManagedFiles(installRoot, oldManaged, force);
@@ -1700,8 +1739,8 @@ public final class DistributionArchiveInstaller {
             return;
         }
         try {
-            JsonNode baseNode = objectMapper.readTree(baseDistInfo.toFile());
-            JsonNode ovNode = objectMapper.readTree(overlayDistInfo.toFile());
+            JsonNode baseNode = readJsonStrippingBom(baseDistInfo, objectMapper);
+            JsonNode ovNode = readJsonStrippingBom(overlayDistInfo, objectMapper);
             if (!(baseNode instanceof ObjectNode baseObj) || !(ovNode instanceof ObjectNode ovObj)) {
                 return;
             }
@@ -1731,11 +1770,25 @@ public final class DistributionArchiveInstaller {
         }
     }
 
+    public static void refreshManifestDigestIfPresent(Path manifestPath, String relPath, Path targetFile) {
+        if (manifestPath == null || targetFile == null
+                || !Files.isRegularFile(manifestPath, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(targetFile, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try {
+            refreshManifestDigestForPath(manifestPath, relPath, sha256File(targetFile));
+        } catch (IOException ignored) {
+            // Best effort manifest refresh; corrupt manifests are rebuilt on update.
+        }
+    }
+
     private static void refreshManifestDigestForPath(Path manifestPath, String relPath, String newDigest)
             throws IOException {
         List<String> lines = Files.readAllLines(manifestPath, StandardCharsets.UTF_8);
         List<String> updated = new ArrayList<>(lines.size());
-        for (String line : lines) {
+        for (String rawLine : lines) {
+            String line = stripLeadingBom(rawLine);
             int sep = line.indexOf("  ");
             if (sep > 0 && relPath.equals(line.substring(sep + 2))) {
                 updated.add(newDigest + "  " + relPath);
@@ -1755,10 +1808,8 @@ public final class DistributionArchiveInstaller {
         Path savedMcpConfig = copyIfRegular(mcpConfig, workDir.resolve("base-mcp-config.json"));
 
         Path oldManifest = installRoot.resolve("manifest.sha256");
-        if (Files.isRegularFile(oldManifest, LinkOption.NOFOLLOW_LINKS)) {
-            for (String managedPath : readManifestPaths(oldManifest, true)) {
-                Files.deleteIfExists(installRoot.resolve(managedPath));
-            }
+        for (String managedPath : readExistingInstalledManifest(oldManifest, null).keySet()) {
+            Files.deleteIfExists(installRoot.resolve(managedPath));
         }
         List<String> promotedRelPaths = new ArrayList<>();
         mergeTree(stagedRoot, installRoot, "", promotedRelPaths);

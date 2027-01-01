@@ -521,6 +521,144 @@ class DistributionArchiveInstallerTest {
         assertTrue(warnOut.toString().contains("mcp(kompile/bash)"), warnOut.toString());
     }
 
+    @Test
+    void updateToleratesBomPrefixedAndCorruptExistingManifest(@TempDir Path tempDir) throws Exception {
+        // 1. Windows deferred update with PowerShell 5.1 UTF-8 BOM on both .dist-info.json and manifest.sha256
+        Path winRoot = tempDir.resolve("win-install");
+        Files.createDirectories(winRoot.resolve("lib"));
+        Files.createDirectories(winRoot.resolve("bin"));
+        String oldDistInfo = "\uFEFF" + """
+                {
+                  "version": "1.0.0",
+                  "variant": "cli-only",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "none",
+                  "distributionClassifier": "cli-only-windows-x86_64"
+                }
+                """;
+        Files.writeString(winRoot.resolve(".dist-info.json"), oldDistInfo, StandardCharsets.UTF_8);
+        Files.writeString(winRoot.resolve("lib/kompile-cli.jar"), "old-win-jar-v1", StandardCharsets.UTF_8);
+        Files.writeString(winRoot.resolve("bin/kompile.cmd"), "@echo off\r\necho v1\r\n", StandardCharsets.UTF_8);
+        String bomManifest = "\uFEFF"
+                + sha256(Files.readAllBytes(winRoot.resolve(".dist-info.json"))) + "  .dist-info.json\r\n"
+                + sha256(Files.readAllBytes(winRoot.resolve("lib/kompile-cli.jar"))) + "  lib/kompile-cli.jar\r\n"
+                + sha256(Files.readAllBytes(winRoot.resolve("bin/kompile.cmd"))) + "  bin/kompile.cmd\r\n";
+        Files.writeString(winRoot.resolve("manifest.sha256"), bomManifest, StandardCharsets.UTF_8);
+
+        String newWinDistInfo = """
+                {
+                  "version": "2.0.0",
+                  "variant": "cli-only",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "none",
+                  "distributionClassifier": "cli-only-windows-x86_64"
+                }
+                """;
+        byte[] winZip = buildDistributionZip(
+                "kompile-dist-2.0.0-cli-only-windows-x86_64",
+                Map.of(
+                        ".dist-info.json", newWinDistInfo.getBytes(StandardCharsets.UTF_8),
+                        "lib/kompile-cli.jar", "new-win-jar-v2".getBytes(StandardCharsets.UTF_8),
+                        "bin/kompile.cmd", "@echo off\r\necho v2\r\n".getBytes(StandardCharsets.UTF_8)
+                ));
+        Path mirror = Files.createDirectories(tempDir.resolve("mirror"));
+        String winArchiveName = "kompile-dist-2.0.0-cli-only-windows-x86_64.zip";
+        Path winZipPath = mirror.resolve(winArchiveName);
+        Files.write(winZipPath, winZip);
+        Path winShaPath = mirror.resolve(winArchiveName + ".sha256");
+        Files.writeString(winShaPath, sha256(winZip) + "  " + winArchiveName + "\n");
+
+        AtomicReference<Path> launchedScript = new AtomicReference<>();
+        DistributionArchiveInstaller winInstaller = new DistributionArchiveInstaller(
+                new ResumableDownloader(),
+                DistributionArchiveInstaller.defaultPolicy(),
+                JsonUtils.standardMapper(),
+                (script, plan, log) -> launchedScript.set(script));
+
+        DistributionArchiveInstaller.InstallRequest bomReq = new DistributionArchiveInstaller.InstallRequest(
+                winRoot, "2.0.0", "cli-only", "windows-x86_64", "none", "cli-only-windows-x86_64",
+                winArchiveName, winZipPath.toUri(), winShaPath.toUri(), true, false, false, false, 0);
+        StringWriter bomOut = new StringWriter();
+        winInstaller.install(bomReq, new PrintWriter(bomOut, true), new PrintWriter(new StringWriter(), true));
+        assertTrue(launchedScript.get() != null && Files.isRegularFile(launchedScript.get()),
+                "BOM-prefixed manifest.sha256 must not block Windows update: " + bomOut);
+
+        // 2. Drifted/stale .dist-info.json digest in manifest.sha256 does NOT block update without --force
+        deleteDirectoryQuietly(winRoot.resolve(".update.lock"));
+        Files.writeString(winRoot.resolve(".dist-info.json"), """
+                {
+                  "version": "1.0.0",
+                  "variant": "cli-only",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "none",
+                  "distributionClassifier": "cli-only-windows-x86_64"
+                }
+                """, StandardCharsets.UTF_8);
+        launchedScript.set(null);
+        winInstaller.install(bomReq, new PrintWriter(new StringWriter(), true), new PrintWriter(new StringWriter(), true));
+        assertTrue(launchedScript.get() != null && Files.isRegularFile(launchedScript.get()),
+                "stale .dist-info.json digest in manifest.sha256 must not block update without --force");
+
+        // 3. Corrupt existing manifest.sha256 on Windows deferred update -> warns and stages cleanly
+        deleteDirectoryQuietly(winRoot.resolve(".update.lock"));
+        Files.writeString(winRoot.resolve("manifest.sha256"), "not-a-sha256  .dist-info.json\n!!!corrupt!!!\n");
+        launchedScript.set(null);
+        StringWriter corruptWinOut = new StringWriter();
+        winInstaller.install(bomReq, new PrintWriter(corruptWinOut, true), new PrintWriter(new StringWriter(), true));
+        assertTrue(launchedScript.get() != null && Files.isRegularFile(launchedScript.get()),
+                "corrupt existing manifest.sha256 must warn and still stage Windows update");
+        assertTrue(corruptWinOut.toString().contains("existing manifest.sha256 is corrupt"),
+                corruptWinOut.toString());
+
+        // 3. Corrupt existing manifest.sha256 on direct managed update -> replaces with fresh valid manifest
+        Path posixRoot = tempDir.resolve("posix-install");
+        seedBaseCliHarnessInstall(posixRoot);
+        Files.writeString(posixRoot.resolve("manifest.sha256"), "garbage-corrupt-manifest\n");
+        String newPosixDistInfo = """
+                {
+                  "version": "2.0.0",
+                  "variant": "cli-harness",
+                  "platform": "any",
+                  "backendProfile": "none",
+                  "distributionClassifier": "cli-harness-any"
+                }
+                """;
+        byte[] posixZip = buildDistributionZip(
+                "kompile-dist-2.0.0-cli-harness-any",
+                Map.of(
+                        ".dist-info.json", newPosixDistInfo.getBytes(StandardCharsets.UTF_8),
+                        "lib/kompile-cli-harness.jar", "new-harness-v2".getBytes(StandardCharsets.UTF_8),
+                        "bin/kompile", "#!/bin/sh\necho v2\n".getBytes(StandardCharsets.UTF_8)
+                ));
+        String posixArchiveName = "kompile-dist-2.0.0-cli-harness-any.zip";
+        Path posixZipPath = mirror.resolve(posixArchiveName);
+        Files.write(posixZipPath, posixZip);
+        Path posixShaPath = mirror.resolve(posixArchiveName + ".sha256");
+        Files.writeString(posixShaPath, sha256(posixZip) + "  " + posixArchiveName + "\n");
+
+        DistributionArchiveInstaller posixInstaller = new DistributionArchiveInstaller();
+        DistributionArchiveInstaller.InstallRequest posixReq = new DistributionArchiveInstaller.InstallRequest(
+                posixRoot, "2.0.0", "cli-harness", "any", "none", "cli-harness-any",
+                posixArchiveName, posixZipPath.toUri(), posixShaPath.toUri(), true, false, false, false, 0);
+        posixInstaller.install(posixReq, new PrintWriter(new StringWriter(), true), new PrintWriter(new StringWriter(), true));
+        assertEquals("new-harness-v2", Files.readString(posixRoot.resolve("lib/kompile-cli-harness.jar")));
+        String rebuiltManifest = Files.readString(posixRoot.resolve("manifest.sha256"), StandardCharsets.UTF_8);
+        assertFalse(rebuiltManifest.startsWith("\uFEFF"));
+        assertTrue(rebuiltManifest.contains(sha256(newPosixDistInfo.getBytes(StandardCharsets.UTF_8)) + "  .dist-info.json"),
+                rebuiltManifest);
+    }
+
+    private static void deleteDirectoryQuietly(Path dir) throws IOException {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (var stream = Files.walk(dir)) {
+            for (Path p : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
+    }
+
     private static String sha256(byte[] data) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         return HexFormat.of().formatHex(digest.digest(data));

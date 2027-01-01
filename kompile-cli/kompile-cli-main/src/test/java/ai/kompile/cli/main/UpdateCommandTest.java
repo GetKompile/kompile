@@ -106,12 +106,165 @@ class UpdateCommandTest {
         assertEquals("cli-harness-windows-x86_64", base.distributionClassifier());
         assertTrue(Files.isRegularFile(tempDir.resolve(".local-runtime-dist-info.json")),
                 "clobbered overlay metadata must be preserved as .local-runtime-dist-info.json");
+        String patchedBaseRaw = Files.readString(tempDir.resolve(".dist-info.json"), StandardCharsets.UTF_8);
+        assertFalse(patchedBaseRaw.startsWith("\uFEFF"), "patched .dist-info.json must not have a UTF-8 BOM");
+        var patchedBaseJson = JsonUtils.standardMapper().readTree(patchedBaseRaw);
+        assertEquals("cli-harness", patchedBaseJson.path("variant").asText());
+        assertEquals("cli-harness-windows-x86_64", patchedBaseJson.path("distributionClassifier").asText());
+        assertEquals("none", patchedBaseJson.path("backendProfile").asText());
+        String patchedOverlayRaw = Files.readString(
+                tempDir.resolve(".local-runtime-dist-info.json"), StandardCharsets.UTF_8);
+        assertFalse(patchedOverlayRaw.startsWith("\uFEFF"),
+                "preserved .local-runtime-dist-info.json must not have a UTF-8 BOM");
 
         List<UpdateCommand.InstalledDistribution> overlays = UpdateCommand.readInstalledOverlays(
                 tempDir, "windows-x86_64", JsonUtils.standardMapper());
         assertEquals(1, overlays.size());
         assertEquals("local-runtime", overlays.get(0).variant());
         assertEquals("cuda-12.9", overlays.get(0).backendProfile());
+    }
+
+    @Test
+    void autoPatchesMissingDistInfoJsonAndRefreshesManifestOnDisk(@TempDir Path tempDir) throws Exception {
+        Files.createDirectories(tempDir.resolve("lib"));
+        Files.createDirectories(tempDir.resolve("bin"));
+        Files.writeString(tempDir.resolve("lib/kompile-chat-harness.jar"), "harness-v1");
+        Files.writeString(tempDir.resolve("bin/kompile.cmd"), "@echo off\r\n");
+        Files.writeString(tempDir.resolve(".version"), "\uFEFF0.1.0-rc.3\r\n", StandardCharsets.UTF_8);
+        // Simulate a stale Windows manifest with UTF-8 BOM and an outdated .dist-info.json digest.
+        String staleManifest = "\uFEFF"
+                + "0".repeat(64) + "  .dist-info.json\r\n"
+                + sha256(tempDir.resolve("lib/kompile-chat-harness.jar")) + "  lib/kompile-chat-harness.jar\r\n";
+        Files.writeString(tempDir.resolve("manifest.sha256"), staleManifest, StandardCharsets.UTF_8);
+
+        UpdateCommand.InstalledDistribution installed = UpdateCommand.readInstalledDistribution(
+                tempDir, "windows-x86_64", JsonUtils.standardMapper());
+
+        assertEquals("0.1.0-rc.3", installed.version());
+        assertEquals("cli-harness", installed.variant());
+        assertEquals("windows-x86_64", installed.platform());
+        assertEquals("none", installed.backendProfile());
+        assertEquals("cli-harness-windows-x86_64", installed.distributionClassifier());
+
+        Path patchedPath = tempDir.resolve(".dist-info.json");
+        assertTrue(Files.isRegularFile(patchedPath), "missing .dist-info.json must be auto-patched on disk");
+        String patchedRaw = Files.readString(patchedPath, StandardCharsets.UTF_8);
+        assertFalse(patchedRaw.startsWith("\uFEFF"), "patched .dist-info.json must be BOM-free");
+        var patchedJson = JsonUtils.standardMapper().readTree(patchedRaw);
+        assertEquals("0.1.0-rc.3", patchedJson.path("version").asText());
+        assertEquals("cli-harness", patchedJson.path("variant").asText());
+        assertEquals("windows-x86_64", patchedJson.path("platform").asText());
+        assertEquals("none", patchedJson.path("backendProfile").asText());
+        assertEquals("cli-harness-windows-x86_64", patchedJson.path("distributionClassifier").asText());
+
+        String refreshedManifest = Files.readString(tempDir.resolve("manifest.sha256"), StandardCharsets.UTF_8);
+        assertFalse(refreshedManifest.startsWith("\uFEFF"), "refreshed manifest.sha256 must strip BOM");
+        assertTrue(refreshedManifest.contains(sha256(patchedPath) + "  .dist-info.json"),
+                "manifest.sha256 must record the patched .dist-info.json digest: " + refreshedManifest);
+    }
+
+    @Test
+    void autoPatchesCorruptPartialAndMismatchedDistInfoJsonOnDisk(@TempDir Path tempDir) throws Exception {
+        // 1. Truncated/corrupt JSON with BOM
+        Path corruptDir = Files.createDirectories(tempDir.resolve("corrupt"));
+        Files.createDirectories(corruptDir.resolve("lib"));
+        Files.writeString(corruptDir.resolve("lib/kompile-chat-harness.jar"), "harness");
+        Files.writeString(corruptDir.resolve(".version"), "0.1.0-rc.3\n");
+        Files.writeString(corruptDir.resolve(".dist-info.json"), "\uFEFF{\"version\":\"0.1.0-rc.3\", broken");
+
+        UpdateCommand.InstalledDistribution repairedCorrupt = UpdateCommand.readInstalledDistribution(
+                corruptDir, "windows-x86_64", JsonUtils.standardMapper());
+        assertEquals("cli-harness", repairedCorrupt.variant());
+        assertEquals("cli-harness-windows-x86_64", repairedCorrupt.distributionClassifier());
+        String repairedCorruptRaw = Files.readString(corruptDir.resolve(".dist-info.json"), StandardCharsets.UTF_8);
+        assertFalse(repairedCorruptRaw.startsWith("\uFEFF"));
+        assertEquals("cli-harness", JsonUtils.standardMapper().readTree(repairedCorruptRaw).path("variant").asText());
+
+        // 2. Partial JSON missing variant and distributionClassifier, preserving components
+        Path partialDir = Files.createDirectories(tempDir.resolve("partial"));
+        Files.createDirectories(partialDir.resolve("lib"));
+        Files.writeString(partialDir.resolve("lib/kompile-chat-harness.jar"), "harness");
+        Files.writeString(partialDir.resolve(".dist-info.json"), """
+                {
+                  "version": "0.1.0-rc.3",
+                  "platform": "windows-x86_64",
+                  "components": {
+                    "cli-harness": { "present": true }
+                  }
+                }
+                """);
+
+        UpdateCommand.InstalledDistribution repairedPartial = UpdateCommand.readInstalledDistribution(
+                partialDir, "windows-x86_64", JsonUtils.standardMapper());
+        assertEquals("0.1.0-rc.3", repairedPartial.version());
+        assertEquals("cli-harness", repairedPartial.variant());
+        assertEquals("cli-harness-windows-x86_64", repairedPartial.distributionClassifier());
+        var partialJson = JsonUtils.standardMapper().readTree(
+                Files.readString(partialDir.resolve(".dist-info.json"), StandardCharsets.UTF_8));
+        assertEquals("cli-harness-windows-x86_64", partialJson.path("distributionClassifier").asText());
+        assertTrue(partialJson.path("components").path("cli-harness").path("present").asBoolean(false),
+                "repaired partial metadata must preserve existing components block");
+
+        // 3. Corrupt classifier on valid variant -> healed and persisted
+        Path mismatchDir = Files.createDirectories(tempDir.resolve("mismatch"));
+        Files.createDirectories(mismatchDir.resolve("lib"));
+        Files.writeString(mismatchDir.resolve("lib/kompile-chat-harness.jar"), "harness");
+        writeMetadata(mismatchDir, "0.1.0-rc.3", "cli-harness", "windows-x86_64",
+                "cuda-12.9", "stale-wrong-classifier");
+        UpdateCommand.InstalledDistribution repairedMismatch = UpdateCommand.readInstalledDistribution(
+                mismatchDir, "windows-x86_64", JsonUtils.standardMapper());
+        assertEquals("cli-harness", repairedMismatch.variant());
+        assertEquals("none", repairedMismatch.backendProfile());
+        assertEquals("cli-harness-windows-x86_64", repairedMismatch.distributionClassifier());
+        var mismatchJson = JsonUtils.standardMapper().readTree(
+                Files.readString(mismatchDir.resolve(".dist-info.json"), StandardCharsets.UTF_8));
+        assertEquals("cli-harness-windows-x86_64", mismatchJson.path("distributionClassifier").asText());
+        assertEquals("none", mismatchJson.path("backendProfile").asText());
+    }
+
+    @Test
+    void autoPatchesCorruptOverlayMetadataAndSkipsOrphanedCorruptOverlay(@TempDir Path tempDir) throws Exception {
+        Files.createDirectories(tempDir.resolve("lib/backends/cuda-12.9"));
+        Files.writeString(tempDir.resolve("lib/kompile-local-runtime.jar"), "runtime");
+        Files.writeString(tempDir.resolve("lib/backends/cuda-12.9/backend.jar"), "cuda");
+        Files.writeString(tempDir.resolve(".version"), "0.1.0-rc.3\n");
+        // Corrupt overlay metadata for an installed overlay JAR -> must be auto-patched on disk.
+        Files.writeString(tempDir.resolve(".local-runtime-dist-info.json"), "\uFEFF{ truncated");
+        // Corrupt overlay metadata whose JAR is NOT installed -> must be skipped instead of crashing update.
+        Files.writeString(tempDir.resolve(".model-serving-dist-info.json"), "not-json");
+
+        List<UpdateCommand.InstalledDistribution> overlays = UpdateCommand.readInstalledOverlays(
+                tempDir, "windows-x86_64", JsonUtils.standardMapper());
+
+        assertEquals(1, overlays.size());
+        UpdateCommand.InstalledDistribution runtime = overlays.get(0);
+        assertEquals("local-runtime", runtime.variant());
+        assertEquals("cuda-12.9", runtime.backendProfile());
+        assertEquals("local-runtime-windows-x86_64-cuda-12.9", runtime.distributionClassifier());
+
+        String patchedRaw = Files.readString(
+                tempDir.resolve(".local-runtime-dist-info.json"), StandardCharsets.UTF_8);
+        assertFalse(patchedRaw.startsWith("\uFEFF"));
+        var patchedJson = JsonUtils.standardMapper().readTree(patchedRaw);
+        assertEquals("local-runtime", patchedJson.path("variant").asText());
+        assertEquals("cuda-12.9", patchedJson.path("backendProfile").asText());
+        assertEquals("local-runtime-windows-x86_64-cuda-12.9", patchedJson.path("distributionClassifier").asText());
+
+        // Fallback via BOM-prefixed .local-runtime-info.json when .local-runtime-dist-info.json is missing.
+        Files.delete(tempDir.resolve(".local-runtime-dist-info.json"));
+        Files.writeString(tempDir.resolve(".local-runtime-info.json"), "\uFEFF" + """
+                {
+                  "version": "0.1.0-rc.3",
+                  "platform": "windows-x86_64",
+                  "backendProfile": "cuda-12.9"
+                }
+                """, StandardCharsets.UTF_8);
+        List<UpdateCommand.InstalledDistribution> fallbackOverlays = UpdateCommand.readInstalledOverlays(
+                tempDir, "windows-x86_64", JsonUtils.standardMapper());
+        assertEquals(1, fallbackOverlays.size());
+        assertEquals("local-runtime-windows-x86_64-cuda-12.9", fallbackOverlays.get(0).distributionClassifier());
+        assertTrue(Files.isRegularFile(tempDir.resolve(".local-runtime-dist-info.json")),
+                "fallback recovery must persist .local-runtime-dist-info.json on disk");
     }
 
     @Test
