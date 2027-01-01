@@ -61,7 +61,7 @@ public final class PeerChatHandler {
     private static final int DEFAULT_READ_LIMIT = 100;
     private static final int MAX_READ_LIMIT = 500;
     private static final int MAX_EXPORT_CHARS = 8 * 1024 * 1024;
-    private static final long LIVE_RECENCY_WINDOW_MS = 15_000L;
+    private static final long LIVE_RECENCY_WINDOW_MS = 60_000L;
 
     private final Path kompileHome;
     private final boolean allowChats;
@@ -211,10 +211,28 @@ public final class PeerChatHandler {
         Integer before = request.has("before") && !request.path("before").isNull()
                 ? request.path("before").asInt()
                 : null;
+        String sinceFingerprint = request.path("sinceFingerprint").asText("").trim();
 
         ChatSourceAdapter adapter = resolveAdapter(source);
         if (KompileAdapter.ID.equals(source) && (sessionId.contains("/") || sessionId.contains("\\"))) {
             throw new IllegalArgumentException("Invalid Kompile session id.");
+        }
+
+        LiveStatus live = resolveLiveStatus(adapter, sessionId, System.currentTimeMillis());
+        if (before == null && !sinceFingerprint.isEmpty()
+                && live.token() != null && !live.token().isBlank()
+                && sinceFingerprint.equals(live.token())) {
+            ObjectNode unchanged = SyncProtocol.ok(id);
+            unchanged.put("unchanged", true);
+            unchanged.put("sessionId", sessionId);
+            unchanged.put("source", adapter.id());
+            unchanged.put("sourceDisplayName", displayNameFor(adapter));
+            unchanged.put("externallyActive", live.active());
+            if (live.reason() != null && !live.reason().isBlank()) {
+                unchanged.put("activeReason", live.reason());
+            }
+            unchanged.put("fingerprint", live.token());
+            return unchanged;
         }
 
         List<RichTurn> all = adapter.readRichTurns(sessionId);
@@ -224,11 +242,18 @@ public final class PeerChatHandler {
         int start = Math.max(0, end - limit);
         List<RichTurn> page = all.subList(start, end);
         boolean hasMore = start > 0;
+        boolean tailStreaming = !page.isEmpty() && page.get(page.size() - 1).streaming();
+        boolean externallyActive = live.active() || tailStreaming;
+        String activeReason = live.reason();
+        if (externallyActive && (activeReason == null || activeReason.isBlank())) {
+            activeReason = KompileAdapter.ID.equals(adapter.id())
+                    ? "Active on peer"
+                    : "Updating in " + displayNameFor(adapter);
+        }
 
         String title = safeResolveTitle(adapter, sessionId);
         String workingDirectory = safeResolveWorkingDirectory(adapter, sessionId);
         SessionMetadata meta = safeReadMetadata(adapter, sessionId);
-        LiveStatus live = resolveLiveStatus(adapter, sessionId, System.currentTimeMillis());
 
         ObjectNode res = SyncProtocol.ok(id);
         res.put("sessionId", sessionId);
@@ -246,9 +271,9 @@ public final class PeerChatHandler {
         if (hasMore) {
             res.put("nextBefore", start);
         }
-        res.put("externallyActive", live.active());
-        if (live.reason() != null && !live.reason().isBlank()) {
-            res.put("activeReason", live.reason());
+        res.put("externallyActive", externallyActive);
+        if (activeReason != null && !activeReason.isBlank()) {
+            res.put("activeReason", activeReason);
         }
         if (live.token() != null && !live.token().isBlank()) {
             res.put("fingerprint", live.token());

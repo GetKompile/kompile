@@ -17,6 +17,9 @@ import org.sqlite.SQLiteConfig;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.lang.ref.SoftReference;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -74,11 +77,23 @@ public class AgyAdapter implements ChatSourceAdapter {
     private static final Pattern BRAIN_URI_UUID = Pattern.compile(
             "/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/");
 
+    private static final long ACTIVE_TURN_MAX_AGE_MS = 10L * 60_000L;
+    private static final int MAX_RICH_TURNS_CACHE_ENTRIES = 16;
+
     record DesktopCatalogEntry(String id, String title, int stepCount, long updatedAtMillis, String workspacePath) { }
 
     private record CachedDesktopCatalog(Path dbPath, long mtimeMs, long sizeBytes,
                                         Map<String, DesktopCatalogEntry> entries) { }
+    private record CachedRichTurns(long mtimeMs, long sizeBytes, boolean active,
+                                   SoftReference<List<RichTurn>> turnsRef) { }
     private volatile CachedDesktopCatalog desktopCatalogCache;
+    private final Object richTurnsCacheLock = new Object();
+    private final Map<Path, CachedRichTurns> richTurnsCache = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Path, CachedRichTurns> eldest) {
+            return size() > MAX_RICH_TURNS_CACHE_ENTRIES;
+        }
+    };
 
     @Override
     public String id() {
@@ -663,7 +678,24 @@ public class AgyAdapter implements ChatSourceAdapter {
             return Collections.emptyList();
         }
         boolean active = sessionLiveState(sessionId).map(SessionLiveState::active).orElse(false);
-        return parseRichTranscript(transcript, active);
+        BasicFileAttributes attrs = Files.readAttributes(transcript, BasicFileAttributes.class);
+        long mtime = attrs.lastModifiedTime().toMillis();
+        long size = attrs.size();
+        synchronized (richTurnsCacheLock) {
+            CachedRichTurns cached = richTurnsCache.get(transcript);
+            if (cached != null && cached.mtimeMs() == mtime && cached.sizeBytes() == size
+                    && cached.active() == active) {
+                List<RichTurn> cachedTurns = cached.turnsRef().get();
+                if (cachedTurns != null) {
+                    return cachedTurns;
+                }
+            }
+        }
+        List<RichTurn> parsed = Collections.unmodifiableList(parseRichTranscript(transcript, active));
+        synchronized (richTurnsCacheLock) {
+            richTurnsCache.put(transcript, new CachedRichTurns(mtime, size, active, new SoftReference<>(parsed)));
+        }
+        return parsed;
     }
 
     private static List<RichTurn> parseRichTranscript(Path transcript, boolean sessionActive)
@@ -1027,8 +1059,96 @@ public class AgyAdapter implements ChatSourceAdapter {
             return Optional.empty();
         }
         SessionFingerprint fp = fpOpt.get();
+        long now = System.currentTimeMillis();
+        boolean recentEnough = fp.lastModifiedMillis() > 0L
+                && (now - fp.lastModifiedMillis()) < ACTIVE_TURN_MAX_AGE_MS;
+        Path transcript = recentEnough ? findTranscriptFile(sessionId) : null;
+        boolean turnOpen = transcript != null && isTranscriptTurnInProgress(transcript);
         return Optional.of(new SessionLiveState(
-                fp.token(), fp.lastModifiedMillis(), false, null));
+                fp.token(),
+                fp.lastModifiedMillis(),
+                turnOpen,
+                turnOpen ? "Antigravity working" : null));
+    }
+
+    /**
+     * Tail-scans the last 64 KB of an Antigravity JSONL transcript to detect an in-flight step
+     * (status RUNNING/IN_PROGRESS/PENDING, or an unanswered tool call awaiting its result).
+     */
+    private static boolean isTranscriptTurnInProgress(Path transcript) {
+        if (transcript == null || !Files.isRegularFile(transcript)) {
+            return false;
+        }
+        try {
+            long size = Files.size(transcript);
+            if (size <= 0L) {
+                return false;
+            }
+            long start = Math.max(0L, size - 64 * 1024L);
+            boolean active = false;
+            int openTools = 0;
+            try (InputStream in = Files.newInputStream(transcript)) {
+                if (start > 0L) {
+                    long skipped = in.skip(start);
+                    if (skipped < start) {
+                        return false;
+                    }
+                }
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    if (start > 0L) {
+                        reader.readLine(); // discard partial first line
+                    }
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (line.isBlank()) continue;
+                        JsonNode node;
+                        try {
+                            node = ChatAdapterSupport.MAPPER.readTree(line);
+                        } catch (Exception ignored) {
+                            continue;
+                        }
+                        String type = node.path("type").asText("").trim().toUpperCase(Locale.ROOT);
+                        String status = node.path("status").asText("").trim().toUpperCase(Locale.ROOT);
+                        if ("USER_INPUT".equals(type)) {
+                            openTools = 0;
+                            active = true;
+                        } else if ("TOOL_CALL".equals(type) || "TOOL_USE".equals(type) || "ACTION".equals(type)) {
+                            boolean done = !node.path("result").asText("").isBlank()
+                                    || !node.path("output").asText("").isBlank()
+                                    || !node.path("error").asText("").isBlank()
+                                    || "COMPLETED".equals(status) || "DONE".equals(status);
+                            if (!done) {
+                                openTools++;
+                                active = true;
+                            }
+                        } else if ("TOOL_RESULT".equals(type) || "TOOL_OUTPUT".equals(type)) {
+                            if (openTools > 0) openTools--;
+                            active = true;
+                        } else if ("THINKING".equals(type) || "THOUGHT".equals(type) || "REASONING".equals(type)) {
+                            active = true;
+                        } else if ("PLANNER_RESPONSE".equals(type)) {
+                            JsonNode toolCalls = node.path("tool_calls");
+                            int tcCount = toolCalls.isArray() ? toolCalls.size() : 0;
+                            if (tcCount > 0) {
+                                openTools += tcCount;
+                                active = true;
+                            } else if ("RUNNING".equals(status) || "IN_PROGRESS".equals(status) || "PENDING".equals(status)) {
+                                active = true;
+                            } else if (!node.path("content").asText("").isBlank()
+                                    && (status.isEmpty() || "DONE".equals(status) || "COMPLETED".equals(status))) {
+                                openTools = 0;
+                                active = false;
+                            }
+                        } else if ("RUNNING".equals(status) || "IN_PROGRESS".equals(status) || "PENDING".equals(status)) {
+                            active = true;
+                        }
+                    }
+                }
+            }
+            return active || openTools > 0;
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     // ── SQLite catalog reader ────────────────────────────────────────────
@@ -1118,8 +1238,9 @@ public class AgyAdapter implements ChatSourceAdapter {
                         title = "(agy) " + id;
                     }
                     long updated = parseTimestampMillis(rs.getString("last_modified_time"));
-                    if (updated <= 0L) {
-                        updated = conversationModifiedFallback(root, id);
+                    long diskUpdated = conversationModifiedFallback(root, id);
+                    if (diskUpdated > updated) {
+                        updated = diskUpdated;
                     }
                     out.add(new ChatSessionSummary(id, id(), title, id(), steps > 0 ? steps : -1, updated, workspaceText));
                     if (limit >= 0 && out.size() >= limit) {
@@ -1296,11 +1417,25 @@ public class AgyAdapter implements ChatSourceAdapter {
     private static Path transcriptFile(Path brainSessionDir) {
         Path logsDir = brainSessionDir.resolve(".system_generated").resolve("logs");
         Path primary = logsDir.resolve("transcript.jsonl");
-        if (Files.isRegularFile(primary)) {
-            return primary;
-        }
         Path full = logsDir.resolve("transcript_full.jsonl");
-        return Files.isRegularFile(full) ? full : primary;
+        boolean hasPrimary = Files.isRegularFile(primary);
+        boolean hasFull = Files.isRegularFile(full);
+        if (hasPrimary && hasFull) {
+            try {
+                long primaryMtime = Files.getLastModifiedTime(primary).toMillis();
+                long fullMtime = Files.getLastModifiedTime(full).toMillis();
+                if (fullMtime != primaryMtime) {
+                    return fullMtime > primaryMtime ? full : primary;
+                }
+                return Files.size(full) >= Files.size(primary) ? full : primary;
+            } catch (IOException ignored) {
+                return full;
+            }
+        }
+        if (hasFull) {
+            return full;
+        }
+        return primary;
     }
 
     private Path findTranscriptFile(String sessionId) {

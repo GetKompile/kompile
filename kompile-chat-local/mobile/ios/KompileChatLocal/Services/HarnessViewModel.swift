@@ -917,7 +917,14 @@ final class HarnessViewModel: ObservableObject {
         peerInbox = await inbox
     }
 
-    func refreshPeerChats(peerName: String? = nil, query: String = "", source: String = "", limit: Int? = nil) async {
+    func refreshPeerChats(
+        peerName: String? = nil,
+        query: String = "",
+        source: String = "",
+        limit: Int? = nil,
+        silent: Bool = false
+    ) async {
+        if silent && peerChatsLoading { return }
         let target: String
         if let peerName, !peerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             target = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -930,20 +937,32 @@ final class HarnessViewModel: ObservableObject {
         let safeLimit = min(max(limit ?? max(peerChatsLimit, 100), 20), 200)
         peerChatsQuery = trimmedQuery
         peerChatsLimit = safeLimit
-        peerChatsLoading = true
-        errorBanner = nil
+        if !silent {
+            peerChatsLoading = true
+            errorBanner = nil
+        }
         switch await gateway.fetchPeerChats(peerName: target, query: trimmedQuery, source: source, limit: safeLimit) {
         case .success(let response):
-            peerChats = response.chats
+            if response.chats != peerChats {
+                peerChats = response.chats
+            }
             peerChatsTotal = max(response.total, response.chats.count)
-            peerChatsErrors = response.peerErrors
-            let scopeLabel = target == "all" ? "all peers" : target
-            statusBanner = "Loaded \(response.chats.count) chat(s) from \(scopeLabel)."
+            if !silent || response.peerErrors.isEmpty {
+                peerChatsErrors = response.peerErrors
+            }
+            if !silent {
+                let scopeLabel = target == "all" ? "all peers" : target
+                statusBanner = "Loaded \(response.chats.count) chat(s) from \(scopeLabel)."
+            }
         case .failure(let err):
-            peerChatsErrors = [err.localizedDescription]
-            errorBanner = err.localizedDescription
+            if !silent {
+                peerChatsErrors = [err.localizedDescription]
+                errorBanner = err.localizedDescription
+            }
         }
-        peerChatsLoading = false
+        if !silent {
+            peerChatsLoading = false
+        }
     }
 
     func searchPeerChats(query: String, peerName: String = "all") async {
@@ -1001,7 +1020,7 @@ final class HarnessViewModel: ObservableObject {
                 let isFast = current.externallyActive
                     || (current.turns.last?.streaming == true)
                     || Date() < self.peerChatFastTailUntil
-                let intervalNs: UInt64 = isFast ? 1_500_000_000 : 4_000_000_000
+                let intervalNs: UInt64 = isFast ? 750_000_000 : 2_000_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
                 if Task.isCancelled || !self.peerChatLiveTailing || self.activePeerChat == nil { break }
                 await self.pollActivePeerChatTail()

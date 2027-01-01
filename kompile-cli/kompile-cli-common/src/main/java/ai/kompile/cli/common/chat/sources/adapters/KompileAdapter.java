@@ -293,8 +293,12 @@ public class KompileAdapter implements ChatSourceAdapter {
                     mtimeMillis = ChatAdapterSupport.lastModified(path);
                 }
                 long titleOverrideMtime = titleOverrideMtimeMillis(path);
+                long liveMtime = CliLiveEventLog.fingerprint(dir, id)
+                        .map(SessionFingerprint::lastModifiedMillis)
+                        .orElse(0L);
+                long effectiveMtimeMillis = Math.max(mtimeMillis, liveMtime);
                 CachedSummary cached = summaryCache.get(path);
-                if (cached != null && cached.mtimeMillis() == mtimeMillis
+                if (cached != null && cached.mtimeMillis() == effectiveMtimeMillis
                         && cached.sizeBytes() == sizeBytes
                         && cached.titleOverrideMtimeMillis() == titleOverrideMtime) {
                     out.add(cached.summary());
@@ -304,8 +308,8 @@ public class KompileAdapter implements ChatSourceAdapter {
                 KompileTranscriptFormat.Header header = meta.header();
                 ChatSessionSummary summary = new ChatSessionSummary(
                         id, ID, header.title(), header.agent(), meta.turnCount(),
-                        mtimeMillis, header.workingDirectory());
-                summaryCache.put(path, new CachedSummary(mtimeMillis, sizeBytes, titleOverrideMtime, summary));
+                        effectiveMtimeMillis, header.workingDirectory());
+                summaryCache.put(path, new CachedSummary(effectiveMtimeMillis, sizeBytes, titleOverrideMtime, summary));
                 out.add(summary);
             }
         }

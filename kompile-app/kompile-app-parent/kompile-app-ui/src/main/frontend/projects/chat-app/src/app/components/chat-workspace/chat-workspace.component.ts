@@ -18,6 +18,7 @@ import { NewChatDialogComponent, NewChatDialogResult, ResumedChatEntry } from '.
 import { CliTerminalLaunchRequest, CliTerminalView } from '../cli-terminal-console/cli-terminal-console.component';
 import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuthDialogTab } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult } from '../workspace-folder-dialog/workspace-folder-dialog.component';
+import { buildPublicShareUrl, buildWebChatShareUrl, parseChatReference } from '../../services/chat-deep-link';
 
 /** framework/model are the launch selection; route is where the chat runs now, after any vendor switch. */
 export interface WorkspaceChat { id: string; name: string; framework?: string | null; model?: string | null; nativeSource?: string | null; nativeSessionId?: string | null; route?: string | null; }
@@ -121,6 +122,7 @@ interface PeerTranscriptView {
   nextBefore?: number | null;
   externallyActive: boolean;
   activeReason?: string | null;
+  fingerprint?: string | null;
   metadata?: {
     source?: string;
     sourceDisplayName?: string;
@@ -224,6 +226,11 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
               data-testid="workspace-new-folder-dialog"
               aria-label="Create new project folder"
               title="Browse host folders and create a new project folder"><mat-icon>add_box</mat-icon></button>
+            <button mat-icon-button type="button" class="sidebar-icon-btn"
+              (click)="toggleOpenByIdForm()" [disabled]="saving"
+              data-testid="workspace-open-by-id-btn"
+              aria-label="Open chat by ID or link"
+              title="Open a chat directly by chat ID, Web Harness URL, or kompile:// link"><mat-icon>link</mat-icon></button>
             <a mat-icon-button class="sidebar-icon-btn" routerLink="/single-chat"
               aria-label="Single chat view" title="Switch to single chat view"><mat-icon>chat_bubble_outline</mat-icon></a>
             <button mat-icon-button type="button" class="collapse-sidebar-btn" (click)="sidebarCollapsed = true"
@@ -289,6 +296,29 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
             <button mat-button type="button" (click)="projectForm = ''">Cancel</button>
           </div>
         </form>
+        <form *ngIf="projectForm === 'open-id'" class="folder-form" (ngSubmit)="submitOpenChatById()" data-testid="open-by-id-form">
+          <label for="workspace-open-chat-id">Open chat by ID or link</label>
+          <input id="workspace-open-chat-id" name="openChatInput" [(ngModel)]="openChatInput"
+            placeholder="chat-id, http://…/#/chat/…, or kompile://chat/…" required>
+          <small>Paste a chat ID, shared web URL, or kompile:// deep link.</small>
+          <div class="form-actions">
+            <button mat-flat-button color="primary" type="submit" [disabled]="saving || !openChatInput.trim()">Open</button>
+            <button mat-button type="button" (click)="projectForm = ''; openChatInput = ''">Cancel</button>
+          </div>
+        </form>
+        <div class="public-share-banner" *ngIf="lastPublicShare as pub" role="status" data-testid="public-share-banner">
+          <div class="public-share-title">
+            <mat-icon class="public-share-icon">public</mat-icon>
+            <span>Read-only link ready</span>
+          </div>
+          <a class="public-share-url" [href]="pub.url" target="_blank" rel="noopener noreferrer" data-testid="public-share-url">{{ pub.url }}</a>
+          <div class="public-share-actions">
+            <button mat-button type="button" (click)="copyPublicShareUrl(pub.url)" data-testid="public-share-copy-btn">Copy</button>
+            <button mat-button type="button" color="warn" (click)="revokePublicShare(pub.shareId)" [disabled]="publicSharing" data-testid="public-share-revoke-btn">Revoke</button>
+            <button mat-button type="button" (click)="lastPublicShare = null">Dismiss</button>
+          </div>
+        </div>
+        <p class="status-note" role="status" *ngIf="shareNotice" data-testid="share-link-notice">{{ shareNotice }}</p>
         <p role="alert" *ngIf="error">{{ error }}</p>
         <div class="chat-search">
           <div class="search-input-wrap">
@@ -309,6 +339,21 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                   <span class="tab-project">{{ item.project.name }}</span>
                 </span>
                 <app-chat-activity-indicator [activity]="activity(item.chat.id)"></app-chat-activity-indicator>
+              </button>
+              <button mat-icon-button type="button" class="copy-chat-link"
+                (click)="createPublicShare(item.project, item.chat, $event)"
+                [disabled]="publicSharing"
+                [attr.data-testid]="'public-share-chat-' + item.chat.id"
+                aria-label="Create public read-only share link"
+                title="Create a read-only public share URL for this chat">
+                <mat-icon>public</mat-icon>
+              </button>
+              <button mat-icon-button type="button" class="copy-chat-link"
+                (click)="copyChatLink(item.chat.id, undefined, $event)"
+                [attr.data-testid]="'copy-chat-link-' + item.chat.id"
+                aria-label="Copy chat link"
+                [title]="copiedLinkId === item.chat.id ? 'Copied link!' : 'Copy shareable link to this chat'">
+                <mat-icon>{{ copiedLinkId === item.chat.id ? 'check' : 'link' }}</mat-icon>
               </button>
               <!-- disabledInteractive keeps the reason visible on a running chat; close() re-checks busy(). -->
               <button mat-icon-button type="button" class="close-chat" disabledInteractive (click)="close(item.chat.id)"
@@ -580,9 +625,15 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                 <span class="peer-pill muted" *ngIf="(peerPreview?.sourceDisplayName || peerPreviewTarget?.sourceDisplayName)">
                   {{ peerPreview?.sourceDisplayName || peerPreviewTarget?.sourceDisplayName }}
                 </span>
-                <span class="peer-pill live" *ngIf="peerPreview?.externallyActive">
-                  {{ peerPreview?.activeReason || 'Live on peer' }}
-                </span>
+                <button type="button" class="peer-pill peer-tail-toggle"
+                  *ngIf="peerPreview"
+                  [class.live]="peerPreviewLiveTailing && (peerPreview.externallyActive || isPeerPreviewTailStreaming())"
+                  [class.muted]="!peerPreviewLiveTailing"
+                  (click)="togglePeerPreviewLiveTailing()"
+                  data-testid="peer-live-tail-toggle"
+                  [title]="peerPreviewLiveTailing ? 'Click to pause live tailing' : 'Click to resume live tailing'">
+                  {{ peerPreviewLiveLabel() }}
+                </button>
               </div>
               <h3 class="peer-browser-title">{{ peerPreview?.title || peerPreviewTarget?.title || 'Peer chat' }}</h3>
               <div class="peer-browser-meta">
@@ -619,6 +670,23 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                 data-testid="peer-fork-btn">
                 Fork copy
               </button>
+              <button mat-icon-button type="button"
+                *ngIf="peerPreviewTarget"
+                (click)="createPeerPublicShare(peerPreviewTarget, $event)"
+                [disabled]="publicSharing"
+                data-testid="peer-public-share-btn"
+                aria-label="Create public read-only share link for peer chat"
+                title="Create a read-only public share URL for this peer chat">
+                <mat-icon>public</mat-icon>
+              </button>
+              <button mat-icon-button type="button"
+                *ngIf="peerPreviewTarget"
+                (click)="copyChatLink(peerPreviewTarget.sessionId, { peer: peerPreviewTarget.peer, source: peerPreviewTarget.source, mode: 'preview' }, $event)"
+                data-testid="peer-copy-link-btn"
+                aria-label="Copy peer chat link"
+                [title]="copiedLinkId === peerPreviewTarget.sessionId ? 'Copied link!' : 'Copy shareable link to this peer chat'">
+                <mat-icon>{{ copiedLinkId === peerPreviewTarget.sessionId ? 'check' : 'link' }}</mat-icon>
+              </button>
               <button mat-icon-button type="button" (click)="refreshPeerPreview()" [disabled]="peerPreviewLoading"
                 aria-label="Refresh peer transcript" title="Refresh">
                 <mat-icon>refresh</mat-icon>
@@ -636,37 +704,46 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
             Loading transcript from peer…
           </p>
           <p *ngIf="peerPreviewError" role="alert">{{ peerPreviewError }}</p>
-          <div class="peer-browser-turns" *ngIf="peerPreview">
-            <div class="peer-load-older" *ngIf="peerPreview.hasMore && peerPreview.nextBefore != null">
-              <button mat-stroked-button type="button" (click)="loadOlderPeerTurns()" [disabled]="peerPreviewLoading"
-                data-testid="peer-load-older-btn">
-                {{ peerPreviewLoading ? 'Loading…' : 'Load earlier turns' }}
-              </button>
-            </div>
-            <p class="empty-folder-note" *ngIf="!peerPreview.turns.length">This peer chat has no recorded turns yet.</p>
-            <article *ngFor="let turn of peerPreview.turns" class="peer-turn" [class.peer-turn-user]="turn.role === 'user'"
-              [class.peer-turn-system]="turn.role === 'system'">
-              <div class="peer-turn-header">
-                <span class="peer-turn-role">{{ turn.role === 'user' ? 'User' : (turn.role === 'system' ? 'System' : 'Assistant') }}</span>
-                <small class="peer-turn-ts" *ngIf="turn.timestamp">{{ turn.timestamp }}</small>
+          <div class="peer-browser-turns-wrap" *ngIf="peerPreview">
+            <div class="peer-browser-turns" #peerTurnsContainer (scroll)="onPeerPreviewScroll($event)">
+              <div class="peer-load-older" *ngIf="peerPreview.hasMore && peerPreview.nextBefore != null">
+                <button mat-stroked-button type="button" (click)="loadOlderPeerTurns()" [disabled]="peerPreviewLoading"
+                  data-testid="peer-load-older-btn">
+                  {{ peerPreviewLoading ? 'Loading…' : 'Load earlier turns' }}
+                </button>
               </div>
-              <details class="peer-turn-thinking" *ngIf="turn.thinking">
-                <summary>Thinking</summary>
-                <pre>{{ turn.thinking }}</pre>
-              </details>
-              <div class="peer-turn-tools" *ngIf="turn.toolUses?.length">
-                <details class="peer-tool-card" *ngFor="let tc of turn.toolUses">
-                  <summary>
-                    <span class="peer-tool-name">{{ formatToolName(tc.detail?.displayName || tc.toolName || tc.tool) }}</span>
-                    <span class="peer-tool-status" [class.err]="tc.ok === false">{{ tc.ok === false ? 'failed' : (tc.status || 'done') }}</span>
-                  </summary>
-                  <pre *ngIf="tc.input">{{ tc.input }}</pre>
-                  <pre *ngIf="tc.detail?.preview">{{ tc.detail?.preview }}</pre>
-                  <pre class="peer-tool-err" *ngIf="tc.detail?.error">{{ tc.detail?.error }}</pre>
+              <p class="empty-folder-note" *ngIf="!peerPreview.turns.length">This peer chat has no recorded turns yet.</p>
+              <article *ngFor="let turn of peerPreview.turns" class="peer-turn" [class.peer-turn-user]="turn.role === 'user'"
+                [class.peer-turn-system]="turn.role === 'system'">
+                <div class="peer-turn-header">
+                  <span class="peer-turn-role">{{ turn.role === 'user' ? 'User' : (turn.role === 'system' ? 'System' : (turn.streaming ? 'Assistant (streaming)' : 'Assistant')) }}</span>
+                  <small class="peer-turn-ts" *ngIf="turn.timestamp">{{ turn.timestamp }}</small>
+                </div>
+                <details class="peer-turn-thinking" *ngIf="turn.thinking">
+                  <summary>Thinking</summary>
+                  <pre>{{ turn.thinking }}</pre>
                 </details>
-              </div>
-              <pre class="peer-turn-content">{{ turn.content }}</pre>
-            </article>
+                <div class="peer-turn-tools" *ngIf="turn.toolUses?.length">
+                  <details class="peer-tool-card" *ngFor="let tc of turn.toolUses">
+                    <summary>
+                      <span class="peer-tool-name">{{ formatToolName(tc.detail?.displayName || tc.toolName || tc.tool) }}</span>
+                      <span class="peer-tool-status" [class.err]="tc.ok === false">{{ tc.ok === false ? 'failed' : (tc.status || 'done') }}</span>
+                    </summary>
+                    <pre *ngIf="tc.input">{{ tc.input }}</pre>
+                    <pre *ngIf="tc.detail?.preview">{{ tc.detail?.preview }}</pre>
+                    <pre class="peer-tool-err" *ngIf="tc.detail?.error">{{ tc.detail?.error }}</pre>
+                  </details>
+                </div>
+                <pre class="peer-turn-content">{{ turn.content }}</pre>
+              </article>
+            </div>
+            <button *ngIf="!peerPreviewPinnedToBottom && peerPreview.turns.length"
+              mat-mini-fab color="primary" type="button" class="peer-jump-bottom-btn"
+              (click)="jumpPeerPreviewToBottom()"
+              data-testid="peer-jump-bottom-btn"
+              aria-label="Jump to latest message" title="Jump to latest message">
+              <mat-icon>arrow_downward</mat-icon>
+            </button>
           </div>
           <footer class="peer-browser-footer" *ngIf="peerPreview">
             Read-only preview from peer <strong>{{ peerPreview.peer }}</strong>. Click <strong>Resume here</strong> to carry the conversation history into your local workspace and continue chatting.
@@ -990,12 +1067,23 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       --mdc-outlined-button-label-text-color: var(--color-primary, #1976d2);
       --mdc-outlined-button-outline-color: var(--color-primary, #1976d2);
     }
-    .close-chat.mat-mdc-icon-button.mat-mdc-button-base {
+    .close-chat.mat-mdc-icon-button.mat-mdc-button-base,
+    .copy-chat-link.mat-mdc-icon-button.mat-mdc-button-base {
       --mdc-icon-button-state-layer-size: 26px; --mdc-icon-button-icon-size: 16px; padding: 5px;
       flex-shrink:0;
     }
-    .close-chat .mat-icon { width: 16px; height: 16px; font-size: 16px; line-height: 16px; }
+    .close-chat .mat-icon, .copy-chat-link .mat-icon { width: 16px; height: 16px; font-size: 16px; line-height: 16px; }
     .empty { padding:32px 24px; color: var(--text-secondary, #6c757d); font-size:0.95rem; }
+    .public-share-banner {
+      margin: 4px 8px; padding: 8px 10px; border-radius: 8px;
+      border: 1px solid rgba(25, 118, 210, 0.28);
+      background: var(--color-primary-light, rgba(25, 118, 210, 0.08));
+      display: flex; flex-direction: column; gap: 4px; font-size: 0.78rem;
+    }
+    .public-share-title { display:flex; align-items:center; gap:5px; font-weight:600; color:var(--color-primary, #1976d2); }
+    .public-share-icon { width:15px; height:15px; font-size:15px; line-height:15px; }
+    .public-share-url { color:var(--text-primary); word-break:break-all; text-decoration:underline; }
+    .public-share-actions { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
     [role=alert] { color: var(--status-error-text, #c62828); overflow-wrap:anywhere; padding:0 10px; font-size:0.82rem; }
     .peer-chats-section { margin: 8px 6px 4px; border-top: 1px solid var(--border-color, #e0e0e0); padding-top: 6px; }
     .peer-section-header { display:flex; align-items:center; gap:6px; }
@@ -1040,6 +1128,8 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
     .peer-pill .mat-icon { width:14px; height:14px; font-size:14px; line-height:14px; }
     .peer-pill.muted { background: var(--bg-subtle, rgba(0,0,0,0.06)); color: var(--text-secondary, #6c757d); }
     .peer-pill.live { background: rgba(16, 185, 129, 0.14); color: #059669; }
+    .peer-tail-toggle { border:none; cursor:pointer; font:inherit; }
+    .peer-tail-toggle:hover { filter:brightness(0.95); }
     .peer-browser-title { margin:2px 0 4px; font-size:1.05rem; font-weight:600; overflow-wrap:anywhere; }
     .peer-browser-meta { display:flex; flex-wrap:wrap; gap:10px; font-size:0.78rem; color: var(--text-secondary, #6c757d); }
     .peer-browser-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
@@ -1052,8 +1142,14 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       padding:8px 16px; font-size:0.82rem; background: rgba(245, 158, 11, 0.12); color: #b45309;
       border-bottom:1px solid var(--border-color, #e0e0e0);
     }
+    .peer-browser-turns-wrap {
+      position:relative; flex:1 1 auto; min-height:0; display:flex; flex-direction:column;
+    }
     .peer-browser-turns {
       flex:1 1 auto; min-height:0; overflow-y:auto; padding:14px 18px; display:flex; flex-direction:column; gap:12px;
+    }
+    .peer-jump-bottom-btn {
+      position:absolute; right:20px; bottom:16px; z-index:4;
     }
     .peer-load-older { display:flex; justify-content:center; padding-bottom:4px; }
     .peer-turn {
@@ -1125,6 +1221,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   @ViewChildren(WorkspaceChatPaneComponent) panes!: QueryList<WorkspaceChatPaneComponent>;
   @ViewChild('singleChat') singleChat?: UnifiedChatComponent;
   @ViewChild('folderToggle', { read: ElementRef }) folderToggle?: ElementRef<HTMLButtonElement>;
+  @ViewChild('peerTurnsContainer') peerTurnsContainer?: ElementRef<HTMLDivElement>;
   terminalMounted = false;
   terminalVisible = false;
   terminalLaunchRequest: CliTerminalLaunchRequest | null = null;
@@ -1312,7 +1409,13 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   directory = '';
   parentDirectory = '';
   projectName = '';
-  projectForm: '' | 'existing' | 'new' = '';
+  projectForm: '' | 'existing' | 'new' | 'open-id' = '';
+  openChatInput = '';
+  copiedLinkId = '';
+  shareNotice = '';
+  publicSharing = false;
+  lastPublicShare: { shareId: string; url: string; title: string } | null = null;
+  private copiedLinkTimer?: ReturnType<typeof setTimeout>;
   newChatProject = '';
   newFramework = '';
   newModel = '';
@@ -1330,6 +1433,12 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   peerPreview: PeerTranscriptView | null = null;
   peerPreviewLoading = false;
   peerPreviewError = '';
+  peerPreviewLiveTailing = true;
+  peerPreviewPinnedToBottom = true;
+  private peerPreviewEventSource?: EventSource;
+  private peerPreviewStreamKey: string | null = null;
+  private peerPreviewReconnectTimer?: ReturnType<typeof setTimeout>;
+  private peerFolderRefreshTimer?: ReturnType<typeof setInterval>;
   peerResuming = false;
   peerResumeProjectId = '';
   enabled = false;
@@ -1360,18 +1469,31 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
               @Optional() private desktopBridge?: DesktopBridgeService) { super(); }
   ngOnInit(): void {
     if (this.route) {
-      this.subscriptions.add(this.route.queryParams.subscribe(params => {
-        if ((params?.['provider'] || '').trim().toLowerCase() === 'browser-webgpu' && params?.['model']) {
-          void this.router?.navigate(['/single-chat'], { queryParams: params, replaceUrl: true });
+      const handleRouteParams = (chatIdParam: string | null, qParams: Params) => {
+        if ((qParams?.['provider'] || '').trim().toLowerCase() === 'browser-webgpu' && qParams?.['model']) {
+          void this.router?.navigate(['/single-chat'], { queryParams: qParams, replaceUrl: true });
           return;
         }
-        if (params && params['sessionId']) {
+        const merged: Params = { ...(qParams || {}) };
+        const cleanParamId = (chatIdParam || '').trim();
+        if (cleanParamId && !merged['chatId']) {
+          merged['chatId'] = cleanParamId;
+        }
+        if (merged['chatId'] || merged['sessionId']) {
           if (!this.loading && this.enabled) {
-            this.connectFromQueryParams(params);
+            this.connectFromQueryParams(merged);
           } else {
-            this.pendingDeepLink = params;
+            this.pendingDeepLink = merged;
           }
         }
+      };
+      if (this.route.paramMap) {
+        this.subscriptions.add(this.route.paramMap.subscribe(pm => {
+          handleRouteParams(pm.get('chatId'), this.route?.snapshot?.queryParams || {});
+        }));
+      }
+      this.subscriptions.add(this.route.queryParams.subscribe(params => {
+        handleRouteParams(this.route?.snapshot?.paramMap?.get('chatId') || null, params || {});
       }));
     }
     if (this.mainPanelNav) {
@@ -1398,6 +1520,19 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           this.zone.run(() => this.refreshTitles());
         }
       }, 15_000);
+      this.peerFolderRefreshTimer = setInterval(() => {
+        if (this.enabled && !this.loading && this.peerSectionExpanded && this.peerFolders.length
+            && document.visibilityState !== 'hidden') {
+          const openPeers = this.peerFolders.filter(pf => !pf.inboundOnly && !pf.loading && this.peerFolderOpen[pf.name] !== false);
+          if (openPeers.length) {
+            this.zone.run(() => {
+              for (const pf of openPeers) {
+                this.refreshPeerFolder(pf, true, undefined, true);
+              }
+            });
+          }
+        }
+      }, 8_000);
     });
     this.subscriptions.add(this.http.get<WorkspaceView>(this.url).subscribe({
       next: view => {
@@ -1416,6 +1551,8 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           const params = this.pendingDeepLink;
           this.pendingDeepLink = null;
           this.connectFromQueryParams(params);
+        } else if (this.enabled && this.activeId) {
+          this.syncChatUrl(this.activeId);
         } else if (this.enabled && !this.opened.length) {
           const project = this.projects.find(p => p.workingDirectory === view.workingDirectory && p.available !== false);
           if (project) {
@@ -1434,33 +1571,33 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   }
 
   /**
-   * Automatically connects to and loads a target chat session requested via URL query params
-   * (e.g., from Kourier calendar/inbox/agent-card links):
-   * - Remote peer chat (`peer` != 'local') → auto-resumes into the matching local project
-   * - Local loaded chat → selects & opens its pane directly
-   * - Unloaded local Kompile chat → registers its workingDirectory and opens the chat
-   * - Unloaded local native vendor chat → invokes `/native/open` and opens the live pane
+   * Automatically connects to and loads a target chat session requested via route param (`:chatId`)
+   * or URL query params (e.g., `/#/chat/<id>`, shared chat links, or Kourier links):
+   * - Remote peer chat (`peer` != 'local') → opens peer preview (`mode=preview`) or auto-resumes into matching local project
+   * - Local loaded chat → selects & opens its pane directly and updates the canonical `/#/chat/<id>` URL
+   * - Explicit native vendor chat → invokes `/native/open` and opens the live pane
+   * - Explicit workingDirectory Kompile chat → registers folder and opens the chat
+   * - Bare chat ID (no source/workingDirectory) → resolves via `POST /workspace/open` across Kompile & native stores
    */
   connectFromQueryParams(params: Params): void {
-    const sessionId = typeof params?.['sessionId'] === 'string' ? params['sessionId'].trim() : '';
+    const rawId = typeof params?.['chatId'] === 'string' && params['chatId'].trim()
+      ? params['chatId'].trim()
+      : (typeof params?.['sessionId'] === 'string' ? params['sessionId'].trim() : '');
+    const sessionId = rawId;
     if (!sessionId || !this.enabled) return;
 
     const peer = typeof params['peer'] === 'string' ? params['peer'].trim() : '';
-    const source = typeof params['source'] === 'string' && params['source'].trim()
-      ? params['source'].trim().toLowerCase()
-      : 'kompile';
+    const explicitSource = typeof params['source'] === 'string' ? params['source'].trim().toLowerCase() : '';
+    const source = explicitSource || 'kompile';
     const workingDirectory = typeof params['workingDirectory'] === 'string'
       ? params['workingDirectory'].trim()
       : '';
     const title = typeof params['title'] === 'string' && params['title'].trim()
       ? params['title'].trim()
       : sessionId;
+    const mode = typeof params['mode'] === 'string' ? params['mode'].trim().toLowerCase() : '';
 
-    if (this.router && this.route) {
-      this.router.navigate([], { relativeTo: this.route, queryParams: {}, replaceUrl: true });
-    }
-
-    // 1. Remote peer chat: carry-over resume into matching local project so writes work immediately.
+    // 1. Remote peer chat: preview or carry-over resume into matching local project.
     if (peer && peer.toLowerCase() !== 'local') {
       const peerChat: PeerChatItem = {
         peer,
@@ -1473,7 +1610,18 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         workingDirectory: workingDirectory || null,
         liveActive: false
       };
-      this.resumePeerChat(peerChat);
+      if (mode === 'preview') {
+        if (this.isBrowsingPeerChat(peerChat)) return;
+        this.browsePeerChat(peerChat);
+      } else {
+        this.resumePeerChat(peerChat);
+      }
+      return;
+    }
+
+    // Already viewing this exact local chat — avoid redundant navigation or HTTP calls.
+    if (this.activeId === sessionId && !this.peerPreviewTarget) {
+      this.syncChatUrl(sessionId);
       return;
     }
 
@@ -1490,13 +1638,13 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     }
 
     // 3. Unloaded local native vendor chat (claude-code, codex, opencode, agy, etc.).
-    if (source !== 'kompile') {
+    if (explicitSource && explicitSource !== 'kompile') {
       const matchedProject = workingDirectory
         ? this.projects.find(p => p.workingDirectory === workingDirectory)
         : undefined;
       this.saving = true;
       this.error = '';
-      const payload: Record<string, string> = { source, sessionId };
+      const payload: Record<string, string> = { source: explicitSource, sessionId };
       if (matchedProject?.id) payload['projectId'] = matchedProject.id;
       if (workingDirectory) payload['workingDirectory'] = workingDirectory;
       this.subscriptions.add(
@@ -1515,7 +1663,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       return;
     }
 
-    // 4. Unloaded local Kompile chat: register its folder if provided and open the matching session.
+    // 4. Unloaded local Kompile chat with explicit workingDirectory: register its folder and open the matching session.
     if (workingDirectory) {
       this.saving = true;
       this.error = '';
@@ -1544,18 +1692,210 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       return;
     }
 
-    // 5. Fallback: open directly under the first available project so the transcript loads.
-    const fallbackProject = this.projects.find(p => p.available !== false);
-    if (fallbackProject) {
-      const synthetic: WorkspaceChat = { id: sessionId, name: title, framework: 'standard' };
-      fallbackProject.chats = [...(fallbackProject.chats || []), synthetic];
-      this.open(fallbackProject, synthetic);
+    // 5. Bare chat ID (from `/#/chat/<chatId>` or "Open by ID"): ask backend to resolve across
+    // Kompile transcripts and local native vendor stores and register its project folder.
+    this.saving = true;
+    this.error = '';
+    const openPayload: Record<string, string> = { sessionId };
+    if (explicitSource) openPayload['source'] = explicitSource;
+    this.subscriptions.add(
+      this.http.post<ResumedChatEntry>(`${this.url}/open`, openPayload).subscribe({
+        next: resolved => {
+          this.saving = false;
+          this.applyResumedChats([resolved]);
+          this.cdr.markForCheck();
+        },
+        error: err => {
+          this.saving = false;
+          if (err?.status === 404) {
+            this.error = `Chat "${sessionId}" was not found on this machine.`;
+          } else {
+            this.fail(err);
+          }
+          this.cdr.markForCheck();
+        }
+      })
+    );
+  }
+
+  toggleOpenByIdForm(): void {
+    this.projectForm = this.projectForm === 'open-id' ? '' : 'open-id';
+    this.error = '';
+    this.cdr.markForCheck();
+  }
+
+  submitOpenChatById(): void {
+    const raw = (this.openChatInput || '').trim();
+    if (!raw) return;
+    const parsed = parseChatReference(raw);
+    if (!parsed) {
+      this.error = 'Enter a valid chat ID, Web Harness URL, or kompile://chat/<id> link.';
       this.cdr.markForCheck();
+      return;
+    }
+    this.projectForm = '';
+    this.openChatInput = '';
+    this.error = '';
+    if (parsed.readOnlyShare && this.router) {
+      void this.router.navigate(['/share', parsed.chatId]);
+      return;
+    }
+    if (parsed.singleChat && this.router) {
+      void this.router.navigate(['/single-chat', parsed.chatId]);
+      return;
+    }
+    const params: Params = { chatId: parsed.chatId };
+    if (parsed.peer) params['peer'] = parsed.peer;
+    if (parsed.source) params['source'] = parsed.source;
+    if (parsed.workingDirectory) params['workingDirectory'] = parsed.workingDirectory;
+    if (parsed.title) params['title'] = parsed.title;
+    if (parsed.mode) params['mode'] = parsed.mode;
+    this.connectFromQueryParams(params);
+  }
+
+  buildShareUrl(chatId: string, opts?: { peer?: string | null; source?: string | null; mode?: string | null }): string {
+    const origin = typeof window !== 'undefined' && window.location ? window.location.origin : '';
+    return buildWebChatShareUrl(origin, chatId, opts);
+  }
+
+  copyChatLink(
+    chatId: string,
+    opts?: { peer?: string | null; source?: string | null; mode?: string | null },
+    event?: Event
+  ): void {
+    if (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const url = this.buildShareUrl(chatId, opts);
+    const finish = (ok: boolean) => {
+      this.copiedLinkId = ok ? chatId : '';
+      this.shareNotice = ok ? `Copied chat link (${chatId})` : `Share URL: ${url}`;
+      if (this.copiedLinkTimer) clearTimeout(this.copiedLinkTimer);
+      this.copiedLinkTimer = setTimeout(() => {
+        this.copiedLinkId = '';
+        this.shareNotice = '';
+        this.cdr.markForCheck();
+      }, 2800);
+      this.cdr.markForCheck();
+    };
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(url).then(() => finish(true), () => finish(false));
+    } else {
+      finish(false);
     }
   }
+
+  createPublicShare(project: WorkspaceProject, chat: WorkspaceChat, event?: Event): void {
+    if (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    if (!this.enabled || this.publicSharing) return;
+    this.submitPublicShareRequest({
+      sessionId: chat.id,
+      workingDirectory: project.workingDirectory,
+      title: chat.name
+    });
+  }
+
+  createPeerPublicShare(chat: PeerChatItem, event?: Event): void {
+    if (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    if (!this.enabled || this.publicSharing) return;
+    this.submitPublicShareRequest({
+      sessionId: chat.sessionId,
+      peer: chat.peer,
+      source: chat.source || 'kompile',
+      title: chat.title
+    });
+  }
+
+  private submitPublicShareRequest(payload: Record<string, string | undefined>): void {
+    this.publicSharing = true;
+    this.error = '';
+    this.subscriptions.add(
+      this.http.post<{ shareId: string; sharePath: string; directPath: string; title: string }>(
+        `${this.url}/shares`,
+        payload
+      ).subscribe({
+        next: res => {
+          this.publicSharing = false;
+          const origin = typeof window !== 'undefined' && window.location ? window.location.origin : '';
+          const url = buildPublicShareUrl(origin, res.shareId);
+          this.lastPublicShare = { shareId: res.shareId, url, title: res.title || res.shareId };
+          this.copyPublicShareUrl(url);
+          this.cdr.markForCheck();
+        },
+        error: err => {
+          this.publicSharing = false;
+          this.fail(err);
+          this.cdr.markForCheck();
+        }
+      })
+    );
+  }
+
+  copyPublicShareUrl(url: string): void {
+    const finish = (ok: boolean) => {
+      this.shareNotice = ok ? 'Copied read-only public share link' : `Public share URL: ${url}`;
+      if (this.copiedLinkTimer) clearTimeout(this.copiedLinkTimer);
+      this.copiedLinkTimer = setTimeout(() => {
+        this.shareNotice = '';
+        this.cdr.markForCheck();
+      }, 3200);
+      this.cdr.markForCheck();
+    };
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(url).then(() => finish(true), () => finish(false));
+    } else {
+      finish(false);
+    }
+  }
+
+  revokePublicShare(shareId: string): void {
+    if (!shareId || this.publicSharing) return;
+    this.publicSharing = true;
+    this.error = '';
+    this.subscriptions.add(
+      this.http.delete<{ revoked: boolean }>(`${this.url}/shares/${encodeURIComponent(shareId)}`).subscribe({
+        next: () => {
+          this.publicSharing = false;
+          if (this.lastPublicShare?.shareId === shareId) {
+            this.lastPublicShare = null;
+          }
+          this.shareNotice = 'Revoked public share link';
+          this.cdr.markForCheck();
+        },
+        error: err => {
+          this.publicSharing = false;
+          this.fail(err);
+          this.cdr.markForCheck();
+        }
+      })
+    );
+  }
+
+  private syncChatUrl(chatId: string | null, queryParams?: Params): void {
+    if (!this.router) return;
+    const hasChatRoute = !!(this.router.config?.length
+      && this.router.config.some(r => r.path === 'chat/:chatId' || r.path === 'chat'));
+    if (!hasChatRoute) return;
+    const target = chatId ? ['/chat', chatId] : ['/chat'];
+    const targetUrl = this.router.createUrlTree(target, { queryParams: queryParams || {} }).toString();
+    if (this.router.url === targetUrl) return;
+    void this.router.navigate(target, { queryParams: queryParams || {}, replaceUrl: true })
+      .catch(() => { /* ignore navigation cancellation */ });
+  }
+
   ngOnDestroy(): void {
+    this.closePeerLiveStream();
     this.mainPanelNav?.setMobileChatsOpen(false);
     this.subscriptions.unsubscribe(); clearInterval(this.statusTimer); clearInterval(this.titleTimer);
+    if (this.peerFolderRefreshTimer) clearInterval(this.peerFolderRefreshTimer);
+    if (this.copiedLinkTimer) clearTimeout(this.copiedLinkTimer);
   }
   /** Where the chat runs now; before its first recorded turn, the vendor and model it was created with. */
   routeLabel(chat: WorkspaceChat): string {
@@ -2043,11 +2383,13 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     }
   }
 
-  refreshPeerFolder(pf: PeerFolderState, forceRefresh = false, event?: Event): void {
+  refreshPeerFolder(pf: PeerFolderState, forceRefresh = false, event?: Event, silent = false): void {
     if (event) { event.preventDefault(); event.stopPropagation(); }
     if (!this.enabled || pf.inboundOnly || pf.loading) return;
-    pf.loading = true;
-    if (forceRefresh) pf.error = null;
+    if (!silent) {
+      pf.loading = true;
+      if (forceRefresh) pf.error = null;
+    }
     const query = forceRefresh ? '?refresh=true' : '';
     this.subscriptions.add(this.http.get<PeerFolderResponse>(
       `${this.url}/peer-folders/${encodeURIComponent(pf.name)}${query}`,
@@ -2059,13 +2401,17 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         if (!res.error || (res.chats && res.chats.length)) {
           pf.chats = res.chats || [];
         }
-        pf.error = res.error || null;
+        if (!silent || !res.error) {
+          pf.error = res.error || null;
+        }
         pf.loading = false;
         pf.loaded = true;
         this.cdr.markForCheck();
       },
       error: err => {
-        pf.error = err?.error?.message || err?.message || `Unable to reach ${pf.name}`;
+        if (!silent) {
+          pf.error = err?.error?.message || err?.message || `Unable to reach ${pf.name}`;
+        }
         pf.loading = false;
         pf.loaded = true;
         this.cdr.markForCheck();
@@ -2080,14 +2426,77 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       && this.peerPreviewTarget.sessionId === chat.sessionId;
   }
 
+  isPeerPreviewTailStreaming(): boolean {
+    const turns = this.peerPreview?.turns;
+    return !!(turns && turns.length && turns[turns.length - 1]?.streaming);
+  }
+
+  peerPreviewLiveLabel(): string {
+    const live = !!(this.peerPreview?.externallyActive || this.isPeerPreviewTailStreaming());
+    if (live && this.peerPreviewLiveTailing) {
+      return `● ${this.peerPreview?.activeReason || 'LIVE'}`;
+    }
+    if (live) return 'LIVE · paused';
+    return this.peerPreviewLiveTailing ? 'Auto-tail' : 'Tail off';
+  }
+
+  togglePeerPreviewLiveTailing(): void {
+    this.peerPreviewLiveTailing = !this.peerPreviewLiveTailing;
+    if (this.peerPreviewLiveTailing && this.peerPreviewTarget) {
+      this.attachPeerLiveStream(this.peerPreviewTarget);
+    } else {
+      this.closePeerLiveStream();
+    }
+    this.cdr.markForCheck();
+  }
+
+  onPeerPreviewScroll(event: Event): void {
+    const el = event.target as HTMLElement | null;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 48;
+    if (this.peerPreviewPinnedToBottom !== nearBottom) {
+      this.peerPreviewPinnedToBottom = nearBottom;
+      this.cdr.markForCheck();
+    }
+  }
+
+  jumpPeerPreviewToBottom(): void {
+    this.peerPreviewPinnedToBottom = true;
+    this.scrollPeerPreviewToBottom(true);
+    this.cdr.markForCheck();
+  }
+
+  private scrollPeerPreviewToBottom(smooth = false): void {
+    const run = () => {
+      const el = this.peerTurnsContainer?.nativeElement;
+      if (!el) return;
+      if (smooth && typeof el.scrollTo === 'function') {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => requestAnimationFrame(run));
+    } else {
+      setTimeout(run, 0);
+    }
+  }
+
   browsePeerChat(chat: PeerChatItem): void {
     if (!this.enabled) return;
+    this.closePeerLiveStream();
     this.peerPreviewTarget = chat;
     this.peerPreview = null;
     this.peerPreviewError = '';
     this.peerPreviewLoading = true;
+    this.peerPreviewPinnedToBottom = true;
     this.peerResumeProjectId = this.pickDefaultResumeProjectId(chat.workingDirectory || chat.projectName);
     this.closeFolders();
+    const q: Params = { peer: chat.peer, mode: 'preview' };
+    if (chat.source && chat.source.toLowerCase() !== 'kompile') q['source'] = chat.source;
+    this.syncChatUrl(chat.sessionId, q);
     this.fetchPeerTranscript(chat, undefined, false);
     this.cdr.markForCheck();
   }
@@ -2104,17 +2513,182 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     if (!this.peerPreviewTarget || !this.peerPreview?.hasMore || this.peerPreview.nextBefore == null || this.peerPreviewLoading) {
       return;
     }
+    this.peerPreviewPinnedToBottom = false;
     this.peerPreviewLoading = true;
     this.fetchPeerTranscript(this.peerPreviewTarget, this.peerPreview.nextBefore, true);
     this.cdr.markForCheck();
   }
 
   closePeerPreview(): void {
+    this.closePeerLiveStream();
     this.peerPreview = null;
     this.peerPreviewTarget = null;
     this.peerPreviewError = '';
     this.peerPreviewLoading = false;
+    this.peerPreviewPinnedToBottom = true;
+    this.syncChatUrl(this.activeId || null);
     this.cdr.markForCheck();
+  }
+
+  private closePeerLiveStream(): void {
+    if (this.peerPreviewReconnectTimer) {
+      clearTimeout(this.peerPreviewReconnectTimer);
+      this.peerPreviewReconnectTimer = undefined;
+    }
+    if (this.peerPreviewEventSource) {
+      try {
+        this.peerPreviewEventSource.close();
+      } catch {
+        // Ignore close errors.
+      }
+      this.peerPreviewEventSource = undefined;
+    }
+    this.peerPreviewStreamKey = null;
+  }
+
+  private peerChatKey(chat: PeerChatItem): string {
+    return `${chat.peer}::${chat.source || 'kompile'}::${chat.sessionId}`;
+  }
+
+  private mergePeerTranscriptTail(current: PeerTranscriptView, latest: PeerTranscriptView): PeerTranscriptView {
+    if (current.peer !== latest.peer || current.sessionId !== latest.sessionId) {
+      return latest;
+    }
+    if (current.startIndex < latest.startIndex) {
+      const prefixCount = Math.min(latest.startIndex - current.startIndex, current.turns.length);
+      const mergedTurns = [...current.turns.slice(0, prefixCount), ...(latest.turns || [])];
+      return {
+        ...latest,
+        startIndex: current.startIndex,
+        hasMore: current.hasMore,
+        nextBefore: current.nextBefore,
+        turns: mergedTurns,
+        totalTurns: Math.max(latest.totalTurns || 0, mergedTurns.length)
+      };
+    }
+    return latest;
+  }
+
+  private attachPeerLiveStream(chat: PeerChatItem): void {
+    if (!this.enabled || !this.peerPreviewLiveTailing || !this.isBrowsingPeerChat(chat)
+        || typeof EventSource === 'undefined') {
+      return;
+    }
+    const key = this.peerChatKey(chat);
+    if (this.peerPreviewEventSource && this.peerPreviewStreamKey === key) {
+      return;
+    }
+    this.closePeerLiveStream();
+    const params = new URLSearchParams({
+      peer: chat.peer,
+      sessionId: chat.sessionId,
+      source: chat.source || 'kompile',
+      limit: '100'
+    });
+    if (this.peerPreview?.fingerprint) {
+      params.set('sinceFingerprint', this.peerPreview.fingerprint);
+    }
+    const url = `${this.url}/peer-transcript/live?${params.toString()}`;
+    this.zone.runOutsideAngular(() => {
+      let es: EventSource;
+      try {
+        es = new EventSource(url);
+      } catch {
+        this.schedulePeerLiveReconnect(chat, 2_500);
+        return;
+      }
+      this.peerPreviewEventSource = es;
+      this.peerPreviewStreamKey = key;
+
+      es.addEventListener('snapshot', (event: MessageEvent) => {
+        this.zone.run(() => {
+          if (!this.isBrowsingPeerChat(chat)) {
+            this.closePeerLiveStream();
+            return;
+          }
+          try {
+            const next = JSON.parse(event.data) as PeerTranscriptView;
+            this.peerPreview = this.peerPreview
+              ? this.mergePeerTranscriptTail(this.peerPreview, next)
+              : next;
+            this.peerPreviewLoading = false;
+            this.peerPreviewError = '';
+            this.cdr.markForCheck();
+            if (this.peerPreviewPinnedToBottom) {
+              this.scrollPeerPreviewToBottom(false);
+            }
+          } catch {
+            // Ignore malformed SSE payload.
+          }
+        });
+      });
+
+      es.addEventListener('status', (event: MessageEvent) => {
+        this.zone.run(() => {
+          if (!this.isBrowsingPeerChat(chat) || !this.peerPreview) return;
+          try {
+            const payload = JSON.parse(event.data) as {
+              externallyActive?: boolean;
+              activeReason?: string | null;
+              fingerprint?: string | null;
+            };
+            this.peerPreview = {
+              ...this.peerPreview,
+              externallyActive: typeof payload.externallyActive === 'boolean'
+                ? payload.externallyActive : this.peerPreview.externallyActive,
+              activeReason: payload.activeReason !== undefined
+                ? payload.activeReason : this.peerPreview.activeReason,
+              fingerprint: payload.fingerprint || this.peerPreview.fingerprint
+            };
+            this.cdr.markForCheck();
+          } catch {
+            // Ignore malformed SSE payload.
+          }
+        });
+      });
+
+      es.addEventListener('idle', () => {
+        this.zone.run(() => {
+          if (this.peerPreviewEventSource === es) {
+            this.closePeerLiveStream();
+            if (this.isBrowsingPeerChat(chat) && this.peerPreviewLiveTailing) {
+              this.schedulePeerLiveReconnect(chat, 1_500);
+            }
+          }
+        });
+      });
+
+      es.onerror = () => {
+        this.zone.run(() => {
+          if (this.peerPreviewEventSource === es) {
+            this.closePeerLiveStream();
+            if (this.isBrowsingPeerChat(chat) && this.peerPreviewLiveTailing) {
+              this.schedulePeerLiveReconnect(chat, 3_000);
+            }
+          }
+        });
+      };
+    });
+  }
+
+  private schedulePeerLiveReconnect(chat: PeerChatItem, delayMs: number): void {
+    if (this.peerPreviewReconnectTimer) {
+      clearTimeout(this.peerPreviewReconnectTimer);
+    }
+    this.zone.runOutsideAngular(() => {
+      this.peerPreviewReconnectTimer = setTimeout(() => {
+        this.peerPreviewReconnectTimer = undefined;
+        if (document.visibilityState === 'hidden') {
+          this.schedulePeerLiveReconnect(chat, 5_000);
+          return;
+        }
+        this.zone.run(() => {
+          if (this.isBrowsingPeerChat(chat) && this.peerPreviewLiveTailing) {
+            this.attachPeerLiveStream(chat);
+          }
+        });
+      }, delayMs);
+    });
   }
 
   private fetchPeerTranscript(chat: PeerChatItem, before: number | undefined, prepend: boolean): void {
@@ -2131,6 +2705,9 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
     ).subscribe({
       next: res => {
         if (!this.isBrowsingPeerChat(chat)) return;
+        const container = this.peerTurnsContainer?.nativeElement;
+        const prevScrollHeight = prepend && container ? container.scrollHeight : 0;
+        const prevScrollTop = prepend && container ? container.scrollTop : 0;
         if (prepend && this.peerPreview) {
           this.peerPreview = {
             ...res,
@@ -2138,7 +2715,9 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
             totalTurns: Math.max(res.totalTurns || 0, this.peerPreview.totalTurns || 0)
           };
         } else {
-          this.peerPreview = res;
+          this.peerPreview = this.peerPreview
+            ? this.mergePeerTranscriptTail(this.peerPreview, res)
+            : res;
           if (!this.peerResumeProjectId) {
             this.peerResumeProjectId = this.pickDefaultResumeProjectId(res.workingDirectory || res.projectName);
           }
@@ -2146,6 +2725,17 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         this.peerPreviewLoading = false;
         this.peerPreviewError = '';
         this.cdr.markForCheck();
+        if (prepend && container) {
+          requestAnimationFrame(() => {
+            const delta = container.scrollHeight - prevScrollHeight;
+            container.scrollTop = prevScrollTop + Math.max(0, delta);
+          });
+        } else if (this.peerPreviewPinnedToBottom) {
+          this.scrollPeerPreviewToBottom(false);
+        }
+        if (!prepend && this.peerPreviewLiveTailing) {
+          this.attachPeerLiveStream(chat);
+        }
       },
       error: err => {
         if (!this.isBrowsingPeerChat(chat)) return;
@@ -2449,6 +3039,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   }
   isHydrated(id: string): boolean { return this.hydratedIds.has(id); }
   open(project: WorkspaceProject, chat: WorkspaceChat): void {
+    this.closePeerLiveStream();
     this.peerPreview = null;
     this.peerPreviewTarget = null;
     this.peerPreviewError = '';
@@ -2469,6 +3060,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       this.panes?.find(pane => pane.chat.id === chat.id)?.view?.refreshWorkspaceTranscript();
     }
     this.activeId = chat.id; this.saveOpen();
+    this.syncChatUrl(chat.id);
     this.closeFolders();
   }
   close(id: string): void {
@@ -2479,6 +3071,7 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       const next = this.opened[0];
       this.activeId = '';
       if (next) this.open(next.project, next.chat);
+      else this.syncChatUrl(null);
     }
     this.saveOpen();
   }

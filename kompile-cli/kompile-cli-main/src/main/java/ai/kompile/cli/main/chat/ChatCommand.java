@@ -271,8 +271,8 @@ public class ChatCommand implements Callable<Integer> {
             "Seconds to wait for the installed chat subprocess (default: 120)")
     private int startupTimeoutSeconds;
 
-    @CommandLine.Option(names = {"--session-id"}, description =
-            "Transcript UUID/ID (a full UUID is generated if not provided)")
+    @CommandLine.Option(names = {"--session-id", "--chat-id"}, description =
+            "Transcript UUID/ID (a full UUID is generated if not provided; with --web opens that chat directly)")
     private String sessionId;
 
     @CommandLine.Option(names = {"--agent"}, description = "Agent name for chat sessions (standard mode) or passthrough agent name (passthrough mode)")
@@ -906,7 +906,7 @@ public class ChatCommand implements Callable<Integer> {
     String webOptionError() {
         if (!promptParts.isEmpty()) return "--web does not accept a prompt; send it in the browser.";
         if (commandSpec != null && commandSpec.commandLine().getParseResult() != null) {
-            var allowed = java.util.Set.of("--web", "--web-port", "--workspace", "--single-chat", "--open-browser", "--setup", "--global-config", "--working-dir", "--startup-timeout", "--workflow", "--product-profile");
+            var allowed = java.util.Set.of("--web", "--web-port", "--workspace", "--single-chat", "--open-browser", "--setup", "--global-config", "--working-dir", "--startup-timeout", "--workflow", "--product-profile", "--session-id", "--chat-id");
             for (var option : commandSpec.commandLine().getParseResult().matchedOptions()) {
                 if (!allowed.contains(option.longestName())) {
                     return "--web cannot be combined with " + option.longestName()
@@ -1000,7 +1000,12 @@ public class ChatCommand implements Callable<Integer> {
             if (webPort == null) webPort = wizardPort;
             if (webPort == null && selected != null) webPort = selected.webPort();
             ChatInstanceBootstrap.StartupResult result = startWeb(directory, teamName);
-            String address = result.chatUrl() + (webWorkspace() ? "/#/chat" : "/#/single-chat");
+            String cleanChatId = blankToNull(sessionId);
+            String baseRoute = webWorkspace() ? "/#/chat" : "/#/single-chat";
+            String address = result.chatUrl() + baseRoute
+                    + (cleanChatId != null
+                        ? "/" + java.net.URLEncoder.encode(cleanChatId, java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20")
+                        : "");
             System.out.println("Web chat: " + address);
             if (webWorkspace()) System.out.println("Folder-based chat manager; add existing folders or create new projects in the browser.");
             System.out.println("Working directory: " + directory + "; config scope: "

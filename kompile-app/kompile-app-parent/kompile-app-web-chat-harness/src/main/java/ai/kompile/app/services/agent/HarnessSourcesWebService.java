@@ -2569,11 +2569,16 @@ public class HarnessSourcesWebService {
             args.add("--limit");
             args.add(Integer.toString(Math.min(limit, 200)));
         }
-        return forceRefresh ? runJson(args) : runCachedReadJson(args);
+        return forceRefresh ? runReadJson(args) : runCachedReadJson(args);
     }
 
     public ObjectNode peerChatRead(String peerName, String sessionId, String source,
                                    Integer limit, Integer before) throws IOException {
+        return peerChatRead(peerName, sessionId, source, limit, before, null);
+    }
+
+    public ObjectNode peerChatRead(String peerName, String sessionId, String source,
+                                   Integer limit, Integer before, String sinceFingerprint) throws IOException {
         String validPeer = validateName(peerName, "peer");
         String cleanSession = cleanValue(sessionId, "sessionId");
         List<String> args = new ArrayList<>(List.of("peer", "chat-read", validPeer, cleanSession));
@@ -2589,7 +2594,11 @@ public class HarnessSourcesWebService {
             args.add("--before");
             args.add(Integer.toString(before));
         }
-        return runJson(args);
+        if (sinceFingerprint != null && !sinceFingerprint.isBlank()) {
+            args.add("--since-fingerprint");
+            args.add(cleanValue(sinceFingerprint, "sinceFingerprint"));
+        }
+        return runReadJson(args);
     }
 
     public ObjectNode peerChatResume(String peerName, String sessionId, String source,
@@ -3376,6 +3385,10 @@ public class HarnessSourcesWebService {
         } finally {
             inFlightReads.remove(key, probe);
         }
+    }
+
+    private ObjectNode runReadJson(List<String> args) throws IOException {
+        return runJsonInternal(scoped(args), DEFAULT_TIMEOUT_SECONDS, true);
     }
 
     private ObjectNode runJson(List<String> args) throws IOException {

@@ -286,6 +286,13 @@ public class ChatWorkspaceController {
 
     public record ResumeResponse(List<ResumedChat> resumed, List<ResumeError> errors) { }
 
+    public record OpenByIdRequest(String sessionId, String source, String workingDirectory, String projectId) { }
+
+    public record CreateShareRequest(String sessionId, String workingDirectory, String peer, String source, String title) { }
+
+    public record CreateShareResponse(String shareId, String sharePath, String directPath,
+                                      String title, String createdAt, int turnCount) { }
+
     private static final int DEFAULT_RESUMABLE_LIMIT = 150;
     private static final int MAX_RESUMABLE_LIMIT = 300;
     private static final int MAX_BATCH_RESUME = 20;
@@ -432,45 +439,217 @@ public class ChatWorkspaceController {
                 throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
                         resp.path("error").asText("Unable to read peer transcript"));
             }
-            List<RichTurn> turns = parseRichTurns(resp.path("turns"));
-            JsonNode metaNode = resp.path("metadata");
-            String chatSource = resp.path("source").asText(source);
-            String sourceDisplay = resp.path("sourceDisplayName").asText("kompile".equals(chatSource) ? "Kompile" : chatSource);
-            ChatMetadata metadata = new ChatMetadata(
-                    metaNode.path("source").asText(chatSource),
-                    metaNode.path("sourceDisplayName").asText(sourceDisplay),
-                    null,
-                    blankToNull(metaNode.path("provider").asText(null)),
-                    blankToNull(metaNode.path("model").asText(null)),
-                    blankToNull(metaNode.path("thinkingLevel").asText(null)),
-                    blankToNull(metaNode.path("route").asText(null)),
-                    blankToNull(metaNode.path("gitBranch").asText(null)));
-            Integer nextBefore = resp.has("nextBefore") && !resp.path("nextBefore").isNull()
-                    ? resp.path("nextBefore").asInt()
-                    : null;
-            return new PeerTranscript(
-                    resp.path("peer").asText(peer),
-                    chatSource,
-                    sourceDisplay,
-                    resp.path("title").asText(sessionId),
-                    blankToNull(resp.path("workingDirectory").asText(null)),
-                    blankToNull(resp.path("projectName").asText(null)),
-                    resp.path("sessionId").asText(sessionId),
-                    turns,
-                    resp.path("totalTurns").asInt(turns.size()),
-                    resp.path("startIndex").asInt(0),
-                    resp.path("hasMore").asBoolean(false),
-                    nextBefore,
-                    resp.path("externallyActive").asBoolean(false),
-                    blankToNull(resp.path("activeReason").asText(null)),
-                    blankToNull(resp.path("fingerprint").asText(null)),
-                    metadata);
+            return toPeerTranscript(peer, sessionId, source, resp);
         } catch (IllegalArgumentException bad) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
         } catch (IOException io) {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
                     io.getMessage() == null ? "Failed to read peer transcript" : io.getMessage(), io);
         }
+    }
+
+    /**
+     * Live SSE stream tailing a remote peer transcript using O(1) {@code sinceFingerprint} probes
+     * (750 ms cadence while active, 2 s while idle) and pushing updated snapshots immediately.
+     */
+    @GetMapping(value = "/peer-transcript/live", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter livePeerTranscript(
+            @RequestParam String peer,
+            @RequestParam String sessionId,
+            @RequestParam(name = "source", defaultValue = "kompile") String source,
+            @RequestParam(name = "limit", required = false) Integer limit,
+            @RequestParam(name = "sinceFingerprint", required = false) String sinceFingerprint) {
+        requireWorkspace();
+        if (sourcesWebService == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Peer service unavailable");
+        }
+        int effectiveLimit = limit == null || limit <= 0 ? 100 : Math.min(limit, 500);
+        JsonNode initialResp;
+        try {
+            initialResp = sourcesWebService.peerChatRead(peer, sessionId, source, effectiveLimit, null, sinceFingerprint);
+            if (!initialResp.path("ok").asBoolean(false)) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        initialResp.path("error").asText("Unable to read peer transcript"));
+            }
+        } catch (IllegalArgumentException bad) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
+        } catch (IOException io) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                    io.getMessage() == null ? "Failed to read peer transcript" : io.getMessage(), io);
+        }
+
+        boolean initialUnchanged = initialResp.path("unchanged").asBoolean(false);
+        PeerTranscript initialSnapshot = initialUnchanged ? null : toPeerTranscript(peer, sessionId, source, initialResp);
+        String initialFp = blankToNull(initialResp.path("fingerprint").asText(null));
+        boolean initialActive = initialResp.path("externallyActive").asBoolean(false)
+                || (initialSnapshot != null && !initialSnapshot.turns().isEmpty()
+                    && initialSnapshot.turns().get(initialSnapshot.turns().size() - 1).streaming());
+        String initialReason = blankToNull(initialResp.path("activeReason").asText(null));
+
+        SseEmitter emitter = new SseEmitter(0L);
+        AtomicBoolean closed = new AtomicBoolean(false);
+        emitter.onCompletion(() -> closed.set(true));
+        emitter.onTimeout(() -> closed.set(true));
+        emitter.onError(err -> closed.set(true));
+
+        try {
+            liveStreamExecutor.execute(() -> streamLivePeerTranscript(
+                    emitter, closed, peer, sessionId, source, effectiveLimit,
+                    initialSnapshot, initialFp, initialActive, initialReason));
+        } catch (RejectedExecutionException saturated) {
+            try {
+                if (initialSnapshot != null) {
+                    emitter.send(SseEmitter.event().name("snapshot").data(initialSnapshot));
+                }
+                emitter.complete();
+            } catch (IOException ignored) {
+                emitter.completeWithError(ignored);
+            }
+        }
+        return emitter;
+    }
+
+    private void streamLivePeerTranscript(SseEmitter emitter,
+                                          AtomicBoolean closed,
+                                          String peer,
+                                          String sessionId,
+                                          String source,
+                                          int limit,
+                                          PeerTranscript initialSnapshot,
+                                          String initialFingerprint,
+                                          boolean initialActive,
+                                          String initialReason) {
+        try {
+            if (initialSnapshot != null) {
+                emitter.send(SseEmitter.event().name("snapshot").data(initialSnapshot));
+            }
+            String lastFingerprint = initialFingerprint;
+            boolean lastActive = initialActive;
+            String lastReason = initialReason;
+            long startedAt = System.currentTimeMillis();
+            long lastHeartbeatAt = startedAt;
+            int consecutiveErrors = 0;
+
+            while (!closed.get() && !Thread.currentThread().isInterrupted()) {
+                long intervalMs = lastActive ? 750L : 2_000L;
+                Thread.sleep(intervalMs);
+                if (closed.get()) break;
+
+                long now = System.currentTimeMillis();
+                if (now - startedAt >= LIVE_MAX_DURATION_MS) {
+                    emitter.send(SseEmitter.event().name("idle")
+                            .data(Map.of("reason", "reconnect", "externallyActive", lastActive)));
+                    break;
+                }
+
+                JsonNode resp;
+                try {
+                    resp = sourcesWebService.peerChatRead(peer, sessionId, source, limit, null, lastFingerprint);
+                    if (resp == null || !resp.path("ok").asBoolean(false)) {
+                        consecutiveErrors++;
+                        if (consecutiveErrors >= 5) {
+                            emitter.send(SseEmitter.event().name("idle")
+                                    .data(Map.of("reason", "error", "externallyActive", lastActive)));
+                            break;
+                        }
+                        continue;
+                    }
+                    consecutiveErrors = 0;
+                } catch (IOException | RuntimeException transientErr) {
+                    consecutiveErrors++;
+                    if (consecutiveErrors >= 5) {
+                        emitter.send(SseEmitter.event().name("idle")
+                                .data(Map.of("reason", "error", "externallyActive", lastActive)));
+                        break;
+                    }
+                    continue;
+                }
+
+                String nextFp = blankToNull(resp.path("fingerprint").asText(null));
+                boolean unchanged = resp.path("unchanged").asBoolean(false);
+                boolean nextActive = resp.path("externallyActive").asBoolean(false);
+                String nextReason = blankToNull(resp.path("activeReason").asText(null));
+
+                if (!unchanged) {
+                    PeerTranscript next = toPeerTranscript(peer, sessionId, source, resp);
+                    boolean tailStreaming = !next.turns().isEmpty()
+                            && next.turns().get(next.turns().size() - 1).streaming();
+                    boolean effectiveActive = next.externallyActive() || tailStreaming;
+                    boolean changed = lastFingerprint == null
+                            || !Objects.equals(nextFp, lastFingerprint)
+                            || effectiveActive != lastActive
+                            || !Objects.equals(nextReason, lastReason);
+                    if (changed) {
+                        emitter.send(SseEmitter.event().name("snapshot").data(next));
+                        lastFingerprint = nextFp;
+                        lastActive = effectiveActive;
+                        lastReason = nextReason;
+                        lastHeartbeatAt = now;
+                    }
+                } else if (nextActive != lastActive || !Objects.equals(nextReason, lastReason)) {
+                    lastActive = nextActive;
+                    lastReason = nextReason;
+                    Map<String, Object> statusPayload = new LinkedHashMap<>();
+                    statusPayload.put("externallyActive", nextActive);
+                    if (nextReason != null) statusPayload.put("activeReason", nextReason);
+                    if (nextFp != null) statusPayload.put("fingerprint", nextFp);
+                    emitter.send(SseEmitter.event().name("status").data(statusPayload));
+                    lastHeartbeatAt = now;
+                }
+
+                if (now - lastHeartbeatAt >= LIVE_HEARTBEAT_INTERVAL_MS) {
+                    emitter.send(SseEmitter.event().name("heartbeat")
+                            .data(Map.of("ts", now, "externallyActive", lastActive)));
+                    lastHeartbeatAt = now;
+                }
+            }
+            if (!closed.get()) {
+                emitter.complete();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            if (!closed.get()) emitter.complete();
+        } catch (IOException | IllegalStateException disconnected) {
+            closed.set(true);
+        } catch (RuntimeException unexpected) {
+            if (!closed.get()) emitter.completeWithError(unexpected);
+        }
+    }
+
+    private PeerTranscript toPeerTranscript(String peer, String sessionId, String source, JsonNode resp) {
+        List<RichTurn> turns = parseRichTurns(resp.path("turns"));
+        JsonNode metaNode = resp.path("metadata");
+        String chatSource = resp.path("source").asText(source);
+        String sourceDisplay = resp.path("sourceDisplayName").asText("kompile".equals(chatSource) ? "Kompile" : chatSource);
+        ChatMetadata metadata = new ChatMetadata(
+                metaNode.path("source").asText(chatSource),
+                metaNode.path("sourceDisplayName").asText(sourceDisplay),
+                null,
+                blankToNull(metaNode.path("provider").asText(null)),
+                blankToNull(metaNode.path("model").asText(null)),
+                blankToNull(metaNode.path("thinkingLevel").asText(null)),
+                blankToNull(metaNode.path("route").asText(null)),
+                blankToNull(metaNode.path("gitBranch").asText(null)));
+        Integer nextBefore = resp.has("nextBefore") && !resp.path("nextBefore").isNull()
+                ? resp.path("nextBefore").asInt()
+                : null;
+        return new PeerTranscript(
+                resp.path("peer").asText(peer),
+                chatSource,
+                sourceDisplay,
+                resp.path("title").asText(sessionId),
+                blankToNull(resp.path("workingDirectory").asText(null)),
+                blankToNull(resp.path("projectName").asText(null)),
+                resp.path("sessionId").asText(sessionId),
+                turns,
+                resp.path("totalTurns").asInt(turns.size()),
+                resp.path("startIndex").asInt(0),
+                resp.path("hasMore").asBoolean(false),
+                nextBefore,
+                resp.path("externallyActive").asBoolean(false),
+                blankToNull(resp.path("activeReason").asText(null)),
+                blankToNull(resp.path("fingerprint").asText(null)),
+                metadata);
     }
 
     /** Pulls a peer chat over mTLS into a resumable local Kompile chat registered under a local workspace project. */
@@ -1718,6 +1897,197 @@ public class ChatWorkspaceController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, errors.get(0).error());
         }
         return new ResumeResponse(List.copyOf(resumed), List.copyOf(errors));
+    }
+
+    /**
+     * Resolves and opens a chat by ID across already-registered workspace projects, local Kompile
+     * transcripts, and local native vendor CLI stores (when {@code source} is omitted or explicit).
+     * Enables direct bookmarkable / shareable {@code /#/chat/<chatId>} URLs without requiring a
+     * {@code workingDirectory} or {@code source} query parameter.
+     */
+    @PostMapping("/open")
+    public ResumedChat openById(@RequestBody OpenByIdRequest request) {
+        requireWorkspace();
+        String sid = request == null || request.sessionId() == null ? "" : request.sessionId().trim();
+        if (sid.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chat ID is required");
+        }
+        if (sid.startsWith("subagent-")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Select a top-level chat session");
+        }
+        String src = request.source() == null || request.source().isBlank()
+                ? "" : request.source().trim().toLowerCase(Locale.ROOT);
+
+        // 1. Fast path: already registered in one of the connected workspace projects.
+        if (src.isEmpty() || "kompile".equals(src)) {
+            try {
+                for (var project : store.read().projects()) {
+                    for (var chat : project.chats()) {
+                        if (sid.equals(chat.id()) || (chat.nativeSessionId() != null && sid.equals(chat.nativeSessionId()))) {
+                            WorkspaceProject wp = WorkspaceProject.of(project, project.chats(), true);
+                            String resolvedSource = chat.nativeSource() != null && !chat.nativeSource().isBlank()
+                                    ? chat.nativeSource() : "kompile";
+                            return new ResumedChat(wp, chat, resolvedSource, sid);
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+                // Fall through to transcript & native lookup.
+            }
+        }
+
+        // 2. Explicit native vendor source.
+        if (!src.isEmpty() && !"kompile".equals(src)) {
+            if (!NATIVE_FRAMEWORKS.containsKey(src)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported chat source: " + src);
+            }
+            try {
+                NativeSelection selected = openNative(new NativeRequest(
+                        src, sid, request.workingDirectory(), request.projectId()));
+                WorkspaceProject wp = WorkspaceProject.of(selected.project(), selected.project().chats(), true);
+                return new ResumedChat(wp, selected.chat(), src, sid);
+            } catch (ResponseStatusException rse) {
+                throw rse;
+            } catch (IllegalArgumentException invalid) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        invalid.getMessage() != null ? invalid.getMessage() : "Chat session not found: " + sid);
+            }
+        }
+
+        // 3. Local Kompile transcript (auto-resolves workingDirectory from transcript or live registry).
+        try {
+            return resumeKompileSession(
+                    new ResumeTarget("kompile", sid, request.projectId(), request.workingDirectory()), sid);
+        } catch (IOException | IllegalArgumentException kompileMiss) {
+            if ("kompile".equals(src)) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND,
+                        kompileMiss.getMessage() != null ? kompileMiss.getMessage() : "Chat session not found: " + sid);
+            }
+        }
+
+        // 4. Auto-detect local native vendor CLI session when source was not specified in the URL.
+        Path fallbackDir = resolveNativeFallbackDirectory(new NativeRequest(
+                null, sid, request.workingDirectory(), request.projectId()));
+        for (ChatSourceAdapter adapter : sources.all()) {
+            if (!NATIVE_FRAMEWORKS.containsKey(adapter.id())) continue;
+            boolean matched = findCachedNativeSession(adapter.id(), sid, fallbackDir).isPresent()
+                    || probeDirectNativeSession(adapter, sid, fallbackDir).isPresent();
+            if (!matched) {
+                try {
+                    matched = adapter.list().stream()
+                            .anyMatch(s -> sid.equals(s.sessionId()) && !s.sessionId().startsWith("subagent-"));
+                } catch (IOException ignored) {
+                    matched = false;
+                }
+            }
+            if (matched) {
+                try {
+                    NativeSelection selected = openNative(new NativeRequest(
+                            adapter.id(), sid, request.workingDirectory(), request.projectId()));
+                    WorkspaceProject wp = WorkspaceProject.of(selected.project(), selected.project().chats(), true);
+                    return new ResumedChat(wp, selected.chat(), adapter.id(), sid);
+                } catch (Exception ignored) {
+                    // Continue scanning remaining adapters.
+                }
+            }
+        }
+
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Chat session not found: " + sid);
+    }
+
+    /**
+     * Creates an explicit, frozen read-only public share snapshot for a local or peer chat.
+     * The snapshot uses an unguessable {@code shr_...} token and omits host filesystem paths.
+     */
+    @PostMapping("/shares")
+    public CreateShareResponse createShare(@RequestBody CreateShareRequest request) {
+        requireWorkspace();
+        String sid = request == null || request.sessionId() == null ? "" : request.sessionId().trim();
+        if (sid.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Chat ID is required");
+        }
+        String peer = request.peer() == null ? "" : request.peer().trim();
+        String requestedSource = request.source() == null ? "" : request.source().trim().toLowerCase(Locale.ROOT);
+        String explicitTitle = request.title() == null ? "" : request.title().trim();
+
+        String title;
+        String source;
+        String sourceDisplayName;
+        String model = null;
+        List<RichTurn> turns;
+
+        if (!peer.isEmpty() && !"local".equalsIgnoreCase(peer)) {
+            PeerTranscript pt = peerTranscript(peer, sid, requestedSource.isEmpty() ? "kompile" : requestedSource, 500, null);
+            title = !explicitTitle.isEmpty() ? explicitTitle : pt.title();
+            source = pt.source();
+            sourceDisplayName = pt.sourceDisplayName();
+            model = pt.metadata() != null ? pt.metadata().model() : null;
+            turns = pt.turns();
+        } else {
+            ResumedChat opened = openById(new OpenByIdRequest(
+                    sid,
+                    requestedSource.isEmpty() ? null : requestedSource,
+                    request.workingDirectory(),
+                    null));
+            RichTranscript rt = richTranscript(opened.project().workingDirectory(), opened.chat().id(), 500, null);
+            title = !explicitTitle.isEmpty() ? explicitTitle
+                    : (opened.chat().name() != null && !opened.chat().name().isBlank() ? opened.chat().name() : opened.chat().id());
+            source = rt.metadata() != null && rt.metadata().source() != null ? rt.metadata().source() : opened.source();
+            sourceDisplayName = rt.metadata() != null && rt.metadata().sourceDisplayName() != null
+                    ? rt.metadata().sourceDisplayName()
+                    : ("kompile".equalsIgnoreCase(source) ? "Kompile" : source);
+            model = rt.metadata() != null && rt.metadata().model() != null
+                    ? rt.metadata().model()
+                    : opened.chat().model();
+            turns = rt.turns();
+        }
+
+        try {
+            SharedChatStore.SharedChatSnapshot snapshot = sharedChatStore().create(
+                    title, source, sourceDisplayName, model, turns);
+            return new CreateShareResponse(
+                    snapshot.shareId(),
+                    "/#/share/" + snapshot.shareId(),
+                    "/share/" + snapshot.shareId(),
+                    snapshot.title(),
+                    snapshot.createdAt(),
+                    snapshot.turnCount());
+        } catch (IOException ioe) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Failed to save shared chat snapshot", ioe);
+        }
+    }
+
+    /** Public read-only fetch of a shared chat snapshot by its share token. */
+    @GetMapping("/shares/{shareId}")
+    public SharedChatStore.SharedChatSnapshot getShare(@PathVariable String shareId) {
+        try {
+            return sharedChatStore().read(shareId)
+                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Shared chat not found"));
+        } catch (IOException ioe) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Failed to read shared chat snapshot", ioe);
+        }
+    }
+
+    /** Revokes (deletes) an existing public share snapshot. */
+    @DeleteMapping("/shares/{shareId}")
+    public Map<String, Object> deleteShare(@PathVariable String shareId) {
+        requireWorkspace();
+        try {
+            boolean deleted = sharedChatStore().delete(shareId);
+            if (!deleted) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Shared chat not found");
+            }
+            return Map.of("revoked", true, "shareId", shareId);
+        } catch (IOException ioe) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Failed to revoke shared chat snapshot", ioe);
+        }
+    }
+
+    private SharedChatStore sharedChatStore() {
+        return new SharedChatStore(kompileHome.resolve("shared-chats"));
     }
 
     private static int normalizeResumableLimit(Integer limit) {

@@ -50,6 +50,7 @@ public final class PeerCommand implements Callable<Integer> {
     @Option(names = "--query", description = "For search/chats: search query") String query;
     @Option(names = "--source", description = "For chats/chat-read/chat-resume: chat source (kompile, claude-code, codex, ...)") String chatSource;
     @Option(names = "--before", description = "For chat-read: return turns before this 0-based index") Integer before;
+    @Option(names = "--since-fingerprint", description = "For chat-read: return unchanged=true when the remote fingerprint matches") String sinceFingerprint;
     @Option(names = "--no-native", description = "For chats: list Kompile chats only (exclude 3rd-party harness chats)") boolean noNative;
     @Option(names = "--force-new", description = "For chat-resume: create a fresh local chat copy instead of reusing an existing continuation") boolean forceNew;
     @Option(names = "--no-local", description = "For search: skip local search and query peer(s) only") boolean noLocal;
@@ -251,6 +252,21 @@ public final class PeerCommand implements Callable<Integer> {
         if (components != null) { var array = args.putArray("components"); components.forEach(array::add); }
         if (searchComponents != null) { var array = args.putArray("searchComponents"); searchComponents.forEach(array::add); }
         if (artifacts != null) { var array = args.putArray("artifacts"); artifacts.forEach(array::add); }
+        if (List.of("chat-read", "chat_read").contains(action)
+                && sinceFingerprint != null && !sinceFingerprint.isBlank()
+                && effectivePeer != null) {
+            String effectiveChatSession = (session != null && !session.isBlank()) ? session : logTarget;
+            var result = PeerChatClient.readPeerChat(
+                    profile,
+                    effectivePeer,
+                    effectiveChatSession,
+                    chatSource,
+                    limit == null ? 100 : limit,
+                    before,
+                    sinceFingerprint);
+            System.out.println(result.toPrettyString());
+            return result.path("ok").asBoolean(false) ? 0 : 3;
+        }
         String coordSession = session == null ? "peer-cli" : session;
         var coordinator = "listen".equals(action)
                 ? new CoordinationStateManager(wd, coordSession, SyncProtocol.mapper())

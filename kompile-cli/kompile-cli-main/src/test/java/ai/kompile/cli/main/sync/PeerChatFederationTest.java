@@ -349,4 +349,57 @@ class PeerChatFederationTest {
             try { serviceB.execute(args("stop").put("confirmed", true)); } catch (Exception ignored) { }
         }
     }
+
+    @Test
+    void chatReadShortCircuitsWhenSinceFingerprintMatchesAndReturnsNewTurnsOnUpdate() throws Exception {
+        Path home = Files.createDirectories(temp.resolve("fp-home"));
+        Path convDir = Files.createDirectories(home.resolve("conversations"));
+        Path work = Files.createDirectories(temp.resolve("fp-work"));
+
+        Files.writeString(
+                convDir.resolve("live-fp-session.txt"),
+                "CWD: " + work.toAbsolutePath().normalize() + "\n"
+                        + "[title] Live tail test\n"
+                        + "> First prompt\n\n"
+                        + "< Initial reply\n",
+                StandardCharsets.UTF_8);
+
+        PeerChatHandler handler = new PeerChatHandler(home, true, List.of());
+        ObjectNode first = handler.handle(SyncProtocol.request(1, PeerChatHandler.OP_CHAT_READ)
+                .put("sessionId", "live-fp-session")
+                .put("source", "kompile")
+                .put("limit", 100));
+        assertTrue(first.path("ok").asBoolean(), first.toPrettyString());
+        assertFalse(first.path("unchanged").asBoolean(false));
+        assertEquals(2, first.path("totalTurns").asInt());
+        String fp1 = first.path("fingerprint").asText();
+        assertFalse(fp1.isBlank(), "Expected non-blank fingerprint on first read");
+
+        // Repeat with matching sinceFingerprint -> O(1) unchanged response without turns array.
+        ObjectNode unchanged = handler.handle(SyncProtocol.request(2, PeerChatHandler.OP_CHAT_READ)
+                .put("sessionId", "live-fp-session")
+                .put("source", "kompile")
+                .put("limit", 100)
+                .put("sinceFingerprint", fp1));
+        assertTrue(unchanged.path("ok").asBoolean(), unchanged.toPrettyString());
+        assertTrue(unchanged.path("unchanged").asBoolean(false));
+        assertEquals(fp1, unchanged.path("fingerprint").asText());
+        assertFalse(unchanged.has("turns"));
+
+        // Append a live event -> fingerprint changes -> returns updated streaming turn!
+        ai.kompile.cli.common.chat.sources.CliLiveEventLog.turnStart(convDir, "live-fp-session", "Second prompt");
+        ai.kompile.cli.common.chat.sources.CliLiveEventLog.chunk(convDir, "live-fp-session", "Streaming chunk");
+        ObjectNode updated = handler.handle(SyncProtocol.request(3, PeerChatHandler.OP_CHAT_READ)
+                .put("sessionId", "live-fp-session")
+                .put("source", "kompile")
+                .put("limit", 100)
+                .put("sinceFingerprint", fp1));
+        assertTrue(updated.path("ok").asBoolean(), updated.toPrettyString());
+        assertFalse(updated.path("unchanged").asBoolean(false));
+        assertTrue(updated.path("externallyActive").asBoolean(false));
+        assertNotEquals(fp1, updated.path("fingerprint").asText());
+        assertEquals(4, updated.path("totalTurns").asInt());
+        assertEquals("Streaming chunk", updated.path("turns").get(3).path("content").asText());
+        assertTrue(updated.path("turns").get(3).path("streaming").asBoolean(false));
+    }
 }

@@ -1041,16 +1041,20 @@ class HarnessViewModel @JvmOverloads constructor(
         source: String = "",
         limit: Int = _peerChatsLimit.value.coerceAtLeast(100),
         quiet: Boolean = false,
+        silent: Boolean = false,
     ) {
         val target = peerName.trim().ifBlank { "all" }
         val trimmedQuery = query.trim()
         val safeLimit = limit.coerceIn(20, 200)
+        if (silent && _peerChatsLoading.value) return
         _peerChatsFilterPeer.value = target
         _peerChatsQuery.value = trimmedQuery
         _peerChatsLimit.value = safeLimit
         viewModelScope.launch {
-            _peerChatsLoading.value = true
-            if (!quiet) _errorBanner.value = null
+            if (!silent) {
+                _peerChatsLoading.value = true
+                if (!quiet) _errorBanner.value = null
+            }
             runCatching {
                 val payload = json(
                     "action" to "chats",
@@ -1060,19 +1064,28 @@ class HarnessViewModel @JvmOverloads constructor(
                     "includeNative" to true,
                     "limit" to safeLimit,
                 )
-                val parsed = HarnessJsonParser.parsePeerChats(gateway.callJson("peer.execute", payload))
-                _peerChats.value = parsed.chats
+                val raw = withContext(Dispatchers.IO) { gateway.callJson("peer.execute", payload) }
+                val parsed = HarnessJsonParser.parsePeerChats(raw)
+                if (parsed.chats != _peerChats.value) {
+                    _peerChats.value = parsed.chats
+                }
                 _peerChatsTotal.value = parsed.total.coerceAtLeast(parsed.chats.size)
-                _peerChatsErrors.value = parsed.peerErrors
-                if (!quiet) {
+                if (!silent || parsed.peerErrors.isEmpty()) {
+                    _peerChatsErrors.value = parsed.peerErrors
+                }
+                if (!quiet && !silent) {
                     val scopeLabel = if (target.equals("all", ignoreCase = true)) "all peers" else target
                     _statusBanner.value = "Loaded ${parsed.chats.size} chat${if (parsed.chats.size == 1) "" else "s"} from $scopeLabel"
                 }
             }.onFailure { err ->
-                _peerChatsErrors.value = listOf(err.message ?: "Failed to load peer chats")
-                if (!quiet) _errorBanner.value = err.message
+                if (!silent) {
+                    _peerChatsErrors.value = listOf(err.message ?: "Failed to load peer chats")
+                    if (!quiet) _errorBanner.value = err.message
+                }
             }
-            _peerChatsLoading.value = false
+            if (!silent) {
+                _peerChatsLoading.value = false
+            }
         }
     }
 
@@ -1145,7 +1158,7 @@ class HarnessViewModel @JvmOverloads constructor(
                 val isFast = current.externallyActive ||
                     current.turns.lastOrNull()?.streaming == true ||
                     System.currentTimeMillis() < peerChatFastTailUntilMs
-                delay(if (isFast) 1_500L else 4_000L)
+                delay(if (isFast) 750L else 2_000L)
                 if (!_peerChatLiveTailing.value || _activePeerChat.value == null) break
                 pollActivePeerChatTail()
             }

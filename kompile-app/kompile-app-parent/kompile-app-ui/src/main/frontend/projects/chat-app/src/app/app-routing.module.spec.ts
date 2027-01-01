@@ -19,8 +19,8 @@ import { routes } from './app-routing.module';
 import { productChatRouteGuard } from './components/product-chat/product-chat-context.service';
 
 describeRouteTable('chat-app', routes, {
-  declared: ['/chat', '/single-chat', '/play', '/project', '/insights', '/processes', '/logs', '/sources', '/integrations', '/channels', '/evals', '/models', '/storage', '/settings'],
-  redirects: { '/workspace': '/chat' },
+  declared: ['/chat', '/chat/demo-chat-1', '/share/shr_demo_1', '/single-chat', '/single-chat/demo-chat-1', '/play', '/project', '/insights', '/processes', '/logs', '/sources', '/integrations', '/channels', '/evals', '/models', '/storage', '/settings'],
+  redirects: { '/workspace': '/chat', '/c/demo-chat-1': '/chat/demo-chat-1' },
   fallback: '/chat',
   // Crawl-manager, Contextual Intelligence, and admin surfaces. Chat stays strictly agnostic chat.
   foreign: ['/crawl', '/data', '/developer', '/agents', '/enforcer',

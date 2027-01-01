@@ -1191,4 +1191,169 @@ describe('Chat workspace', () => {
     expect(ws.opened.map(o => o.chat.id)).toContain('resumed-3');
     expect(ws.activeId).toBe('resumed-1');
   });
+
+  it('resolves bare chat IDs via POST /workspace/open, supports Open by ID links, and builds share URLs', () => {
+    const ws = fixture.componentInstance;
+
+    // 1. Bare chat ID not yet loaded calls POST /workspace/open and opens the resolved chat.
+    ws.connectFromQueryParams({ chatId: 'shared-chat-88' });
+    const openReq = http.expectOne(r => r.method === 'POST' && r.url.endsWith('/workspace/open'));
+    expect(openReq.request.body).toEqual({ sessionId: 'shared-chat-88' });
+    openReq.flush({
+      project: {
+        id: 'p9',
+        name: 'nine',
+        workingDirectory: '/projects/nine',
+        chats: [{ id: 'shared-chat-88', name: 'Shared Design Review' }],
+        available: true
+      },
+      chat: { id: 'shared-chat-88', name: 'Shared Design Review' },
+      source: 'kompile',
+      sessionId: 'shared-chat-88'
+    });
+    http.match(r => r.url.includes('/projects/p9/native-folders/'))
+      .forEach(req => req.flush({ source: 'codex', name: 'Codex', chats: [] }));
+    expect(ws.activeId).toBe('shared-chat-88');
+
+    // 2. Unknown bare chat ID surfaces a clear 404 error without corrupting active chat.
+    ws.connectFromQueryParams({ chatId: 'missing-chat-404' });
+    const missingReq = http.expectOne(r => r.method === 'POST' && r.url.endsWith('/workspace/open'));
+    missingReq.flush({ message: 'Not found' }, { status: 404, statusText: 'Not Found' });
+    expect(ws.error).toContain('missing-chat-404');
+
+    // 3. Open-by-ID form accepts kompile:// peer links and web URLs with mode=preview.
+    ws.openChatInput = 'kompile://chat/remote-peer-5?peer=dgx-spark&source=codex&mode=preview';
+    ws.submitOpenChatById();
+    const previewReq = http.expectOne(r => r.url.includes('/workspace/peer-transcript')
+      && r.url.includes('peer=dgx-spark')
+      && r.url.includes('sessionId=remote-peer-5'));
+    previewReq.flush({
+      peer: 'dgx-spark',
+      source: 'codex',
+      sourceDisplayName: 'Codex',
+      title: 'Remote Peer Chat',
+      sessionId: 'remote-peer-5',
+      turns: [],
+      totalTurns: 0,
+      startIndex: 0,
+      hasMore: false
+    });
+    expect(ws.peerPreviewTarget?.sessionId).toBe('remote-peer-5');
+
+    // 4. Share URLs include canonical /#/chat/<id> and optional peer params.
+    expect(ws.buildShareUrl('shared-chat-88')).toContain('/#/chat/shared-chat-88');
+    expect(ws.buildShareUrl('remote-peer-5', { peer: 'dgx-spark', source: 'codex', mode: 'preview' }))
+      .toContain('/#/chat/remote-peer-5?peer=dgx-spark&source=codex&mode=preview');
+  });
+
+  it('creates and revokes a public read-only share snapshot URL for a workspace chat', () => {
+    const ws = fixture.componentInstance;
+    ws.createPublicShare(projects[0], projects[0].chats[0]);
+
+    const createReq = http.expectOne(r => r.method === 'POST' && r.url.endsWith('/workspace/shares'));
+    expect(createReq.request.body).toEqual(jasmine.objectContaining({
+      sessionId: 'c1',
+      workingDirectory: '/projects/one'
+    }));
+    createReq.flush({
+      shareId: 'shr_readonly_42',
+      sharePath: '/#/share/shr_readonly_42',
+      directPath: '/share/shr_readonly_42',
+      title: 'Chat 1',
+      createdAt: '2027-01-01T00:00:00Z',
+      turnCount: 2
+    });
+    expect(ws.lastPublicShare?.shareId).toBe('shr_readonly_42');
+    expect(ws.lastPublicShare?.url).toContain('/share/shr_readonly_42');
+
+    ws.revokePublicShare('shr_readonly_42');
+    const delReq = http.expectOne(r => r.method === 'DELETE' && r.url.endsWith('/workspace/shares/shr_readonly_42'));
+    delReq.flush({ revoked: true, shareId: 'shr_readonly_42' });
+    expect(ws.lastPublicShare).toBeNull();
+  });
+
+  it('tails peer transcript previews over SSE, merges live updates without dropping earlier turns, and pauses on toggle', () => {
+    const ws = fixture.componentInstance;
+    const listeners: Record<string, (ev: MessageEvent) => void> = {};
+    const closeSpy = jasmine.createSpy('close');
+    const createdUrls: string[] = [];
+    const OriginalEventSource = (window as any).EventSource;
+    (window as any).EventSource = class FakeEventSource {
+      onerror: any = null;
+      constructor(url: string) { createdUrls.push(url); }
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) { listeners[type] = cb; }
+      close() { closeSpy(); }
+    };
+    try {
+      ws.browsePeerChat({
+        peer: 'spark',
+        sessionId: 'live-peer-1',
+        source: 'agy',
+        sourceDisplayName: 'Antigravity',
+        title: 'Live Peer Session',
+        messageCount: 2,
+        lastModifiedMillis: Date.now(),
+        liveActive: true,
+        activeReason: 'Antigravity working'
+      });
+      const req = http.expectOne(r => r.url.includes('/workspace/peer-transcript') && r.url.includes('sessionId=live-peer-1'));
+      req.flush({
+        peer: 'spark',
+        source: 'agy',
+        sourceDisplayName: 'Antigravity',
+        title: 'Live Peer Session',
+        sessionId: 'live-peer-1',
+        turns: [{ role: 'user', content: 'Turn 1' }, { role: 'assistant', content: 'Initial', streaming: true }],
+        totalTurns: 2,
+        startIndex: 0,
+        hasMore: false,
+        externallyActive: true,
+        activeReason: 'Antigravity working',
+        fingerprint: 'fp-1'
+      });
+      fixture.detectChanges();
+
+      expect(createdUrls.length).toBe(1);
+      expect(createdUrls[0]).toContain('/workspace/peer-transcript/live');
+      expect(createdUrls[0]).toContain('sinceFingerprint=fp-1');
+      expect(ws.peerPreviewLiveLabel()).toContain('Antigravity working');
+
+      // Deliver live SSE snapshot update.
+      listeners['snapshot']({
+        data: JSON.stringify({
+          peer: 'spark',
+          source: 'agy',
+          sourceDisplayName: 'Antigravity',
+          title: 'Live Peer Session',
+          sessionId: 'live-peer-1',
+          turns: [{ role: 'user', content: 'Turn 1' }, { role: 'assistant', content: 'Updated live!', streaming: false }],
+          totalTurns: 2,
+          startIndex: 0,
+          hasMore: false,
+          externallyActive: false,
+          fingerprint: 'fp-2'
+        })
+      } as MessageEvent);
+      fixture.detectChanges();
+
+      expect(ws.peerPreview!.turns[1].content).toBe('Updated live!');
+      expect(ws.peerPreview!.fingerprint).toBe('fp-2');
+
+      // Pause live tailing closes EventSource.
+      ws.togglePeerPreviewLiveTailing();
+      expect(ws.peerPreviewLiveTailing).toBeFalse();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(ws.peerPreviewLiveLabel()).toBe('Tail off');
+
+      // Resume live tailing reattaches with latest fingerprint.
+      ws.togglePeerPreviewLiveTailing();
+      expect(createdUrls.length).toBe(2);
+      expect(createdUrls[1]).toContain('sinceFingerprint=fp-2');
+
+      ws.closePeerPreview();
+      expect(closeSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      (window as any).EventSource = OriginalEventSource;
+    }
+  });
 });

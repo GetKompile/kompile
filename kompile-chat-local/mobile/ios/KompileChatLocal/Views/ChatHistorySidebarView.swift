@@ -460,6 +460,18 @@ struct ChatHistorySidebarView: View {
                 autoExpandConnectedPeerIfNeeded()
             }
         }
+        .task(id: isPresented) {
+            guard isPresented else { return }
+            while !Task.isCancelled && isPresented {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                if Task.isCancelled || !isPresented || harnessVm.peers.isEmpty { break }
+                await harnessVm.refreshPeerChats(
+                    peerName: "all",
+                    query: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines),
+                    silent: true
+                )
+            }
+        }
         .onChange(of: harnessVm.peerChats.count) { _ in
             autoExpandConnectedPeerIfNeeded()
         }

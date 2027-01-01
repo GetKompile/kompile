@@ -16,7 +16,7 @@
 
 import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { MatSnackBar } from '@angular/material/snack-bar';
-import { Router } from '@angular/router';
+import { NavigationEnd, Router } from '@angular/router';
 import { firstValueFrom, Subscription } from 'rxjs';
 import { ShellNavItem } from '@shared/components/app-shell/app-shell.component';
 import { ConfigService } from '@shared/services/config.service';
@@ -36,10 +36,10 @@ import { ProductChatContextService, productAllowsRoute } from './components/prod
   template: `
     <p *ngIf="checkingProduct" role="status">Checking chat host…</p>
     <p *ngIf="productError" role="alert">{{ productError }}</p>
-    <div *ngIf="!checkingProduct && (productMode || embedMode) && !productError" class="embed-chat-root">
+    <div *ngIf="!checkingProduct && (productMode || embedMode || publicShareMode) && !productError" class="embed-chat-root">
       <router-outlet></router-outlet>
     </div>
-    <app-shell *ngIf="!checkingProduct && !productMode && !embedMode && !productError"
+    <app-shell *ngIf="!checkingProduct && !productMode && !embedMode && !publicShareMode && !productError"
       persona="chat"
       [navItems]="visibleNavItems"
       [legacyKeyMap]="legacyKeyMap"
@@ -62,6 +62,7 @@ export class AppComponent implements OnInit, OnDestroy {
   checkingProduct = true;
   productMode = false;
   embedMode = AppComponent.detectEmbedMode();
+  publicShareMode = AppComponent.detectPublicShareRoute();
   productError = '';
   harnessMode = false;
   contextualIntelligenceInstalled = false;
@@ -74,6 +75,7 @@ export class AppComponent implements OnInit, OnDestroy {
   launchingCodingTools = false;
   launchingKourier = false;
   private configSub?: Subscription;
+  private routerSub?: Subscription;
   constructor(
     private readonly product: ProductChatContextService,
     private readonly router: Router,
@@ -95,6 +97,14 @@ export class AppComponent implements OnInit, OnDestroy {
 
   async ngOnInit(): Promise<void> {
     this.embedMode = AppComponent.detectEmbedMode();
+    this.publicShareMode = AppComponent.detectPublicShareRoute(this.router?.url);
+    if (this.router?.events) {
+      this.routerSub = this.router.events.subscribe(evt => {
+        if (evt instanceof NavigationEnd) {
+          this.publicShareMode = AppComponent.detectPublicShareRoute(evt.urlAfterRedirects || evt.url);
+        }
+      });
+    }
     AppComponent.applyInitialEmbedTheme();
     const applyConfig = (cfg: {
       mode?: string;
@@ -156,6 +166,19 @@ export class AppComponent implements OnInit, OnDestroy {
   }
   ngOnDestroy(): void {
     this.configSub?.unsubscribe();
+    this.routerSub?.unsubscribe();
+  }
+
+  private static detectPublicShareRoute(routerUrl?: string): boolean {
+    if (routerUrl && /^\/share\//i.test(routerUrl)) {
+      return true;
+    }
+    if (typeof window === 'undefined' || !window.location) {
+      return false;
+    }
+    const hash = (window.location.hash || '').replace(/^#/, '');
+    const path = window.location.pathname || '';
+    return /^\/share\//i.test(hash) || /^\/share\//i.test(path);
   }
 
   readonly navItems: ShellNavItem[] = [

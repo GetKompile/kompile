@@ -33,33 +33,7 @@ public final class WebHarnessUrlBuilder {
             String sessionId,
             Path workingDir,
             String title) {
-        String explicitBaseUrl = firstNonBlank(
-                System.getenv("KOMPILE_KOURIER_WEB_URL"),
-                System.getenv("KOMPILE_PUBLIC_WEB_URL"));
-        String origin;
-        if (explicitBaseUrl != null && (explicitBaseUrl.startsWith("http://") || explicitBaseUrl.startsWith("https://"))) {
-            origin = explicitBaseUrl.replaceAll("/+$", "");
-        } else {
-            String host = resolveRoutableWebHost(kompileHome, peerHost);
-            int port = 8081;
-            try {
-                if (kompileHome != null) {
-                    List<InstanceInfo> live = InstanceRegistry.listLive(kompileHome);
-                    for (InstanceInfo info : live) {
-                        if (info == null) continue;
-                        String type = info.getType() == null ? "" : info.getType().toLowerCase(Locale.ROOT);
-                        if (("chat".equals(type) || type.contains("chat-harness")) && info.getPort() > 0) {
-                            port = info.getPort();
-                            break;
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-            // Primary :8081 serves plain HTTP directly with zero TLS cert mismatches on LAN/Tailscale hosts.
-            String formattedHost = (host.contains(":") && !host.startsWith("[")) ? "[" + host + "]" : host;
-            origin = "http://" + formattedHost + ':' + port;
-        }
+        String origin = resolveWebOrigin(kompileHome, peerHost);
         StringBuilder sb = new StringBuilder();
         sb.append(origin)
                 .append("/#/chat?autoConnect=1&peer=local&source=kompile&sessionId=")
@@ -71,6 +45,91 @@ public final class WebHarnessUrlBuilder {
             sb.append("&title=").append(urlEncode(title));
         }
         return sb.toString();
+    }
+
+    /**
+     * Builds a canonical, shareable chat-ID web harness URL:
+     * {@code http://<host>:<port>/#/chat/<chatId>[?peer=<peer>&source=<source>]}.
+     */
+    public static String buildChatByIdUrl(
+            Path kompileHome,
+            String peerHost,
+            String chatId,
+            String peer,
+            String source) {
+        String origin = resolveWebOrigin(kompileHome, peerHost);
+        String cleanId = chatId == null ? "" : chatId.trim();
+        StringBuilder sb = new StringBuilder();
+        sb.append(origin).append("/#/chat/").append(urlEncodePathSegment(cleanId));
+        appendPeerQuery(sb, peer, source);
+        return sb.toString();
+    }
+
+    /**
+     * Builds a canonical public read-only share URL for a chat snapshot:
+     * {@code http://<host>:<port>/share/<shareId>}.
+     */
+    public static String buildPublicShareUrl(Path kompileHome, String peerHost, String shareId) {
+        String origin = resolveWebOrigin(kompileHome, peerHost);
+        String cleanId = shareId == null ? "" : shareId.trim();
+        return origin + "/share/" + urlEncodePathSegment(cleanId);
+    }
+
+    /**
+     * Builds a canonical native mobile/desktop deep link for a chat ID:
+     * {@code kompile://chat/<chatId>[?peer=<peer>&source=<source>]}.
+     */
+    public static String buildMobileDeepLink(String chatId, String peer, String source) {
+        String cleanId = chatId == null ? "" : chatId.trim();
+        StringBuilder sb = new StringBuilder();
+        sb.append("kompile://chat/").append(urlEncodePathSegment(cleanId));
+        appendPeerQuery(sb, peer, source);
+        return sb.toString();
+    }
+
+    private static void appendPeerQuery(StringBuilder sb, String peer, String source) {
+        String cleanPeer = blankToNull(peer);
+        String cleanSource = blankToNull(source);
+        boolean hasQuery = false;
+        if (cleanPeer != null && !"local".equalsIgnoreCase(cleanPeer)) {
+            sb.append("?peer=").append(urlEncode(cleanPeer));
+            hasQuery = true;
+        }
+        if (cleanSource != null && !"kompile".equalsIgnoreCase(cleanSource)) {
+            sb.append(hasQuery ? "&source=" : "?source=").append(urlEncode(cleanSource));
+        }
+    }
+
+    private static String resolveWebOrigin(Path kompileHome, String peerHost) {
+        String explicitBaseUrl = firstNonBlank(
+                System.getenv("KOMPILE_KOURIER_WEB_URL"),
+                System.getenv("KOMPILE_PUBLIC_WEB_URL"));
+        if (explicitBaseUrl != null && (explicitBaseUrl.startsWith("http://") || explicitBaseUrl.startsWith("https://"))) {
+            return explicitBaseUrl.replaceAll("/+$", "");
+        }
+        String host = resolveRoutableWebHost(kompileHome, peerHost);
+        int port = 8081;
+        try {
+            if (kompileHome != null) {
+                List<InstanceInfo> live = InstanceRegistry.listLive(kompileHome);
+                for (InstanceInfo info : live) {
+                    if (info == null) continue;
+                    String type = info.getType() == null ? "" : info.getType().toLowerCase(Locale.ROOT);
+                    if (("chat".equals(type) || type.contains("chat-harness")) && info.getPort() > 0) {
+                        port = info.getPort();
+                        break;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        // Primary :8081 serves plain HTTP directly with zero TLS cert mismatches on LAN/Tailscale hosts.
+        String formattedHost = (host.contains(":") && !host.startsWith("[")) ? "[" + host + "]" : host;
+        return "http://" + formattedHost + ':' + port;
+    }
+
+    private static String urlEncodePathSegment(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     /**

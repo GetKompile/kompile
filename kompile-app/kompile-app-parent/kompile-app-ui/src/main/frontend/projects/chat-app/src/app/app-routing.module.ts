@@ -21,6 +21,7 @@ import { UnifiedChatComponent } from './components/unified-chat/unified-chat.com
 import { ProductChatPageComponent } from './components/product-chat/product-chat-page.component';
 import { productChatRouteGuard } from './components/product-chat/product-chat-context.service';
 import { ChatWorkspaceComponent } from './components/chat-workspace/chat-workspace.component';
+import { SharedChatViewComponent } from './components/shared-chat-view/shared-chat-view.component';
 import { ProjectPageComponent } from './components/project-page/project-page.component';
 import { ChatSettingsComponent } from './components/settings/chat-settings.component';
 import { InsightsPageComponent } from './components/insights-page/insights-page.component';
@@ -47,10 +48,14 @@ export const routes: Routes = [
   { path: '', redirectTo: 'chat', pathMatch: 'full' },
 
   // ── Primary nav tabs ────────────────────────────────────────────────────
-  { path: 'chat',        component: ChatWorkspaceComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat' },
-  { path: 'play',        component: ProductChatPageComponent, canActivate: [productChatRouteGuard], title: 'Elthoria Play' },
-  { path: 'workspace',   redirectTo: 'chat', pathMatch: 'full' },
-  { path: 'single-chat', component: UnifiedChatComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Single chat' },
+  { path: 'chat',              component: ChatWorkspaceComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat' },
+  { path: 'chat/:chatId',      component: ChatWorkspaceComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat' },
+  { path: 'c/:chatId',         redirectTo: 'chat/:chatId', pathMatch: 'full' },
+  { path: 'share/:shareId',    component: SharedChatViewComponent, canActivate: [productChatRouteGuard], title: 'Shared Chat — Kompile' },
+  { path: 'play',              component: ProductChatPageComponent, canActivate: [productChatRouteGuard], title: 'Elthoria Play' },
+  { path: 'workspace',         redirectTo: 'chat', pathMatch: 'full' },
+  { path: 'single-chat',       component: UnifiedChatComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Single chat' },
+  { path: 'single-chat/:chatId', component: UnifiedChatComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Single chat' },
   { path: 'project',     component: ProjectPageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Project' },
   { path: 'insights',    component: InsightsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Insights' },
   { path: 'processes',   component: ProcessesPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Processes & Subagents' },

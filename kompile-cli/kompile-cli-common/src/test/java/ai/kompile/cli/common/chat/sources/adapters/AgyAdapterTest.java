@@ -461,4 +461,47 @@ class AgyAdapterTest {
         assertEquals("Desktop full transcript prompt", turns.get(0).content());
         assertEquals("Desktop reply", turns.get(1).content());
     }
+
+    @Test
+    void prefersNewerTranscriptFullAndDetectsActiveInFlightTurn() throws Exception {
+        String sessionId = "live-agy-session-01";
+        Path logs = Files.createDirectories(
+                tempDir.resolve("brain").resolve(sessionId).resolve(".system_generated").resolve("logs"));
+        Path older = logs.resolve("transcript.jsonl");
+        Files.writeString(older,
+                "{\"type\":\"USER_INPUT\",\"content\":\"Old prompt\",\"created_at\":\"2027-01-01T00:00:00Z\"}\n",
+                StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(older, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 60_000L));
+
+        Path full = logs.resolve("transcript_full.jsonl");
+        Files.writeString(full,
+                "{\"type\":\"USER_INPUT\",\"content\":\"Investigate live tailing\",\"created_at\":\"2027-01-01T00:01:00Z\"}\n"
+                        + "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"grep\"}],\"created_at\":\"2027-01-01T00:01:02Z\"}\n",
+                StandardCharsets.UTF_8);
+
+        AgyAdapter adapter = adapter();
+        var liveBefore = adapter.sessionLiveState(sessionId).orElseThrow();
+        assertTrue(liveBefore.active(), "Unanswered tool call in recent transcript_full.jsonl must mark session active");
+        assertEquals("Antigravity working", liveBefore.activeReason());
+
+        List<RichTurn> turnsBefore = adapter.readRichTurns(sessionId);
+        assertEquals(2, turnsBefore.size());
+        assertEquals("Investigate live tailing", turnsBefore.get(0).content());
+        assertTrue(turnsBefore.get(1).streaming());
+
+        // Complete the tool call and emit the final response.
+        Files.writeString(full,
+                "{\"type\":\"USER_INPUT\",\"content\":\"Investigate live tailing\",\"created_at\":\"2027-01-01T00:01:00Z\"}\n"
+                        + "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"grep\"}],\"created_at\":\"2027-01-01T00:01:02Z\"}\n"
+                        + "{\"type\":\"TOOL_RESULT\",\"call_id\":\"c1\",\"output\":\"ok\",\"created_at\":\"2027-01-01T00:01:03Z\"}\n"
+                        + "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"All fixed!\",\"created_at\":\"2027-01-01T00:01:05Z\"}\n",
+                StandardCharsets.UTF_8);
+
+        var liveAfter = adapter.sessionLiveState(sessionId).orElseThrow();
+        assertFalse(liveAfter.active(), "Completed final PLANNER_RESPONSE without open tool calls must clear active");
+        List<RichTurn> turnsAfter = adapter.readRichTurns(sessionId);
+        assertEquals(2, turnsAfter.size());
+        assertEquals("All fixed!", turnsAfter.get(1).content());
+        assertFalse(turnsAfter.get(1).streaming());
+    }
 }

@@ -595,6 +595,7 @@ fun ChatScreen(
                         canLoadMorePeerChats = harnessPeerChats.size < harnessPeerChatsTotal && harnessPeerChatsLimit < 200,
                         peerChatsLoading = harnessPeerChatsLoading,
                         peerChatsErrors = harnessPeerChatsErrors,
+                        isVisible = drawerState.isOpen,
                         onNewChat = {
                             harnessVm.newSession()
                             scope.launch { drawerState.close() }
@@ -634,6 +635,11 @@ fun ChatScreen(
                         onLoadMorePeerChats = {
                             if (harnessPeers.isNotEmpty()) {
                                 harnessVm.loadMorePeerChats()
+                            }
+                        },
+                        onSilentRefreshPeerChats = { query ->
+                            if (harnessPeers.isNotEmpty()) {
+                                harnessVm.loadPeerChats(peerName = "all", query = query, quiet = true, silent = true)
                             }
                         },
                         onRefreshAll = { peerFilter, query ->

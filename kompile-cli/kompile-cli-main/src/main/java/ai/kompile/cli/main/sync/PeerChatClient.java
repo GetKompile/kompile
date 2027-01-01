@@ -194,6 +194,21 @@ public final class PeerChatClient {
                                           String source,
                                           int limit,
                                           Integer before) throws IOException {
+        return readPeerChat(kompileHome, peerName, sessionId, source, limit, before, null);
+    }
+
+    /**
+     * Reads a paginated rich transcript from a remote peer without modifying local or remote disk state.
+     * When {@code sinceFingerprint} matches the remote session's live fingerprint (and {@code before} is null),
+     * the remote peer short-circuits with {@code unchanged: true} without re-parsing or shipping turns.
+     */
+    public static ObjectNode readPeerChat(Path kompileHome,
+                                          String peerName,
+                                          String sessionId,
+                                          String source,
+                                          int limit,
+                                          Integer before,
+                                          String sinceFingerprint) throws IOException {
         Path home = kompileHome.toAbsolutePath().normalize();
         String safePeer = requirePeerName(peerName);
         if (sessionId == null || sessionId.isBlank()) {
@@ -208,6 +223,9 @@ public final class PeerChatClient {
                 .put("limit", safeLimit);
         if (before != null) {
             req.put("before", before);
+        }
+        if (sinceFingerprint != null && !sinceFingerprint.isBlank()) {
+            req.put("sinceFingerprint", sinceFingerprint.trim());
         }
 
         try (PeerConnection conn = openPeer(home, safePeer)) {

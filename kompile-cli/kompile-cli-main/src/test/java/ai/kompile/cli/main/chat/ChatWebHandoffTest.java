@@ -286,6 +286,18 @@ class ChatWebHandoffTest {
         assertNull(command.started);
     }
 
+    @Test void webHandoffSupportsLaunchingDirectlyByChatId() {
+        Stub workspaceCmd = new Stub();
+        String output = successfulOutput(workspaceCmd, "--web", "--chat-id", "chat-abc-42", "--open-browser");
+        assertTrue(output.contains("http://127.0.0.1:1234/#/chat/chat-abc-42"), output);
+        assertEquals("http://127.0.0.1:1234/#/chat/chat-abc-42", workspaceCmd.opened);
+
+        Stub singleCmd = new Stub();
+        String singleOutput = successfulOutput(singleCmd, "--web", "--single-chat", "--session-id", "single-99", "--open-browser");
+        assertTrue(singleOutput.contains("http://127.0.0.1:1234/#/single-chat/single-99"), singleOutput);
+        assertEquals("http://127.0.0.1:1234/#/single-chat/single-99", singleCmd.opened);
+    }
+
     private static String successfulOutput(Stub command, String... args) {
         PrintStream original = System.out;
         ByteArrayOutputStream output = new ByteArrayOutputStream();

@@ -1461,4 +1461,106 @@ class ChatWorkspaceControllerTest {
         assertThrows(ResponseStatusException.class, () -> controller.resume(new ChatWorkspaceController.ResumeRequest("kompile", "../escape", projectA.id(), null)));
         assertThrows(ResponseStatusException.class, () -> controller.resume(new ChatWorkspaceController.ResumeRequest("unknown-src", "abc", projectA.id(), null)));
     }
+
+    @Test
+    void openByIdResolvesRegisteredKompileAndNativeChatsWithoutSourceOrDirectory() throws Exception {
+        Path rootA = Files.createDirectories(temp.resolve("open-proj-a")).toRealPath();
+        Path rootB = Files.createDirectories(temp.resolve("open-proj-b")).toRealPath();
+        Path conversations = Files.createDirectories(temp.resolve("open-conversations"));
+        Path homeDir = Files.createDirectories(temp.resolve("open-home"));
+
+        Files.writeString(conversations.resolve("kompile-unregistered-7.txt"),
+                "CWD: " + rootB + "\n[title] Shared Architecture Chat\n> hello\n\n< world\n");
+        Path vendorFile = Files.writeString(temp.resolve("claude-open.jsonl"), "turn 1");
+        ChatSourceAdapter claudeAdapter = nativeReader("claude-code", vendorFile, rootA);
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(homeDir.resolve("workspaces.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of(claudeAdapter)),
+                homeDir);
+        var projectA = controller.addProject(new ChatWorkspaceController.ProjectRequest(rootA.toString()));
+        var registeredChat = controller.createChat(projectA.id(), new ChatWorkspaceController.ChatRequest("Existing Tab"));
+
+        // 1. Registered workspace chat resolves directly by bare ID.
+        var openedRegistered = controller.openById(
+                new ChatWorkspaceController.OpenByIdRequest(registeredChat.id(), null, null, null));
+        assertEquals(projectA.id(), openedRegistered.project().id());
+        assertEquals(registeredChat.id(), openedRegistered.chat().id());
+
+        // 2. Unregistered Kompile transcript auto-registers its folder and returns the chat by bare ID.
+        var openedKompile = controller.openById(
+                new ChatWorkspaceController.OpenByIdRequest("kompile-unregistered-7", null, null, null));
+        assertEquals(rootB.toString(), openedKompile.project().workingDirectory());
+        assertEquals("kompile-unregistered-7", openedKompile.chat().id());
+        assertEquals("Shared Architecture Chat", openedKompile.chat().name());
+
+        // 3. Native vendor session auto-detects source when omitted and opens cleanly.
+        var openedNative = controller.openById(
+                new ChatWorkspaceController.OpenByIdRequest("original-id", null, null, null));
+        assertEquals("claude-code", openedNative.source());
+        assertEquals("original-id", openedNative.chat().nativeSessionId());
+
+        // 4. Unknown chat ID returns 404 NOT_FOUND.
+        ResponseStatusException notFound = assertThrows(ResponseStatusException.class, () ->
+                controller.openById(new ChatWorkspaceController.OpenByIdRequest("does-not-exist-999", null, null, null)));
+        assertEquals(404, notFound.getStatusCode().value());
+
+        // 5. Subagent IDs and blank IDs return 400 BAD_REQUEST.
+        ResponseStatusException subagentErr = assertThrows(ResponseStatusException.class, () ->
+                controller.openById(new ChatWorkspaceController.OpenByIdRequest("subagent-abc", null, null, null)));
+        assertEquals(400, subagentErr.getStatusCode().value());
+    }
+
+    @Test
+    void publicReadOnlySharesCreateReadAndRevokeSanitizedSnapshots() throws Exception {
+        Path root = Files.createDirectories(temp.resolve("share-proj")).toRealPath();
+        Path conversations = Files.createDirectories(temp.resolve("share-conversations"));
+        Path homeDir = Files.createDirectories(temp.resolve("share-home"));
+
+        Files.writeString(conversations.resolve("shareable-chat-1.txt"),
+                "CWD: " + root + "\n[title] Release Readiness Review\n> Are all tests green?\n\n< Yes, 100% green!\n");
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(homeDir.resolve("workspaces.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of()),
+                homeDir);
+        controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        // 1. Create a public read-only share snapshot.
+        var created = controller.createShare(new ChatWorkspaceController.CreateShareRequest(
+                "shareable-chat-1", root.toString(), null, null, null));
+        assertTrue(created.shareId().startsWith("shr_"), created.shareId());
+        assertEquals("/#/share/" + created.shareId(), created.sharePath());
+        assertEquals("/share/" + created.shareId(), created.directPath());
+        assertEquals("Release Readiness Review", created.title());
+        assertEquals(2, created.turnCount());
+
+        // 2. Fetch the read-only snapshot publicly (even without workspace context).
+        var snapshot = controller.getShare(created.shareId());
+        assertEquals(created.shareId(), snapshot.shareId());
+        assertEquals("Release Readiness Review", snapshot.title());
+        assertEquals("kompile", snapshot.source());
+        assertEquals(2, snapshot.turns().size());
+        assertEquals("user", snapshot.turns().get(0).role());
+        assertEquals("Are all tests green?", snapshot.turns().get(0).content());
+        assertEquals("assistant", snapshot.turns().get(1).role());
+        assertEquals("Yes, 100% green!", snapshot.turns().get(1).content());
+
+        // 3. Invalid or unknown share IDs return 404.
+        ResponseStatusException unknownErr = assertThrows(ResponseStatusException.class,
+                () -> controller.getShare("shr_does_not_exist_999"));
+        assertEquals(404, unknownErr.getStatusCode().value());
+        ResponseStatusException traversalErr = assertThrows(ResponseStatusException.class,
+                () -> controller.getShare("../escape"));
+        assertEquals(404, traversalErr.getStatusCode().value());
+
+        // 4. Revoke deletes the snapshot and subsequent GET returns 404.
+        var revoked = controller.deleteShare(created.shareId());
+        assertEquals(Boolean.TRUE, revoked.get("revoked"));
+        ResponseStatusException afterRevoke = assertThrows(ResponseStatusException.class,
+                () -> controller.getShare(created.shareId()));
+        assertEquals(404, afterRevoke.getStatusCode().value());
+    }
 }

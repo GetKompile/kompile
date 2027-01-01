@@ -250,6 +250,7 @@ internal fun ChatHistorySidebar(
     canLoadMorePeerChats: Boolean = false,
     peerChatsLoading: Boolean,
     peerChatsErrors: List<String>,
+    isVisible: Boolean = true,
     onNewChat: () -> Unit,
     onSelectSession: (String) -> Unit,
     onRenameSession: (String, String) -> Unit,
@@ -261,6 +262,7 @@ internal fun ChatHistorySidebar(
     onOpenById: () -> Unit = {},
     onSearchPeerChats: (String) -> Unit = {},
     onLoadMorePeerChats: () -> Unit = {},
+    onSilentRefreshPeerChats: (String) -> Unit = {},
     onRefreshAll: (String, String) -> Unit,
     onOpenPeersScreen: () -> Unit,
     onClose: () -> Unit,
@@ -284,6 +286,15 @@ internal fun ChatHistorySidebar(
         delay(350L)
         lastRemoteQuery = trimmed
         onSearchPeerChats(trimmed)
+    }
+
+    // Periodic silent refresh while the Chats drawer is open so live badges, turn counts, and active peer chats stay fresh.
+    LaunchedEffect(isVisible, peers.size, searchQuery) {
+        if (!isVisible || peers.isEmpty()) return@LaunchedEffect
+        while (true) {
+            delay(8_000L)
+            onSilentRefreshPeerChats(searchQuery.trim())
+        }
     }
 
     // Reset pagination to page 1 when the search query changes.
