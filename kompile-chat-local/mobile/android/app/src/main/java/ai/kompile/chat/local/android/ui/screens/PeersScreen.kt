@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -59,6 +60,7 @@ import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -85,6 +87,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -1039,67 +1042,100 @@ internal fun PeerChatTranscriptDialog(
             modifier = Modifier.fillMaxSize(),
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                TopAppBar(
-                    title = {
-                        Column {
+                Column {
+                    TopAppBar(
+                        title = {
                             Text(
                                 text = transcript.title.ifBlank { transcript.sessionId },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.titleMedium,
                             )
-                            val subtitle = buildList {
-                                if (transcript.peer.isNotBlank()) add(transcript.peer)
-                                add(transcript.sourceDisplayName.ifBlank { transcript.source })
-                                if (transcript.projectName.isNotBlank()) add(transcript.projectName)
-                                if (transcript.model.isNotBlank()) add(transcript.model)
-                                if (transcript.externallyActive) {
-                                    add(if (liveTailing) "● LIVE" else "LIVE (paused)")
-                                } else if (liveTailing) {
-                                    add("Auto-tail")
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = onDismiss) {
+                                Icon(Icons.Default.Close, contentDescription = "Close peer chat")
+                            }
+                        },
+                        actions = {
+                            TextButton(
+                                onClick = onContinueInChat,
+                                enabled = !resuming && !loading,
+                            ) {
+                                Text(if (resuming) "Opening…" else "Continue in Chat")
+                            }
+                            IconButton(onClick = sharePeerLink) {
+                                Icon(Icons.Default.Share, contentDescription = "Share peer chat link")
+                            }
+                            if (loading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.padding(end = 12.dp).size(18.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                IconButton(onClick = onRefresh) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "Refresh peer chat")
                                 }
-                            }.joinToString(" • ")
+                            }
+                        },
+                    )
+                    val isLive = transcript.externallyActive || (transcript.turns.lastOrNull()?.streaming == true)
+                    val metadataText = buildList {
+                        if (transcript.peer.isNotBlank()) add(transcript.peer)
+                        add(transcript.sourceDisplayName.ifBlank { transcript.source })
+                        if (transcript.projectName.isNotBlank()) add(transcript.projectName)
+                        if (transcript.model.isNotBlank()) add(transcript.model)
+                    }.joinToString(" • ")
+                    val pillText = when {
+                        isLive && liveTailing -> "● LIVE"
+                        isLive -> "LIVE · paused"
+                        liveTailing -> "Auto-tail"
+                        else -> "Tail off"
+                    }
+                    val pillBg = when {
+                        isLive && liveTailing -> Color(0xFF1B5E20).copy(alpha = 0.25f)
+                        liveTailing -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    val pillFg = when {
+                        isLive && liveTailing -> Color(0xFF4CAF50)
+                        liveTailing -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Surface(tonalElevation = 1.dp) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Text(
-                                text = subtitle,
+                                text = metadataText,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (transcript.externallyActive && liveTailing) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = pillBg,
                                 modifier = Modifier.clickable { onToggleLiveTailing(!liveTailing) },
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onDismiss) {
-                            Icon(Icons.Default.Close, contentDescription = "Close peer chat")
-                        }
-                    },
-                    actions = {
-                        TextButton(
-                            onClick = onContinueInChat,
-                            enabled = !resuming && !loading,
-                        ) {
-                            Text(if (resuming) "Opening…" else "Continue in Chat")
-                        }
-                        IconButton(onClick = sharePeerLink) {
-                            Icon(Icons.Default.Share, contentDescription = "Share peer chat link")
-                        }
-                        if (loading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.padding(end = 12.dp).size(18.dp),
-                                strokeWidth = 2.dp,
-                            )
-                        } else {
-                            IconButton(onClick = onRefresh) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Refresh peer chat")
+                            ) {
+                                Text(
+                                    text = pillText,
+                                    maxLines = 1,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = pillFg,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                )
                             }
                         }
-                    },
-                )
+                    }
+                    HorizontalDivider(thickness = 0.5.dp)
+                }
             },
             bottomBar = {
                 Surface(tonalElevation = 3.dp) {
