@@ -9,9 +9,11 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 
 #define KGR_WEAK __attribute__((weak))
 
@@ -100,12 +102,63 @@ KGR_WEAK void JVM_RawMonitorExit(void *monitor) {
 }
 
 /*
- * Native Image registers only this initializer from the management component.
- * The upstream implementation caches a page size for native methods that are
- * not linked into this graph image, so the Android initializer is a no-op.
+ * Android bionic support archives omit libmanagement_ext.a. Provide weak POSIX
+ * sysconf / fallback implementations for com.sun.management.internal.OperatingSystemImpl
+ * native methods so GraalVM AOT images (graph reasoning and sdx-aot) link cleanly
+ * with -Wl,--no-undefined and report real device memory/CPU counts.
  */
 KGR_WEAK void Java_com_sun_management_internal_OperatingSystemImpl_initialize0(
         void *environment, void *operating_system_class) {
     (void) environment;
     (void) operating_system_class;
+}
+
+KGR_WEAK int64_t Java_com_sun_management_internal_OperatingSystemImpl_getTotalMemorySize0(
+        void *environment, void *obj) {
+    (void) environment;
+    (void) obj;
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages <= 0 || page_size <= 0) {
+        return -1;
+    }
+    return (int64_t) pages * (int64_t) page_size;
+}
+
+KGR_WEAK int64_t Java_com_sun_management_internal_OperatingSystemImpl_getFreeMemorySize0(
+        void *environment, void *obj) {
+    (void) environment;
+    (void) obj;
+    long avail_pages = sysconf(_SC_AVPHYS_PAGES);
+    long page_size = sysconf(_SC_PAGE_SIZE);
+    if (avail_pages < 0 || page_size <= 0) {
+        return -1;
+    }
+    return (int64_t) avail_pages * (int64_t) page_size;
+}
+
+KGR_WEAK int32_t Java_com_sun_management_internal_OperatingSystemImpl_getHostOnlineCpuCount0(
+        void *environment, void *obj) {
+    (void) environment;
+    (void) obj;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 0) {
+        return -1;
+    }
+    return (int32_t) n;
+}
+
+KGR_WEAK double Java_com_sun_management_internal_OperatingSystemImpl_getCpuLoad0(
+        void *environment, void *obj) {
+    (void) environment;
+    (void) obj;
+    return -1.0;
+}
+
+KGR_WEAK double Java_com_sun_management_internal_OperatingSystemImpl_getSingleCpuLoad0(
+        void *environment, void *obj, int32_t cpu_num) {
+    (void) environment;
+    (void) obj;
+    (void) cpu_num;
+    return -1.0;
 }

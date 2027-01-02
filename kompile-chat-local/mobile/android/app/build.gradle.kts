@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.LocalDateTime
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -153,6 +154,7 @@ val sdxRequiredClasses = setOf(
     "org/nd4j/dsp/model/HuggingFaceGgmlResolver\$Kind.class",
     "org/nd4j/dsp/model/HuggingFaceGgmlResolver\$Reference.class",
     "org/nd4j/dsp/model/HuggingFaceGgmlResolver\$RepositoryFile.class",
+    "org/nd4j/dsp/model/HuggingFaceGgmlResolver\$ShardFile.class",
     "org/nd4j/dsp/model/ResumableModelDownloader.class",
     "org/nd4j/dsp/model/ResumableModelDownloader\$CancellationHandle.class",
     "org/nd4j/dsp/model/ResumableModelDownloader\$DownloadCancelledException.class",
@@ -183,11 +185,13 @@ val sdxSharedJava: Configuration by configurations.creating {
     isCanBeConsumed = false
     isCanBeResolved = true
     isTransitive = false
+    resolutionStrategy.cacheChangingModulesFor(0, TimeUnit.SECONDS)
 }
 val sdxSharedNative: Configuration by configurations.creating {
     isCanBeConsumed = false
     isCanBeResolved = true
     isTransitive = false
+    resolutionStrategy.cacheChangingModulesFor(0, TimeUnit.SECONDS)
 }
 
 fun registerSdxAarNormalization(
