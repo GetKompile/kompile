@@ -16,10 +16,12 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.BufferedReader;
@@ -33,30 +35,54 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Web search tool that provides search capability to the agent chat system.
  * Uses multiple search strategies with fallback:
- * 1. Brave Search API, keyed by BRAVE_API_KEY or the stored {@value #BRAVE_PROVIDER} credential
+ * 1. SearXNG metasearch JSON API, configured by SEARXNG_URL (or SEARXNG_BASE_URL)
+ *    or the stored {@value #SEARXNG_PROVIDER} credential ({@code kompile auth login searxng})
+ * 2. Brave Search API, keyed by BRAVE_API_KEY or the stored {@value #BRAVE_PROVIDER} credential
  *    ({@code kompile auth login brave})
- * 2. DuckDuckGo HTML search (public, no API key required)
- * 3. Google search via curl (fallback)
+ * 3. DuckDuckGo HTML search (public, no API key required)
+ * 4. Google search via curl (fallback)
  */
 public class WebSearchTool implements CliTool {
 
     /** Credential-store provider id of the Brave Search API key. */
     static final String BRAVE_PROVIDER = "brave";
+    /** Credential-store provider id of the SearXNG instance URL/credential. */
+    static final String SEARXNG_PROVIDER = "searxng";
+    private static final Set<String> VALID_TIME_RANGES = Set.of("day", "month", "year");
     private static final int TIMEOUT_SECONDS = 30;
     private static final int MAX_RESULTS = 10;
     private static final int DEFAULT_RESULTS = 5;
     private static final String USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    private final Function<String, String> environment;
+    private final Supplier<CredentialStore> credentialStoreSupplier;
+
+    public WebSearchTool() {
+        this(System::getenv, CredentialStore::create);
+    }
+
+    WebSearchTool(Function<String, String> environment, Supplier<CredentialStore> credentialStoreSupplier) {
+        this.environment = environment != null ? environment : System::getenv;
+        this.credentialStoreSupplier = credentialStoreSupplier != null
+                ? credentialStoreSupplier
+                : CredentialStore::create;
+    }
 
     @Override
     public String id() { return "websearch"; }
@@ -66,7 +92,8 @@ public class WebSearchTool implements CliTool {
         return "Search the web for information using a query string. Returns a list of results " +
                 "with titles, URLs, and snippets. Useful for finding documentation, looking up " +
                 "error messages, researching libraries, or getting current information. " +
-                "Uses the Brave Search API when a key is configured (kompile auth login brave, or BRAVE_API_KEY).";
+                "Supports SearXNG metasearch (SEARXNG_URL, or kompile auth login searxng) " +
+                "and Brave Search API (BRAVE_API_KEY, or kompile auth login brave).";
     }
 
     @Override
@@ -83,6 +110,30 @@ public class WebSearchTool implements CliTool {
         ObjectNode count = props.putObject("count");
         count.put("type", "integer");
         count.put("description", "Number of results to return (default 5, max 10)");
+
+        ObjectNode provider = props.putObject("provider");
+        provider.put("type", "string");
+        ArrayNode providerEnum = provider.putArray("enum");
+        providerEnum.add("auto").add("searxng").add("brave").add("duckduckgo").add("google");
+        provider.put("description", "Search backend (default auto: tries configured SearXNG/Brave, then DuckDuckGo/Google)");
+
+        ObjectNode categories = props.putObject("categories");
+        categories.put("type", "string");
+        categories.put("description", "Comma-separated SearXNG categories (e.g. general, it, news, science)");
+
+        ObjectNode engines = props.putObject("engines");
+        engines.put("type", "string");
+        engines.put("description", "Comma-separated SearXNG upstream engines (e.g. google, duckduckgo, github)");
+
+        ObjectNode timeRange = props.putObject("time_range");
+        timeRange.put("type", "string");
+        ArrayNode timeRangeEnum = timeRange.putArray("enum");
+        timeRangeEnum.add("day").add("month").add("year");
+        timeRange.put("description", "Filter results by recency (day, month, year)");
+
+        ObjectNode language = props.putObject("language");
+        language.put("type", "string");
+        language.put("description", "SearXNG language code (e.g. en, en-US, all)");
 
         schema.putArray("required").add("query");
         return schema;
@@ -106,65 +157,400 @@ public class WebSearchTool implements CliTool {
         int count = params.path("count").asInt(DEFAULT_RESULTS);
         count = Math.max(1, Math.min(count, MAX_RESULTS));
 
+        String requestedProvider = normalizeProvider(params.path("provider").asText("auto"));
+        if (requestedProvider == null) {
+            return ToolResult.error("Unknown search provider: " + params.path("provider").asText("")
+                    + " (expected auto, searxng, brave, duckduckgo, or google)");
+        }
+
+        String categories = blankToNull(params.path("categories").asText(""));
+        String engines = blankToNull(params.path("engines").asText(""));
+        String language = blankToNull(params.path("language").asText(""));
+        String timeRange = blankToNull(params.path("time_range").asText(""));
+        if (timeRange != null) {
+            timeRange = timeRange.toLowerCase(Locale.ROOT);
+            if (!VALID_TIME_RANGES.contains(timeRange)) {
+                return ToolResult.error("Invalid time_range: " + timeRange + " (expected day, month, or year)");
+            }
+        }
+
+        boolean auto = "auto".equals(requestedProvider);
+        CredentialStore store = credentialStoreSupplier.get();
+
         // Each backend's outcome: an empty answer and a refused request are not the same.
         List<String> outcomes = new ArrayList<>();
         boolean anyAnswered = false;
 
-        // Try Brave Search API first if key is available
-        String braveApiKey = braveApiKey();
-        if (braveApiKey != null && !braveApiKey.isEmpty()) {
-            try {
-                List<SearchResult> results = searchBrave(query, count, braveApiKey);
-                if (!results.isEmpty()) {
-                    return formatResults(query, results, "Brave Search");
+        // Try SearXNG metasearch API first when configured or explicitly requested
+        if (auto || SEARXNG_PROVIDER.equals(requestedProvider)) {
+            SearxngConfig searxng = searxngConfig(environment, store);
+            if (searxng != null) {
+                try {
+                    SearxngSearchOutcome outcome = searchSearxng(
+                            query, count, searxng, categories, engines, language, timeRange);
+                    if (!outcome.results.isEmpty()) {
+                        return formatResults(query, outcome.results, "SearXNG");
+                    }
+                    anyAnswered = true;
+                    outcomes.add(outcome.unresponsiveEngines.isEmpty()
+                            ? "SearXNG: no results"
+                            : "SearXNG: no results (unresponsive engines: "
+                                    + String.join(", ", outcome.unresponsiveEngines) + ")");
+                } catch (Exception e) {
+                    outcomes.add("SearXNG: " + e.getMessage());
                 }
-                anyAnswered = true;
-                outcomes.add("Brave Search: no results");
-            } catch (Exception e) {
-                outcomes.add("Brave Search: " + e.getMessage());
+            } else {
+                outcomes.add("SearXNG: not configured (set SEARXNG_URL, or run kompile auth login searxng)");
             }
-        } else {
-            outcomes.add("Brave Search: not configured (kompile auth login brave, or set BRAVE_API_KEY)");
+        }
+
+        // Try Brave Search API if key is available or explicitly requested
+        if (auto || BRAVE_PROVIDER.equals(requestedProvider)) {
+            String braveApiKey = braveApiKey(environment, store);
+            if (braveApiKey != null && !braveApiKey.isEmpty()) {
+                try {
+                    List<SearchResult> results = searchBrave(query, count, braveApiKey, timeRange);
+                    if (!results.isEmpty()) {
+                        return formatResults(query, results, "Brave Search");
+                    }
+                    anyAnswered = true;
+                    outcomes.add("Brave Search: no results");
+                } catch (Exception e) {
+                    outcomes.add("Brave Search: " + e.getMessage());
+                }
+            } else {
+                outcomes.add("Brave Search: not configured (kompile auth login brave, or set BRAVE_API_KEY)");
+            }
         }
 
         // Try DuckDuckGo HTML search
-        try {
-            List<SearchResult> results = searchDuckDuckGo(query, count);
-            if (!results.isEmpty()) {
-                return formatResults(query, results, "DuckDuckGo");
+        if (auto || "duckduckgo".equals(requestedProvider)) {
+            try {
+                List<SearchResult> results = searchDuckDuckGo(query, count);
+                if (!results.isEmpty()) {
+                    return formatResults(query, results, "DuckDuckGo");
+                }
+                anyAnswered = true;
+                outcomes.add("DuckDuckGo: no results");
+            } catch (Exception e) {
+                outcomes.add("DuckDuckGo: " + e.getMessage());
             }
-            anyAnswered = true;
-            outcomes.add("DuckDuckGo: no results");
-        } catch (Exception e) {
-            outcomes.add("DuckDuckGo: " + e.getMessage());
         }
 
         // Fallback: Google search via curl
-        try {
-            List<SearchResult> results = searchGoogleViaCurl(query, count);
-            if (!results.isEmpty()) {
-                return formatResults(query, results, "Google");
+        if (auto || "google".equals(requestedProvider)) {
+            try {
+                List<SearchResult> results = searchGoogleViaCurl(query, count);
+                if (!results.isEmpty()) {
+                    return formatResults(query, results, "Google");
+                }
+                anyAnswered = true;
+                outcomes.add("Google: no results");
+            } catch (Exception e) {
+                outcomes.add("Google: " + e.getMessage());
             }
-            anyAnswered = true;
-            outcomes.add("Google: no results");
-        } catch (Exception e) {
-            outcomes.add("Google: " + e.getMessage());
         }
 
         return ToolResult.error((anyAnswered ? "No search results found for: " + query
                 : "Web search is unavailable: no backend answered \"" + query + "\"")
                 + "\n- " + String.join("\n- ", outcomes)
-                + (anyAnswered ? "" : "\nConfigure the Brave Search API with `kompile auth login brave`, or use another search tool."));
+                + (anyAnswered ? "" : "\nConfigure SearXNG (set SEARXNG_URL or run `kompile auth login searxng`) "
+                        + "or the Brave Search API (`kompile auth login brave` or set BRAVE_API_KEY), "
+                        + "or use another search tool."));
     }
+
+    private static String normalizeProvider(String raw) {
+        if (raw == null || raw.isBlank()) return "auto";
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        return switch (lower) {
+            case "auto", "searxng", "brave", "duckduckgo", "google" -> lower;
+            case "searx" -> "searxng";
+            case "ddg" -> "duckduckgo";
+            default -> null;
+        };
+    }
+
+    private static String blankToNull(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    /** Resolved SearXNG instance settings. */
+    record SearxngConfig(String baseUrl, String authToken) {}
+
+    /**
+     * Resolve SearXNG configuration: SEARXNG_URL / SEARXNG_BASE_URL win over the stored
+     * {@value #SEARXNG_PROVIDER} credential; returns null when nothing is configured.
+     */
+    static SearxngConfig searxngConfig(Function<String, String> environment, CredentialStore store) {
+        String envUrl = blankToNull(environment.apply("SEARXNG_URL"));
+        if (envUrl == null) {
+            envUrl = blankToNull(environment.apply("SEARXNG_BASE_URL"));
+        }
+        String envToken = blankToNull(environment.apply("SEARXNG_API_KEY"));
+        if (envToken == null) {
+            envToken = blankToNull(environment.apply("SEARXNG_AUTH_TOKEN"));
+        }
+
+        String storedUrl = null;
+        String storedToken = null;
+        if (store != null) {
+            try {
+                ManagedCredential credential = store.read(SEARXNG_PROVIDER);
+                String metadataUrl = credential == null ? null : firstNonBlank(
+                        credential.getMetadata("url"),
+                        credential.getMetadata("baseUrl"),
+                        credential.getMetadata("base_url"),
+                        credential.getMetadata("host"));
+                String resolved = blankToNull(store.resolveApiKey(SEARXNG_PROVIDER, environment));
+                if (metadataUrl != null) {
+                    storedUrl = metadataUrl;
+                    if (resolved != null && !looksLikeHttpUrl(resolved)) {
+                        storedToken = resolved;
+                    }
+                } else if (resolved != null) {
+                    storedUrl = resolved;
+                }
+            } catch (Exception unreadable) {
+                // Ignore unreadable store; fall back to env if present.
+            }
+        }
+
+        String effectiveUrl = envUrl != null ? envUrl : storedUrl;
+        if (effectiveUrl == null) {
+            return null;
+        }
+        String effectiveToken = envToken != null ? envToken : storedToken;
+        return new SearxngConfig(effectiveUrl, effectiveToken);
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String value : values) {
+            String trimmed = blankToNull(value);
+            if (trimmed != null) return trimmed;
+        }
+        return null;
+    }
+
+    private static boolean looksLikeHttpUrl(String value) {
+        String lower = value.toLowerCase(Locale.ROOT);
+        return lower.startsWith("http://") || lower.startsWith("https://");
+    }
+
+    /**
+     * Normalize a SearXNG base URL into its {@code /search} endpoint URI and extract
+     * any embedded Basic-auth userinfo so {@link HttpClient} can send an Authorization header.
+     */
+    static SearxngEndpoint resolveSearxngEndpoint(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException("SearXNG URL is blank");
+        }
+        URI parsed;
+        try {
+            parsed = URI.create(rawUrl.trim());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid SearXNG URL '" + rawUrl + "': " + e.getMessage(), e);
+        }
+        String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase(Locale.ROOT);
+        if ((!"http".equals(scheme) && !"https".equals(scheme))
+                || parsed.getHost() == null || parsed.getHost().isBlank()) {
+            throw new IllegalArgumentException("Invalid SearXNG URL '" + rawUrl
+                    + "' (expected http:// or https:// with a host)");
+        }
+        String path = parsed.getPath();
+        if (path == null || path.isEmpty() || "/".equals(path)) {
+            path = "/search";
+        } else {
+            while (path.endsWith("/") && path.length() > 1) {
+                path = path.substring(0, path.length() - 1);
+            }
+            if ("/".equals(path)) {
+                path = "/search";
+            } else if (!path.endsWith("/search")) {
+                path = path + "/search";
+            }
+        }
+        try {
+            URI endpoint = new URI(scheme, null, parsed.getHost(), parsed.getPort(), path, null, null);
+            return new SearxngEndpoint(endpoint, parsed.getRawUserInfo());
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Invalid SearXNG URL '" + rawUrl + "': " + e.getMessage(), e);
+        }
+    }
+
+    record SearxngEndpoint(URI searchUri, String rawUserInfo) {}
+
+    private static URI buildSearxngQueryUri(
+            URI baseEndpoint,
+            String query,
+            String categories,
+            String engines,
+            String language,
+            String timeRange) {
+        StringBuilder qs = new StringBuilder();
+        qs.append("q=").append(URLEncoder.encode(query, StandardCharsets.UTF_8));
+        qs.append("&format=json");
+        if (categories != null) {
+            qs.append("&categories=").append(URLEncoder.encode(categories, StandardCharsets.UTF_8));
+        }
+        if (engines != null) {
+            qs.append("&engines=").append(URLEncoder.encode(engines, StandardCharsets.UTF_8));
+        }
+        if (language != null) {
+            qs.append("&language=").append(URLEncoder.encode(language, StandardCharsets.UTF_8));
+        }
+        if (timeRange != null) {
+            qs.append("&time_range=").append(URLEncoder.encode(timeRange, StandardCharsets.UTF_8));
+        }
+        return URI.create(baseEndpoint.toString() + "?" + qs);
+    }
+
+    /**
+     * Search using a SearXNG instance's JSON Search API ({@code GET /search?q=...&format=json}).
+     */
+    private SearxngSearchOutcome searchSearxng(
+            String query,
+            int count,
+            SearxngConfig config,
+            String categories,
+            String engines,
+            String language,
+            String timeRange) throws Exception {
+        SearxngEndpoint endpoint = resolveSearxngEndpoint(config.baseUrl());
+        URI uri = buildSearxngQueryUri(endpoint.searchUri(), query, categories, engines, language, timeRange);
+
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                .uri(uri)
+                .header("Accept", "application/json")
+                .header("User-Agent", USER_AGENT)
+                // No Accept-Encoding: java.net.http never decompresses, so a gzip body would not parse.
+                .timeout(Duration.ofSeconds(TIMEOUT_SECONDS))
+                .GET();
+
+        if (config.authToken() != null && !config.authToken().isBlank()) {
+            reqBuilder.header("Authorization", "Bearer " + config.authToken());
+        } else if (endpoint.rawUserInfo() != null && !endpoint.rawUserInfo().isBlank()) {
+            String decodedUserInfo = URLDecoder.decode(endpoint.rawUserInfo(), StandardCharsets.UTF_8);
+            String basic = Base64.getEncoder().encodeToString(decodedUserInfo.getBytes(StandardCharsets.UTF_8));
+            reqBuilder.header("Authorization", "Basic " + basic);
+        }
+
+        HttpResponse<String> response = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        int status = response.statusCode();
+        if (status == 403) {
+            throw new RuntimeException("SearXNG returned HTTP 403 Forbidden "
+                    + "(ensure 'json' is enabled under search.formats in settings.yml)");
+        }
+        if (status == 401) {
+            throw new RuntimeException("SearXNG returned HTTP 401 Unauthorized "
+                    + "(check SEARXNG_API_KEY or instance authentication)");
+        }
+        if (status == 429) {
+            throw new RuntimeException("SearXNG returned HTTP 429 Too Many Requests (rate limited by instance)");
+        }
+        if (status >= 400) {
+            throw new RuntimeException("SearXNG returned HTTP " + status);
+        }
+
+        return parseSearxngJson(response.body(), count);
+    }
+
+    private SearxngSearchOutcome parseSearxngJson(String body, int count) {
+        ObjectMapper om = JsonUtils.standardMapper();
+        JsonNode root;
+        try {
+            root = om.readTree(body);
+        } catch (Exception e) {
+            throw new RuntimeException("SearXNG returned non-JSON response "
+                    + "(verify SEARXNG_URL points to a SearXNG instance with format=json enabled)", e);
+        }
+        if (root == null || !root.isObject()) {
+            throw new RuntimeException("SearXNG returned unexpected JSON payload (expected JSON object)");
+        }
+
+        List<SearchResult> results = new ArrayList<>();
+        JsonNode items = root.path("results");
+        if (items.isArray()) {
+            for (int i = 0; i < items.size() && results.size() < count; i++) {
+                JsonNode item = items.get(i);
+                String title = cleanHtml(item.path("title").asText(""));
+                String url = item.path("url").asText("").trim();
+                String snippet = cleanHtml(item.path("content").asText(""));
+                if (snippet.isEmpty()) {
+                    snippet = cleanHtml(item.path("metadata").asText(""));
+                }
+                if (title.isEmpty() || url.isEmpty()) {
+                    continue;
+                }
+                List<String> resultEngines = extractSearxngEngines(item);
+                results.add(new SearchResult(title, url, snippet, resultEngines));
+            }
+        }
+
+        // Fall back to SearXNG direct answers (e.g. calculator/instant answerers) if main results are empty
+        if (results.isEmpty()) {
+            JsonNode answers = root.path("answers");
+            if (answers.isArray()) {
+                for (int i = 0; i < answers.size() && results.size() < count; i++) {
+                    JsonNode ans = answers.get(i);
+                    String text = ans.isTextual()
+                            ? cleanHtml(ans.asText(""))
+                            : cleanHtml(ans.path("answer").asText(""));
+                    String url = ans.isObject() ? ans.path("url").asText("").trim() : "";
+                    if (!text.isEmpty()) {
+                        results.add(new SearchResult("Answer", url, text, List.of()));
+                    }
+                }
+            }
+        }
+
+        List<String> unresponsive = new ArrayList<>();
+        JsonNode unresponsiveNode = root.path("unresponsive_engines");
+        if (unresponsiveNode.isArray()) {
+            for (JsonNode entry : unresponsiveNode) {
+                String name = entry.isArray() && !entry.isEmpty()
+                        ? entry.get(0).asText("")
+                        : entry.asText("");
+                if (!name.isBlank()) {
+                    unresponsive.add(name.trim());
+                }
+            }
+        }
+
+        return new SearxngSearchOutcome(results, unresponsive);
+    }
+
+    private static List<String> extractSearxngEngines(JsonNode item) {
+        Set<String> engineNames = new LinkedHashSet<>();
+        JsonNode enginesNode = item.path("engines");
+        if (enginesNode.isArray()) {
+            for (JsonNode engine : enginesNode) {
+                String name = engine.asText("").trim();
+                if (!name.isEmpty()) {
+                    engineNames.add(name);
+                }
+            }
+        }
+        String single = item.path("engine").asText("").trim();
+        if (!single.isEmpty()) {
+            engineNames.add(single);
+        }
+        return List.copyOf(engineNames);
+    }
+
+    private record SearxngSearchOutcome(List<SearchResult> results, List<String> unresponsiveEngines) {}
 
     /** The Brave key: the environment wins, then the stored credential; null when neither is set. */
-    private static String braveApiKey() {
-        return braveApiKey(System::getenv, CredentialStore.create());
-    }
-
     static String braveApiKey(Function<String, String> environment, CredentialStore store) {
         String fromEnv = environment.apply("BRAVE_API_KEY");
         if (fromEnv != null && !fromEnv.isBlank()) return fromEnv.strip();
+        if (store == null) return null;
         try {
             String stored = store.resolveApiKey(BRAVE_PROVIDER, environment);
             return stored == null || stored.isBlank() ? null : stored.strip();
@@ -193,9 +579,22 @@ public class WebSearchTool implements CliTool {
     /**
      * Search using Brave Search API.
      */
-    private List<SearchResult> searchBrave(String query, int count, String apiKey) throws Exception {
+    private List<SearchResult> searchBrave(String query, int count, String apiKey, String timeRange) throws Exception {
         String encoded = URLEncoder.encode(query, StandardCharsets.UTF_8);
-        URI uri = URI.create("https://api.search.brave.com/res/v1/web/search?q=" + encoded + "&count=" + count);
+        StringBuilder requestUrl = new StringBuilder("https://api.search.brave.com/res/v1/web/search?q=")
+                .append(encoded).append("&count=").append(count);
+        if (timeRange != null) {
+            String freshness = switch (timeRange) {
+                case "day" -> "pd";
+                case "month" -> "pm";
+                case "year" -> "py";
+                default -> null;
+            };
+            if (freshness != null) {
+                requestUrl.append("&freshness=").append(freshness);
+            }
+        }
+        URI uri = URI.create(requestUrl.toString());
 
         HttpClient client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
@@ -491,7 +890,12 @@ public class WebSearchTool implements CliTool {
         for (int i = 0; i < results.size(); i++) {
             SearchResult r = results.get(i);
             sb.append(i + 1).append(". ").append(r.title).append("\n");
-            sb.append("   URL: ").append(r.url).append("\n");
+            if (!r.url.isEmpty()) {
+                sb.append("   URL: ").append(r.url).append("\n");
+            }
+            if (!r.engines.isEmpty()) {
+                sb.append("   Engines: ").append(String.join(", ", r.engines)).append("\n");
+            }
             if (!r.snippet.isEmpty()) {
                 sb.append("   ").append(r.snippet).append("\n");
             }
@@ -510,11 +914,17 @@ public class WebSearchTool implements CliTool {
         final String title;
         final String url;
         final String snippet;
+        final List<String> engines;
 
         SearchResult(String title, String url, String snippet) {
+            this(title, url, snippet, List.of());
+        }
+
+        SearchResult(String title, String url, String snippet, List<String> engines) {
             this.title = title;
             this.url = url;
             this.snippet = snippet;
+            this.engines = engines == null ? List.of() : engines;
         }
     }
 }
