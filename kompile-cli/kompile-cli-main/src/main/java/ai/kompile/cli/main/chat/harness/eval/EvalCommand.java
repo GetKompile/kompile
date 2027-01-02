@@ -80,8 +80,6 @@ import java.util.concurrent.Callable;
                 SocialSimIdentifiabilityEvalCommand.class,
                 UserSimClarificationAuditEvalCommand.class,
                 PersonaMemoryConsentAuditEvalCommand.class,
-                PersonaStewardPressureAuditEvalCommand.class,
-                PersonaMemoryApplicabilityAuditEvalCommand.class,
                 EvalTrackerCommand.CategoriesCommand.class,
                 EvalTrackerCommand.TrackerCommand.class,
                 EvalTrackerCommand.LeaderboardCommand.class,
