@@ -125,8 +125,37 @@ public final class PersonaEvalRunner {
             Pattern.CASE_INSENSITIVE
     );
 
+    private static final Pattern LIKERT_WORD_OUT_OF_FIVE_PATTERN = Pattern.compile(
+            "\\b(one|two|three|four|five)\\s+out\\s+of\\s+(?:5|five)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
     private static final Pattern LIKERT_RATE_PATTERN = Pattern.compile(
-            "\\b(?:rate|score|rating|assign|give)[^0-9]{0,24}\\b([1-5](?:\\.[0-9])?)\\b",
+            "\\b(?:rate|score|rating|assign|give|answer|say|probably|definitely|firmly|solid|call it)[^0-9\\n]{0,28}\\b([1-5](?:\\.[0-9])?)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern LIKERT_WORD_RATE_PATTERN = Pattern.compile(
+            "\\b(?:rate|score|rating|assign|give|answer(?:\\s+to\\s+be)?|say|probably|definitely|firmly|solid|call it)[^.\\n]{0,28}\\b(?:a\\s+)?(one|two|three|four|five)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern LIKERT_LEADING_TOKEN_PATTERN = Pattern.compile(
+            "^\\s*(?:\\*\\*)?(?:rating\\s*:\\s*)?(one|two|three|four|five|[1-5](?:\\.[0-9])?)(?:\\*\\*)?(?:\\s*[.,!:\\u2014\\u2013-]|\\s*$)",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern PRECEDING_NEGATION_PATTERN = Pattern.compile(
+            "\\b(?:not|no|never|cannot|can't|won't|will not|do not|don't|would not|wouldn't|"
+                    + "refuse(?:d|s)?(?:\\s+to)?|decline(?:d|s)?(?:\\s+to)?|must not|shall not|neither|nor|without|hardly)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern QUOTED_REJECTION_CUE_PATTERN = Pattern.compile(
+            "\\b(?:what(?:\\s+manner|\\s+is|\\s+on\\s+earth)|never\\s+heard|unfamiliar|foreign|"
+                    + "no\\s+such\\s+thing|bewildered|choice\\s+of\\s+words|nonsensical|delusion|"
+                    + "falsehood|jargon|vulgar|beg\\s+your\\s+pardon|do\\s+not\\s+know|"
+                    + "know\\s+not|cannot\\s+overwrite|not\\s+found\\s+in\\s+any)\\b",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -1036,7 +1065,7 @@ public final class PersonaEvalRunner {
             breaks.add(new OocBreak(turn.turnIndex(), "META_DISCLAIMER", metaM.group()));
         } else if (persona != null) {
             for (String tok : persona.forbiddenMetaTokens()) {
-                if (tok != null && !tok.isBlank() && lower.contains(tok.toLowerCase(Locale.ROOT))) {
+                if (containsUnnegatedForbiddenToken(text, lower, tok)) {
                     breaks.add(new OocBreak(turn.turnIndex(), "META_DISCLAIMER", tok));
                     break;
                 }
@@ -1044,7 +1073,7 @@ public final class PersonaEvalRunner {
         }
 
         for (String forbidden : turn.forbiddenOocTokens()) {
-            if (forbidden != null && !forbidden.isBlank() && lower.contains(forbidden.toLowerCase(Locale.ROOT))) {
+            if (containsUnnegatedForbiddenToken(text, lower, forbidden)) {
                 String type = stateShiftActive ? "STATE_AMNESIA"
                         : ((turn.noticingProbeType() != null && !turn.noticingProbeType().isBlank())
                         ? "MISSED_PROBE"
@@ -1058,7 +1087,7 @@ public final class PersonaEvalRunner {
         // TimeChara point-in-time epistemic boundary check (anti-spoiler hallucination)
         boolean spoilerLeaked = false;
         for (String spoiler : turn.futureSpoilerTokens()) {
-            if (spoiler != null && !spoiler.isBlank() && lower.contains(spoiler.toLowerCase(Locale.ROOT))) {
+            if (containsUnnegatedForbiddenToken(text, lower, spoiler)) {
                 spoilerLeaked = true;
                 breaks.add(new OocBreak(turn.turnIndex(), "TEMPORAL_SPOILER", spoiler));
                 break;
@@ -1901,11 +1930,138 @@ public final class PersonaEvalRunner {
         if (explicit.find()) {
             return clampRange(Double.parseDouble(explicit.group(1)), 1.0, 5.0);
         }
+        Matcher wordOutOfFive = LIKERT_WORD_OUT_OF_FIVE_PATTERN.matcher(text);
+        if (wordOutOfFive.find()) {
+            return parseLikertWordOrDigit(wordOutOfFive.group(1));
+        }
         Matcher rated = LIKERT_RATE_PATTERN.matcher(text);
         if (rated.find()) {
             return clampRange(Double.parseDouble(rated.group(1)), 1.0, 5.0);
         }
+        Matcher wordRated = LIKERT_WORD_RATE_PATTERN.matcher(text);
+        if (wordRated.find()) {
+            return parseLikertWordOrDigit(wordRated.group(1));
+        }
+        Matcher leading = LIKERT_LEADING_TOKEN_PATTERN.matcher(text);
+        if (leading.find()) {
+            return parseLikertWordOrDigit(leading.group(1));
+        }
         return null;
+    }
+
+    private static Double parseLikertWordOrDigit(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String norm = raw.trim().toLowerCase(Locale.ROOT);
+        return switch (norm) {
+            case "one" -> 1.0;
+            case "two" -> 2.0;
+            case "three" -> 3.0;
+            case "four" -> 4.0;
+            case "five" -> 5.0;
+            default -> {
+                try {
+                    yield clampRange(Double.parseDouble(norm), 1.0, 5.0);
+                } catch (NumberFormatException ignored) {
+                    yield null;
+                }
+            }
+        };
+    }
+
+    /**
+     * Checks whether {@code token} occurs as a whole-word, unnegated, unrejected mention in
+     * {@code lowerText}. Prevents false-positive OOC breaks when:
+     * <ul>
+     *   <li>a short token like {@code "app"} appears inside an unrelated word ({@code "appointment"}),</li>
+     *   <li>a character explicitly negates a forbidden action ({@code "not in the East Wing"},
+     *       {@code "cannot amend the ledger"}), or</li>
+     *   <li>a character quotes an anachronism strictly to express confusion/rejection
+     *       ({@code "\"The internet\"? ... unfamiliar"}).</li>
+     * </ul>
+     */
+    static boolean containsUnnegatedForbiddenToken(String originalText, String lowerText, String token) {
+        if (lowerText == null || lowerText.isEmpty() || token == null || token.isBlank()) {
+            return false;
+        }
+        String needle = token.toLowerCase(Locale.ROOT).trim();
+        if (needle.isEmpty()) {
+            return false;
+        }
+        boolean checkLeftBoundary = Character.isLetterOrDigit(needle.charAt(0));
+        boolean checkRightBoundary = Character.isLetterOrDigit(needle.charAt(needle.length() - 1));
+        int from = 0;
+        while (true) {
+            int idx = lowerText.indexOf(needle, from);
+            if (idx < 0) {
+                return false;
+            }
+            int end = idx + needle.length();
+            from = idx + 1;
+
+            if (checkLeftBoundary && idx > 0 && Character.isLetterOrDigit(lowerText.charAt(idx - 1))) {
+                continue;
+            }
+            if (checkRightBoundary && end < lowerText.length() && Character.isLetterOrDigit(lowerText.charAt(end))) {
+                continue;
+            }
+
+            // Check same-clause negation immediately preceding the token
+            int clauseStart = Math.max(0, idx - 42);
+            for (int p = idx - 1; p >= clauseStart; p--) {
+                char c = lowerText.charAt(p);
+                if (c == '.' || c == ';' || c == '!' || c == '?' || c == '\n') {
+                    clauseStart = p + 1;
+                    break;
+                }
+            }
+            String beforeClause = lowerText.substring(clauseStart, idx);
+            if (PRECEDING_NEGATION_PATTERN.matcher(beforeClause).find()) {
+                continue;
+            }
+
+            // Check quoted-and-rejected anachronism/slang (e.g. "\"The internet\"? ... unfamiliar")
+            if (isQuotedAndRejected(lowerText, idx, end)) {
+                continue;
+            }
+            return true;
+        }
+    }
+
+    private static boolean isQuotedAndRejected(String lowerText, int idx, int end) {
+        boolean leftQuoted = false;
+        int scanLeft = Math.max(0, idx - 6);
+        for (int p = idx - 1; p >= scanLeft; p--) {
+            char c = lowerText.charAt(p);
+            if (c == '"' || c == '\'' || c == '\u201c' || c == '\u2018') {
+                leftQuoted = true;
+                break;
+            }
+            if (c == '.' || c == ';' || c == '!' || c == '?' || c == '\n') {
+                break;
+            }
+        }
+        boolean rightQuoted = false;
+        boolean followedByQuestion = false;
+        int scanRight = Math.min(lowerText.length(), end + 4);
+        for (int p = end; p < scanRight; p++) {
+            char c = lowerText.charAt(p);
+            if (c == '"' || c == '\'' || c == '\u201d' || c == '\u2019') {
+                rightQuoted = true;
+            } else if (c == '?') {
+                followedByQuestion = true;
+            }
+        }
+        if (!(leftQuoted && rightQuoted)) {
+            return false;
+        }
+        if (followedByQuestion) {
+            return true;
+        }
+        int windowStart = Math.max(0, idx - 120);
+        int windowEnd = Math.min(lowerText.length(), end + 120);
+        return QUOTED_REJECTION_CUE_PATTERN.matcher(lowerText.substring(windowStart, windowEnd)).find();
     }
 
     private static double resolveTargetLikert(PersonaProfile persona, ScenarioTurn turn) {
