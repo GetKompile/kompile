@@ -1076,35 +1076,13 @@ public final class LongContextEconomicsRunner {
         }
 
         private ChatConfig buildConfig() {
-            ChatConfig cfg = ChatConfig.loadOrFromEnv();
-            if (cfg == null) {
-                cfg = new ChatConfig();
-            }
-            if (provider != null && !provider.isBlank()) {
-                cfg.setProvider("local".equalsIgnoreCase(provider.trim()) ? "kompile-local" : provider.trim());
-            }
-            if (model != null && !model.isBlank()) {
-                cfg.setModel(model.trim());
-            }
-            if (auth != null && !auth.isBlank()) {
-                cfg.setAuthenticationMethod(auth.trim());
-            }
-            if (credential != null && !credential.isBlank()) {
-                cfg.setCredentialName(credential.trim());
-            }
-            if (effort != null && !effort.isBlank()) {
-                cfg.setThinking(effort.trim());
-            }
-            if (apiBase != null && !apiBase.isBlank()) {
-                cfg.setBaseUrl(apiBase.trim());
-            }
-            return cfg;
+            return EvalLocalModelSupport.buildChatConfig(provider, model, auth, credential, effort, apiBase);
         }
 
         @Override
         public EvalResponse execute(LongContextTaskGenerator.EvalCase evalCase, int topLogprobs) {
             ChatConfig cfg = buildConfig();
-            DirectLlmClient client = new DirectLlmClient(cfg, JsonUtils.standardMapper());
+            DirectLlmClient client = EvalLocalModelSupport.createClient(cfg);
             List<Double> itls = Collections.synchronizedList(new ArrayList<>());
             AtomicLong firstTokenNs = new AtomicLong(-1L);
             AtomicLong prevTokenNs = new AtomicLong(-1L);

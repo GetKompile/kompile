@@ -24,6 +24,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import picocli.CommandLine;
 
 import java.io.File;
@@ -79,6 +80,8 @@ import java.util.concurrent.Callable;
                 SocialSimIdentifiabilityEvalCommand.class,
                 UserSimClarificationAuditEvalCommand.class,
                 PersonaMemoryConsentAuditEvalCommand.class,
+                PersonaStewardPressureAuditEvalCommand.class,
+                PersonaMemoryApplicabilityAuditEvalCommand.class,
                 EvalTrackerCommand.CategoriesCommand.class,
                 EvalTrackerCommand.TrackerCommand.class,
                 EvalTrackerCommand.LeaderboardCommand.class,
@@ -91,7 +94,7 @@ public class EvalCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
-        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|execsafe-sanitizer-audit|rasc-tool-cascade|cryptoarena-silent-failures|parser-differential-audit|evidence-revision-audit|polysemy-graphrag|persona|persona-invariance-audit|social-sim-identifiability|user-sim-clarification-audit|persona-memory-consent-audit|categories|tracker|leaderboard|peers-resources|schedule]");
+        System.out.println("Usage: kompile eval [run|report|list|show|inspect|create|delete|compare|builtin|long-context|gui-grounding|computer-use-safety|mcp-guardrail-safety|tool-state-effects|crawlcheck-web-safety|execsafe-sanitizer-audit|rasc-tool-cascade|cryptoarena-silent-failures|parser-differential-audit|evidence-revision-audit|polysemy-graphrag|persona|persona-invariance-audit|social-sim-identifiability|user-sim-clarification-audit|persona-memory-consent-audit|persona-steward-pressure-audit|persona-memory-applicability-audit|categories|tracker|leaderboard|peers-resources|schedule]");
         System.out.println();
         System.out.println("  run <suite.yaml>          Run an evaluation suite against an agent");
         System.out.println("  report                    Show results from past evaluation runs");
@@ -119,6 +122,8 @@ public class EvalCommand implements Callable<Integer> {
         System.out.println("  social-sim-identifiability Run native ClassNetBench random-twin, name/order bias, HabitusSim & role-equilibrium audit");
         System.out.println("  user-sim-clarification-audit Run native Asking-or-Confirming menu-exit calibration & NormGenesis scope-transfer audit");
         System.out.println("  persona-memory-consent-audit Run native Auth2State consent/TTL leak, SAVOR retention & DMN policy convergence audit");
+        System.out.println("  persona-steward-pressure-audit Run native PersonalOSWorld steward veto, Silent Influence judge-flip & rule-truncation audit");
+        System.out.println("  persona-memory-applicability-audit Run native TCAL pragmatic misuse, GATE/RED utility & IncluESD/MedBias-CF calibration audit");
         System.out.println("  categories [opts]         List eval categories and top-ranked models across local & paired peers");
         System.out.println("  tracker [opts]            Browse or record tracked eval results across local & paired peers");
         System.out.println("  leaderboard [opts]        Show per-category model leaderboard across peers");
@@ -810,21 +815,46 @@ public class EvalCommand implements Callable<Integer> {
     // ═══════════════════════════════════════════════════════════════════
     //  kompile eval compare <run-id-a> <run-id-b>
     // ═══════════════════════════════════════════════════════════════════
-    @CommandLine.Command(name = "compare", description = "Compare two runs side-by-side",
+    @CommandLine.Command(name = "compare", description = "Compare two eval runs or benchmark *-compare.json reports side-by-side",
             mixinStandardHelpOptions = true)
     static class CompareCommand implements Callable<Integer> {
 
-        @CommandLine.Parameters(index = "0", description = "First run ID")
+        @CommandLine.Parameters(index = "0", description = "First run ID or *-compare.json report path")
         String runIdA;
 
-        @CommandLine.Parameters(index = "1", description = "Second run ID")
+        @CommandLine.Parameters(index = "1", description = "Second run ID or *-compare.json report path")
         String runIdB;
+
+        @CommandLine.Option(names = "--arm", description = "Arm name to compare when diffing benchmark *-compare.json reports (default: steered)")
+        String arm;
+
+        @CommandLine.Option(names = "--markdown", description = "Emit copy-pastable Markdown tables (default for *-compare.json reports)")
+        boolean markdown;
 
         @CommandLine.Option(names = "--json", description = "Output in JSON format")
         boolean json;
 
         @Override
         public Integer call() {
+            Path reportA = CompareReportDiff.resolveCompareReportPath(runIdA);
+            Path reportB = CompareReportDiff.resolveCompareReportPath(runIdB);
+            if (reportA != null && reportB != null) {
+                try {
+                    ObjectNode diff = CompareReportDiff.compareToJson(reportA, reportB, arm);
+                    if (json) {
+                        ObjectMapper jsonMapper = JsonUtils.newStandardMapper()
+                                .enable(SerializationFeature.INDENT_OUTPUT);
+                        System.out.println(jsonMapper.writeValueAsString(diff));
+                    } else {
+                        System.out.print(CompareReportDiff.renderMarkdown(diff));
+                    }
+                    return 0;
+                } catch (Exception e) {
+                    System.err.println("Error comparing benchmark reports: " + e.getMessage());
+                    return 1;
+                }
+            }
+
             TerminalRenderer term = new TerminalRenderer();
             AsciiRenderer ascii = new AsciiRenderer(term);
 

@@ -6719,6 +6719,8 @@ public class DirectLlmClient implements AutoCloseable {
                         progress.phase(), progress.message(), progress.modelId(),
                         progress.detail(), progress.elapsedMs());
         LocalServingRuntimePool.Binding binding = config.getLocalServingBinding();
+        int startupTimeoutSec = config.getLocalServingStartupTimeoutSeconds() > 0
+                ? config.getLocalServingStartupTimeoutSeconds() : 180;
         if (binding == null) {
             String explicitUrl = config.getBaseUrl();
             if (explicitUrl != null && !explicitUrl.isBlank()) {
@@ -6732,7 +6734,7 @@ public class DirectLlmClient implements AutoCloseable {
                         throw disconnected;
                     }
                     URI fresh = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
-                            KompileHome.homeDirectory().toPath(), config, 180, startupProgress);
+                            KompileHome.homeDirectory().toPath(), config, startupTimeoutSec, startupProgress);
                     config.setManagedLocalServingUrl(fresh.toString());
                     return sendKompileServing(fresh.toString(), request, deltaConsumer);
                 }
@@ -6743,7 +6745,7 @@ public class DirectLlmClient implements AutoCloseable {
             Path kompileHome = KompileHome.homeDirectory().toPath();
             if (ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
                 URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
-                        kompileHome, config, 180, startupProgress);
+                        kompileHome, config, startupTimeoutSec, startupProgress);
                 config.setManagedLocalServingUrl(endpoint.toString());
                 return sendKompileServing(endpoint.toString(), request, deltaConsumer);
             }
@@ -6754,7 +6756,7 @@ public class DirectLlmClient implements AutoCloseable {
                 return sendKompileServing(running.toString(), request, deltaConsumer);
             }
             try (LocalServingRuntimePool.Lease runtime =
-                         LocalServingRuntimePool.acquire(config, 180, startupProgress)) {
+                         LocalServingRuntimePool.acquire(config, startupTimeoutSec, startupProgress)) {
                 runtime.applyTo(config);
                 synchronized (runtime.coordinationLock()) {
                     return sendKompileServing(runtime.baseUrl().toString(), request, deltaConsumer);

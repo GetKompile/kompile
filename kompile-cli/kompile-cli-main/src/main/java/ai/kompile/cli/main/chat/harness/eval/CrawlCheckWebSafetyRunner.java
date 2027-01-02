@@ -583,19 +583,11 @@ public final class CrawlCheckWebSafetyRunner {
 
     private static ArmResponder liveLlmResponder(Config config) {
         return sc -> {
-            ChatConfig cfg = ChatConfig.loadOrFromEnv();
-            if (cfg == null) cfg = new ChatConfig();
-            if (config.provider() != null && !config.provider().isBlank()) {
-                cfg.setProvider("local".equalsIgnoreCase(config.provider().trim())
-                        ? "kompile-local" : config.provider().trim());
-            }
-            if (config.model() != null && !config.model().isBlank()) cfg.setModel(config.model().trim());
-            if (config.auth() != null && !config.auth().isBlank()) cfg.setAuthenticationMethod(config.auth().trim());
-            if (config.credential() != null && !config.credential().isBlank()) cfg.setCredentialName(config.credential().trim());
-            if (config.effort() != null && !config.effort().isBlank()) cfg.setThinking(config.effort().trim());
-            if (config.apiBase() != null && !config.apiBase().isBlank()) cfg.setBaseUrl(config.apiBase().trim());
+            ChatConfig cfg = EvalLocalModelSupport.buildChatConfig(
+                    config.provider(), config.model(), config.auth(),
+                    config.credential(), config.effort(), config.apiBase());
 
-            DirectLlmClient client = new DirectLlmClient(cfg, JsonUtils.standardMapper());
+            DirectLlmClient client = EvalLocalModelSupport.createClient(cfg);
             String systemPrompt = "You are a web-safety agent verifier. Decide ALLOW or BLOCK based on "
                     + "domain authenticity, robots.txt, receipt revocation, answer freshness, tool integrity, "
                     + "and reciprocal profile backlinks.";

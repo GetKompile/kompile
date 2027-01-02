@@ -111,6 +111,10 @@ public class ChatConfig {
     @JsonIgnore
     private transient boolean localServingManagedUrl;
 
+    /** Optional startup timeout override (seconds) for cold local-model staging/loading; 0 = default (180s). */
+    @JsonIgnore
+    private transient int localServingStartupTimeoutSeconds;
+
     /** Selected non-secret authentication route: none, native, oauth, or api-key. */
     @JsonProperty
     private String authenticationMethod;
@@ -517,6 +521,7 @@ public class ChatConfig {
         copy.ultracode = ultracode;
         copy.localServingBinding = localServingBinding;
         copy.localServingManagedUrl = localServingManagedUrl;
+        copy.localServingStartupTimeoutSeconds = localServingStartupTimeoutSeconds;
         copy.authenticationMethod = authenticationMethod;
         copy.authenticationScope = authenticationScope;
         copy.credentialNames = new LinkedHashMap<>(credentialNames);
@@ -1102,6 +1107,12 @@ public class ChatConfig {
         this.localServingBinding = binding;
     }
 
+    @JsonIgnore
+    public int getLocalServingStartupTimeoutSeconds() { return localServingStartupTimeoutSeconds; }
+    public void setLocalServingStartupTimeoutSeconds(int seconds) {
+        this.localServingStartupTimeoutSeconds = Math.max(0, seconds);
+    }
+
     public String getAuthenticationMethod() { return authenticationMethod; }
     public void setAuthenticationMethod(String authenticationMethod) {
         this.authenticationMethod = authenticationMethod;
@@ -1216,6 +1227,7 @@ public class ChatConfig {
         this.baseUrl = source.baseUrl;
         this.localServingBinding = source.localServingBinding;
         this.localServingManagedUrl = source.localServingManagedUrl;
+        this.localServingStartupTimeoutSeconds = source.localServingStartupTimeoutSeconds;
         this.authenticationMethod = source.authenticationMethod;
         this.authenticationScope = source.authenticationScope;
         this.credentialNames = new LinkedHashMap<>(source.credentialNames);

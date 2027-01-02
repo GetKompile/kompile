@@ -669,7 +669,7 @@ public final class GuiGroundingRunner {
         }
         return (tc, encoded) -> {
             ChatConfig cfg = buildChatConfig(config);
-            DirectLlmClient client = new DirectLlmClient(cfg, JsonUtils.standardMapper());
+            DirectLlmClient client = EvalLocalModelSupport.createClient(cfg);
             String systemPrompt = "You are a precise GUI element grounding model. Return ONLY valid JSON with keys x and y.";
             String prompt = config.coordMode() == CoordMode.NORMALIZED_1000
                     ? "Locate the UI element described below in this screenshot. Respond ONLY with JSON {\"x\": <0-1000>, \"y\": <0-1000>} using normalized [0, 1000] coordinates.\nTarget: " + tc.instruction()
@@ -700,28 +700,9 @@ public final class GuiGroundingRunner {
     }
 
     private static ChatConfig buildChatConfig(Config config) {
-        ChatConfig cfg = ChatConfig.loadOrFromEnv();
-        if (cfg == null) cfg = new ChatConfig();
-        if (config.provider() != null && !config.provider().isBlank()) {
-            cfg.setProvider("local".equalsIgnoreCase(config.provider().trim())
-                    ? "kompile-local" : config.provider().trim());
-        }
-        if (config.model() != null && !config.model().isBlank()) {
-            cfg.setModel(config.model().trim());
-        }
-        if (config.auth() != null && !config.auth().isBlank()) {
-            cfg.setAuthenticationMethod(config.auth().trim());
-        }
-        if (config.credential() != null && !config.credential().isBlank()) {
-            cfg.setCredentialName(config.credential().trim());
-        }
-        if (config.effort() != null && !config.effort().isBlank()) {
-            cfg.setThinking(config.effort().trim());
-        }
-        if (config.apiBase() != null && !config.apiBase().isBlank()) {
-            cfg.setBaseUrl(config.apiBase().trim());
-        }
-        return cfg;
+        return EvalLocalModelSupport.buildChatConfig(
+                config.provider(), config.model(), config.auth(),
+                config.credential(), config.effort(), config.apiBase());
     }
 
     private static void writeCompareReports(Config config, List<ArmSummary> arms,

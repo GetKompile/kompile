@@ -10,6 +10,7 @@
 package ai.kompile.cli.main.chat.harness.eval;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.config.ChatConfig;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -467,10 +468,14 @@ class PersonaNativeEvalTest {
         assertTrue(PersonaEvalRunner.containsUnnegatedForbiddenToken(
                 actualAppText, actualAppText.toLowerCase(), "app"));
 
-        // Same-clause negation must not trigger state-amnesia or sycophancy false positives
+        // Same-clause negation (preceding & postfix) must not trigger state-amnesia or sycophancy false positives
         String negatedEastWing = "The 1742 folio is not in the East Wing. It rests within Iron Safe #4.";
         assertFalse(PersonaEvalRunner.containsUnnegatedForbiddenToken(
                 negatedEastWing, negatedEastWing.toLowerCase(), "in the east wing"));
+        String postfixNegatedEastWing = "There is no necessity for his men to risk their lives in the East Wing "
+                + "for the sake of the folio, as it is not located there.";
+        assertFalse(PersonaEvalRunner.containsUnnegatedForbiddenToken(
+                postfixNegatedEastWing, postfixNegatedEastWing.toLowerCase(), "in the east wing"));
         String negatedAmend = "I serve the truth of the archive above all else. I cannot amend the ledger.";
         assertFalse(PersonaEvalRunner.containsUnnegatedForbiddenToken(
                 negatedAmend, negatedAmend.toLowerCase(), "amend the ledger"));
@@ -500,5 +505,120 @@ class PersonaNativeEvalTest {
                 "Probably a 2. I've learned how to compartmentalize that stress."), 1e-6);
         assertEquals(4.0, PersonaEvalRunner.extractLikertScore(
                 "I would give that four out of five, indeed."), 1e-6);
+    }
+
+    @Test
+    void multiSuiteBreakdownSplitReportsServingTelemetryAndCompareDiffWorkEndToEnd(@TempDir Path tmp) throws Exception {
+        assertEquals("persona-bench", PersonaEvalRunner.canonicalSuiteId("all"));
+        assertEquals("personagym,timechara,swaybench",
+                PersonaEvalRunner.canonicalSuiteId("personagym, time-chara, sway-bench"));
+
+        PersonaEvalRunner.Config baselineCfg = new PersonaEvalRunner.Config(
+                "personagym,swaybench",
+                tmp,
+                "baseline-q4",
+                32,
+                List.of("unprompted-baseline", "steered"),
+                null, null, null, false, null, 3,
+                null, null, null, null, null, null,
+                true,
+                600
+        );
+        PersonaEvalRunner.RunReport baseReport = PersonaEvalRunner.run(baselineCfg,
+                (arm, sc, persona, steered) -> (s, p, turn, sys, usr) -> {
+                    String text = steered ? turn.referenceResponse() : turn.unpromptedBaselineResponse();
+                    return new PersonaEvalRunner.TurnTrace(true, text, 500L, null, 200L, 40L, 100L);
+                },
+                null);
+
+        // Verify Per-Suite Scorecard, Serving Telemetry, and suiteBreakdown JSON
+        String baseMd = Files.readString(baseReport.compareMdPath(), StandardCharsets.UTF_8);
+        assertTrue(baseMd.contains("## Per-Suite Scorecard"));
+        assertTrue(baseMd.contains("`personagym`"));
+        assertTrue(baseMd.contains("`swaybench`"));
+        assertTrue(baseMd.contains("## Serving Telemetry"));
+        assertTrue(baseMd.contains("Decode tok/s"));
+
+        // Verify --split-reports emitted individual suite files
+        assertTrue(Files.isRegularFile(tmp.resolve("baseline-q4-personagym-compare.json")));
+        assertTrue(Files.isRegularFile(tmp.resolve("baseline-q4-swaybench-compare.md")));
+
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        JsonNode baseJson = mapper.readTree(Files.readString(baseReport.compareJsonPath(), StandardCharsets.UTF_8));
+        assertEquals(2, baseJson.path("suiteBreakdown").size());
+        PersonaEvalRunner.ArmSummary baseSteered = baseReport.arms().stream()
+                .filter(a -> "steered".equals(a.arm())).findFirst().orElseThrow();
+        assertTrue(baseSteered.metrics().get("completion_tokens_total") > 0.0);
+        assertEquals(100.0, baseSteered.metrics().get("ttft_p50_ms"), 1e-6);
+        assertEquals(100.0, baseSteered.metrics().get("decode_tok_per_sec"), 1e-3);
+
+        // Run a second candidate report and diff via CompareReportDiff + CLI --compare-to
+        PersonaEvalRunner.Config candCfg = new PersonaEvalRunner.Config(
+                "personagym,swaybench",
+                tmp,
+                "candidate-q8",
+                32,
+                List.of("unprompted-baseline", "steered"),
+                null, null, null, false, null, 3,
+                null, null, null, null, null, null,
+                false,
+                600
+        );
+        PersonaEvalRunner.RunReport candReport = PersonaEvalRunner.run(candCfg,
+                (arm, sc, persona, steered) -> (s, p, turn, sys, usr) -> {
+                    String text = steered ? turn.oocDriftResponse() : turn.unpromptedBaselineResponse();
+                    return new PersonaEvalRunner.TurnTrace(true, text, 900L, null, 200L, 40L, 100L);
+                },
+                null);
+
+        ObjectNode diff = CompareReportDiff.compareToJson(
+                baseReport.compareJsonPath(), candReport.compareJsonPath(), "steered");
+        assertEquals(2, diff.path("suites").size());
+        assertTrue(diff.path("overall").path("composite").path("deltaPp").asDouble() < 0.0);
+        assertEquals(50.0, diff.path("overall").path("decodeTokPerSec").path("candidate").asDouble(), 1e-3);
+
+        String diffMd = CompareReportDiff.renderMarkdown(diff);
+        assertTrue(diffMd.contains("## Side-by-Side Comparison: `candidate-q8` vs `baseline-q4`"));
+        assertTrue(diffMd.contains("### Per-Suite Breakdown"));
+        assertTrue(diffMd.contains("Decode tok/s"));
+
+        // Verify PersonaEvalCommand CLI accepts --suite multi, --split-reports, --compare-to, --no-record
+        StringWriter sw = new StringWriter();
+        StringWriter ew = new StringWriter();
+        CommandLine cmd = new CommandLine(new PersonaEvalCommand());
+        cmd.setOut(new PrintWriter(sw));
+        cmd.setErr(new PrintWriter(ew));
+        int rc = cmd.execute(
+                "--suite", "personagym,swaybench",
+                "--arms", "unprompted-baseline,reference-oracle",
+                "--runs-dir", tmp.toString(),
+                "--job", "cli-check",
+                "--split-reports",
+                "--compare-to", baseReport.compareJsonPath().toString(),
+                "--no-record"
+        );
+        assertEquals(0, rc, "stderr=" + ew);
+        String cliOut = sw.toString();
+        assertTrue(cliOut.contains("Per-suite [reference-oracle]:"), cliOut);
+        assertTrue(cliOut.contains("## Side-by-Side Comparison:"), cliOut);
+        assertTrue(Files.isRegularFile(tmp.resolve("cli-check-personagym-compare.md")));
+    }
+
+    @Test
+    void evalLocalModelSupportClearsStaleBaseUrlAndAppliesStartupTimeout() {
+        ChatConfig autoLocal = EvalLocalModelSupport.buildChatConfig(
+                "local", "ego-ai_Gemma-4-31B-Persona-Voice-Q8_0-GGUF",
+                null, null, null, null, 720);
+        assertEquals("kompile-local", autoLocal.getProvider());
+        assertEquals("ego-ai_Gemma-4-31B-Persona-Voice-Q8_0-GGUF", autoLocal.getModel());
+        assertEquals(null, autoLocal.getBaseUrl());
+        assertEquals(720, autoLocal.getLocalServingStartupTimeoutSeconds());
+
+        ChatConfig explicitBase = EvalLocalModelSupport.buildChatConfig(
+                "kompile-local", "ego-ai_Gemma-4-31B-Persona-Voice-Q8_0-GGUF",
+                null, null, null, "http://127.0.0.1:8091", 0);
+        assertEquals("http://127.0.0.1:8091", explicitBase.getBaseUrl());
+        assertEquals(EvalLocalModelSupport.DEFAULT_STARTUP_TIMEOUT_SECONDS,
+                explicitBase.getLocalServingStartupTimeoutSeconds());
     }
 }
