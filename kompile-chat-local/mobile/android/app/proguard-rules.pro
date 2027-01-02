@@ -68,3 +68,6 @@
 -dontwarn java.beans.**
 -dontwarn javax.swing.**
 -dontwarn sun.misc.**
+# SdxWebRunner is a host-only local WebGPU HTTP runner shipped inside nd4j-sdx;
+# Android has no jdk.httpserver module and never launches SdxWebRunner.
+-dontwarn com.sun.net.httpserver.**
