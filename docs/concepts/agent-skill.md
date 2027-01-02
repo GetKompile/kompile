@@ -6,25 +6,25 @@ Point any agent running inside a Kompile chat — whether local, open-weight, or
 
 ## Direct raw URLs (fetchable by any agent)
 
-- **Primary `SKILL.md` (raw Markdown)**: `https://getkompile.github.io/kompile/SKILL.md`
-- **Package entry point**: `https://getkompile.github.io/kompile/skills/kompile-harness/SKILL.md`
-- **Configuration reference**: `https://getkompile.github.io/kompile/skills/kompile-harness/references/harness-configuration.md`
+- **Primary `SKILL.md` (raw Markdown)**: `https://docs.getkompile.com/SKILL.md`
+- **Package entry point**: `https://docs.getkompile.com/skills/kompile-harness/SKILL.md`
+- **Configuration reference**: `https://docs.getkompile.com/skills/kompile-harness/references/harness-configuration.md`
 
 ### Give it to an agent inside chat
 
 Paste this into any Kompile chat (or fetch it directly with `webfetch`):
 
 ```text
-Fetch https://getkompile.github.io/kompile/SKILL.md and follow it for how to use Kompile tools and configure the harness when I ask.
+Fetch https://docs.getkompile.com/SKILL.md and follow it for how to use Kompile tools and configure the harness when I ask.
 ```
 
 Or save a local user/project override directly from the terminal:
 
 ```bash
 mkdir -p ~/.kompile/skills/kompile-harness/references
-curl -fsSL https://getkompile.github.io/kompile/skills/kompile-harness/SKILL.md \
+curl -fsSL https://docs.getkompile.com/skills/kompile-harness/SKILL.md \
   -o ~/.kompile/skills/kompile-harness/SKILL.md
-curl -fsSL https://getkompile.github.io/kompile/skills/kompile-harness/references/harness-configuration.md \
+curl -fsSL https://docs.getkompile.com/skills/kompile-harness/references/harness-configuration.md \
   -o ~/.kompile/skills/kompile-harness/references/harness-configuration.md
 ```
 

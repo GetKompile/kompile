@@ -141,6 +141,19 @@ function decorateCrossApexHref(anchor: HTMLAnchorElement): void {
   anchor.href = url.toString()
 }
 
+const ASSET_EXT_RE = /\.(zip|dmg|exe|msi|appimage|deb|rpm|tar\.gz|tgz|apk|sha256)$/i
+const INSTALL_CMD_RE =
+  /(install\.sh|install\.ps1|docker\s+pull|docker\s+compose|kompile\s+install|krucible\s+install|elthoria\s+install|sudo\s+(?:dnf|apt)\s+install|brew\s+install|curl\s+-fsSL|irm\s+https?:)/i
+
+function detectInstallPlatform(text: string): string {
+  if (/install\.ps1|irm\s+https?:/i.test(text)) return 'windows'
+  if (/docker\s+(pull|compose|run)/i.test(text)) return 'docker'
+  if (/sudo\s+dnf\s+install|\.rpm/i.test(text)) return 'linux_rpm'
+  if (/sudo\s+apt\s+install|\.deb/i.test(text)) return 'linux_deb'
+  if (/brew\s+install/i.test(text)) return 'macos_brew'
+  return 'unix'
+}
+
 export function trackDocsEvent(
   site: string,
   eventName: string,
@@ -198,6 +211,25 @@ export function initDocsPostHog(router: Router, site = 'kompile_docs'): void {
     'click',
     (event) => {
       const target = event.target as HTMLElement | null
+      const copyBtn = target?.closest?.('button.copy') as HTMLButtonElement | null
+      if (copyBtn) {
+        const container = copyBtn.closest('div[class*="language-"]')
+        const codeText = (container?.querySelector('pre code')?.textContent || '').trim()
+        if (codeText && INSTALL_CMD_RE.test(codeText)) {
+          trackDocsEvent(
+            site,
+            'install_cmd_copied',
+            {
+              product: 'kompile',
+              platform: detectInstallPlatform(codeText),
+              surface: 'docs_code_block',
+              source_path: window.location.pathname
+            },
+            { transport: 'sendBeacon', send_instantly: true }
+          )
+        }
+        return
+      }
       const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null
       if (!anchor) return
       let url: URL
@@ -208,6 +240,22 @@ export function initDocsPostHog(router: Router, site = 'kompile_docs'): void {
       }
       if (CROSS_APEX_HOSTS.has(url.hostname)) {
         decorateCrossApexHref(anchor)
+      }
+      const assetMatch = url.pathname.match(ASSET_EXT_RE)
+      if (assetMatch) {
+        const assetName = url.pathname.split('/').pop() || url.pathname
+        trackDocsEvent(
+          site,
+          'asset_downloaded',
+          {
+            asset_url: url.origin + url.pathname,
+            asset_name: assetName,
+            asset_ext: assetMatch[1].toLowerCase(),
+            target_host: url.hostname,
+            source_path: window.location.pathname
+          },
+          { transport: 'sendBeacon', send_instantly: true }
+        )
       }
       if (url.hostname !== window.location.hostname && TRACKED_OUTBOUND_HOSTS.has(url.hostname)) {
         trackDocsEvent(

@@ -2,7 +2,7 @@
 
 A **skill** is a named, reusable prompt template invoked directly as `/<skill-name> [args]` in chat (or expanded programmatically by an agent). Instead of re-explaining your release checklist, migration playbook, test-triage routine, or code-review rubric in every session, you codify it once — or prompt your agent to create and maintain it via **`skill_manager`**.
 
-Kompile loads skills natively without requiring any other vendor's CLI, while remaining fully compatible with project-local Claude Code, Codex, Gemini, Qwen, and OpenCode skill files. For a ready-to-fetch agent guide, see **[`kompile-harness` (`SKILL.md`)](./agent-skill.md)** (published raw at `https://getkompile.github.io/kompile/SKILL.md` so any agent can fetch how to use tools and configure the harness).
+Kompile loads skills natively without requiring any other vendor's CLI, while remaining fully compatible with project-local Claude Code, Codex, Gemini, Qwen, and OpenCode skill files. For a ready-to-fetch agent guide, see **[`kompile-harness` (`SKILL.md`)](./agent-skill.md)** (published raw at `https://docs.getkompile.com/SKILL.md` so any agent can fetch how to use tools and configure the harness).
 
 ---
 

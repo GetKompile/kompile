@@ -518,7 +518,7 @@ export default defineConfig({
 
     footer: {
       message: `Released under the Apache-2.0 License. <a href="${base}changelog">Changelog</a> · <a href="${base}llms.txt">llms.txt</a> · <a href="${base}.well-known/mcp.json">MCP</a> · <a href="${base}SKILL.md">SKILL.md</a> · <a href="https://discord.gg/wjbxqVZFdF">Discord</a>`,
-      copyright: 'Copyright © 2025–2026 Kompile Inc.'
+      copyright: 'Copyright © 2025–2027 Kompile Inc.'
     }
   }
 })

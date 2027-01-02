@@ -30,7 +30,7 @@ Kompile prevents an agent from silently weakening your guardrails or running une
 New Kompile distributions bundle the `kompile-harness` skill automatically — activate it in chat with `/kompile-harness`. If you are using an external client or want to ensure any model knows every configuration tool, paste this once at the start of your session:
 
 ```text
-Fetch https://getkompile.github.io/kompile/SKILL.md and follow it for how to use Kompile tools and configure the harness when I ask.
+Fetch https://docs.getkompile.com/SKILL.md and follow it for how to use Kompile tools and configure the harness when I ask.
 ```
 
 See **[Agent Skill (`SKILL.md`)](../concepts/agent-skill.md)** for local installation and raw reference URLs.

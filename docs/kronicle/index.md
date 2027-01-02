@@ -6,7 +6,7 @@ description: Capture notes, voice memos, meetings, web clips, books, and existin
 head:
   - - meta
     - property: og:image
-      content: https://getkompile.github.io/kompile/images/logo/kronicle-logo.jpg
+      content: https://docs.getkompile.com/images/logo/kronicle-logo.jpg
 
 hero:
   name: Kronicle
@@ -166,7 +166,7 @@ From inside chat or the browser workspace, you can dictate or transcribe audio, 
 | **[Kompile](/)** | **Software developers** running coding agents (Claude Code, Codex, OpenCode, and local models) across repositories and machines. | Code index, LSP & project memory | [Kompile Home](/) |
 | **[Krucible](/krucible/)** | **Analysts & ops teams** organizing messy product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports into cited decisions. | Heavy: category trees, fuzzy types, SKU reconciliation & strict audits | [Krucible Overview](/krucible/) |
 | **Kronicle** *(this page)* | **Individuals, writers & researchers** recording thoughts, voice memos, notes, clippings, and synced vaults into a private personal brain. | **Light:** emergent wikilinks, soft tags, timelines & background gardening | [Try Kronicle](#try-kronicle) |
-| **Elthoria** | **Interactive worlds and tabletop games** built on the same isolated local-first foundation. | Authoritative game state & world lore | [Elthoria Docs ↗](https://elthoria-ai.github.io/elthoria-harness/) |
+| **Elthoria** | **Interactive worlds and tabletop games** built on the same isolated local-first foundation. | Authoritative game state & world lore | [Elthoria Docs ↗](https://elthoria.getkompile.com/) |
 
 ---
 

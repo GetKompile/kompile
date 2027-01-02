@@ -80,7 +80,7 @@ When asked to inspect, set up, or tune Kompile (models, subagents, failover, ski
 | *"Change terminal layout / put tools in a sidebar"* | Guide `/ui preset focused` (or `/ui layout auto\|split`, `/ui save project\|global`) |
 | *"Reclaim disk space / clean old sessions"* | Preview with `gc(action="report")` first, then `gc(action="run", apply=true)` after confirmation |
 
-4. **Read [harness-configuration.md](https://getkompile.github.io/kompile/skills/kompile-harness/references/harness-configuration.md)** for full `onboarding`, `/subagent-config`, `/model failover`, `/ui`, `.kompile/test-milestones/config.json`, `sources`, and `peer` configuration recipes.
+4. **Read [harness-configuration.md](https://docs.getkompile.com/skills/kompile-harness/references/harness-configuration.md)** for full `onboarding`, `/subagent-config`, `/model failover`, `/ui`, `.kompile/test-milestones/config.json`, `sources`, and `peer` configuration recipes.
 
 ## 6. Hard Rules
 

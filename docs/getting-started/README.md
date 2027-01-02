@@ -60,6 +60,9 @@ kompile chat                 # Terminal harness (or `kompile chat --web` for the
 
 *(On Windows PowerShell, install with `irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex`. Prefer not to run a remote install script? Follow the **[Step-by-Step Manual Install](./manual-install.md)**, or see **[Installation & Updates](./installation.md)** for channels and offline mirrors.)*
 
+> [!TIP]
+> **Prefer a double-click Desktop App (no terminal required)?** Download native **[Desktop Apps (macOS, Windows & Linux)](./desktop-apps.md)** — verified `.dmg`, `.exe`, `.msi`, `.AppImage`, `.deb`, and `.rpm` installers (Tauri v2 or Thin Electron with WebGPU) that open the exact same local Web Harness (`:8081`) against your `~/.kompile` folder.
+
 **Expected output after running `kompile chat`:**
 
 ```text

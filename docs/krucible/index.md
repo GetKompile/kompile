@@ -6,7 +6,7 @@ description: Clean up messy product catalogs, large SKU and parts lists, supplie
 head:
   - - meta
     - property: og:image
-      content: https://getkompile.github.io/kompile/images/logo/krucible-logo.jpg
+      content: https://docs.getkompile.com/images/logo/krucible-logo.jpg
 
 hero:
   name: Krucible
@@ -21,7 +21,7 @@ hero:
       link: '#try-krucible'
     - theme: alt
       text: Full Krucible Docs ↗
-      link: https://getkompile.github.io/Krucible/
+      link: https://krucible.getkompile.com/
     - theme: alt
       text: Hybrid Reasoning
       link: /concepts/hybrid-reasoning
@@ -33,7 +33,7 @@ features:
     linkText: Catalogs & high-volume data
   - title: Drop In Real Spreadsheets & Scanned PDFs
     details: Bring in multi-tab Excel workbooks (keeping formulas and sheet locations intact), messy CSVs, scanned supplier bulletins, and invoices without rewriting files or building a cloud warehouse first.
-    link: https://getkompile.github.io/Krucible/analysts/spreadsheets-and-pdfs
+    link: https://krucible.getkompile.com/analysts/spreadsheets-and-pdfs
     linkText: Spreadsheets & PDFs guide
   - title: Match Duplicates & Spot Conflicting Files
     details: Automatically group spelling variations like "SKU-4410" vs "Cab Sauv 750ml" or "APEX IND. SUPP. LLC" vs "Apex Industrial Supply Inc", and put disagreeing rows side by side instead of silently overwriting them.
@@ -49,14 +49,14 @@ features:
     linkText: Worked catalog & ops examples
   - title: Private & Local on Your Own Machine
     details: Keep sensitive pricing sheets, supplier contracts, and read-only ERP pulls on hardware you control, using your existing AI accounts or offline local models. Open source under Apache-2.0.
-    link: https://getkompile.github.io/Krucible/
+    link: https://krucible.getkompile.com/
     linkText: Visit Krucible site ↗
 ---
 
 <div class="vp-doc" style="max-width: 820px; margin: 24px auto 48px;">
 
 <p style="text-align: center; font-size: 0.92rem; opacity: 0.85; margin: 0 0 36px;">
-  <strong>Part of the Kompile Ecosystem</strong> (Kompile · Krucible · Kronicle · Elthoria) · <strong>Apache-2.0 Open Source</strong> · <strong>Dedicated Site:</strong> <a href="https://getkompile.github.io/Krucible/">getkompile.github.io/Krucible</a>
+  <strong>Part of the Kompile Ecosystem</strong> (Kompile · Krucible · Kronicle · Elthoria) · <strong>Apache-2.0 Open Source</strong> · <strong>Dedicated Site:</strong> <a href="https://krucible.getkompile.com/">krucible.getkompile.com</a>
 </p>
 
 ## Built for the messy data already sitting on your desk
@@ -121,13 +121,13 @@ Krucible uses a few specific concepts to keep large catalogs organized. Here is 
 Pull together thousands of SKUs, supplier price books, merchant feeds, and bills of materials. Group duplicate part numbers and vendor spellings, standardize overlapping categories (like *Perishable*, *Hazmat*, *Export-Controlled*, or *Single-Source*), and spot unclassified items instead of silently dropping them from counts. — **[Catalog Wrangling Guide →](/getting-started/data-wrangling-and-logistics)** · **[SKUs & Category Trees →](/getting-started/sku-catalog-type-hierarchies)**
 
 ### 2. Catching Shipping & Cold-Chain Compliance Conflicts
-Cross-check a stale storefront CSV against a new supplier handling bulletin, warehouse inventory sheet, and port-delay email. Krucible flags the `StandardShip` vs `2-8C ColdChain` disagreement, proves why the holiday bundle is at risk across all four files, and lets you test moving stock to a cold-chain warehouse before issuing a transfer. — **[SKU Cold-Chain Walkthrough ↗](https://getkompile.github.io/Krucible/playbooks/sku-cold-chain)**
+Cross-check a stale storefront CSV against a new supplier handling bulletin, warehouse inventory sheet, and port-delay email. Krucible flags the `StandardShip` vs `2-8C ColdChain` disagreement, proves why the holiday bundle is at risk across all four files, and lets you test moving stock to a cold-chain warehouse before issuing a transfer. — **[SKU Cold-Chain Walkthrough ↗](https://krucible.getkompile.com/playbooks/sku-cold-chain)**
 
 ### 3. Reconciling Supplier Invoices Against POs & Receiving Reports
-Match inconsistent supplier names (`APEX IND. SUPP. LLC` vs `Apex Industrial Supply Inc`), catch unit-price jumps and damaged-unit shortages between an invoice, purchase order, and receiving report, and generate a dispute summary citing the exact missing credit memo. — **[AP 3-Way Match Walkthrough ↗](https://getkompile.github.io/Krucible/playbooks/invoice-three-way-match)**
+Match inconsistent supplier names (`APEX IND. SUPP. LLC` vs `Apex Industrial Supply Inc`), catch unit-price jumps and damaged-unit shortages between an invoice, purchase order, and receiving report, and generate a dispute summary citing the exact missing credit memo. — **[AP 3-Way Match Walkthrough ↗](https://krucible.getkompile.com/playbooks/invoice-three-way-match)**
 
 ### 4. Holding Exceptions When Approvals Are Missing
-When an account manager emails a provisional tariff discount that conflicts with your Master Supplier Agreement, Krucible refuses to rubber-stamp it — returning **`UNKNOWN`** and listing the exact missing VP sign-off needed before approval. — **[Tariff & Waiver Walkthrough ↗](https://getkompile.github.io/Krucible/playbooks/tariff-contract-audit)**
+When an account manager emails a provisional tariff discount that conflicts with your Master Supplier Agreement, Krucible refuses to rubber-stamp it — returning **`UNKNOWN`** and listing the exact missing VP sign-off needed before approval. — **[Tariff & Waiver Walkthrough ↗](https://krucible.getkompile.com/playbooks/tariff-contract-audit)**
 
 ---
 
@@ -162,7 +162,7 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/Krucible/main/install.sh
 krucible web --open-browser
 ```
 
-*(On Windows PowerShell: `irm https://raw.githubusercontent.com/GetKompile/Krucible/main/install.ps1 | iex` — see the **[Full Krucible Quick Start ↗](https://getkompile.github.io/Krucible/getting-started/)**.)*
+*(On Windows PowerShell: `irm https://raw.githubusercontent.com/GetKompile/Krucible/main/install.ps1 | iex` — see the **[Full Krucible Quick Start ↗](https://krucible.getkompile.com/getting-started/)**.)*
 
 ### Option 2: Open the Visual Workspace Inside an Existing Kompile Install
 
@@ -181,9 +181,9 @@ kompile web --app contextual-intelligence
 | Product | Built For | Where to Go |
 |---|---|---|
 | **[Kompile](/)** | **Software developers** running coding agents (Claude Code, Codex, OpenCode, and local models) across repositories and machines. | [Kompile Home](/) |
-| **Krucible** *(this page)* | **Analysts & ops teams** organizing messy product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports into cited decisions. | [Full Krucible Docs ↗](https://getkompile.github.io/Krucible/) |
+| **Krucible** *(this page)* | **Analysts & ops teams** organizing messy product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports into cited decisions. | [Full Krucible Docs ↗](https://krucible.getkompile.com/) |
 | **[Kronicle](/kronicle/)** | **Individuals, writers & researchers** recording voice memos, notes, clippings, and synced vaults into a lighter personal brain. | [Kronicle Overview](/kronicle/) |
-| **Elthoria** | **Interactive worlds and tabletop games** built on the same isolated local-first foundation. | [Elthoria Docs ↗](https://elthoria-ai.github.io/elthoria-harness/) |
+| **Elthoria** | **Interactive worlds and tabletop games** built on the same isolated local-first foundation. | [Elthoria Docs ↗](https://elthoria.getkompile.com/) |
 
 ---
 

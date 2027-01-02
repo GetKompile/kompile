@@ -19,7 +19,7 @@ combined registry. `scan_provider_skills` is specifically a project vendor scan,
 not the complete registry.
 
 For the public Kompile harness guide fetchable by any agent, see
-[`SKILL.md`](./concepts/agent-skill.md) (`https://getkompile.github.io/kompile/SKILL.md`).
+[`SKILL.md`](./concepts/agent-skill.md) (`https://docs.getkompile.com/SKILL.md`).
 Built-in commands such as `/review` and `/test` are separately embedded in the CLI.
 
 ## Maintaining user and project skills

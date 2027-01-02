@@ -77,7 +77,7 @@ How Kompile retains durable knowledge, compacts long sessions, manages disk usag
 | **[Context Compaction (`/compact` & `/auto-compact`)](./compaction.md)** | Model-aware auto-compaction, manual `/compact`, reviewed scope retirement, and post-compaction memory/skill reload |
 | **[Disk Space, Storage & Garbage Collection (`/gc`)](./gc-and-storage.md)** | Safe dry-run disk reports, lossless archive compression, cleanable vs. protected stores, `gc-config.json`, and Web `/storage` |
 | **[Graphs & Grounded Reasoning](./graphs-and-reasoning.md)** | Portable `.kgraph` knowledge graphs, OWL-RL/Datalog/PSL/MEBN reasoning, and verifiable derivation trails |
-| **[Agent Skill (`SKILL.md`)](./agent-skill.md)** | Public skill specification (`https://getkompile.github.io/kompile/SKILL.md`) that teaches any agent how to operate Kompile |
+| **[Agent Skill (`SKILL.md`)](./agent-skill.md)** | Public skill specification (`https://docs.getkompile.com/SKILL.md`) that teaches any agent how to operate Kompile |
 | **[Skills & Skill Manager](./skill-manager.md)** | Creating, discovering, and invoking reusable task skills with `skill_manager` |
 | **[Cost & Quota Estimation](./cost-estimation.md)** | `PER_TOKEN` / `PLAN` / `UNKNOWN` billing buckets, `ModelPriceCatalog`, cache-write TTLs, and `/usage` + `/cost` telemetry |
 
